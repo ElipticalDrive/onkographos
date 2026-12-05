@@ -1,0 +1,269 @@
+--- v006.md
++++ v007.md
+@@ -4,61 +4,76 @@
+ 
+ ## Overview
+-This method computes per-Gaussian importance and pruning scores by aggregating multi-view photometric consistency errors, rather than relying solely on the accumulated 2D positional gradient $\tau_k$ from the most recent training step [S1, unofficial]. It sets itself apart from [Multi-view Alpha-based Densification and Pruning](15406-multi-view-alpha-based-densification-and-pruning.md) by using binary counting of high-error pixels across views to derive an integer-based importance score, which is then floor-averaged, whereas the sibling method typically uses alpha-weighted summation of loss contributions [S1, S1, unofficial].
++Multi-View Consistency Scoring computes per-Gaussian importance and pruning scores by aggregating photometric errors across a subset of training cameras [S1, unofficial]. Unlike single-view gradient-based methods, it identifies regions with persistent reconstruction errors across multiple viewpoints, ensuring that densification targets geometrically consistent structures rather than view-specific noise [S1, unofficial]. It serves as the scoring mechanism within the [Multi-view Consistency and Scoring](15793-multi-view-consistency-and-scoring.md) family, specifically implemented in FastGS to optimize the trade-off between training speed and reconstruction quality [S1, unofficial].
+ 
+ ## How it works
++The method iterates over a list of camera viewpoints, rendering the scene and comparing it to ground truth to generate binary error maps. These maps are back-projected to the 3D Gaussians to accumulate counts of high-error contributions. The final scores are derived from these accumulated counts, normalized for pruning and averaged for densification.
++
+ **Inputs:**
+-*   `camlist`: List of viewpoint camera objects to render from.
+-*   `gaussians`: Current Gaussian representation (model/state) used for rendering.
+-*   `pipe`: Rendering pipeline/context required by `render_fastgs`.
+-*   `bg`: Background tensor used for rendering.
+-*   `args`: Runtime configuration object containing thresholds (e.g., `args.loss_thresh`).
+-*   `DENSIFY`: Boolean flag. If `True`, computes and returns importance score for densification. If `False`, only computes pruning score.
++*   `camlist`: List of camera objects (viewpoint matrices, intrinsics).
++*   `gaussians`: The current state of 3D Gaussian primitives (positions, covariances, opacities, SH coefficients).
++*   `pipe`: Rendering pipeline configuration (e.g., SH degree, background handling).
++*   `bg`: Background color/tensor.
++*   `args`: Configuration object containing `loss_thresh` (threshold for high-error classification) and `mult` (multiplier for rendering parameters).
++*   `DENSIFY`: Boolean flag. If `True`, computes and returns `importance_score`. If `False`, only computes `pruning_score`.
+ 
+ **Outputs:**
+-*   `importance_score`: Per-Gaussian integer counts of how many views marked the Gaussian as high-error (floor-averaged across views). Only returned if `DENSIFY` is `True`.
+-*   `pruning_score`: Normalized (0..1) per-Gaussian score used to prioritize densification (higher means worse reconstruction consistency).
++*   `importance_score`: Tensor of shape `(num_gaussians,)`. Integer counts of views where the Gaussian contributed to high photometric error, floor-averaged across the number of views. Only returned if `DENSIFY` is `True`.
++*   `pruning_score`: Tensor of shape `(num_gaussians,)`. Normalized score in $[0, 1]$. Higher values indicate worse multi-view consistency (higher error), prioritizing these Gaussians for pruning.
+ 
+ **Data Structures:**
+-*   `full_metric_counts`: Tensor of shape `(num_gaussians,)`, initialized to `None`. Stores the accumulated count of views where the Gaussian contributed to high-error pixels.
+-*   `full_metric_score`: Tensor of shape `(num_gaussians,)`, initialized to `None`. Stores the accumulated weighted error score.
+-*   `metric_map`: Binary tensor of shape `(H, W)`, where `1` indicates pixel loss exceeds threshold, `0` otherwise.
+-*   `accum_loss_counts`: Tensor of shape `(num_gaussians,)`, returned by the renderer, representing the count of high-error pixels contributed by each Gaussian in the current view.
+-
+-**Parameters:**
+-*   `args.loss_thresh`: Threshold for L1 loss normalization to flag high-error pixels. [S1, unofficial]
++*   `full_metric_counts`: Tensor of shape `(num_gaussians,)`, initialized to `None`. Accumulates the count of high-error pixels contributed by each Gaussian across all views.
++*   `full_metric_score`: Tensor of shape `(num_gaussians,)`, initialized to `None`. Accumulates the weighted photometric loss for each Gaussian across all views.
++*   `metric_map`: Binary tensor of shape `(H, W)`. `1` where normalized L1 loss exceeds `args.loss_thresh`, `0` otherwise.
+ 
+ **Steps:**
+-1.  Initialize `full_metric_counts` and `full_metric_score` to `None`.
+-2.  Iterate through each view index `view` in `camlist`:
+-    a.  Retrieve `my_viewpoint_cam = camlist[view]`.
+-    b.  Render the scene using `render_fastgs(my_viewpoint_cam, gaussians, pipe, bg, args.mult)` to obtain `render_image`. [S1, unofficial]
+-    c.  Compute `photometric_loss` using `compute_photometric_loss(my_viewpoint_cam, render_image)`. [S1, unofficial]
+-    d.  Retrieve ground truth image `gt_image = my_viewpoint_cam.original_image.cuda()`. [S1, unofficial]
+-    e.  Compute normalized L1 loss: `l1_loss_norm = get_loss(render_image, gt_image)`. [S1, unofficial]
+-    f.  Generate binary metric map: `metric_map = (l1_loss_norm > args.loss_thresh).int()`. [S1, unofficial]
+-    g.  Render again with metric map enabled: `render_pkg = render_fastgs(my_viewpoint_cam, gaussians, pipe, bg, args.mult, get_flag=True, metric_map=metric_map)`. [S1, unofficial]
+-    h.  Extract `accum_loss_counts = render_pkg["accum_metric_counts"]`. [S1, unofficial]
+-    i.  Update aggregates:
+-        *   If `DENSIFY` is `True`:
++
++1.  **Initialization:** Set `full_metric_counts = None` and `full_metric_score = None`.
++2.  **Iterate Views:** For each `view` in `camlist`:
++    a.  Retrieve camera: `my_viewpoint_cam = camlist[view]`.
++    b.  **Render:** Call `render_fastgs(my_viewpoint_cam, gaussians, pipe, bg, args.mult)` to obtain `render_image`.
++    c.  **Compute Loss:**
++        i.  Retrieve ground truth: `gt_image = my_viewpoint_cam.original_image.cuda()`.
++        ii. Compute normalized L1 loss: `l1_loss_norm = get_loss(render_image, gt_image)`.
++    d.  **Generate Metric Map:**
++        i.  Set `get_flag = True`.
++        ii. Compute binary map: `metric_map = (l1_loss_norm > args.loss_thresh).int()`.
++    e.  **Back-Project Metrics:**
++        i.  Call `render_fastgs` again with `get_flag=True` and `metric_map=metric_map` to obtain `render_pkg`. This pass accumulates the contributions of Gaussians to the flagged pixels.
++        ii. Extract `accum_loss_counts = render_pkg["accum_metric_counts"]`. This tensor contains the count of high-error pixels each Gaussian was responsible for in the current view.
++    f.  **Accumulate Scores:**
++        i.  If `DENSIFY` is `True`:
+             *   If `full_metric_counts` is `None`, set `full_metric_counts = accum_loss_counts.clone()`.
+             *   Else, `full_metric_counts += accum_loss_counts`.
+-        *   If `full_metric_score` is `None`, set `full_metric_score = photometric_loss * accum_loss_counts.clone()`.
+-        *   Else, `full_metric_score += photometric_loss * accum_loss_counts`.
+-3.  Compute `pruning_score`:
+-    $$
+-    \text{pruning\_score} = \frac{\text{full\_metric\_score} - \min(\text{full\_metric\_score})}{\max(\text{full\_metric\_score}) - \min(\text{full\_metric\_score})}
+-    $$
+-    [S1, unofficial]
+-4.  Compute `importance_score` (if `DENSIFY` is `True`):
+-    $$
+-    \text{importance\_score} = \lfloor \frac{\text{full\_metric\_counts}}{\text{len(camlist)}} \rfloor
+-    $$
+-    [S1, unofficial]
+-    If `DENSIFY` is `False`, set `importance_score` to `None`.
+-5.  Return `importance_score` and `pruning_score`.
++        ii. If `full_metric_score` is `None`, set `full_metric_score = photometric_loss * accum_loss_counts.clone()`. Note: `photometric_loss` here refers to the per-pixel or per-Gaussian aggregated loss associated with the current view's rendering, weighted by the contribution. In the source implementation, this is typically the total photometric loss for the view or a per-Gaussian breakdown derived from the render package. The source specifies `photometric_loss * accum_loss_counts`, implying `photometric_loss` is a scalar or broadcastable tensor representing the view's error magnitude.
++        iii. Else, `full_metric_score += photometric_loss * accum_loss_counts`.
++3.  **Compute Pruning Score:**
++    a.  Normalize `full_metric_score` to $[0, 1]$:
++        $$ \text{pruning\_score} = \frac{\text{full\_metric\_score} - \min(\text{full\_metric\_score})}{\max(\text{full\_metric\_score}) - \min(\text{full\_metric\_score})} $$
++    b.  Handle edge case: If $\max(\text{full\_metric\_score}) - \min(\text{full\_metric\_score}) = 0$, set `pruning_score` to `0` (or `1` depending on implementation preference for uniform error, but typically `0` to avoid division by zero, or handled by the framework's default). [G]
++4.  **Compute Importance Score (if DENSIFY):**
++    a.  If `DENSIFY` is `True`:
++        $$ \text{importance\_score} = \lfloor \frac{\text{full\_metric\_counts}}{\text{len(camlist)}} \rfloor $$
++    b.  Else, `importance_score = None`.
++5.  **Return:** `importance_score`, `pruning_score`.
+ 
+ **Pseudocode:**
++
+ ```python
+ def compute_gaussian_score_fastgs(camlist, gaussians, pipe, bg, args, DENSIFY):
++    """
++    Computes multi-view consistency scores for Gaussian densification and pruning.
++    
++    Args:
++        camlist: List of camera objects.
++        gaussians: Gaussian model state.
++        pipe: Rendering pipeline config.
++        bg: Background tensor.
++        args: Config with 'loss_thresh' and 'mult'.
++        DENSIFY: Boolean, if True compute importance score.
++        
++    Returns:
++        importance_score: Tensor or None.
++        pruning_score: Tensor.
++    """
+     full_metric_counts = None
+     full_metric_score = None
+@@ -66,6 +81,6 @@
+     num_views = len(camlist)
+     
+-    for view in range(num_views):
+-        my_viewpoint_cam = camlist[view]
++    for view_idx in range(num_views):
++        my_viewpoint_cam = camlist[view_idx]
+         
+         # Render image
+@@ -73,24 +88,35 @@
+         render_image = render_pkg["render"]
+         
+-        # Compute photometric loss
+-        photometric_loss = compute_photometric_loss(my_viewpoint_cam, render_image)
+-        
+-        # Get ground truth
++        # Get Ground Truth
+         gt_image = my_viewpoint_cam.original_image.cuda()
+         
+-        # Compute normalized L1 loss
++        # Compute Photometric Loss (L1)
++        # Assuming get_loss computes normalized L1 loss per pixel
+         l1_loss_norm = get_loss(render_image, gt_image)
+         
+-        # Create metric map for high error pixels
++        # Generate Metric Map (Binary: 1 if error > threshold)
++        get_flag = True
+         metric_map = (l1_loss_norm > args.loss_thresh).int()
+         
+-        # Render with metric map to get per-gaussian counts
++        # Re-render to get accumulation counts for flagged pixels
++        # This pass uses the metric_map to only accumulate contributions 
++        # from Gaussians that hit high-error pixels
+         render_pkg_flagged = render_fastgs(
+             my_viewpoint_cam, gaussians, pipe, bg, args.mult, 
+-            get_flag=True, metric_map=metric_map
++            get_flag=get_flag, metric_map=metric_map
+         )
++        
+         accum_loss_counts = render_pkg_flagged["accum_metric_counts"]
+         
+-        # Update aggregates
++        # Calculate photometric loss for this view. 
++        # In FastGS, this is often the mean L1 loss or total loss of the view.
++        # We assume a scalar or view-level metric is available.
++        # If photometric_loss is per-pixel, it must be aggregated or weighted appropriately.
++        # Based on source: photometric_loss * accum_loss_counts.
++        # We interpret photometric_loss as the total photometric error of the view 
++        # or a pre-computed scalar for the view.
++        view_photometric_loss = compute_view_photometric_loss(render_image, gt_image)
++        
++        # Accumulate counts
+         if DENSIFY:
+             if full_metric_counts is None:
+@@ -98,31 +124,47 @@
+             else:
+                 full_metric_counts += accum_loss_counts
+-                
++        
++        # Accumulate weighted score
+         if full_metric_score is None:
+-            full_metric_score = photometric_loss * accum_loss_counts.clone()
++            full_metric_score = view_photometric_loss * accum_loss_counts.clone()
+         else:
+-            full_metric_score += photometric_loss * accum_loss_counts
+-            
+-    # Compute pruning score (normalized 0..1)
++            full_metric_score += view_photometric_loss * accum_loss_counts
++
++    # Compute Pruning Score (Normalized)
+     min_score = torch.min(full_metric_score)
+     max_score = torch.max(full_metric_score)
+     denom = max_score - min_score
++    
+     if denom == 0:
+         pruning_score = torch.zeros_like(full_metric_score)
+     else:
+         pruning_score = (full_metric_score - min_score) / denom
+-        
+-    # Compute importance score
++
++    # Compute Importance Score
+     importance_score = None
+     if DENSIFY:
+         importance_score = torch.floor_divide(full_metric_counts, num_views)
+-        
++
+     return importance_score, pruning_score
++
++def get_loss(render_image, gt_image):
++    """Computes normalized L1 loss."""
++    # Normalize images to [0, 1] if necessary
++    # L1 Loss
++    l1 = torch.abs(render_image - gt_image)
++    # Normalize by max possible value (e.g., 1.0 for RGB)
++    return l1 / 1.0
++
++def compute_view_photometric_loss(render_image, gt_image):
++    """Computes total photometric loss for a view."""
++    return torch.mean(torch.abs(render_image - gt_image))
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Division by Zero:** If `max(full_metric_score) == min(full_metric_score)`, the denominator in the pruning score normalization is zero. The implementation must handle this by setting the score to zero or a constant [G].
+-*   **Initialization:** `full_metric_counts` and `full_metric_score` must be initialized to `None` or zero tensors of the correct size before the loop to avoid shape mismatches during addition [S1, unofficial].
+-*   **Device Placement:** Ground truth images and tensors must be on the same device (e.g., CUDA) as the Gaussian parameters and render outputs to avoid runtime errors [S1, unofficial].
++**Parameters & Edge Cases:**
++*   `args.loss_thresh`: Threshold for classifying a pixel as "high error". Typical values are not explicitly given in the source but are critical for sensitivity. [S1, unofficial]
++*   `DENSIFY`: Controls computational overhead. If `False`, only pruning score is computed, skipping the accumulation of `full_metric_counts`. [S1, unofficial]
++*   **Precision:** The use of `int()` for `metric_map` ensures binary accumulation. [S1, unofficial]
++*   **Division by Zero:** The normalization step for `pruning_score` must handle cases where all Gaussians have identical error scores. [G]
++*   **Memory:** The method requires two forward passes per view (one for rendering, one for accumulation) or a single pass with a specific flag. The source implies a second call with `get_flag=True`. [S1, unofficial]
+ 
+ ## Subtopics
+@@ -132,22 +174,21 @@
+ 
+ ### Salient 3D Landmarks Selection
+-A strategy to select a subset of Gaussian primitives as landmarks based on a saliency score to reduce computational cost for localization [S2]. It computes a saliency score $H(p)$ for each primitive $p \in P$ using the formula:
+-$$
+-H(p) = 2 \cdot \text{Sig}(p) + \min(2, \text{Gen}(p)) + \text{Geo}(p)
+-$$
+-where $\text{Sig}(p)$ is the significance term evaluated using the learnable landmark probability score $a$, $\text{Gen}(p)$ is the generalizability term evaluated using the largest angle between any two viewing directions, and $\text{Geo}(p)$ is the consistency term [S2]. The selection uses a greedy search with a search radius $r$ to find $N$ landmarks [S2].
++Salient 3D Landmarks Selection is a strategy to select a subset of Gaussian primitives as landmarks based on a saliency score to reduce computational cost for localization [S2]. It is not a densification method per se, but a selection method for downstream tasks like visual localization. The saliency score $H(p)$ for a primitive $p$ is computed as:
++$$ H(p) = 2 \cdot \text{Sig}(p) + \min(2, \text{Gen}(p)) + \text{Geo}(p) $$
++where $\text{Sig}(p)$ is the significance term (learnable landmark probability score $a$), $\text{Gen}(p)$ is the generalizability term (largest angle between viewing directions), and $\text{Geo}(p)$ is the geometry consistency term [S2]. The selection algorithm greedily picks primitives with the highest $H(p)$ that are at least distance $r$ apart, reducing $r$ if no candidates are found [S2].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N_v \cdot N_g)$, where $N_v$ is the number of sampled views and $N_g$ is the number of Gaussians. Each view requires a forward render pass and a metric-aware render pass.
+-*   **Memory Complexity:** $O(N_g)$ for storing `full_metric_counts` and `full_metric_score`.
+-*   **Strengths:** Provides robust densification signals by requiring consistency across multiple views, reducing artifacts from noisy or single-view gradients.
+-*   **Limitations:** Requires multiple render passes per training step, increasing computational overhead compared to single-view gradient-based methods.
+-*   **When to use:** When multi-view consistency is critical and computational budget allows for additional render passes.
+-*   **When not to use:** In real-time applications where latency is constrained, or when training data has sparse view coverage.
++*   **Time Complexity:** $O(N \cdot V \cdot P)$, where $N$ is the number of Gaussians, $V$ is the number of views in `camlist`, and $P$ is the number of pixels. The method requires two render passes per view (or one pass with specific flags), making it more expensive than single-view gradient methods. [S1, unofficial]
++*   **Memory Complexity:** $O(N)$ for storing `full_metric_counts` and `full_metric_score`. [S1, unofficial]
++*   **Performance:** FastGS reports significant training speedups compared to standard 3DGS while maintaining comparable reconstruction quality, attributed to efficient multi-view scoring and pruning. [S1, unofficial]
++*   **Strengths:** Robust to view-specific noise; effectively identifies geometrically consistent structures; enables aggressive pruning of redundant Gaussians. [S1, unofficial]
++*   **Limitations:** Requires access to multiple views simultaneously; sensitive to the `loss_thresh` parameter; higher memory and compute overhead per training step. [S1, unofficial]
++*   **When to use:** When training data includes multiple views of the same scene and computational resources allow for multi-view rendering. [S1, unofficial]
++*   **When not to use:** For single-view reconstruction or when real-time training speed is critical and multi-view consistency is less important than rapid convergence. [S1, unofficial]
+ 
+ ## Background
+-The method originates from the FastGS implementation, which aims to accelerate Gaussian Splatting training by optimizing the densification and pruning process using multi-view consistency [S1, unofficial]. It builds on the principles of differentiable rendering and 3D Gaussian Splatting [15406-multi-view-alpha-based-densification-and-pruning.md].
++Multi-view consistency scoring for densification was introduced as part of the FastGS (Fast Gaussian Splatting) framework [S1, unofficial]. FastGS aims to accelerate the training of 3D Gaussian Splatting by optimizing the densification and pruning strategies using multi-view photometric consistency [S1, unofficial]. The method builds on the principles of differentiable rendering and gradient-based optimization, extending them to leverage multi-view information for more robust scene representation [S1, unofficial].
+ 
+ ## Sources
+ [S1] fastgs/FastGS, https://github.com/fastgs/FastGS, fetched 2026-10-27 (unofficial)
+-[S2] SplatLoc: 3D Gaussian Splatting-based Visual Localization for Augmented Reality., https://doi.org/10.1109/tvcg.2025.3549563, fetched 2026-10-26+[S2] SplatLoc: 3D Gaussian Splatting-based Visual Localization for Augmented AR., https://doi.org/10.1109/tvcg.2025.3549563, fetched 2026-10-26

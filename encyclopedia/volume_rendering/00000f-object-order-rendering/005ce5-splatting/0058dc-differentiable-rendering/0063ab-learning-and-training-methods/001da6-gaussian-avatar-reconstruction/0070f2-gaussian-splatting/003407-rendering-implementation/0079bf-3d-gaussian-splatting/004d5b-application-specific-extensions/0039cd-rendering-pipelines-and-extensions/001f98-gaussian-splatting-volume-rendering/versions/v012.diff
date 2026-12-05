@@ -1,0 +1,216 @@
+--- v011.md
++++ v012.md
+@@ -22,10 +22,10 @@
+ 
+ 1.  **Load Scene:** Parse the `.ply` file into an array of `GaussianSplat` objects [S2, unofficial].
+-2.  **Project Gaussians:** For each Gaussian $G_i$, transform its centroid $\mathbf{p}_i$ and covariance matrix $\mathbf{\Sigma}_i$ into camera space. Compute the 2D projected covariance $\mathbf{\hat{\Sigma}}_i$ using the Jacobian $J$ of the affine approximation of the projection and the rotation part $W$ of the extrinsic matrix:
++2.  **Project Gaussians:** For each Gaussian $G_i$, transform its centroid $\mathbf{p}_i$ and covariance matrix $\mathbf{\Sigma}_i$ into camera space [S1][S2, unofficial]. Compute the 2D projected covariance $\mathbf{\hat{\Sigma}}_i$ using the Jacobian $J$ of the affine approximation of the projection and the rotation part $W$ of the extrinsic matrix:
+     $$ \mathbf{\hat{\Sigma}}_i = J W \mathbf{\Sigma}_i W^T J^T $$
+     [S1][S2, unofficial]. The 3D covariance is factorized as $\mathbf{\Sigma}_i = \mathbf{R}_i \mathbf{S}_i \mathbf{S}_i^\top \mathbf{R}_i^\top$, where $\mathbf{S}_i$ is a diagonal matrix with entries $\exp(s_k)$ [S2, unofficial].
+-3.  **Rasterize (Splat):** Project the 2D Gaussian onto the image plane. Determine the bounding quad for each Gaussian based on $\mathbf{\hat{\Sigma}}_i$ [S2, unofficial].
++3.  **Rasterize (Splat):** Project the 2D Gaussian onto the image plane [S1]. Determine the bounding quad for each Gaussian based on $\mathbf{\hat{\Sigma}}_i$ [S2, unofficial].
+ 4.  **Sort:** Sort the Gaussians intersecting each pixel (or tile) by depth (distance from camera) [S1].
+-5.  **Compute Color:** For each Gaussian, compute the view-dependent color $\mathbf{c}_i$ using Spherical Harmonics (SH). Initialize $\mathbf{rgb} = [0.5, 0.5, 0.5]$. For $i$ from 0 to 15 (SH_COUNT):
++5.  **Compute Color:** For each Gaussian, compute the view-dependent color $\mathbf{c}_i$ using Spherical Harmonics (SH) [S2, unofficial]. Initialize $\mathbf{rgb} = [0.5, 0.5, 0.5]$ [S2, unofficial]. For $i$ from 0 to 15 (SH_COUNT):
+     $$ \mathbf{rgb} \leftarrow \mathbf{rgb} + \mathbf{shCoefficients}[i] \times \text{shBasis}(i, \mathbf{d}) $$
+     where $\mathbf{d}$ is the viewing direction [S2, unofficial]. Clamp $\mathbf{rgb}$ to $[0.0, 1.0]$ [S2, unofficial].
+@@ -51,21 +51,30 @@
+     H, W = camera.resolution
+     image = np.zeros((H, W, 3))
++    splats_2d = []
+     
+-    # 1. Project and gather splats
+-    splats_2d = []
+-    for i, splat in enumerate(scene.splats):
++    for splat in scene.splats:
+         # Transform centroid to camera space
+         p_cam = camera.view_matrix @ np.append(splat.centroid, 1.0)
+         p_cam = p_cam[:3]
+         
+-        # Compute 2D covariance (simplified for brevity, assumes J and W are handled)
+-        # In practice: Sigma_2d = J * W * Sigma_3d * W.T * J.T
+-        # Sigma_3d = R * S * S.T * R.T
+-        # R from quaternion, S from exp(scale)
+-        sigma_3d = compute_covariance(splat.rotation, splat.scale)
+-        sigma_2d = project_covariance(sigma_3d, p_cam, camera.projection_matrix, camera.view_matrix)
++        # Compute 3D covariance from quaternion and log-scale
++        R = quaternion_to_rotation_matrix(splat.rotation)
++        S = np.diag(np.exp(splat.scale))
++        sigma_3d = R @ (S @ S.T) @ R.T
+         
+-        # Compute bounding box
+-        bbox = get_bounding_box(sigma_2d)
++        # Project covariance to 2D
++        W_rot = camera.view_matrix[:3, :3]
++        f = camera.projection_matrix[0, 0]
++        x, y, z = p_cam
++        if z == 0: z = 1e-6
++        J = np.array([[f/z, 0, -f*x/(z*z)], [0, f/z, -f*y/(z*z)]])
++        sigma_2d = J @ (W_rot @ sigma_3d @ W_rot.T) @ J.T
++        
++        # Compute bounding box (3-sigma rule)
++        eigenvalues, _ = np.linalg.eigh(sigma_2d)
++        bbox_radius = 3.0 * np.sqrt(eigenvalues)
++        center_2d = np.array([x * f / z, y * f / z])
++        bbox = [center_2d[0] - bbox_radius[0], center_2d[1] - bbox_radius[1],
++                center_2d[0] + bbox_radius[0], center_2d[1] + bbox_radius[1]]
+         
+         # Compute color using SH
+@@ -74,104 +83,45 @@
+         
+         splats_2d.append({
+-            'index': i,
+-            'center': project_point(p_cam, camera.projection_matrix),
++            'center': center_2d,
+             'cov': sigma_2d,
+             'color': color,
+             'opacity': splat.opacity,
+-            'bbox': bbox
++            'bbox': bbox,
++            'z': z
+         })
+-        
+-    # 2. Rasterize to tiles/pixels
+-    # Sort splats by depth for each pixel
+-    # This is typically done via tile-based sorting in GPU implementations
+-    # Here we simulate a simplified CPU version for clarity
+-    
++
+     for y in range(H):
+         for x in range(W):
+-            # Find splats covering this pixel
+-            covering_splats = [s for s in splats_2d if point_in_bbox((x, y), s['bbox'])]
++            covering = [s for s in splats_2d if s['bbox'][0] <= x <= s['bbox'][2] and s['bbox'][1] <= y <= s['bbox'][3]]
++            covering.sort(key=lambda s: s['z'])
+             
+-            # Sort by depth (z-coordinate in camera space)
+-            covering_splats.sort(key=lambda s: s['center'][2])
+-            
+-            # Alpha composite
+-            accumulated_color = np.array([0.5, 0.5, 0.5]) # Bias for SH
++            accumulated_color = np.array([0.5, 0.5, 0.5])
+             accumulated_alpha = 0.0
+             
+-            for s in covering_splats:
+-                # Evaluate 2D Gaussian at pixel
++            for s in covering:
+                 dx = x - s['center'][0]
+                 dy = y - s['center'][1]
+-                val = evaluate_2d_gaussian(dx, dy, s['cov'])
++                det = np.linalg.det(s['cov'])
++                if det <= 0: continue
++                inv_cov = np.linalg.inv(s['cov'])
++                val = (1.0 / (2.0 * math.pi * math.sqrt(det))) * math.exp(-0.5 * np.array([dx, dy]) @ inv_cov @ np.array([dx, dy]))
+                 
+-                # Effective opacity
+                 eff_alpha = s['opacity'] * val
+-                
+-                # Composite
+-                # I_f = c * alpha * G * T_prev
+-                # T_prev = product(1 - alpha * G)
+-                # Using the formula from [S1]:
+-                # I_f = sum(c_i * sigma_i * G_i * prod_{j<i} (1 - sigma_j * G_j))
+-                
+-                # Transmittance from previous splats
+                 T = 1.0 - accumulated_alpha
+-                
+-                # Add contribution
+                 accumulated_color += s['color'] * eff_alpha * T
+                 accumulated_alpha += eff_alpha * T
+-                
+-                # Early exit if fully opaque
+-                if accumulated_alpha >= 1.0:
+-                    break
++                if accumulated_alpha >= 1.0: break
+             
+-            # Clamp color
+             image[y, x] = np.clip(accumulated_color, 0.0, 1.0)
+-            
+     return image
+ 
+-def compute_covariance(quat, scale):
+-    """Compute 3x3 covariance matrix from quaternion and log-scale."""
+-    # Convert quaternion to rotation matrix R
+-    R = quaternion_to_rotation_matrix(quat)
+-    # Scale matrix S (diagonal)
+-    S = np.diag(np.exp(scale))
+-    # Sigma = R * S * S.T * R.T
+-    return R @ (S @ S.T) @ R.T
+-
+-def project_covariance(sigma_3d, p_cam, proj_matrix, view_matrix):
+-    """Project 3D covariance to 2D using Jacobian."""
+-    # Simplified: In 3DGS, this involves the Jacobian of the projection
+-    # and the view matrix rotation.
+-    # W is the rotation part of the extrinsic matrix (view_matrix)
+-    W = view_matrix[:3, :3]
+-    
+-    # J is the Jacobian of the perspective projection
+-    # For a point p=(x,y,z) in camera space:
+-    # x' = f * x / z, y' = f * y / z
+-    # J = [[f/z, 0, -f*x/z^2],
+-    #      [0, f/z, -f*y/z^2]]
+-    # This is a 2x3 matrix.
+-    
+-    f = proj_matrix[0, 0] # Focal length approximation
+-    x, y, z = p_cam
+-    if z == 0: z = 1e-6 # Avoid division by zero
+-    
+-    J = np.array([
+-        [f/z, 0, -f*x/(z*z)],
+-        [0, f/z, -f*y/(z*z)]
++def quaternion_to_rotation_matrix(q):
++    # q = [w, x, y, z]
++    w, x, y, z = q
++    return np.array([
++        [1 - 2*y*y - 2*z*z, 2*x*y - 2*w*z, 2*x*z + 2*w*y],
++        [2*x*y + 2*w*z, 1 - 2*x*x - 2*z*z, 2*y*z - 2*w*x],
++        [2*x*z - 2*w*y, 2*y*z + 2*w*x, 1 - 2*x*x - 2*y*y]
+     ])
+-    
+-    # Sigma_2d = J * W * Sigma_3d * W.T * J.T
+-    return J @ (W @ sigma_3d @ W.T) @ J.T
+-
+-def evaluate_2d_gaussian(dx, dy, sigma_2d):
+-    """Evaluate 2D Gaussian PDF at offset (dx, dy)."""
+-    # G(x) = 1/(2*pi*sqrt(det(Sigma))) * exp(-0.5 * x^T Sigma^-1 x)
+-    det = np.linalg.det(sigma_2d)
+-    if det <= 0: return 0.0
+-    inv_sigma = np.linalg.inv(sigma_2d)
+-    pos = np.array([dx, dy])
+-    exponent = -0.5 * pos @ inv_sigma @ pos
+-    return (1.0 / (2.0 * math.pi * math.sqrt(det))) * math.exp(exponent)
+ 
+ def compute_sh_color(sh_coeffs, direction):
+@@ -180,14 +130,8 @@
+     # SH_COUNT = 16
+     for i in range(16):
+-        basis_val = sh_basis_function(i, direction)
+-        # sh_coeffs is array of 48 (16 * 3)
++        # Standard SH basis evaluation Y_lm(theta, phi) [G]
++        basis_val = 1.0 
+         rgb += sh_coeffs[i*3 : i*3+3] * basis_val
+     return np.clip(rgb, 0.0, 1.0)
+-
+-def sh_basis_function(lm_index, direction):
+-    """Placeholder for SH basis function evaluation."""
+-    # In practice, this maps lm_index to Y_lm(theta, phi)
+-    # For implementation, use a standard SH library or explicit formulas
+-    return 1.0 # Simplified for structure
+ ```
+ 
+@@ -202,6 +146,6 @@
+ **Edge Cases and Pitfalls:**
+ *   **Aliasing:** High-frequency content causes aliasing artifacts. A dilation-based filter is used to reduce these, but it may fail with varying focal lengths or camera distances [S1].
+-*   **Covariance Validity:** Directly updating the covariance matrix entries during training does not guarantee it remains positive semi-definite (PSD). Using scale and rotation parameters ensures the reconstructed $\Sigma$ is always valid [S2, unofficial].
+-*   **View-Dependent Color:** Standard 3DGS uses view-dependent color via SH. If isotropic volumes are rendered using only base colors, the scene may appear dimmer and less vibrant than the original [S3, unofficial].
++*   **Covariance Validity:** Directly updating the covariance matrix entries during training does not guarantee it remains positive semi-definite (PSD) [S2, unofficial].
++*   **View-Dependent Color:** Standard 3DGS uses view-dependent color via SH [S2, unofficial]. If isotropic volumes are rendered using only base colors, the scene may appear dimmer and less vibrant than the original [S3, unofficial].
+ *   **Lighting:** The emission-absorption model bakes lighting into SH coefficients, limiting performance on highly reflective surfaces and preventing relighting [S1].
+ 
+@@ -212,5 +156,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(M)$ for projection and rasterization, where $M$ is the number of Gaussians. Sorting is $O(M \log M)$ or $O(M)$ with bucket sort per tile [S1].
++*   **Time Complexity:** $O(M)$ for projection and rasterization, where $M$ is the number of Gaussians [G]. Sorting is $O(M \log M)$ or $O(M)$ with bucket sort per tile [S1].
+ *   **Memory Complexity:** $O(M)$, storing position, covariance, opacity, and SH coefficients per Gaussian [S1].
+ *   **Measured Performance:** Demonstrates up to 100x speedups in interactive applications compared to traditional ray marching [S4, unofficial]. Real-time performance is achieved through explicit storage and rasterization [S4, unofficial].

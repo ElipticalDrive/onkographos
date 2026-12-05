@@ -1,0 +1,446 @@
+--- v004.md
++++ v005.md
+@@ -3,244 +3,227 @@
+ 
+ ## Overview
+-PSCD-GS is a densification strategy for 3D Gaussian Splatting that augments the standard gradient-based heuristic with continuous perceptual and structural evidence [S1, unofficial]. It replaces single-score selection with a role-aware system that distinguishes between texture-rich regions (perceptual) and geometric boundaries/occlusions (structural) to guide candidate selection, operation choice (clone vs. split), and child placement [S1, unofficial]. Unlike sibling methods that rely on a single complexity or frequency score, PSCD-GS retains complementary responses from both cue types to handle regions where one cue is strong and the other is weak [S1, unofficial].
++PSCD-GS is a densification strategy for 3D Gaussian Splatting that replaces single-score heuristics with a continuous "perception–structure" role representation to guide densification, cloning/splitting selection, and split placement [S1, unofficial]. It constructs complementary perceptual (texture/appearance) and structural (geometry/boundaries) evidence maps from training views, transfers these signals to visible Gaussian primitives, and maps the resulting scores into four continuous roles: co-dominant, perception-dominant, structure-dominant, and low-response [S1, unofficial]. These roles condition which Gaussians are densified, whether they are cloned or split, and how directional evidence initializes split children, retaining overlapping responses that single-cue methods discard [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:** Training views (images $I_v$ and depths $Z_{kv}$), current Gaussian set $G_k$, camera poses.
+-**Outputs:** Updated Gaussian set $G_{k+1}$ with new primitives created via cloning or splitting.
+-
+-### Data Structures
+-*   **Gaussian Primitive $g_i$**:
+-    *   $\mu_i \in \mathbb{R}^3$: Center.
+-    *   $\Sigma_i \in \mathbb{R}^{3 \times 3}$: Covariance (parameterized by scale $s_i$ and rotation $q_i$).
++**Inputs:**
++*   Training views: Posed images $I_v$ and corresponding camera parameters.
++*   Current Gaussian set $G_k = \{g_i\}_{i=1}^N$ at densification event $k$.
++*   Current depth map $Z_{kv}$ rendered from $G_k$ for each view $v$.
++*   Hyperparameters: $\tau_g$ (gradient threshold), $\tau_s$ (scale threshold), $\lambda_e, \lambda_d$ (structural mixture weights, $\lambda_e + \lambda_d = 1$), $\tau_z$ (depth consistency threshold), $m_{min}$ (floor for cross-view reliability), $\tau_C$ (visibility weight threshold), $K_{vis}$ (view support threshold), $\sigma_X$ (dispersion scale), $\beta_q$ (EMA decay), $\epsilon_{cal}$ (calibration epsilon), $\tau_P, \tau_Q, a_P, a_Q$ (role mapping parameters).
++
++**Outputs:**
++*   Modified Gaussian set $G_{k+1}$ with updated positions, scales, opacities, and roles.
++
++**Data Structures:**
++*   **Gaussian Primitive $g_i$:**
++    *   $\mu_i \in \mathbb{R}^3$: Center position.
++    *   $\Sigma_i \in \mathbb{R}^{3 \times 3}$: Covariance matrix (or rotation $R_i$ and scale $s_i$).
+     *   $\alpha_i \in [0, 1]$: Opacity.
+-    *   $c_i$: Spherical harmonic coefficients.
+-    *   $T_i$: Set of steps where $g_i$ is visible.
+-    *   $\bar{g}_i$: Accumulated average gradient magnitude.
+-    *   $s_{max, i}$: Maximum spatial scale.
+-    *   $P_i, Q_i$: Calibrated perceptual and structural scores.
+-    *   $\rho_i^P, \rho_i^Q, \rho_i^{PQ}, \rho_i^{Low}$: Continuous role memberships.
+-*   **Evidence Maps**:
+-    *   $A_v$: Perceptual magnitude map for view $v$.
+-    *   $B_{kv}$: Structural magnitude map for view $v$ at event $k$.
+-    *   $R_{vB,k}$: Structural direction tensor.
+-
+-### Step 1: Compute Baseline Metrics
+-For each Gaussian $g_i$, compute the baseline eligibility metrics used in standard 3DGS [S1, unofficial]:
+-1.  **Average Gradient Magnitude**:
+-    $$ \bar{g}_i = \frac{1}{|T_i| + \epsilon} \sum_{t \in T_i} \left\| \frac{\partial L_t}{\partial \mu_i^{2D}} \right\|^2 $$
+-    where $L_t$ is the rendering loss at step $t$, and $\mu_i^{2D}$ is the projected center.
+-2.  **Maximum Scale**:
+-    $$ s_{max, i} = \| s_i \|_\infty $$
+-    where $s_i$ is the activated scale vector.
+-
+-### Step 2: Construct Perceptual Evidence
+-For each training view $v$ with image $I_v$:
+-1.  Extract features using a frozen, ImageNet-pretrained VGG-16 network [S1, unofficial]. Let $\phi_{l,c}(I_v)$ be the channel $c$ feature map at layer $l$.
+-2.  Compute the perceptual response $R_{vA}(u)$ at pixel $u$:
+-    $$ R_{vA}(u) = RNorm_{\Omega_v} \left( \frac{\sum_{l \in L} \beta_l U_{pl} \left[ \sum_c (\nabla \phi_{l,c}(I_v))^2 \right]}{\sum_{l \in L} \beta_l U_{pl} \left[ \sum_c \nabla \phi_{l,c}(I_v) \nabla \phi_{l,c}(I_v)^T \right]} \right) $$
+-    where $L$ is the set of selected layers, $\beta_l$ are layer weights, $U_{pl}$ is spatial resizing, and $RNorm_{\Omega_v}$ is robust image-space normalization (clipping at fixed quantiles within view $v$ and mapping to $[0,1]$) [S1, unofficial].
+-3.  The scalar map $A_v$ is the output of this normalization.
+-
+-### Step 3: Construct Structural Evidence
+-For each training view $v$ and current depth map $Z_{kv}$ rendered from $G_k$:
+-1.  Compute single-view structural components:
+-    $$ E_v = RNorm_{\Omega_v}(\| \nabla Y_v \|_2) $$
+-    $$ D_{kv} = RNorm_{\Omega_v}(\| \nabla \log(Z_{kv} + \epsilon_z) \|_2) $$
+-    where $Y_v$ is the luminance image.
+-2.  Combine into a hybrid response $H_{kv}$:
+-    $$ H_{kv} = \lambda_e E_v + \lambda_d D_{kv} $$
+-    where $\lambda_e + \lambda_d = 1$ [S1, unofficial].
+-3.  Compute cross-view reliability $M_{kv}(u)$:
+-    *   For each neighbor view $v'$, back-project pixel $u$ using $Z_{kv}(u)$ to get 3D point, reproject to $v'$ to get $u'$ and depth $z_{v \to v'}$.
+-    *   Compute depth discrepancy:
+-        $$ \Delta z_{vv'}(u) = \frac{Z_{kv}(u') - z_{v \to v'}}{\max(Z_{kv}(u'), z_{v \to v'}, \epsilon_z)} $$
+-    *   Compute validity flag $\chi_{vv'}(u)$: 1 if reprojection is inside $v'$, both depths valid, and $\Delta z_{vv'}(u) < \tau_z$; else 0.
+-    *   Compute weighted agreement:
+-        $$ a_{vv'}(u) = \chi_{vv'}(u) \exp\left(-\frac{\Delta z_{vv'}(u)}{\sigma_z}\right) \exp\left(-\frac{\| H_{kv}(u) - H_{kv'}(u') \|}{\sigma_h}\right) $$
+-    *   Compute reliability:
+-        $$ M_{kv}(u) = \frac{\sum_{v' \in N(v)} a_{vv'}(u)}{\sum_{v' \in N(v)} \chi_{vv'}(u) + \epsilon} $$
+-        If no valid correspondence exists, $M_{kv}(u) = 0$.
+-4.  Compute final structural magnitude $B_{kv}$:
+-    $$ B_{kv} = RNorm_{\Omega_v} \left( H_{kv} [ m_{min} + (1 - m_{min}) M_{kv} ] \right) $$
+-    where $m_{min} > 0$ is a floor value to prevent removal of genuine occlusion boundaries with limited cross-view support [S1, unofficial].
+-5.  Compute structural direction tensor $R_{vB,k}(u)$ for split placement guidance:
+-    $$ R_{vB,k}(u) = [ m_{min} + (1 - m_{min}) M_{kv}(u) ] \left( \lambda_e g_{vE}(u)g_{vE}(u)^T + \lambda_d g_{vD,k}(u)g_{vD,k}(u)^T \right) $$
+-    where $g_{vE}$ and $g_{vD,k}$ are normalized gradient vectors for luminance and log-depth respectively [S1, unofficial].
+-
+-### Step 4: Transfer Evidence to Gaussians
+-For each visible Gaussian $g_i$ in view $v$:
+-1.  Compute view support $\nu_{iv}$ and mean evidence $\mu_i^X$ (for $X \in \{A, B\}$) using alpha-compositing weights $\omega_{iv}$:
+-    $$ \omega_{iv} = \frac{\alpha_{iv} \prod_{j \in \text{behind } i} (1 - \alpha_j)}{\sum_{j \in \text{visible}} \alpha_{jv} \prod_{k \in \text{behind } j} (1 - \alpha_k)} $$
+-    $$ \nu_{iv} = \min\left(1, \frac{C_v}{\tau_C}\right) \nu_{iv} $$
+-    $$ \mu_i^X = \frac{\sum_v \omega_{iv} x_{X,v}}{\sum_v \omega_{iv}} $$
+-    where $x_{X,v}$ is the evidence value at the projected center.
+-2.  Compute variance penalty $V_i^X$:
+-    $$ V_i^X = \frac{\sum_v \omega_{iv} (x_{X,v} - \mu_i^X)^2}{\sum_v \omega_{iv}} $$
+-3.  Compute raw evidence score $I_e^X_i$:
+-    $$ I_e^X_i = \min\left(1, \frac{\sum_v \nu_{iv}}{K_{vis}} \exp\left(-\frac{V_i^X}{2(\sigma_X + \epsilon)}\right)\right) \mu_i^X $$
+-    If a Gaussian has no reliable view, its raw evidence is set to zero [S1, unofficial].
+-
+-### Step 5: Calibrate Scores
+-Update quantiles using exponential moving average with decay $\beta_q$:
+-$$ q_{p,k}^X = \beta_q q_{p,k-1}^X + (1 - \beta_q) \text{Quantile}_p \{ I_e^X_i \}_{i \in G_k} $$
+-Calibrate scores $P_i$ (perceptual) and $Q_i$ (structural):
+-$$ C_{alk}(x) = \text{clip}\left( \frac{x - q_{low,k}^X}{q_{high,k}^X - q_{low,k}^X + \epsilon_{cal}}, 0, 1 \right) $$
+-$$ P_i = C_{A,k}(I_e^A_i), \quad Q_i = C_{B,k}(I_e^B_i) $$
+-If the quantile span collapses, retain the previous valid range; if no valid range exists, set the branch to zero [S1, unofficial].
+-
+-### Step 6: Determine Roles
+-Compute continuous memberships:
+-$$ m_i^P = \sigma[a_P(P_i - \tau_P)], \quad m_i^Q = \sigma[a_Q(Q_i - \tau_Q)] $$
+-Compute role vectors:
+-$$ \rho_i^{PQ} = m_i^P m_i^Q \quad (\text{Co-dominant}) $$
+-$$ \rho_i^P = (1 - m_i^Q) m_i^P \quad (\text{Perception-dominant}) $$
+-$$ \rho_i^Q = m_i^Q (1 - m_i^P) \quad (\text{Structure-dominant}) $$
+-$$ \rho_i^{Low} = (1 - m_i^P)(1 - m_i^Q) \quad (\text{Low-response}) $$
+-
+-### Step 7: Densification Decisions
+-A Gaussian $g_i$ is eligible for densification if $\bar{g}_i > \tau_g$ [S1, unofficial].
+-1.  **Candidate Selection**: Use the role vector to weight the priority. High $\rho_i^{PQ}$ or $\rho_i^Q$ may prioritize densification in geometrically complex areas, while $\rho_i^P$ prioritizes texture.
+-2.  **Operation Selection**:
+-    *   If $s_{max, i} < \tau_s$: **Clone**. Duplicate $g_i$ at the same center $\mu_i$.
+-    *   If $s_{max, i} \ge \tau_s$: **Split**. Replace $g_i$ with children.
+-3.  **Split Placement**:
+-    *   Sample children centers from $\mathcal{N}(\mu_i, \Sigma_i)$ [G].
+-    *   Use the structural direction tensor $R_{vB,k}$ from the view with highest support to bias the split direction or scale anisotropy, ensuring children align with geometric boundaries [S1, unofficial].
+-    *   Set child scales $s_{child} = s_i \cdot \frac{5}{4} \cdot \frac{1}{\sqrt{2}}$ [G].
+-    *   Set child opacity $\alpha_{child} = \alpha_i / 2$ [G].
+-
+-### Pseudocode
++    *   $c_i$: Spherical harmonic coefficients for appearance.
++    *   $P_i \in [0, 1]$: Calibrated perceptual score.
++    *   $Q_i \in [0, 1]$: Calibrated structural score.
++    *   $\rho_i^P, \rho_i^Q, \rho_i^{PQ}, \rho_i^{L}$: Continuous role memberships (sum to 1).
++*   **Evidence Maps:**
++    *   $A_v \in \mathbb{R}^{H \times W}$: Perceptual magnitude map for view $v$.
++    *   $B_{kv} \in \mathbb{R}^{H \times W}$: Structural magnitude map for view $v$ at event $k$.
++    *   $R_{vB,k} \in \mathbb{R}^{H \times W \times 2 \times 2}$: Structural direction tensor for view $v$ at event $k$.
++
++**Step-by-Step Method:**
++
++1.  **Construct Perceptual Evidence Map ($A_v$):**
++    For each training view $v$ with image $I_v$:
++    a. Extract channel-normalized feature maps $\phi_{l,c}(I_v)$ from a frozen ImageNet-pretrained VGG-16 network for selected layers $L$.
++    b. Compute spatial gradients $\nabla \phi_{l,c}(I_v)$.
++    c. Compute the perceptual response $R_{vA}(u)$ at pixel $u$:
++       $$ R_{vA}(u) = RNorm_{\Omega_v} \left( \frac{\sum_{l \in L} \beta_l U_{pl} \left[ \sum_c (\nabla \phi_{l,c}(I_v))^2 \right]}{\sum_{l \in L} \beta_l U_{pl} \left[ \sum_c \nabla \phi_{l,c}(I_v) \nabla \phi_{l,c}(I_v)^T \right]} \right) $$
++       where $\beta_l$ is layer weight, $U_{pl}$ is spatial resizing to evidence resolution, and $RNorm_{\Omega_v}$ is robust image-space normalization (clipping at fixed lower/upper quantiles within view $v$ and linearly mapping to $[0,1]$) [S1, unofficial].
++    d. Set $A_v = R_{vA}$.
++
++2.  **Construct Structural Evidence Map ($B_{kv}$):**
++    For each training view $v$ and current depth $Z_{kv}$:
++    a. Compute luminance gradient magnitude $E_v$ and log-depth gradient magnitude $D_{kv}$:
++       $$ E_v = RNorm_{\Omega_v}(\|\nabla Y_v\|_2) $$
++       $$ D_{kv} = RNorm_{\Omega_v}(\|\nabla \log(Z_{kv} + \epsilon_z)\|_2) $$
++       where $Y_v$ is the luminance image [S1, unofficial].
++    b. Compute the single-view structural response $H_{kv}$:
++       $$ H_{kv} = \lambda_e E_v + \lambda_d D_{kv} $$
++    c. Compute cross-view reliability $M_{kv}(u)$:
++       i. For each neighbor view $v'$ in a selected set $N(v)$, back-project pixel $u$ using $Z_{kv}(u)$ to 3D, then reproject to $v'$ to get $u'$ and transferred depth $z_{v \to v'}$.
++       ii. Compute depth discrepancy $\Delta z_{vv'}(u) = \frac{Z_{kv}(u') - z_{v \to v'}}{\max(Z_{kv}(u'), z_{v \to v'}, \epsilon_z)}$.
++       iii. Define binary validity $\chi_{vv'}(u) = 1$ if reprojection is inside $v'$, both depths valid, and $\Delta z_{vv'}(u) < \tau_z$; else 0.
++       iv. Compute weighted average:
++           $$ a_{vv'}(u) = \chi_{vv'}(u) \exp\left(-\frac{\Delta z_{vv'}(u)}{\sigma_z}\right) \exp\left(-\frac{\|H_{kv}(u) - H_{kv'}(u')\|}{\sigma_h}\right) $$
++           $$ M_{kv}(u) = \frac{\sum_{v' \in N(v)} a_{vv'}(u)}{\sum_{v' \in N(v)} \chi_{vv'}(u) + \epsilon} $$
++           If no valid correspondence exists, $M_{kv}(u) = 0$.
++    d. Apply floor $m_{min}$ to prevent removal of genuine boundaries with limited support:
++       $$ B_{kv} = RNorm_{\Omega_v}(H_{kv}[m_{min} + (1 - m_{min})M_{kv}]) $$
++    e. Compute structural direction tensor $R_{vB,k}(u)$ using normalized gradient vectors $g_{vE}$ and $g_{vD,k}$:
++       $$ R_{vB,k}(u) = [m_{min} + (1 - m_{min})M_{kv}(u)] (\lambda_e g_{vE}(u)g_{vE}(u)^T + \lambda_d g_{vD,k}(u)g_{vD,k}(u)^T) $$
++       [S1, unofficial].
++
++3.  **Transfer Evidence to Gaussians:**
++    For each visible Gaussian $g_i$ in $G_k$:
++    a. Compute raw perceptual evidence $I_{i}^A$ and structural evidence $I_{i}^B$ by aggregating the evidence maps $A_v$ and $B_{kv}$ weighted by the Gaussian's alpha-compositing contribution $\omega_{iv}(x)$ to the rendered pixels. (Specific aggregation formula not fully detailed in sources, but involves summing contributions over visible views) [S1, unofficial].
++    b. Compute view support $\nu_i^v$ and mean $\mu_i^X$ for evidence type $X \in \{A, B\}$:
++       $$ \nu_i^v = \min\left(1, \frac{C_i^v}{\tau_C}\right) \nu_i^v $$
++       $$ \mu_i^X = \frac{\sum_{v'} \omega_{iv'} x_{i}^{X,v'}}{\sum_{v'} \omega_{iv'}} $$
++       where $C_i^v$ is a visibility count or weight.
++    c. Compute variance $V_i^X$ and reliability score $I_{ei}^X$:
++       $$ V_i^X = \frac{\sum_v \omega_{iv} (x_i^{X,v} - \mu_i^X)^2}{\sum_v \omega_{iv}} $$
++       $$ I_{ei}^X = \min\left(1, \frac{\sum_v \nu_i^v}{K_{vis}} \exp\left(-\frac{V_i^X}{2(\sigma_X + \epsilon)}\right)\right) \mu_i^X $$
++       If a Gaussian has no reliable view, $I_{ei}^X = 0$ [S1, unofficial].
++
++4.  **Calibrate Scores:**
++    Update quantiles using exponential moving average:
++    $$ q_{p,k}^X = \beta_q q_{p,k-1}^X + (1 - \beta_q) \text{Quantile}_p \{I_{ei}^X\}_{i \in G_k} $$
++    Calibrate to $[0,1]$:
++    $$ Calk^X(x) = \text{clip}\left(\frac{x - q_{low,k}^X}{q_{high,k}^X - q_{low,k}^X + \epsilon_{cal}}, 0, 1\right) $$
++    $$ P_i = CalA_k(I_{ei}^A), \quad Q_i = CalB_k(I_{ei}^B) $$
++    If quantile span collapses, retain previous range; if no valid range, set branch to 0 [S1, unofficial].
++
++5.  **Compute Continuous Roles:**
++    Map scores to memberships:
++    $$ m_i^P = \sigma[a_P(P_i - \tau_P)], \quad m_i^Q = \sigma[a_Q(Q_i - \tau_Q)] $$
++    Compute four role memberships:
++    $$ \rho_i^{PQ} = m_i^P m_i^Q \quad (\text{Co-dominant}) $$
++    $$ \rho_i^P = (1 - m_i^Q)m_i^P \quad (\text{Perception-dominant}) $$
++    $$ \rho_i^Q = m_i^Q(1 - m_i^P) \quad (\text{Structure-dominant}) $$
++    $$ \rho_i^L = (1 - m_i^P)(1 - m_i^Q) \quad (\text{Low-response}) $$
++    [S1, unofficial].
++
++6.  **Densification Decision:**
++    a. Compute average gradient magnitude $\bar{g}_i$ and max scale $s_{max,i}$:
++       $$ \bar{g}_i = \frac{1}{|T_i| + \epsilon} \sum_{t \in T_i} \left\| \frac{\partial L_t}{\partial \mu_i^{2D}} \right\|^2, \quad s_{max,i} = \|s_i\|_\infty $$
++       where $T_i$ is the set of steps where $g_i$ is visible [S1, unofficial].
++    b. Eligibility: $\bar{g}_i > \tau_g$.
++    c. Operation Selection (Clone vs Split):
++       Use the role memberships $\rho_i$ to condition the decision. Typically, high structural role ($\rho_i^Q$) may favor splitting along structural axes, while high perceptual role ($\rho_i^P$) may favor cloning or splitting along perceptual gradients. The specific conditional logic is role-aware, replacing the simple $s_{max,i} > \tau_s$ check [S1, unofficial].
++    d. Split Placement:
++       If splitting, initialize children using the directional evidence from $R_{vB,k}$ (structural) or gradient of $A_v$ (perceptual) weighted by the dominant role, rather than just the positional gradient [S1, unofficial].
++
++**Pseudocode:**
+ 
+ ```python
+-import numpy as np
+-from scipy.stats import norm
+-
+-def pscd_gdensify(G_k, training_views, Z_kv, tau_g, tau_s, beta_q, m_min, lambda_e, lambda_d, tau_z, sigma_z, sigma_h, tau_C, K_vis, sigma_X, beta_p, tau_p, beta_q_q, tau_q):
++def PSCD_GS_Densification(G_k, training_views, k, hyperparams):
+     """
+-    G_k: List of Gaussian primitives.
+-    training_views: List of dicts with 'image', 'depth', 'pose'.
+-    Z_kv: Rendered depth maps for current G_k.
++    G_k: List of Gaussian primitives
++    training_views: List of (image, depth, camera) tuples
++    k: Current densification event index
++    hyperparams: dict containing tau_g, tau_s, lambda_e, lambda_d, etc.
+     """
+-    new_G = []
++    # 1. Construct Evidence Maps
++    A_maps = {}
++    B_maps = {}
++    R_maps = {}
++    
++    for v in training_views:
++        I_v, Z_kv, cam = v
++        # Perceptual
++        features = extract_vgg_features(I_v)
++        grad_features = compute_gradients(features)
++        R_vA = compute_perceptual_response(grad_features, hyperparams.L, hyperparams.beta_l)
++        A_maps[v.id] = R_vA
++        
++        # Structural
++        Y_v = luminance(I_v)
++        E_v = RNorm(gradient_magnitude(Y_v))
++        D_kv = RNorm(gradient_magnitude(log_depth(Z_kv)))
++        H_kv = hyperparams.lambda_e * E_v + hyperparams.lambda_d * D_kv
++        
++        # Cross-view reliability
++        M_kv = compute_cross_view_reliability(Z_kv, H_kv, training_views, hyperparams)
++        B_kv = RNorm(H_kv * (hyperparams.m_min + (1 - hyperparams.m_min) * M_kv))
++        B_maps[v.id] = B_kv
++        
++        # Direction Tensor
++        g_E = normalize_gradient(Y_v)
++        g_D = normalize_gradient(log_depth(Z_kv))
++        R_vB = (hyperparams.m_min + (1 - hyperparams.m_min) * M_kv) * \
++               (hyperparams.lambda_e * outer(g_E, g_E) + hyperparams.lambda_d * outer(g_D, g_D))
++        R_maps[v.id] = R_vB
++
++    # 2. Transfer to Gaussians & Calibrate
++    raw_scores_A = []
++    raw_scores_B = []
++    
+     for g in G_k:
+-        # Step 1: Baseline Metrics
+-        if not g.visible_steps:
+-            new_G.append(g)
+-            continue
+-        
+-        g_bar_g = compute_avg_gradient(g, training_views)
+-        g_s_max = np.max(g.scale)
+-        
+-        # Step 2 & 3: Evidence Construction (Precomputed or cached per view)
+-        # Assume A_v and B_kv are precomputed for all views
+-        perceptual_scores = []
+-        structural_scores = []
+-        
+-        for v_idx, view in enumerate(training_views):
+-            # Project g to view v
+-            u = project_to_image(g.mu, view.pose)
+-            if not is_in_bounds(u, view.image.shape):
+-                continue
+-            
+-            # Get evidence values at u
+-            val_A = view.perceptual_map[u.y, u.x]
+-            val_B = view.structural_map[u.y, u.x]
+-            
+-            # Step 4: Transfer with View Support
+-            # Compute alpha-compositing weight omega_iv
+-            omega = compute_alpha_weight(g, v_idx, training_views)
+-            if omega < 1e-6:
+-                continue
+-                
+-            # View support factor
+-            # Note: In implementation, nu_iv is accumulated over views
+-            # Here simplified for single view contribution
+-            nu_iv = min(1.0, omega / tau_C) # Simplified tau_C logic
+-            
+-            perceptual_scores.append((nu_iv, val_A))
+-            structural_scores.append((nu_iv, val_B))
+-            
+-        if not perceptual_scores:
+-            new_G.append(g)
++        if not g.visible:
++            raw_scores_A.append(0.0)
++            raw_scores_B.append(0.0)
+             continue
+             
+-        # Aggregate
+-        total_nu_p = sum(n for n, _ in perceptual_scores)
+-        total_nu_s = sum(n for n, _ in structural_scores)
+-        
+-        mu_A = sum(n * v for n, v in perceptual_scores) / (total_nu_p + 1e-6)
+-        mu_B = sum(n * v for n, v in structural_scores) / (total_nu_s + 1e-6)
+-        
+-        var_A = sum(n * (v - mu_A)**2 for n, v in perceptual_scores) / (total_nu_p + 1e-6)
+-        var_B = sum(n * (v - mu_B)**2 for n, v in structural_scores) / (total_nu_s + 1e-6)
+-        
+-        # Raw Evidence
+-        I_e_A = min(1.0, total_nu_p / K_vis) * np.exp(-var_A / (2 * (sigma_X + 1e-6))) * mu_A
+-        I_e_B = min(1.0, total_nu_s / K_vis) * np.exp(-var_B / (2 * (sigma_X + 1e-6))) * mu_B
+-        
+-        # Step 5: Calibration
+-        # Update quantiles (assuming global quantile trackers are maintained)
+-        q_low_A, q_high_A = get_quantiles('A', G_k)
+-        q_low_B, q_high_B = get_quantiles('B', G_k)
+-        
+-        P_i = clip((I_e_A - q_low_A) / (q_high_A - q_low_A + 1e-6), 0, 1)
+-        Q_i = clip((I_e_B - q_low_B) / (q_high_B - q_low_B + 1e-6), 0, 1)
+-        
+-        # Step 6: Roles
+-        m_P = sigmoid(beta_p * (P_i - tau_p))
+-        m_Q = sigmoid(beta_q_q * (Q_i - tau_q))
++        # Aggregate evidence from visible views based on alpha contribution
++        score_A = aggregate_evidence(g, A_maps, training_views)
++        score_B = aggregate_evidence(g, B_maps, training_views)
++        
++        # Reliability weighting
++        score_A = apply_reliability(score_A, g, training_views, hyperparams)
++        score_B = apply_reliability(score_B, g, training_views, hyperparams)
++        
++        raw_scores_A.append(score_A)
++        raw_scores_B.append(score_B)
++
++    # Update Quantiles
++    q_low_A, q_high_A = update_quantiles(raw_scores_A, hyperparams.qp, hyperparams.beta_q)
++    q_low_B, q_high_B = update_quantiles(raw_scores_B, hyperparams.qp, hyperparams.beta_q)
++    
++    # Calibrate
++    P_scores = [clip((s - q_low_A) / (q_high_A - q_low_A + hyperparams.epsilon_cal), 0, 1) for s in raw_scores_A]
++    Q_scores = [clip((s - q_low_B) / (q_high_B - q_low_B + hyperparams.epsilon_cal), 0, 1) for s in raw_scores_B]
++
++    # 3. Compute Roles
++    new_G = []
++    for i, g in enumerate(G_k):
++        m_P = sigmoid(hyperparams.a_P * (P_scores[i] - hyperparams.tau_P))
++        m_Q = sigmoid(hyperparams.a_Q * (Q_scores[i] - hyperparams.tau_Q))
+         
+         rho_PQ = m_P * m_Q
+         rho_P = (1 - m_Q) * m_P
+         rho_Q = m_Q * (1 - m_P)
+-        rho_Low = (1 - m_P) * (1 - m_Q)
+-        
+-        # Step 7: Decision
+-        if g_bar_g > tau_g:
+-            if g_s_max < tau_s:
+-                # Clone
+-                child = clone_gaussian(g)
+-                new_G.append(child)
++        rho_L = (1 - m_P) * (1 - m_Q)
++        
++        g.roles = (rho_PQ, rho_P, rho_Q, rho_L)
++        g.P = P_scores[i]
++        g.Q = Q_scores[i]
++        
++        # 4. Densification Decision
++        if g.avg_grad > hyperparams.tau_g:
++            # Determine operation based on roles
++            # Note: Exact role-conditioned logic is complex; simplified heuristic below
++            if rho_Q > rho_P and rho_Q > 0.5:
++                # Structure-dominant: Split along structural axis
++                split_direction = get_structural_direction(g, R_maps)
++                children = split_gaussian(g, split_direction)
++            elif rho_P > rho_Q and rho_P > 0.5:
++                # Perception-dominant: Clone or split along perceptual gradient
++                children = clone_or_split_perception(g)
+             else:
+-                # Split
+-                # Use structural tensor from best view for direction
+-                best_view_idx = get_best_view(g, training_views)
+-                R_tensor = training_views[best_view_idx].structural_tensor[u.y, u.x]
+-                
+-                children = split_gaussian(g, R_tensor)
+-                new_G.extend(children)
++                # Default to baseline scale-based decision
++                if g.max_scale > hyperparams.tau_s:
++                    children = split_gaussian(g, g.gradient_direction)
++                else:
++                    children = clone_gaussian(g)
++            
++            new_G.extend(children)
+         else:
+             new_G.append(g)
+             
+     return new_G
+-
+-def compute_avg_gradient(g, views):
+-    # Sum of squared gradients of loss w.r.t 2D center
+-    grad_sum = 0
+-    count = 0
+-    for v in views:
+-        if g.visible_in(v):
+-            grad = get_gradient(g, v)
+-            grad_sum += np.linalg.norm(grad)**2
+-            count += 1
+-    return grad_sum / (count + 1e-6)
+-
+-def sigmoid(x):
+-    return 1.0 / (1.0 + np.exp(-x))
+-
+-def clip(x, min_val, max_val):
+-    return max(min_val, min(max_val, x))
+ ```
+ 
++**Edge Cases and Pitfalls:**
++*   **Quantile Collapse:** If the current quantile span collapses (e.g., all scores are identical), retain the previous valid calibration range. Before a valid range is available, set the branch to zero to prevent amplification of nearly constant response fields into artificial evidence [S1, unofficial].
++*   **No Reliable View:** If a Gaussian has no reliable view (insufficient cross-view support or large disagreement), its raw evidence is set to zero [S1, unofficial].
++*   **Thin Structures/Occlusions:** The floor $m_{min} > 0$ prevents genuine occlusion boundaries and thin structures from being completely removed when they have limited cross-view support. $M_{kv}$ only determines trust in single-view response, not creating evidence where $H_{kv}$ is weak [S1, unofficial].
++
+ ## Operating characteristics
+-*   **Time Complexity**: Adds overhead of VGG-16 feature extraction (perceptual) and cross-view depth reprojection (structural) at each densification event. VGG-16 is frozen and can be batched. Cross-view reprojection is $O(N_{views} \cdot N_{pixels})$ per event.
+-*   **Memory Complexity**: Requires storing perceptual and structural maps for all training views, plus direction tensors. Increases memory usage compared to baseline 3DGS.
+-*   **Strengths**: Better handling of thin structures and occlusion boundaries where gradient magnitude alone is insufficient. Reduces artificial evidence in constant regions via calibration.
+-*   **Limitations**: Computationally expensive due to VGG-16 and cross-view consistency checks. Requires accurate depth maps for structural cues.
+-*   **When to use**: Scenes with complex geometry, thin objects, or significant texture-geometry mismatch.
+-*   **When not to use**: Real-time applications where densification overhead is prohibitive, or scenes with poor depth accuracy.
++*   **Time Complexity:** Adds overhead per densification event for VGG-16 feature extraction, gradient computation, and cross-view reprojection. VGG-16 is frozen and can be batched. Cross-view reliability requires $O(N \cdot |N(v)|)$ operations per view.
++*   **Memory Complexity:** Requires storing evidence maps $A_v, B_{kv}$ and tensors $R_{vB,k}$ for all training views during densification. Also stores role memberships per Gaussian.
++*   **Performance:** Improves reconstruction quality in texture-rich and geometrically complex regions by providing more nuanced densification cues than single-score methods [S1, unofficial].
++*   **Strengths:** Retains complementary perceptual and structural cues; handles regions with strong texture but weak geometry (or vice versa) better than baseline 3DGS [S1, unofficial].
++*   **Limitations:** Increased computational cost due to VGG-16 and cross-view consistency checks; hyperparameter sensitivity ($\lambda_e, \lambda_d, m_{min}, \tau_z$) [S1, unofficial].
+ 
+ ## Background
+-PSCD-GS was introduced to address limitations in standard 3DGS densification, which relies solely on positional gradients and scale. It was proposed by et al. [S1, unofficial] to incorporate perceptual (texture/appearance) and structural (geometry/boundaries) cues. The method builds on the 3DGS adaptive density control [16882-3d-gaussian-splatting-optimization-heuristics.md] but augments it with role-aware decisions. It uses VGG-16 for perceptual features and multi-view depth consistency for structural cues.
++PSCD-GS was introduced as an extension of 3DGS adaptive density control to address the limitations of single-score densification heuristics. It was proposed by et al. in "PSCD-GS: Role-Aware Perception-Structure Collaborative Densification for 3D Gaussian Splatting" [S1, unofficial]. The method builds on the observation that perceptual and structural cues describe different scene properties and can be complementary [S1, unofficial].
+ 
+ ## Sources

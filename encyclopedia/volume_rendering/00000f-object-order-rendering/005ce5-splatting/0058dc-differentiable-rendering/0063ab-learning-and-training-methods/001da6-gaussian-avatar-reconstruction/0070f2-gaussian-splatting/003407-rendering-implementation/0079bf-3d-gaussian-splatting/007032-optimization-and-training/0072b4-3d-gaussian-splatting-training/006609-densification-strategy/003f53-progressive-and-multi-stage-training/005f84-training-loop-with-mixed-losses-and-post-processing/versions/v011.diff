@@ -1,0 +1,531 @@
+--- v010.md
++++ v011.md
+@@ -4,303 +4,263 @@
+ 
+ ## Overview
+-This method defines the iterative optimization step for 3D Gaussian Splatting, integrating photometric reconstruction, depth supervision, and appearance regularization into a unified loss function. It distinguishes itself from standard training loops by explicitly handling multi-channel rendering (RGB+Depth), applying bilateral grid-based appearance correction, and managing opacity/scale regularization to prevent degenerate Gaussians. It serves as the core execution engine for the densification strategies described in [Progressive and Multi-stage Training](9966-progressive-and-multi-stage-training.md).
++This method defines the iterative optimization step for 3D Gaussian Splatting, integrating multi-component loss functions (reconstruction, depth, bilateral grid, and regularization) with adaptive densification strategies and appearance post-processing. It distinguishes itself from basic training loops by explicitly handling mixed supervision signals (RGB + Depth), dynamic spherical harmonic degree progression, and optional bilateral grid appearance modeling within a single backward pass [S1, unofficial].
+ 
+ ## How it works
+-### Inputs and Outputs
+ **Inputs:**
+-*   Current Gaussian state: means $\mu$, scales $s$, rotations $q$, opacities $\alpha$, spherical harmonic coefficients $c_{l,m}$.
+-*   Camera parameters: view matrices $V$, projection matrices $P$, intrinsics.
+-*   Ground truth images $I_{gt}$ and optional depth maps $D_{gt}$.
+-*   Configuration flags: `sh_degree_interval`, `sh_degree`, `depth_loss`, `use_bilateral_grid`, `random_bkgd`, `use_l1_for_real_samples`, `ssim_lambda`, `depth_lambda`, `opacity_reg`, `scale_reg`, `visible_adam`, `packed`, `save_ply`, `ply_steps`, `max_steps`.
++- Current training step index ($step$).
++- Scene parameters: Gaussians (means $\mu$, scales $\sigma$, rotations $q$, opacities $\alpha$, spherical harmonic coefficients $c_{lm}$).
++- Camera parameters: Intrinsics, extrinsics, and image IDs.
++- Configuration flags: $cfg.sh\_degree\_interval$, $cfg.sh\_degree$, $cfg.depth\_loss$, $cfg.use\_bilateral\_grid$, $cfg.random\_bkgd$, $cfg.use\_l1\_for\_real\_samples$, $cfg.ssim\_lambda$, $cfg.depth\_lambda$, $cfg.opacity\_reg$, $cfg.scale\_reg$, $cfg.visible\_adam$, $cfg.packed$, $cfg.save\_ply$, $cfg.ply\_steps$, $cfg.max\_steps$, $cfg.app\_opt$.
++- Optional inputs: Ground truth RGB images ($I_{gt}$), ground truth depth maps ($D_{gt}$), bilateral grid parameters ($B$).
+ 
+ **Outputs:**
+-*   Updated Gaussian parameters.
+-*   Optional PLY file export of the current state.
+-
+-### Data Structures
+-*   **Splats:** A flat array or structure containing per-Gaussian attributes.
+-    *   `means`: $(N, 3)$ float32.
+-    *   `scales`: $(N, 3)$ float32 (log-space or linear depending on implementation, typically log-space for stability).
+-    *   `quats`: $(N, 4)$ float32 (normalized).
+-    *   `opacities`: $(N, 1)$ float32.
+-    *   `sh0`: $(N, 3)$ float32 (SH degree 0).
+-    *   `shN`: $(N, K)$ float32 (SH degree $>0$), where $K$ depends on max SH degree.
+-*   **Bilateral Grids:** If enabled, a 3D grid structure mapping spatial coordinates to color correction factors.
+-*   **Info Dictionary:** Contains rendering metadata, including `gaussian_ids`, `radii`, `alphas`, and rendered `colors`/`depths`.
+-
+-### Numbered Steps
+-
+-1.  **Spherical Harmonic Degree Selection:**
+-    Determine the active SH degree for the current training step to enable progressive detail refinement.
+-    $$ d_{current} = \min\left(\left\lfloor \frac{step}{cfg.sh\_degree\_interval} \right\rfloor, cfg.sh\_degree\right) $$
++- Updated Gaussian parameters.
++- Updated camera parameters (if optimized).
++- Updated bilateral grid parameters (if optimized).
++- Optional PLY file export.
++
++**Data Structures:**
++- `splats`: Dictionary or struct containing tensors for means (N, 3), scales (N, 3), quaternions (N, 4), opacities (N, 1), SH0 (N, 3), SHN (N, K).
++- `info`: Dictionary returned by rasterizer, containing `radii` (N, 2), `gaussian_ids` (valid IDs), `alphas` (H, W, 1).
++- `optimizers`: Adam optimizers for splats, poses, and bilateral grids.
++- `schedulers`: Learning rate schedulers.
++
++**Numbered Steps:**
++
++1.  **Spherical Harmonic Degree Calculation:**
++    Determine the active SH degree for the current step:
++    $$ d_{SH} = \min\left(\left\lfloor \frac{step}{cfg.sh\_degree\_interval} \right\rfloor, cfg.sh\_degree\right) $$
+     [S1, unofficial]
+ 
+ 2.  **Rasterization:**
+-    Render the scene using the current Gaussian parameters and camera poses.
+-    *   If `cfg.depth_loss` is true, render mode is 'RGB+ED' (RGB + Estimated Depth).
+-    *   Otherwise, render mode is 'RGB'.
+-    *   Output: Rendered colors $C_{pred}$, alphas $\alpha_{pred}$, and info dictionary.
+-    [S1, unofficial]
+-
+-3.  **Channel Splitting:**
+-    Separate the rendered output into color and depth components.
+-    *   If $C_{pred}$ has 4 channels: $C_{rgb} = C_{pred}[:, 0:3]$, $D_{pred} = C_{pred}[:, 3:4]$.
+-    *   Else: $C_{rgb} = C_{pred}$, $D_{pred} = \text{None}$.
+-    [S1, unofficial]
+-
+-4.  **Bilateral Grid Correction (Optional):**
+-    If `cfg.use_bilateral_grid` is true:
+-    *   Compute grid coordinates $G_{xy}$ for each pixel.
+-    *   Apply bilateral grid slicing to correct color inconsistencies:
+-        $$ C_{rgb} = \text{slice}(BilGrids, G_{xy}, C_{rgb}, \text{image\_ids})["rgb"] $$
+-    [S1, unofficial]
+-
+-5.  **Random Background Compositing (Optional):**
+-    If `cfg.random_bkgd` is true:
+-    *   Generate random background color $B_{rand} \sim \mathcal{U}(0,1)$ with shape $(1, 3)$.
+-    *   Composite: $C_{rgb} = C_{rgb} + B_{rand} \cdot (1.0 - \alpha_{pred})$.
+-    [S1, unofficial]
+-
+-6.  **Pre-Backward Strategy Step:**
+-    Call `strategy.step_pre_backward(params, optimizers, state, step, info)`. This allows densification strategies to modify parameters or gradients before loss computation.
+-    [S1, unofficial]
+-
+-7.  **Reconstruction Loss Calculation:**
+-    Compute the photometric loss against ground truth $I_{gt}$.
+-    *   Check if all samples are from NeRF dataset (`is_nerf_sample.any()`).
+-    *   If not NeRF samples:
+-        $$ L_{recon} = L_{1/2}(C_{rgb}, I_{gt}) \cdot (1.0 - cfg.ssim\_lambda) + L_{SSIM}(C_{rgb}, I_{gt}) \cdot cfg.ssim\_lambda $$
+-        Where $L_{1/2}$ is L1 if `cfg.use_l1_for_real_samples` else L2.
+-    [S1, unofficial]
+-
+-8.  **Depth Loss Calculation (Optional):**
+-    If `cfg.depth_loss` and not NeRF samples:
+-    *   Normalize 3D points to $[-1, 1]$ range.
+-    *   Sample depths from the depth map using bilinear interpolation (`F.grid_sample`).
+-    *   Compute disparity: $disp = 1.0 / D_{pred}$ (where $D_{pred} > 0$).
+-    *   Compute loss:
+-        $$ L_{depth} = L_{1}(disp, 1.0 / D_{gt}) \cdot scene\_scale $$
+-    *   Add to total loss: $L_{total} += L_{depth} \cdot cfg.depth\_lambda$.
+-    [S1, unofficial]
+-
+-9.  **Bilateral Grid Total Variation Loss (Optional):**
+-    If `cfg.use_bilateral_grid` is true:
+-    $$ L_{tv} = 10 \cdot \text{TotalVariation}(BilGrids.grids) $$
+-    $$ L_{total} += L_{tv} $$
+-    [S1, unofficial]
+-
+-10. **Opacity Regularization (Optional):**
+-    If `cfg.opacity_reg > 0.0`:
+-    $$ L_{opac} = cfg.opacity\_reg \cdot \text{mean}(\sigma(\alpha)) $$
+-    Where $\sigma$ is the sigmoid function.
+-    $$ L_{total} += L_{opac} $$
+-    [S1, unofficial]
+-
+-11. **Scale Regularization (Optional):**
+-    If `cfg.scale_reg > 0.0`:
+-    $$ L_{scale} = cfg.scale\_reg \cdot \text{mean}(\exp(s)) $$
+-    $$ L_{total} += L_{scale} $$
+-    [S1, unofficial]
+-
+-12. **Backward Pass:**
+-    $$ L_{total}.backward() $$
+-    [S1, unofficial]
+-
+-13. **Optimizer Step:**
+-    *   If `cfg.visible_adam` is true:
+-        *   Compute visibility mask $M_{vis}$.
+-            *   If `cfg.packed`: Scatter 1s at indices `info["gaussian_ids"]` in a zero tensor of size equal to opacities.
+-            *   Else: $M_{vis} = (\text{info["radii"] > 0}).\text{all}(-1).\text{any}(0)$.
+-        *   Call `optimizer.step(visibility_mask=M_{vis})`.
+-    *   Else:
+-        *   Call `optimizer.step()`.
+-    *   Zero gradients with `set_to_none=True`.
+-    [S1, unofficial]
+-
+-14. **Pose and Bilateral Grid Optimization:**
+-    *   Step `pose_optimizers` and `bil_grid_optimizers` if they exist.
+-    *   Zero their gradients.
+-    [S1, unofficial]
+-
+-15. **Scheduler Step:**
+-    *   Step learning rate schedulers.
+-    [S1, unofficial]
+-
+-16. **Post-Backward Strategy Step:**
++    Rasterize the 3D Gaussians to the 2D image plane.
++    - If $cfg.depth\_loss$ is true, render mode is 'RGB+ED' (RGB + Estimated Depth). Output tensor $R$ has shape $(H, W, 4)$.
++    - Otherwise, render mode is 'RGB'. Output tensor $R$ has shape $(H, W, 3)$.
++    - Extract colors $C$ and depths $D_{est}$:
++      - If $R$ has 4 channels: $C = R[..., 0:3]$, $D_{est} = R[..., 3:4]$.
++      - Else: $C = R$, $D_{est} = \text{None}$.
++    - Retrieve alphas $\alpha$ and rasterization info (radii, gaussian IDs) from the rasterizer output.
++    [S1, unofficial]
++
++3.  **Bilateral Grid Slicing (Optional):**
++    If $cfg.use\_bilateral\_grid$ is true:
++    - Compute grid coordinates $grid\_xy$ for each pixel.
++    - Apply bilateral grid slicing to the rendered colors:
++      $$ C_{final} = \text{slice}(B, grid\_xy, C, \text{image\_ids})["rgb"] $$
++    [S1, unofficial]
++
++4.  **Random Background Compositing (Optional):**
++    If $cfg.random\_bkgd$ is true:
++    - Generate a random background color $bkgd \sim \mathcal{U}(0, 1)$ with shape $(1, 3)$.
++    - Composite the foreground render against the random background:
++      $$ C_{comp} = C_{final} + bkgd \cdot (1.0 - \alpha) $$
++    [S1, unofficial]
++
++5.  **Pre-Backward Strategy Step:**
++    Call `strategy.step_pre_backward(params, optimizers, state, step, info)`. This allows densification strategies (e.g., splitting/cloning) to modify parameters before the loss is computed.
++    [S1, unofficial]
++
++6.  **Reconstruction Loss Calculation:**
++    Compute the color reconstruction loss $L_{rec}$:
++    - If no NeRF samples are present ($\neg \text{is\_nerf\_sample.any()}$):
++      - If $cfg.use\_l1\_for\_real\_samples$ is true, use L1 loss: $L_{L1} = \| C_{comp} - I_{gt} \|_1$.
++      - Else, use L2 loss: $L_{L2} = \| C_{comp} - I_{gt} \|_2^2$.
++      - Compute SSIM loss $L_{SSIM}$ between $C_{comp}$ and $I_{gt}$.
++      - Combine:
++        $$ L_{rec} = L_{comp} \cdot (1.0 - cfg.ssim\_lambda) + L_{SSIM} \cdot cfg.ssim\_lambda $$
++    [S1, unofficial]
++
++7.  **Depth Loss Calculation (Optional):**
++    If $cfg.depth\_loss$ is true and no NeRF samples are present:
++    - Normalize 3D points to $[-1, 1]$ range.
++    - Sample depths from the ground truth depth map $D_{gt}$ using bilinear interpolation (`F.grid_sample`).
++    - Compute estimated disparity: $disp_{est} = 1.0 / D_{est}$ (where $D_{est} > 0$).
++    - Compute ground truth disparity: $disp_{gt} = 1.0 / D_{gt}$.
++    - Compute L1 loss on disparities:
++      $$ L_{depth} = \text{L1Loss}(disp_{est}, disp_{gt}) \cdot scene\_scale $$
++    - Add to total loss:
++      $$ L_{total} = L_{rec} + L_{depth} \cdot cfg.depth\_lambda $$
++    [S1, unofficial]
++
++8.  **Bilateral Grid Total Variation Loss (Optional):**
++    If $cfg.use\_bilateral\_grid$ is true:
++    - Compute total variation loss on the bilateral grid parameters $B$:
++      $$ L_{TV} = 10 \cdot \text{TotalVariation}(B) $$
++    - Add to total loss:
++      $$ L_{total} = L_{total} + L_{TV} $$
++    [S1, unofficial]
++
++9.  **Regularization Losses:**
++    - Opacity Regularization: If $cfg.opacity\_reg > 0.0$:
++      $$ L_{opac} = cfg.opacity\_reg \cdot \text{mean}(\sigma(\alpha)) $$
++      where $\sigma$ is the sigmoid function.
++    - Scale Regularization: If $cfg.scale\_reg > 0.0$:
++      $$ L_{scale} = cfg.scale\_reg \cdot \text{mean}(\exp(\sigma)) $$
++    - Add to total loss:
++      $$ L_{total} = L_{total} + L_{opac} + L_{scale} $$
++    [S1, unofficial]
++
++10. **Backward Pass:**
++    Call `loss.backward()` to compute gradients for all trainable parameters.
++    [S1, unofficial]
++
++11. **Visibility Masking (Optional):**
++    If $cfg.visible\_adam$ is true:
++    - Compute a visibility mask $M$ for Gaussians.
++    - If $cfg.packed$ is true: Create a zero tensor of shape equal to the number of opacities. Scatter 1s at indices specified by `info["gaussian_ids"]`.
++    - Else: $M = (\text{info["radii"] > 0}).\text{all}(-1).\text{any}(0)$.
++    [S1, unofficial]
++
++12. **Optimizer Step:**
++    - Step the main splat optimizer:
++      - If $cfg.visible\_adam$ is true: `optimizer.step(visibility_mask=M)`.
++      - Else: `optimizer.step()`.
++    - Zero gradients with `set_to_none=True`.
++    - Step pose optimizers and bilateral grid optimizers, zeroing their gradients.
++    [S1, unofficial]
++
++13. **Scheduler Step:**
++    - Update learning rates for all schedulers.
++    [S1, unofficial]
++
++14. **Post-Backward Strategy Step:**
+     Call `strategy.step_post_backward`.
+-    *   If `DefaultStrategy`: pass `packed=cfg.packed`.
+-    *   If `MCMCStrategy`: pass `lr=schedulers[0].get_last_lr()[0]`.
+-    This is where densification (splitting/cloning) and pruning typically occur based on the metrics computed during the step.
+-    [S1, unofficial]
+-
+-17. **PLY Export (Optional):**
+-    If `step` in `cfg.ply_steps` or `step == max_steps - 1` and `cfg.save_ply`:
+-    *   If `cfg.app_opt` (appearance optimization):
+-        *   Bake appearance by evaluating `app_module` at origin (directions = zeros).
+-        *   Add `self.splats["colors"]`, apply sigmoid, convert to SH0.
+-        *   Create empty SHN.
+-    *   Else:
+-        *   Use `self.splats["sh0"]` and `self.splats["shN"]`.
+-    *   Export splats with means, scales, quats, opacities, sh0, shN.
+-    [S1, unofficial]
+-
+-### Pseudocode
++    - If `DefaultStrategy`: Pass `packed=cfg.packed`.
++    - If `MCMCStrategy`: Pass `lr=schedulers[0].get_last_lr()[0]`.
++    [S1, unofficial]
++
++15. **PLY Export (Optional):**
++    If saving PLY ($step \in cfg.ply\_steps$ or $step == max\_steps - 1$) and $cfg.save\_ply$ is true:
++    - If $cfg.app\_opt$ is true:
++      - Bake appearance by evaluating the appearance module at the origin (directions = zeros).
++      - Add the baked colors to `splats["colors"]`.
++      - Apply sigmoid activation.
++      - Convert to SH0 coefficients.
++      - Create empty SHN coefficients.
++    - Else:
++      - Use `splats["sh0"]` and `splats["shN"]` directly.
++    - Export splats with fields: means, scales, quaternions, opacities, sh0, shN.
++    [S1, unofficial]
++
++**Pseudocode:**
+ 
+ ```python
+-def training_step(step, splats, cameras, gt_images, gt_depths, config, strategy, optimizers, schedulers):
++def training_step(step, splats, cameras, gt_images, gt_depths, cfg, strategy, optimizers, schedulers, scene_scale):
+     # 1. SH Degree
+-    sh_degree_to_use = min(step // config.sh_degree_interval, config.sh_degree)
++    sh_degree_to_use = min(step // cfg.sh_degree_interval, cfg.sh_degree)
+     
+     # 2. Rasterize
+-    if config.depth_loss:
+-        render_mode = 'RGB+ED'
++    if cfg.depth_loss:
++        renders, alphas, info = rasterize_gaussians(splats, cameras, mode='RGB+ED')
++        colors = renders[..., 0:3]
++        depths_est = renders[..., 3:4]
+     else:
+-        render_mode = 'RGB'
+-        
+-    renders, alphas, info = rasterize_gaussians(
+-        splats.means, splats.scales, splats.quats, 
+-        splats.opacities, splats.sh0, splats.shN, 
+-        cameras, render_mode, sh_degree_to_use
+-    )
+-    
+-    # 3. Split Channels
+-    if renders.shape[-1] == 4:
+-        colors_pred = renders[..., 0:3]
+-        depths_pred = renders[..., 3:4]
++        renders, alphas, info = rasterize_gaussians(splats, cameras, mode='RGB')
++        colors = renders
++        depths_est = None
++        
++    # 3. Bilateral Grid
++    if cfg.use_bilateral_grid:
++        grid_xy = compute_grid_coordinates(cameras)
++        colors = slice_bilateral_grid(splats.bil_grids, grid_xy, colors, cameras.image_ids)
++        
++    # 4. Random Background
++    if cfg.random_bkgd:
++        bkgd = torch.rand(1, 3, device=colors.device)
++        colors = colors + bkgd * (1.0 - alphas)
++        
++    # 5. Pre-Backward
++    strategy.step_pre_backward(splats, optimizers, None, step, info)
++    
++    # 6. Reconstruction Loss
++    is_nerf_sample = False # Placeholder for NeRF sample check
++    if not is_nerf_sample.any():
++        if cfg.use_l1_for_real_samples:
++            recon_loss = F.l1_loss(colors, gt_images)
++        else:
++            recon_loss = F.mse_loss(colors, gt_images)
++        ssim_loss = compute_ssim(colors, gt_images)
++        loss = recon_loss * (1.0 - cfg.ssim_lambda) + ssim_loss * cfg.ssim_lambda
+     else:
+-        colors_pred = renders
+-        depths_pred = None
+-        
+-    # 4. Bilateral Grid Correction
+-    if config.use_bilateral_grid:
+-        grid_xy = compute_grid_coordinates(cameras, info)
+-        colors_pred = slice_bilateral_grid(
+-            splats.bil_grids, 
+-            grid_xy.expand(colors_pred.shape[0], -1, -1, -1), 
+-            colors_pred, 
+-            cameras.image_ids.unsqueeze(-1)
+-        )["rgb"]
+-        
+-    # 5. Random Background
+-    if config.random_bkgd:
+-        bkgd = torch.rand(1, 3, device=colors_pred.device)
+-        colors_pred = colors_pred + bkgd * (1.0 - alphas)
+-        
+-    # 6. Pre-Backward Strategy
+-    strategy.step_pre_backward(splats, optimizers, step, info)
+-    
+-    # 7. Reconstruction Loss
+-    is_nerf_sample = check_if_nerf_sample(cameras) # Placeholder for specific logic
+-    if not is_nerf_sample.any():
+-        if config.use_l1_for_real_samples:
+-            recon_loss = F.l1_loss(colors_pred, gt_images)
+-        else:
+-            recon_loss = F.mse_loss(colors_pred, gt_images)
+-        ssim_loss = ssim_loss_function(colors_pred, gt_images)
+-        loss = recon_loss * (1.0 - config.ssim_lambda) + ssim_loss * config.ssim_lambda
+-    else:
+-        loss = torch.tensor(0.0, device=colors_pred.device) # Or handle NeRF specific loss
+-        
+-    # 8. Depth Loss
+-    if config.depth_loss and not is_nerf_sample.any():
+-        # Normalize points and sample depths
+-        points_normalized = normalize_points(splats.means)
+-        sampled_depths = F.grid_sample(gt_depths, points_normalized)
+-        disp_pred = 1.0 / (depths_pred + 1e-6)
+-        disp_gt = 1.0 / (gt_depths + 1e-6)
+-        depth_loss = F.l1_loss(disp_pred, disp_gt) * splats.scene_scale
+-        loss = loss + depth_loss * config.depth_lambda
+-        
+-    # 9. Bilateral Grid TV Loss
+-    if config.use_bilateral_grid:
+-        tv_loss = 10.0 * total_variation_loss(splats.bil_grids.grids)
+-        loss = loss + tv_loss
+-        
+-    # 10. Opacity Regularization
+-    if config.opacity_reg > 0.0:
+-        opac_reg = config.opacity_reg * torch.sigmoid(splats.opacities).mean()
+-        loss = loss + opac_reg
+-        
+-    # 11. Scale Regularization
+-    if config.scale_reg > 0.0:
+-        scale_reg = config.scale_reg * torch.exp(splats.scales).mean()
+-        loss = loss + scale_reg
+-        
+-    # 12. Backward
++        loss = torch.tensor(0.0, device=colors.device) # Handle NeRF samples if needed
++        
++    # 7. Depth Loss
++    if cfg.depth_loss and not is_nerf_sample.any():
++        # Normalize points and sample depth
++        depths_gt_sampled = sample_depth_from_map(gt_depths, cameras)
++        disp_est = 1.0 / (depths_est + 1e-6)
++        disp_gt = 1.0 / (depths_gt_sampled + 1e-6)
++        depth_loss = F.l1_loss(disp_est, disp_gt) * scene_scale
++        loss += depth_loss * cfg.depth_lambda
++        
++    # 8. Bilateral Grid TV Loss
++    if cfg.use_bilateral_grid:
++        tv_loss = 10 * total_variation_loss(splats.bil_grids.grids)
++        loss += tv_loss
++        
++    # 9. Regularization
++    if cfg.opacity_reg > 0.0:
++        loss += cfg.opacity_reg * torch.sigmoid(splats.opacities).mean()
++    if cfg.scale_reg > 0.0:
++        loss += cfg.scale_reg * torch.exp(splats.scales).mean()
++        
++    # 10. Backward
+     loss.backward()
+     
+-    # 13. Optimizer Step
+-    if config.visible_adam:
+-        if config.packed:
++    # 11. Visibility Mask
++    visibility_mask = None
++    if cfg.visible_adam:
++        if cfg.packed:
+             visibility_mask = torch.zeros_like(splats.opacities)
+             visibility_mask.scatter_(0, info["gaussian_ids"], 1.0)
+         else:
+             visibility_mask = (info["radii"] > 0).all(-1).any(0)
+-        optimizers.main_optimizer.step(visibility_mask=visibility_mask)
+-    else:
+-        optimizers.main_optimizer.step()
+-    optimizers.main_optimizer.zero_grad(set_to_none=True)
+-    
+-    # 14. Pose and Bilateral Grid Optimization
+-    if optimizers.pose_optimizers:
+-        optimizers.pose_optimizers.step()
+-        optimizers.pose_optimizers.zero_grad(set_to_none=True)
+-    if optimizers.bil_grid_optimizers:
+-        optimizers.bil_grid_optimizers.step()
+-        optimizers.bil_grid_optimizers.zero_grad(set_to_none=True)
+-        
+-    # 15. Scheduler Step
++            
++    # 12. Optimizer Step
++    optimizers.splat_optimizer.step(visibility_mask)
++    optimizers.splat_optimizer.zero_grad(set_to_none=True)
++    
++    if optimizers.pose_optimizer:
++        optimizers.pose_optimizer.step()
++        optimizers.pose_optimizer.zero_grad(set_to_none=True)
++        
++    if optimizers.bil_grid_optimizer:
++        optimizers.bil_grid_optimizer.step()
++        optimizers.bil_grid_optimizer.zero_grad(set_to_none=True)
++        
++    # 13. Scheduler Step
+     for scheduler in schedulers:
+         scheduler.step()
+         
+-    # 16. Post-Backward Strategy
++    # 14. Post-Backward
+     if isinstance(strategy, DefaultStrategy):
+-        strategy.step_post_backward(packed=config.packed)
++        strategy.step_post_backward(packed=cfg.packed)
+     elif isinstance(strategy, MCMCStrategy):
+-        current_lr = schedulers[0].get_last_lr()[0]
+-        strategy.step_post_backward(lr=current_lr)
+-        
+-    # 17. PLY Export
+-    if (step in config.ply_steps or step == config.max_steps - 1) and config.save_ply:
+-        if config.app_opt:
+-            dirs = torch.zeros_like(splats.means) # Placeholder for direction evaluation
+-            baked_colors = evaluate_app_module(splats, dirs)
+-            sh0_final = torch.sigmoid(baked_colors + splats.colors)
+-            shN_final = torch.zeros_like(splats.shN)
++        strategy.step_post_backward(lr=schedulers[0].get_last_lr()[0])
++        
++    # 15. PLY Export
++    if cfg.save_ply and (step in cfg.ply_steps or step == cfg.max_steps - 1):
++        if cfg.app_opt:
++            baked_colors = evaluate_app_module(splats, origin=torch.zeros(3))
++            sh0 = torch.sigmoid(baked_colors + splats.colors)
++            shN = torch.zeros_like(splats.shN)
+         else:
+-            sh0_final = splats.sh0
+-            shN_final = splats.shN
++            sh0 = splats.sh0
++            shN = splats.shN
+             
+-        export_ply(
+-            splats.means, splats.scales, splats.quats, 
+-            splats.opacities, sh0_final, shN_final, 
+-            f"model_step_{step}.ply"
+-        )
++        export_ply(splats.means, splats.scales, splats.quats, splats.opacities, sh0, shN)
+ ```
+ 
+-### Parameters and Typical Values
+-*   `sh_degree_interval`: Steps between increasing SH degree. Typical: 1000.
+-*   `ssim_lambda`: Weight for SSIM in reconstruction loss. Typical: 0.2.
+-*   `depth_lambda`: Weight for depth loss. Typical: 0.5.
+-*   `opacity_reg`: Opacity regularization coefficient. Typical: 1e-4.
+-*   `scale_reg`: Scale regularization coefficient. Typical: 1e-4.
+-*   `visible_adam`: Boolean flag for visibility-aware Adam updates. Typical: True.
+-
+-### Edge Cases and Pitfalls
+-*   **Depth Inversion:** When computing disparity $1/D$, ensure $D > 0$ to avoid division by zero or sign errors. Use a small epsilon or mask.
+-*   **Gradient Explosion:** Scale regularization uses $\exp(s)$, which can explode if scales are large. Ensure scales are initialized in log-space or bounded.
+-*   **Visibility Masking:** If `visible_adam` is enabled, incorrect mask computation (e.g., failing to handle packed vs. unpacked indices) can lead to incorrect gradient updates for invisible Gaussians.
+-*   **Bilateral Grid Slicing:** Ensure grid coordinates are correctly mapped to the grid dimensions to avoid out-of-bounds errors.
+-
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by rasterization $O(N \cdot M)$ where $N$ is number of Gaussians and $M$ is number of pixels. Backward pass is linear in $N$.
+-*   **Memory Complexity:** $O(N)$ for Gaussian parameters. Bilateral grids add $O(G^3)$ where $G$ is grid resolution.
+-*   **Strengths:** Integrates multiple loss types for robust training. Bilateral grid correction improves color consistency. Visibility-aware optimization speeds up convergence.
+-*   **Limitations:** Complexity of implementation due to multiple optional components. Depth loss requires accurate ground truth depth.
+-*   **When to Use:** When training 3D Gaussian Splatting models with depth supervision or appearance correction.
+-*   **When Not to Use:** For simple RGB-only training without depth or appearance refinement needs.
++- **Time Complexity:** Dominated by rasterization $O(N \cdot H \cdot W)$ and the backward pass through the differentiable renderer. The bilateral grid slicing adds overhead proportional to the number of pixels and grid resolution.
++- **Memory Complexity:** $O(N)$ for Gaussian parameters. The visibility mask requires $O(N)$ if packed, or $O(H \cdot W)$ if not. Bilateral grids add $O(G \cdot C)$ where $G$ is grid size and $C$ is channels.
++- **Performance:** The mixed loss approach improves depth consistency and structural fidelity compared to RGB-only training. The bilateral grid enhances appearance quality in complex lighting but increases training time.
++- **Strengths:** Handles multi-modal supervision (RGB + Depth), adaptive SH degree, and appearance modeling.
++- **Limitations:** Requires careful tuning of loss weights ($ssim\_lambda$, $depth\_lambda$). Depth loss can be unstable if depth estimates are noisy.
++- **When to use:** When high-fidelity reconstruction with depth consistency is required, and computational resources allow for mixed loss computation.
++- **When not to use:** For real-time inference-only applications where training time is prohibitive, or when depth supervision is unavailable and not critical.
+ 
+ ## Background
+-This method is derived from the AugSplat implementation [S1, unofficial], which extends standard 3D Gaussian Splatting with additional features like bilateral grid correction and depth loss. It builds upon the foundational 3D Gaussian Splatting paper [16882-3d-gaussian-splatting-optimization-heuristics.md] and integrates concepts from multi-view consistent densification [17168-multi-view-consistent-densification.md].
++This method is derived from the training implementation of 3D Gaussian Splatting, specifically as adapted in the AugSplat repository [S1, unofficial]. It integrates concepts from differentiable rendering and multi-stage training strategies to optimize Gaussian parameters effectively.
+ 
+ ## Sources

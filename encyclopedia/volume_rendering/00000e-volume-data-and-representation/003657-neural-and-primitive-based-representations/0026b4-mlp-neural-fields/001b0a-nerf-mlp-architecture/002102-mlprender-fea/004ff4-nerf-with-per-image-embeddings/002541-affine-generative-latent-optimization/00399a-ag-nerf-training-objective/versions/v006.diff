@@ -1,0 +1,133 @@
+--- v005.md
++++ v006.md
+@@ -1,4 +1,3 @@
+ # AG-NeRF Training Objective
+-Also called: AG-NeRF Loss, Attention-Guided NeRF Objective
+ 
+ ## Overview
+@@ -51,18 +50,19 @@
+ 
+ class AGNeRFTrainingObjective:
+-    def __init__(self, n_coarse=64, n_fine=64, feature_dim=35):
++    def __init__(self, n_coarse=64, n_fine=64, feature_dim=35, pe_dim=64):
+         self.n_coarse = n_coarse
+         self.n_fine = n_fine
+         self.feature_dim = feature_dim
+-        # MLP1: 4 layers, 64 dims
++        self.pe_dim = pe_dim
++        # MLP1: 4 layers, 64 feature dimensions [S1]
+         self.mlp1 = nn.Sequential(
+-            nn.Linear(64 + feature_dim, 64), nn.ReLU(),
++            nn.Linear(pe_dim + feature_dim, 64), nn.ReLU(),
+             nn.Linear(64, 64), nn.ReLU(),
+             nn.Linear(64, 64), nn.ReLU(),
+             nn.Linear(64, 64)
+         )
+-        # MLP2: 1 layer, 64 dims
++        # MLP2: 1 layer, 64 feature dimensions [S1]
+         self.mlp2 = nn.Sequential(
+-            nn.Linear(64 + 64, 3)
++            nn.Linear(pe_dim + 64, 3)
+         )
+ 
+@@ -79,45 +79,61 @@
+ 
+     def volume_render(self, sigma, color, delta):
+-        """Compute rendered color from density, color, and interval distances [G]."""
+-        transmittance = torch.exp(-torch.cumsum(sigma, dim=-1) * delta)
++        """Compute rendered color from density, color, and interval distances [G].
++        Implements: T_k = exp(-sum_{j=1}^{k-1} sigma_j delta_j)
++        C(r) = sum_{k=1}^N T_k (1 - exp(-sigma_k delta_k)) c_k
++        """
++        # Compute cumulative sum of sigma * delta
++        cum = torch.cumsum(sigma * delta, dim=-1)
++        # Shift to get T_k: T_1 = 1, T_2 = exp(-sigma_1*delta_1), etc.
++        T = torch.exp(-torch.cat([torch.zeros_like(cum[..., :1]), cum[..., :-1]], dim=-1))
+         alpha = 1.0 - torch.exp(-sigma * delta)
+-        weights = alpha * transmittance
++        weights = alpha * T
+         return torch.sum(weights * color, dim=-2)
+ 
+-    def forward(self, rays, source_features, gt_colors):
++    def forward(self, origins, directions, source_features, gt_colors):
+         """
+-        rays: Tensor of shape [B, N_rays, 3] (origin) and [B, N_rays, 3] (direction)
+-        source_features: Tensor of shape [B, N_rays, N_samples, feature_dim]
+-        gt_colors: Tensor of shape [B, N_rays, 3]
++        origins: Tensor [B, N_rays, 3]
++        directions: Tensor [B, N_rays, 3] (normalized)
++        source_features: Tensor [B, N_rays, N_samples, feature_dim]
++        gt_colors: Tensor [B, N_rays, 3]
+         """
+-        # Ray sampling (q_coarse, q_fine, delta) is performed by the parent renderer [G]
+-        q_coarse = rays.origin.unsqueeze(2) + rays.direction.unsqueeze(2) * torch.linspace(0, 1, self.n_coarse).to(rays.device)
+-        q_fine = rays.origin.unsqueeze(2) + rays.direction.unsqueeze(2) * torch.linspace(0, 1, self.n_fine).to(rays.device)
++        # Sample points along rays [G]
++        t_coarse = torch.linspace(0, 1, self.n_coarse).to(origins.device)
++        t_fine = torch.linspace(0, 1, self.n_fine).to(origins.device)
++        q_coarse = origins.unsqueeze(2) + directions.unsqueeze(2) * t_coarse.unsqueeze(0).unsqueeze(0)
++        q_fine = origins.unsqueeze(2) + directions.unsqueeze(2) * t_fine.unsqueeze(0).unsqueeze(0)
++
++        # Compute delta (distance between adjacent samples) [G]
+         delta_coarse = torch.diff(q_coarse, dim=2, prepend=q_coarse[:, :, :1])
+         delta_fine = torch.diff(q_fine, dim=2, prepend=q_fine[:, :, :1])
+-        
+-        d = rays.direction.unsqueeze(2).expand(-1, -1, self.n_coarse, -1)
+-        
++
++        d = directions.unsqueeze(2).expand(-1, -1, self.n_coarse, -1)
++
++        # Coarse pass
+         gamma_q_coarse = self.positional_encoding(q_coarse)
+-        gamma_d = self.positional_encoding(d)
+-        
+-        input_coarse = torch.cat([gamma_q_coarse, source_features, gamma_d], dim=-1)
++        # Formula: sigma_k, h_k = MLP1(gamma(q_k), f_att(q_k)) [S1]
++        input_coarse = torch.cat([gamma_q_coarse, source_features], dim=-1)
+         out_coarse = self.mlp1(input_coarse)
+         sigma_coarse = out_coarse[..., :1]
+         h_coarse = out_coarse[..., 1:]
+-        
++
++        # Formula: c_k = MLP2(gamma(d_k), h_k) [S1]
++        gamma_d = self.positional_encoding(d)
+         input_color_coarse = torch.cat([gamma_d, h_coarse], dim=-1)
+         color_coarse = self.mlp2(input_color_coarse)
+         pred_color_coarse = self.volume_render(sigma_coarse, color_coarse, delta_coarse)
+-        
++
++        # Fine pass
+         gamma_q_fine = self.positional_encoding(q_fine)
+-        input_fine = torch.cat([gamma_q_fine, source_features, gamma_d], dim=-1)
++        input_fine = torch.cat([gamma_q_fine, source_features], dim=-1)
+         out_fine = self.mlp1(input_fine)
+         sigma_fine = out_fine[..., :1]
+         h_fine = out_fine[..., 1:]
++
+         input_color_fine = torch.cat([gamma_d, h_fine], dim=-1)
+         color_fine = self.mlp2(input_color_fine)
+         pred_color_fine = self.volume_render(sigma_fine, color_fine, delta_fine)
+-        
++
++        # Formula: L = sum_{r in R} (||C(r) - C_c(r)||^2 + ||C(r) - C_f(r)||^2) [S1]
+         loss = torch.mean((gt_colors - pred_color_coarse)**2) + torch.mean((gt_colors - pred_color_fine)**2)
+         return loss, pred_color_coarse, pred_color_fine
+@@ -139,14 +155,14 @@
+ 
+ ### Depth Conditioning
+-Conditioning the NeRF MLP on the difference between sample location and estimated depth to serve as a strong prior for visual opacity [S2]. Use TransMVSNet architecture to estimate depth from sparse observations. Input four images $I(i)$ to predict per-view depth maps $D(i)$ and standard deviations $D_{std}(i)$ [S2]. Input the calculated difference $\Delta z$ to the pixelNeRF MLP $f_1$ as additional conditioning: $V(i) = f_1(x(i), d(i), \omega(i), \gamma(\Delta z))$ [S2].
++Conditioning the NeRF MLP on the difference between sample location and estimated depth to serve as a strong prior for visual opacity [S2]. Use TransMVSNet architecture to estimate depth from sparse observations [S2]. Input four images $I(i)$ to predict per-view depth maps $D(i)$ and standard deviations $D_{std}(i)$ [S2]. Input the calculated difference $\Delta z$ to the pixelNeRF MLP $f_1$ as additional conditioning: $V(i) = f_1(x(i), d(i), \omega(i), \gamma(\Delta z))$ [S2].
+ 
+ ### Latent NeRF Model
+-A 3D representation that optimizes a set of latent codes to condition the view-dependent color function of a NeRF, enabling it to render novel views of a relit object under target illumination for any sampled latent code [S3]. Optimize parameters $\theta$ of the latent NeRF model by maximizing the log-likelihood of relit data, approximated via Maximum A Posteriori (MAP) estimation of latent variables $Z$ [S3]. $\theta^\star = \arg \min_\theta \min_Z \sum_{i=1}^N \| D_i^T - \text{latent-NeRF}(\theta, Z_i, \pi_i) \|^2$ [S3]. $Z$ is a latent vector implicitly representing lighting, material, and geometry parameters; in implementation, geometry does not depend on $Z$, so $Z$ represents material properties. For inference, $Z$ is set to 0 for all views [S3]. Integrating over all possible latents $Z$ is intractable, requiring a MAP approximation [S3].
++A 3D representation that optimizes a set of latent codes to condition the view-dependent color function of a NeRF, enabling it to render novel views of a relit object under target illumination for any sampled latent code [S3]. Optimize parameters $\theta$ of the latent NeRF model by maximizing the log-likelihood of relit data, approximated via Maximum A Posteriori (MAP) estimation of latent variables $Z$ [S3]. $\theta^\star = \arg \min_\theta \min_Z \sum_{i=1}^N \| D_i^T - \text{latent-NeRF}(\theta, Z_i, \pi_i) \|^2$ [S3]. $Z$ is a latent vector implicitly representing lighting, material, and geometry parameters; in implementation, geometry does not depend on $Z$, so $Z$ represents material properties [S3]. For inference, $Z$ is set to 0 for all views [S3]. Integrating over all possible latents $Z$ is intractable, requiring a MAP approximation [S3].
+ 
+ ### NeRF in the Wild (NeRF-W)
+-Adds additional modules to the MLP representation to account for inconsistent lighting and objects across different images, removing transient objects and capturing time-varying appearance [S4, unofficial]. Add additional modules to the MLP representation to account for inconsistent lighting and objects across different images. Remove transient objects such as people and cars. Capture time-varying appearance through use of a latent code embedding associated with each input image [S4, unofficial].
++Adds additional modules to the MLP representation to account for inconsistent lighting and objects across different images, removing transient objects and capturing time-varying appearance [S4, unofficial]. Add additional modules to the MLP representation to account for inconsistent lighting and objects across different images [S4, unofficial]. Remove transient objects such as people and cars [S4, unofficial]. Capture time-varying appearance through use of a latent code embedding associated with each input image [S4, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Significantly faster than multi-stage methods. AG-NeRF converges in 1 day on a single RTX 4090 GPU, compared to 5 days for BungeeNeRF [S1].
++*   **Time Complexity:** Significantly faster than multi-stage methods [S1]. AG-NeRF converges in 1 day on a single RTX 4090 GPU, compared to 5 days for BungeeNeRF [S1].
+ *   **Memory Complexity:** Uses shallow MLPs (4 layers for density, 1 for color) with 64 feature dimensions, reducing memory footprint compared to deeper architectures [S1].
+ *   **Performance:** On the 56 Leonard dataset, AG-NeRF achieves PSNR 30.450, SSIM 0.963, LPIPS 0.065 (same iterations as baselines) [S1]. On Transamerica, PSNR 30.599, SSIM 0.959, LPIPS 0.076 [S1]. This represents an increase of about 6 dB in PSNR compared to BungeeNeRF [S1].

@@ -1,0 +1,236 @@
+--- v011.md
++++ v012.md
+@@ -4,157 +4,97 @@
+ 
+ ## Overview
+-Grendel is a distributed training system for 3D Gaussian Splatting (3DGS) that partitions parameters and parallelizes computation across multiple GPUs to overcome single-GPU memory constraints in high-resolution and large-scale 3D reconstruction [S1]. It distinguishes itself by supporting batched training with multiple views and employing mixed parallelism (Gaussian-wise and pixel-wise) with dynamic load balancing, whereas conventional systems typically train with a batch size of 1 or use static partitioning strategies [S1].
++Grendel is a distributed training system for 3D Gaussian Splatting (3DGS) that partitions parameters and parallelizes computation across multiple GPUs to overcome single-GPU memory constraints [S1]. It addresses the challenge of dynamic, unbalanced workloads in large-scale reconstruction by exploiting mixed parallelism (Gaussian-wise and pixel-wise) and spatial locality [S1]. Unlike conventional 3DGS training which uses a batch size of 1, Grendel supports batched training with multiple views, enabling higher GPU utilization and scaling to up to 32 GPUs [S1].
+ 
+ ## How it works
+-Grendel distributes the global set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ across $M$ GPUs. The system exploits the mixed parallelism of 3DGS: Gaussian-wise distribution is used for steps exhibiting Gaussian-wise parallelism (Gaussian transformation), and pixel-wise distribution is used for image rendering and loss computation [S1].
++**Inputs and Outputs:**
++*   **Input:** A set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ with parameters and optimizer states; a batch of $B$ training images with corresponding camera poses; number of GPUs $G$.
++*   **Output:** Optimized 3D Gaussian parameters and reconstructed scene.
+ 
+-### Inputs and Outputs
+-*   **Inputs:** A set of training images with camera poses, an initial set of 3D Gaussians (position, covariance, opacity, spherical harmonics), and optimizer states.
+-*   **Outputs:** Optimized 3D Gaussian parameters and a reconstructed scene.
++**Data Structures:**
++*   **Gaussian Partition:** The set of $N$ Gaussians is partitioned uniformly across $G$ GPUs. Each GPU stores a subset of Gaussian parameters (mean, covariance, opacity, spherical harmonics) and their corresponding optimizer states (Adam moments) [S1].
++*   **Pixel Block:** Each image is divided into non-overlapping $16 \times 16$ pixel blocks [S1]. These blocks are serialized into a linear sequence for distribution [S1].
+ 
+-### Data Structures
+-*   **Gaussian Shards:** Each GPU $m$ stores a subset $\mathcal{G}^{(m)}$ of the total Gaussians, including their parameters and optimizer states [S1].
+-*   **Pixel Blocks:** Images are partitioned into non-overlapping $16 \times 16$-pixel blocks [S1].
+-*   **Runtime Estimates:** A record of the rendering time for each pixel block from previous epochs is maintained to estimate computational load [S1].
++**Algorithm Steps:**
+ 
+-### Steps
++1.  **Gaussian-wise Distribution (Forward):**
++    *   Partition the 3D Gaussians uniformly across all $G$ GPUs [S1].
++    *   Each GPU independently computes the Gaussian transformation (projection to screen space) for its assigned subset of Gaussians [S1].
++    *   *Note:* This step exhibits Gaussian-wise parallelism [S1].
+ 
+-1.  **Gaussian-wise Distribution (Initialization):**
+-    Partition the 3D Gaussians, including their parameters and optimizer states, and distribute them uniformly across the $M$ GPUs [S1]. Each GPU independently computes the Gaussian transformation for its assigned subset [S1].
++2.  **Sparse All-to-All Communication (Forward):**
++    *   Each GPU determines which of its transformed Gaussians intersect with the pixels in its assigned pixel partition [S1].
++    *   Perform sparse all-to-all communication to transfer these intersecting Gaussians to the GPUs responsible for rendering those pixels [S1].
++    *   *Optimization:* To minimize communication overhead, GPUs are assigned contiguous image areas during pixel-wise distribution, exploiting spatial locality to reduce the number of Gaussians transferred [S1].
+ 
+-2.  **Pixel-wise Distribution (Partitioning):**
+-    Partition each image in the batch into $16 \times 16$-pixel blocks. Serialize the blocks and distribute consecutive subsequences of blocks to different GPUs using an adaptive strategy based on estimated runtime [S1]. Each GPU can be assigned blocks from different images in the batch [S1]. Contiguous image areas are assigned to minimize communication overhead [S1].
++3.  **Pixel-wise Distribution (Rendering & Loss):**
++    *   Partition each image in the batch into $16 \times 16$ pixel blocks [S1].
++    *   Distribute consecutive subsequences of these blocks to different GPUs using an adaptive strategy based on estimated workload [S1].
++    *   Each GPU renders its assigned blocks using the received Gaussians and computes the loss [S1].
++    *   *Note:* Each GPU can be assigned blocks from different images in the batch [S1].
+ 
+-3.  **Sparse All-to-All Communication (Forward):**
+-    After Gaussian transformation, each GPU determines the set of intersecting Gaussians for its assigned pixel partition. It then uses sparse all-to-all communication to retrieve only the Gaussians intersecting with any pixels in the partition [S1]. This exploits spatial locality to minimize the number of Gaussians transferred among GPUs [S1].
++4.  **Sparse All-to-All Communication (Backward):**
++    *   Perform a reversed all-to-all communication to return gradient information for the Gaussians to the GPUs holding their parameters [S1].
+ 
+-4.  **Rendering and Loss Computation:**
+-    Each GPU renders its assigned pixel blocks using the retrieved Gaussians and computes the loss [S1].
++5.  **Parameter Update:**
++    *   Each GPU updates the parameters and optimizer states for its assigned subset of Gaussians using the aggregated gradients [S1].
+ 
+-5.  **Sparse All-to-All Communication (Backward):**
+-    A reversed all-to-all communication is performed during the backward pass to aggregate gradients [S1].
++**Hyperparameter Scaling for Batched Training:**
++Grendel scales training hyperparameters based on the batch size $b$ to maintain stability and efficiency, derived from the Independent Gradients Hypothesis [S1].
++*   **Learning Rate:** $\lambda' = \lambda \times \sqrt{b}$ [S1].
++*   **Momentum:** $\beta_1' = \beta_1^b, \beta_2' = \beta_2^b$ [S1].
++    *   Where $\lambda, \beta_1, \beta_2$ are the original Adam hyperparameters, and $\lambda', \beta_1', \beta_2'$ are the adjusted values [S1].
++    *   The maximum tested batch size is 32 [S1].
+ 
+-6.  **Hyperparameter Scaling:**
+-    Adjust the Adam optimizer hyperparameters based on the batch size $B$ using the scaling rules defined below [S1].
++**Dynamic Load Balancing:**
++*   **Pixel-wise Rebalancing:**
++    *   After the first few epochs, record the rendering time (including loss and backward computation) for each pixel block [S1].
++    *   Compute the average per-pixel computation time for each GPU [S1].
++    *   Re-split images in subsequent iterations to equalize total computation time across GPUs, using $16 \times 16$ blocks as the granularity [S1].
++    *   **Division Point Calculation:**
++        To split $B$ pixel blocks among $G$ GPUs based on estimated runtimes $ET$:
++        ```python
++        # Algorithm 1: Calculation of Division Points
++        # Inputs: B (number of pixel blocks), G (number of GPUs), ET (estimated runtime per block)
++        # Output: DP (division points indices)
+ 
+-7.  **Dynamic Load Rebalancing:**
+-    *   **Pixel-wise:** Record the rendering time of each pixel block. Compute the average per-pixel computation time for each GPU. Re-split the image in subsequent iterations so that the sum of computation time for pixels assigned to all GPUs are equal, using $16 \times 16$ pixel blocks as split granularity [S1].
+-    *   **Gaussian-wise:** Redistribute the 3D Gaussians after every few densification steps (cloning and splitting) to restore uniformity, as newly added Gaussians cause imbalance due to varying densification rates [S1].
++        def calculate_division_points(B, G, ET):
++            # 1. Cumulative sum of estimated runtimes
++            CT = torch.cumsum(ET)
++            
++            # 2. Target runtime per GPU
++            ET_gpu = CT[B - 1] / G
++            
++            # 3. Thresholds for division points
++            TH = torch.arange(0, G) * ET_gpu
++            
++            # 4. Find indices where cumulative sum exceeds thresholds
++            DP = torch.searchsorted(CT, TH)
++            
++            return DP
++        ```
++*   **Gaussian-wise Rebalancing:**
++    *   Redistribute 3D Gaussians uniformly after every few densification steps (cloning and splitting) to restore balance, as new Gaussians are added at varying rates depending on local scene detail [S1].
+ 
+-### Formulas
+-
+-**Learning Rate Scaling:**
+-$$ \lambda' = \lambda \times \sqrt{B} $$
+-where $\lambda$ is the original learning rate, $\lambda'$ is the adjusted learning rate, and $B$ is the batch size [S1].
+-
+-**Momentum Scaling:**
+-$$ \beta_1' = \beta_1^B, \quad \beta_2' = \beta_2^B $$
+-where $\beta_1, \beta_2$ are the original first and second moment estimates in Adam, and $\beta_1', \beta_2'$ are the adjusted parameters [S1].
+-
+-### Pseudocode
+-
+-```python
+-import torch
+-
+-def calculate_division_points(estimated_runtimes, num_gpus):
+-    """
+-    Calculate division points to split pixel blocks among GPUs for load balancing.
+-    
+-    Args:
+-        estimated_runtimes (list[float]): Estimated runtime per pixel block.
+-        num_gpus (int): Number of GPUs.
+-        
+-    Returns:
+-        list[int]: Division points (indices) to split the blocks.
+-    """
+-    # Convert to tensor for torch operations
+-    ET = torch.tensor(estimated_runtimes, dtype=torch.float32)
+-    B = len(ET)
+-    G = num_gpus
+-    
+-    # 1: CT <- TORCH.CUMSUM(ET)
+-    CT = torch.cumsum(ET, dim=0)
+-    
+-    # 2: ETgpu <- CT[B-1] / G
+-    ETgpu = CT[B - 1] / G
+-    
+-    # 3: TH <- TORCH.ARANGE(0, G) * ETgpu
+-    TH = torch.arange(0, G, dtype=torch.float32) * ETgpu
+-    
+-    # 4: DP <- TORCH.SEARCHSORTED(CT, TH)
+-    DP = torch.searchsorted(CT, TH)
+-    
+-    # 5: return DP
+-    return DP.tolist()
+-
+-def train_step_grendel(gaussians, images, cameras, num_gpus, batch_size):
+-    """
+-    Simulates one training step in Grendel.
+-    
+-    Args:
+-        gaussians: List of 3D Gaussian parameters.
+-        images: Batch of training images.
+-        cameras: Camera poses for the batch.
+-        num_gpus: Number of GPUs.
+-        batch_size: Number of images in the batch.
+-    """
+-    # Hyperparameter Scaling
+-    # lambda' = lambda * sqrt(batch_size)
+-    # beta1' = beta1 ** batch_size
+-    # beta2' = beta2 ** batch_size
+-    # [G] Assume base_lr, beta1, beta2 are defined elsewhere
+-    
+-    # Gaussian-wise Distribution
+-    # Partition Gaussians uniformly across GPUs
+-    # Each GPU computes Gaussian transformation for its subset
+-    # [G] This involves projecting Gaussians to screen space
+-    
+-    # Pixel-wise Distribution
+-    # Partition images into 16x16 blocks
+-    # Estimate runtimes from previous epoch
+-    # Calculate division points
+-    estimated_runtimes = get_previous_epoch_runtimes()
+-    division_points = calculate_division_points(estimated_runtimes, num_gpus)
+-    
+-    # Distribute blocks to GPUs
+-    # Each GPU gets a contiguous subsequence of blocks
+-    
+-    # Sparse All-to-All Communication (Forward)
+-    # Each GPU determines intersecting Gaussians for its blocks
+-    # Retrieve relevant Gaussians from other GPUs
+-    # [G] This is a sparse all-to-all operation
+-    
+-    # Rendering and Loss Computation
+-    # Render blocks and compute loss
+-    
+-    # Sparse All-to-All Communication (Backward)
+-    # Reverse all-to-all for gradients
+-    
+-    # Update Gaussians
+-    # [G] Apply Adam optimizer with scaled hyperparameters
+-    
+-    # Dynamic Rebalancing
+-    # Update runtime estimates
+-    # Redistribute Gaussians if densification occurred
+-    pass
+-```
+-
+-### Parameters
+-*   **Block Size:** $16 \times 16$ pixels. This is the granularity used for splitting images into subsequences for pixel-wise distribution and rebalancing [S1].
+-*   **Maximum Batch Size:** 32. Grendel supports distributed training with large batch sizes up to 32 [S1].
+-
+-### Edge Cases and Pitfalls
+-*   **Hyperparameter Instability:** Increasing batch size without adjusting hyperparameters results in unstable and inefficient training. The Independent Gradients Hypothesis assumes gradients from different views are independent, but in reality, cameras with similar poses offer similar gradients, causing correlation and sparsity changes as batch size increases [S1].
+-*   **Workload Imbalance:** Static workload partitioning becomes suboptimal due to dynamic and unbalanced workloads caused by varying Gaussian densities and scene complexity [S1].
++**Pitfalls and Edge Cases:**
++*   **Hyperparameter Instability:** Increasing batch size without adjusting learning rate and momentum leads to unstable and inefficient training [S1].
++*   **Gradient Correlation:** The Independent Gradients Hypothesis assumes gradients from different views are independent. In reality, cameras with similar poses produce correlated gradients, causing sparsity changes as batch size increases [S1].
++*   **Workload Imbalance:** Static partitioning fails due to dynamic Gaussian densities and varying rendering complexity across pixels (e.g., sky vs. detailed foreground) [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Grendel achieves near-linear scaling in rendering speed with the number of GPUs. For example, on the Rubble scene (3436x4591), it achieves 21.7 images per second on 4 GPUs compared to 8.8 images per second on 1 GPU [S1]. On the Matrixcity Block-all scene (1080x1920), it achieves 76.8 images per second on 4 GPUs compared to 29.2 images per second on 1 GPU [S1].
+-*   **Memory Complexity:** By distributing Gaussians across GPUs, Grendel overcomes single-GPU memory constraints, allowing for the reconstruction of scenes with tens of millions of Gaussians (e.g., 40.4 million Gaussians on 16 GPUs) [S1].
+-*   **Strengths:** Supports batched training, dynamic load balancing, and sparse communication. It allows 3DGS to be run on multiple GPUs in the same manner as original single-GPU training by simply allocating additional GPUs, unlike divide-and-conquer approaches [S1].
+-*   **Limitations:** Requires careful hyperparameter scaling for large batches. Communication overhead is minimized but not eliminated, relying on sparse all-to-all operations [S1].
+-*   **Performance:** On the Rubble scene, Grendel training time on 4 A100s is 51 minutes, compared to CityGS Official's 2 hours 3 minutes [S1]. On the Matrixcity Block-all scene, Grendel training time on 4 A100s is 54 minutes, compared to CityGS Official's 3 hours 31 minutes [S1].
++*   **Scalability:** Supports distributed training on up to 32 GPUs [S1].
++*   **Performance (4 GPUs vs 1 GPU):**
++    *   Rubble (3436x4591): 21.7 img/s vs 8.8 img/s [S1].
++    *   Matrixcity Block-all (1080x1920): 76.8 img/s vs 29.2 img/s [S1].
++    *   Bicycle (1275x1920): 80.3 img/s vs 42.6 img/s [S1].
++*   **Training Time (4 A100s):**
++    *   Rubble: 51 minutes (vs CityGS Official: 2h 3m) [S1].
++    *   Matrixcity Block-all: 54 minutes (vs CityGS Official: 3h 31m) [S1].
++    *   Bicycle: 1 hour 13 minutes (vs CityGS Official: 1h 20m) [S1].
++*   **Quality:** On the 4K Rubble dataset, distributing 40.4 million Gaussians across 16 GPUs achieves a PSNR of 27.28, compared to 26.28 using 11.2 million Gaussians on a single GPU [S1].
++*   **Strengths:** Enables high-resolution, large-scale reconstruction by bypassing single-GPU memory limits; supports batched training for better GPU utilization; adaptive load balancing handles dynamic workloads [S1].
++*   **Limitations:** Requires complex communication overhead management (sparse all-to-all); hyperparameter tuning is still required for batch size scaling (though simplified by the scaling rules) [S1].
+ 
+ ## Background
+-Grendel was introduced to address the challenge of batching in 3DGS training by exploiting mixed parallelism and spatial locality [S1]. It was developed to handle dynamic and unbalanced workloads across multiple GPUs, enabling high-resolution and large-scale 3D reconstruction tasks that are limited by single-GPU memory constraints [S1]. The system is an open-source project available at https://github.com/nyu-systems/Grendel-GS [S1].
++Grendel was introduced in the paper "On Scaling Up 3D Gaussian Splatting Training" [S1]. It addresses the limitation of standard 3DGS training, which is confined to single GPUs, preventing the handling of high-resolution and large-scale 3D reconstruction tasks [S1]. The system was developed to leverage mixed parallelism and spatial locality inherent in 3DGS rendering [S1].
+ 
+ ## Sources

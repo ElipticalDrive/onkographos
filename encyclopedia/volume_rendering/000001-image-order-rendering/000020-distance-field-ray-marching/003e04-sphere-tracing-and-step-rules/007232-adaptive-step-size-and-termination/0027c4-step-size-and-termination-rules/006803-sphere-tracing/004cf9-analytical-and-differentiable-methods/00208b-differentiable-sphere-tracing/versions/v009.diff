@@ -1,0 +1,191 @@
+--- v008.md
++++ v009.md
+@@ -8,12 +8,12 @@
+ ## How it works
+ **Inputs and Outputs:**
+-- **Inputs:** Camera parameters (intrinsic matrix $K$, extrinsic rotation $R$, translation $T$), a neural network $f_\theta$ representing the SDF $f: \mathbb{R}^3 \to \mathbb{R}$, and optional bounding volumes (axis-aligned box or sphere).
+-- **Outputs:** Rendered image (RGB), depth, surface normals, opacity, and gradients with respect to network parameters $\theta$ and camera pose.
++- **Inputs:** Camera parameters (intrinsic matrix $K$, extrinsic rotation $R$, translation $T$), a neural network $f_\theta$ representing the SDF $f: \mathbb{R}^3 \to \mathbb{R}$, and optional bounding volumes (axis-aligned box or sphere) [S1][S3, unofficial].
++- **Outputs:** Rendered image (RGB), depth, surface normals, opacity, and gradients with respect to network parameters $\theta$ and camera pose [S1][S3, unofficial].
+ 
+ **Data Structures:**
+-- **Ray Positions:** Tensor of shape $(H, W, 3)$ storing the current 3D position of each ray.
+-- **Convergence Mask:** Boolean tensor of shape $(H, W, 1)$ indicating if a ray has hit the surface.
+-- **Foreground Mask:** Boolean tensor of shape $(H, W, 1)$ indicating if a ray is within the valid viewing volume.
+-- **SDF Values:** Tensor of shape $(H, W, 1)$ storing $f(p)$ at current positions.
++- **Ray Positions:** Tensor of shape $(H, W, 3)$ storing the current 3D position of each ray [S3, unofficial].
++- **Convergence Mask:** Boolean tensor of shape $(H, W, 1)$ indicating if a ray has hit the surface [S3, unofficial].
++- **Foreground Mask:** Boolean tensor of shape $(H, W, 1)$ indicating if a ray is within the valid viewing volume [S3, unofficial].
++- **SDF Values:** Tensor of shape $(H, W, 1)$ storing $f(p)$ at current positions [S3, unofficial].
+ 
+ **Parameters:**
+@@ -27,5 +27,5 @@
+ 1. **Initialization:**
+    - Initialize iteration counter $n=0$.
+-   - Initialize accumulated distance $d^{(0)} = 0$.
++   - Initialize accumulated distance $d^{(0)} = 0$ [S1].
+    - Initialize current position $p^{(0)} = c$ (camera center) for all pixels [S1].
+    - Initialize `converged` mask to False and `foreground_masks` to True for all finite ray positions [S1][S3, unofficial].
+@@ -33,5 +33,5 @@
+      $$ a = \sum \mathbf{v} \cdot \mathbf{v}, \quad b = 2 \sum \mathbf{v} \cdot \mathbf{p}, \quad c = \sum \mathbf{p} \cdot \mathbf{p} - r^2 $$
+      $$ t = \frac{-b - \sqrt{b^2 - 4ac}}{2a} $$
+-     Update positions if hit: $\mathbf{p} = \mathbf{p} + \mathbf{v} t$ where valid [S3, unofficial].
++     Update positions if hit: `ray_positions = ray_positions + ray_directions * t` where valid [S3, unofficial].
+ 
+ 2. **Ray Marching Loop:**
+@@ -43,5 +43,5 @@
+      - **Update Position:** For rays not yet converged and within foreground:
+        $$ \mathbf{p}^{(n+1)} = \mathbf{p}^{(n)} + \mathbf{b}^{(n)} \mathbf{v} $$
+-       where $\mathbf{v}$ is the normalized ray direction [S1][S3, unofficial].
++       where $\mathbf{v}$ is the ray direction [S1][S3, unofficial].
+      - **Termination:** Break if all rays are either out of foreground or converged [S3, unofficial].
+ 
+@@ -69,106 +69,62 @@
+ import torch
+ 
+-def differentiable_sphere_tracing(sdf_net, camera, image_shape, num_iterations=2000, threshold=1e-3):
+-    """
+-    Performs differentiable sphere tracing.
+-    
+-    Args:
+-        sdf_net: Neural network representing the SDF.
+-        camera: Object containing intrinsic K, extrinsic R, T.
+-        image_shape: Tuple (H, W).
+-        num_iterations: Max marching steps.
+-        threshold: Convergence threshold.
+-        
+-    Returns:
+-        rendered_image, gradients_wrt_sdf_params
+-    """
+-    H, W = image_shape
+-    # 1. Initialize Rays
+-    # Generate homogeneous coordinates and project to camera space
+-    # homo_calib shape: (3, H*W)
+-    homo_calib = generate_homogeneous_grid(H, W)
+-    K_inv = camera.intrinsic.inverse()
+-    homo_calib = K_inv @ homo_calib
+-    
+-    # Rotate to world space
+-    R = camera.extrinsic_rotation
+-    rays = R.T @ homo_calib
+-    rays = rays / torch.norm(rays, dim=0, keepdim=True) # Normalize
+-    rays = rays.view(3, H, W).permute(1, 2, 0) # (H, W, 3)
+-    
+-    cam_pos = camera.extrinsic_translation # (3,)
++def differentiable_sphere_tracing(sdf_net, cam_pos, cam_rot, cam_inv_k, img_shape, num_iterations=2000, threshold=1e-3, bounding_radius=None):
++    H, W = img_shape
++    device = cam_pos.device
++
++    # 1. Generate rays
++    y, x = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing='ij')
++    homo = torch.stack([x, y, torch.ones_like(x)], dim=0).float()
++    cam_space = cam_inv_k @ homo.view(3, -1)
++    rays = cam_rot.T @ cam_space
++    rays = rays / torch.norm(rays, dim=0, keepdim=True)
++    rays = rays.view(3, H, W).permute(1, 2, 0)
++
+     ray_positions = cam_pos.view(1, 1, 3).expand(H, W, 3).clone()
+-    
+-    # Masks
+-    converged = torch.zeros(H, W, 1, dtype=torch.bool, device=ray_positions.device)
+-    foreground = torch.ones(H, W, 1, dtype=torch.bool, device=ray_positions.device)
+-    
++    converged = torch.zeros(H, W, 1, dtype=torch.bool, device=device)
++    foreground = torch.ones(H, W, 1, dtype=torch.bool, device=device)
++
+     # 2. Marching Loop
+     for i in range(num_iterations):
+-        # Query SDF
+-        # sdf_net expects (N, 3) or (H, W, 3)
+-        signed_distances = sdf_net(ray_positions) # (H, W, 1)
+-        
+-        # Check convergence
++        signed_distances = sdf_net(ray_positions)
+         is_converged = torch.abs(signed_distances) < threshold
+         converged = converged | is_converged
+-        
+-        # Update foreground (e.g., bounding box check)
+-        # Example: check if position is within a bounding box
+-        # This step depends on specific scene bounds
+-        # foreground = foreground & is_inside_bounds(ray_positions)
+-        
+-        # Update positions for non-converged, foreground rays
+-        # Step size is the SDF value
++
++        if bounding_radius is not None:
++            bounded = torch.norm(ray_positions, dim=-1, keepdim=True) < bounding_radius
++            foreground = foreground & bounded
++
+         step = signed_distances * foreground.float()
+         ray_positions = ray_positions + step * rays
+-        
+-        # Early exit if all rays converged or out of foreground
++
+         if torch.all(~foreground | converged):
+             break
+-            
+-    # 3. Extract Results (Depth, Normal)
+-    # Depth is the accumulated distance or derived from final position
+-    # Normal is gradient of SDF at hit point
+-    # Note: For differentiability, we need gradients w.r.t sdf_net params
+-    
+-    # 4. Backward Pass (Gradient Approximation)
+-    # Detach positions to break the long chain of SDF queries
++
++    # 3. Backward Pass
+     ray_positions_detached = ray_positions.detach()
+     ray_positions_detached.requires_grad_(True)
+-    
+-    # Re-evaluate SDF at the final position for gradient computation
+-    # This assumes the final position is the hit point
++
+     final_sdf = sdf_net(ray_positions_detached)
+-    
+-    # Compute gradient of SDF w.r.t position
+     grad_pos, = torch.autograd.grad(
+-        outputs=final_sdf, 
+-        inputs=ray_positions_detached, 
+-        grad_outputs=torch.ones_like(final_sdf), 
+-        retain_graph=True
++        outputs=final_sdf, inputs=ray_positions_detached,
++        grad_outputs=torch.ones_like(final_sdf), retain_graph=True
+     )
+-    
+-    # Compute dot products
+-    # grad_outputs_dot_directions: gradient from loss w.r.t depth
+-    # This is typically provided by the upstream loss function
+-    # For demonstration, assume grad_loss is passed in or computed externally
+-    # Here we compute the geometric gradient factor
+-    
++
++    # Assume grad_outputs is provided by the upstream loss function
++    grad_outputs = torch.ones_like(final_sdf)
++
++    grad_outputs_dot_dir = torch.sum(grad_outputs * rays, dim=-1, keepdim=True)
+     grad_pos_dot_dir = torch.sum(grad_pos * rays, dim=-1, keepdim=True)
+-    
+-    # Avoid division by zero
++
+     grad_pos_dot_dir = torch.clamp(grad_pos_dot_dir, min=1e-6, max=1e6)
+-    
+-    # The gradient w.r.t the SDF output value is -1 (if minimizing distance to 0)
+-    # Or derived from image loss. 
+-    # For pure geometry optimization (e.g. depth loss):
+-    # grad_sdf_output = -1.0 / grad_pos_dot_dir
+-    
+-    # Compute gradients w.r.t network parameters
+-    # We need to pass the gradient through the SDF net
+-    # grad_parameters = torch.autograd.grad(final_sdf, sdf_net.parameters(), grad_outputs=grad_sdf_output)
+-    
+-    return ray_positions, grad_pos # Simplified return
++    grad_sdf_output = -grad_outputs_dot_dir / grad_pos_dot_dir
++    grad_sdf_output = torch.where(converged, grad_sdf_output, torch.zeros_like(grad_sdf_output))
++
++    grad_parameters = torch.autograd.grad(
++        outputs=final_sdf, inputs=list(sdf_net.parameters()),
++        grad_outputs=grad_sdf_output, retain_graph=True
++    )
++
++    return ray_positions, grad_parameters
+ ```
+ 

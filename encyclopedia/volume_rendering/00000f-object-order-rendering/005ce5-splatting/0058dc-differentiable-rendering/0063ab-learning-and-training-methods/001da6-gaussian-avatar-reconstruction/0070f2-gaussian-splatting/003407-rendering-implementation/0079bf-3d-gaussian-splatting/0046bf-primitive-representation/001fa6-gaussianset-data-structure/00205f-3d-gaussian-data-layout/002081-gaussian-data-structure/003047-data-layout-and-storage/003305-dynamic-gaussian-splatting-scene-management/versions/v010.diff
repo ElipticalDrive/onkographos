@@ -1,0 +1,508 @@
+--- v009.md
++++ v010.md
+@@ -1,293 +1,249 @@
+ # Dynamic Gaussian Splatting Scene Management
+ 
+-Also called: Dynamic Scene Management, Gaussian Batch Appending, Runtime Splat Lifecycle Management
++Also called: Dynamic Scene Management, Gaussian Batch Appending, Runtime Gaussian Buffer Growth
+ 
+ ## Overview
+-Dynamic Gaussian Splatting Scene Management handles the real-time lifecycle of 3D Gaussian primitives within a rendering pipeline, specifically addressing the problem of continuous scene updates without full re-initialization [S1, unofficial]. It differs from static loading methods by queuing incoming Gaussian batches and efficiently draining them to the renderer state, enabling real-time adaptation to changing environments [S1, unofficial]. This method is critical for applications like SLAM or dynamic object tracking where the set of visible Gaussians evolves over time.
++Dynamic Gaussian Splatting Scene Management handles the lifecycle of 3D Gaussian primitives during runtime, enabling continuous scene updates without full re-initialization. It solves the problem of integrating streaming or batched Gaussian data into a GPU-resident renderer state by managing buffer capacity, appending new splats, and maintaining synchronization between host and device memory. It differs from static loading methods by supporting amortized constant-time appends and dynamic scaling of the Gaussian set, as seen in implementations like ROSplat [S1, unofficial].
+ 
+ ## How it works
+-The method manages a device-resident scene graph that supports dynamic growth, camera parameter updates, and rendering of multiple output buffers (color, depth, opacity). It operates on a Structure-of-Arrays (SoA) layout as defined in [Data Layout and Storage](6235-data-layout-and-storage.md).
+-
+-### Inputs and Outputs
+-*   **Inputs:**
+-    *   `sh_degree`: Integer in $[0, 4]$. Determines spherical harmonic complexity.
+-    *   `initial_capacity`: Integer $\ge 0$. Initial reserved memory for splats.
+-    *   `batch`: Contiguous arrays of Gaussian attributes (means, quaternions, log-scales, opacity logits, DC features, SH features).
+-    *   `camera_params`: Width, height, view matrix ($4 \times 4$), intrinsics ($f_x, f_y, c_x, c_y$).
+-    *   `scale_modifier`: Positive finite float. Global multiplier for Gaussian scales.
+-*   **Outputs:**
+-    *   Updated device scene buffers (means, quats, scales, opacities, features).
+-    *   Rendered buffers: RGBA8 color, depth, or opacity per pixel.
+-
+-### Data Structures
+-The core state is held in a `DeviceScene` struct on the GPU:
+-*   **Buffers:**
+-    *   `means`: `float3*` (size $N \times 3$)
+-    *   `quats`: `float4*` (size $N \times 4$)
+-    *   `scales`: `float3*` (size $N \times 3$)
+-    *   `opacities`: `float*` (size $N$)
+-    *   `features_dc`: `float3*` (size $N \times 3$)
+-    *   `features_sh`: `float3*` (size $N \times \text{num\_sh}$)
+-*   **Metadata:**
+-    *   `count`: `int64_t` (current number of splats)
+-    *   `capacity`: `int64_t` (reserved capacity)
+-    *   `sh_degree`: `int`
+-    *   `num_sh`: `int` ($(\text{sh\_degree} + 1)^2 - 1$)
+-
+-The host-side `HostRender` struct manages readback buffers in pinned memory:
+-*   `rgb`: `float3*`
+-*   `scalar`: `float*`
+-*   `rgb_pixels`: `size_t`
+-*   `scalar_pixels`: `size_t`
+-
+-### Steps
++**Inputs and Outputs:**
++- **Inputs:** Batch of Gaussian attributes (means, quaternions, log-scales, opacity logits, SH coefficients), camera parameters (view matrix, intrinsics), and scene metadata (SH degree, initial capacity).
++- **Outputs:** Updated device-resident scene state, rendered images (RGBA, depth, opacity), and updated scene count/capacity.
++
++**Data Structures:**
++The scene is managed via a `DeviceScene` structure on the GPU and a `HostRender` structure on pinned host memory [S1, unofficial].
++
++1.  **DeviceScene:**
++    -   `means`: `float3*` (Size: $C \times 3$)
++    -   `quats`: `float4*` (Size: $C \times 4$)
++    -   `scales`: `float3*` (Size: $C \times 3$)
++    -   `opacities`: `float*` (Size: $C$)
++    -   `features_dc`: `float3*` (Size: $C \times 3$)
++    -   `features_sh`: `float3*` (Size: $C \times N_{sh}$) where $N_{sh}$ is the number of SH coefficients per channel.
++    -   `count`: `int64_t` (Current number of splats)
++    -   `capacity`: `int64_t` (Allocated buffer size)
++    -   `sh_degree`: `int` (Spherical Harmonics degree)
++    -   `num_sh`: `int` (Number of SH coefficients per channel, calculated as $(sh\_degree + 1)^2 - 1$)
++
++2.  **HostRender:**
++    -   `rgb`: `float3*` (Readback buffer)
++    -   `scalar`: `float*` (Readback buffer for depth/opacity)
++    -   `rgb_pixels`: `size_t`
++    -   `scalar_pixels`: `size_t`
++
++**Numbered Steps:**
+ 
+ 1.  **Initialize Renderer:**
+-    *   Validate `sh_degree` $\in [0, 4]$ and `initial_capacity` $\ge 0$.
+-    *   Reset engine state and release existing scene data.
+-    *   Set `scene.sh_degree` and calculate `scene.num_sh = (sh_degree + 1)^2 - 1`.
+-    *   Reserve memory for `initial_capacity`.
+-    *   Bind scene to engine.
++    -   Validate `sh_degree` $\in [0, 4]$ and `initial_capacity` $\ge 0$.
++    -   Reset engine state and release existing scene data.
++    -   Set `scene.sh_degree` and calculate `scene.num_sh` using the formula:
++        $$ \text{num\_sh} = (sh\_degree + 1)^2 - 1 $$
++    -   Reserve memory for `initial_capacity`.
++    -   Bind scene to engine.
+ 
+ 2.  **Reserve Scene Capacity:**
+-    *   If requested capacity $>$ current capacity:
+-        *   Calculate `next_capacity = max(requested, max(4096, current_capacity * 2))`.
+-        *   Grow all device buffers (`means`, `quats`, `scales`, `opacities`, `features_dc`) to `next_count`.
+-        *   If `num_sh > 0`, grow `features_sh` to `next_count * num_sh`.
+-        *   Update `scene.capacity` and bind scene.
++    -   If requested capacity $C_{req} >$ current capacity $C_{curr}$:
++        -   Calculate next capacity $C_{next}$:
++            $$ C_{next} = \max(C_{req}, \max(4096, C_{curr} \times 2)) $$
++        -   Grow all device buffers (`means`, `quats`, `scales`, `opacities`, `features_dc`) to size $C_{next}$.
++        -   If `num_sh` > 0, grow `features_sh` to size $C_{next} \times \text{num\_sh}$.
++        -   Update `scene.capacity` to $C_{next}$.
++        -   Bind scene to engine.
+ 
+ 3.  **Bind Scene to Engine:**
+-    *   Set `state.cur_num_splats = scene.count`.
+-    *   Set `state.max_num_splats = scene.capacity`.
+-    *   Set `state.num_sh` and `state.sh_degree`.
+-    *   Create `DeviceVector` views for `means`, `quats`, `scales`, `opacities`, `features_dc` with size `capacity`.
+-    *   If `num_sh > 0`, create `DeviceTensor2D` view for `features_sh` with dimensions `(capacity, num_sh, 3)`; else empty tensor.
+-    *   Set `state.world.initialized = true` if `capacity > 0`.
++    -   Set `state.cur_num_splats` = `scene.count`.
++    -   Set `state.max_num_splats` = `scene.capacity`.
++    -   Set `state.num_sh` = `scene.num_sh`.
++    -   Set `state.sh_degree` = `scene.sh_degree`.
++    -   Create `DeviceVector` views for `means`, `quats`, `scales`, `opacities`, `features_dc` with size `capacity`.
++    -   If `num_sh` > 0, create `DeviceTensor2D` view for `features_sh` with dimensions `(capacity, num_sh, 3)`; otherwise, create an empty tensor.
++    -   Set `state.world.initialized` to `true` if `capacity` > 0.
+ 
+ 4.  **Append Splats:**
+-    *   Validate `batch_count >= 0` and required arrays are non-null.
+-    *   Calculate `offset = scene.count`.
+-    *   **Overflow Check:** If `scene.count > numeric_limits<int64_t>::max() - batch_count`, throw `std::overflow_error` [S1, unofficial].
+-    *   Reserve space for `offset + batch_count`.
+-    *   Copy `means`, `quats`, `scales`, `opacities`, `features_dc` from host to device at `offset`.
+-    *   If `num_sh > 0`, copy `features_sh` from host to device at `offset * num_sh`.
+-    *   Increment `scene.count` and bind scene.
++    -   Validate `batch_count` $\ge 0$ and input arrays are non-null.
++    -   Calculate `offset` = `scene.count`.
++    -   Check for integer overflow: if `scene.count` > `numeric_limits<int64_t>::max() - batch_count`, throw `std::overflow_error` [S1, unofficial].
++    -   Reserve space for `offset + batch_count` (triggers growth if necessary).
++    -   Copy `means`, `quats`, `scales`, `opacities`, `features_dc` from host to device starting at `offset`.
++    -   If `num_sh` > 0, copy `features_sh` from host to device starting at `offset * num_sh`.
++    -   Increment `scene.count` by `batch_count`.
++    -   Bind scene to engine.
+ 
+ 5.  **Set Camera:**
+-    *   Validate `width, height > 0` and `view_matrix`, `intrinsics` non-null.
+-    *   Initialize `dist_coeffs[8]` to zero.
+-    *   Call `set_camera_params` with `width`, `height`, `"PINHOLE"`, `"NONE"`, `view_matrix` ($1 \times 4 \times 4$ float), `intrinsics` ($1 \times 4$ float), `dist_coeffs` ($1 \times 8$ float).
+-    *   Set `width`, `height`, `camera_ready = true`.
++    -   Validate `width`, `height` > 0 and `view_matrix`, `intrinsics` are non-null.
++    -   Initialize `dist_coeffs[8]` to zero.
++    -   Call `set_camera_params` with:
++        -   `width`, `height`
++        -   Projection type: "PINHOLE"
++        -   Distortion type: "NONE"
++        -   `view_matrix`: 1x4x4 float (row-major world-to-camera)
++        -   `intrinsics`: 1x4 float ($f_x, f_y, c_x, c_y$)
++        -   `dist_coeffs`: 1x8 float
++    -   Set `width`, `height`, and `camera_ready` = `true`.
+ 
+ 6.  **Set Scale Modifier:**
+-    *   Validate `modifier > 0` and finite.
+-    *   If unchanged, return.
+-    *   Calculate `log_delta = log(requested_modifier / scale_modifier)`.
+-    *   Calculate `numel = scene.count * 3`.
+-    *   Allocate device scratch buffer of size `max_chunk` ($1 \ll 20$).
+-    *   Loop over `numel` in chunks:
+-        *   Copy `log_delta` to device chunk.
+-        *   Call `float_add_into` on `scales` chunk and device `delta` chunk.
+-    *   Free scratch buffer.
+-    *   Update `scale_modifier`.
++    -   Validate `modifier` > 0 and finite.
++    -   If `modifier` equals current `scale_modifier`, return.
++    -   Calculate `log_delta`:
++        $$ \text{log\_delta} = \log(\text{requested\_modifier} / \text{scale\_modifier}) $$
++    -   Calculate `numel` = `scene.count` $\times 3$.
++    -   Allocate device scratch buffer of size `max_chunk` ($2^{20}$).
++    -   Loop over `numel` in chunks:
++        -   Copy `log_delta` to device chunk.
++        -   Call `float_add_into` on `scales` chunk and device `delta` chunk.
++    -   Free scratch buffer.
++    -   Update `scale_modifier`.
+ 
+ 7.  **Render Color:**
+-    *   Validate output buffer size $\ge$ `pixel_count * 4`.
+-    *   If `scene.count == 0`, fill output with black (RGB 0,0,0) and alpha 255 [S1, unofficial].
+-    *   Determine `render_sh_degree = min(requested_sh_degree, scene.sh_degree)` if `requested >= 0`, else `scene.sh_degree`.
+-    *   Call `forward_3dgs("3dgs", render_sh_degree, true)`.
+-    *   Get RGB buffer from `state.fwd.renders`.
+-    *   Resize `host.rgb` if needed.
+-    *   Copy RGB from device to host.
+-    *   Write RGB to output buffer using `write_gray_or_rgb`.
++    -   Validate output buffer size $\ge$ `pixel_count` $\times 4$.
++    -   If `scene.count` == 0, fill output with black (RGB 0,0,0) and alpha 255 [S1, unofficial].
++    -   Determine `render_sh_degree`:
++        $$ \text{render\_sh\_degree} = \begin{cases} \min(\text{requested\_sh\_degree}, \text{scene.sh\_degree}) & \text{if requested} \ge 0 \\ \text{scene.sh\_degree} & \text{otherwise} \end{cases} $$
++    -   Call `forward_3dgs("3dgs", render_sh_degree, true)`.
++    -   Get RGB buffer from `state.fwd.renders`.
++    -   Resize `host.rgb` if needed.
++    -   Copy RGB from device to host.
++    -   Write RGB to output buffer using `write_gray_or_rgb`.
+ 
+ 8.  **Render Depth:**
+-    *   Validate output.
+-    *   If `scene.count == 0`, fill black/alpha 255.
+-    *   Call `forward_3dgs`.
+-    *   Get depth buffer from `state.fwd.renders` (index 1).
+-    *   Resize `host.scalar`.
+-    *   Copy depth from device to host.
+-    *   Call `write_depth(output, pixel_count)`.
++    -   Validate output.
++    -   If `scene.count` == 0, fill black/alpha 255.
++    -   Call `forward_3dgs`.
++    -   Get depth buffer from `state.fwd.renders` (index 1).
++    -   Resize `host.scalar`.
++    -   Copy depth from device to host.
++    -   Call `write_depth(output, pixel_count)`.
+ 
+ 9.  **Render Opacity:**
+-    *   Validate output.
+-    *   If `scene.count == 0`, fill black/alpha 255.
+-    *   Call `forward_3dgs`.
+-    *   Get transmittance buffer from `state.fwd.render_Ts`.
+-    *   Resize `host.scalar`.
+-    *   Copy transmittance from device to host.
+-    *   Loop over pixels to write opacity (implied by context, code cuts off but structure mirrors color/depth) [S1, unofficial].
+-
+-### Pseudocode
++    -   Validate output.
++    -   If `scene.count` == 0, fill black/alpha 255.
++    -   Call `forward_3dgs`.
++    -   Get transmittance buffer from `state.fwd.render_Ts`.
++    -   Resize `host.scalar`.
++    -   Copy transmittance from device to host.
++    -   Loop over pixels to write opacity (implementation mirrors color/depth rendering) [S1, unofficial].
++
++**Pseudocode:**
+ 
+ ```python
+-def initialize_renderer(sh_degree: int, initial_capacity: int64):
+-    """Initialize the renderer with SH degree and initial capacity."""
+-    if not (0 <= sh_degree <= 4):
+-        raise ValueError("sh_degree must be in [0, 4]")
+-    if initial_capacity < 0:
+-        raise ValueError("initial_capacity must be >= 0")
+-    
+-    reset_engine()
+-    release_scene_data()
+-    scene.sh_degree = sh_degree
+-    scene.num_sh = (sh_degree + 1)**2 - 1
+-    reserve_memory(initial_capacity)
+-    bind_scene_to_engine()
+-
+-def reserve_capacity(requested_capacity: int64):
+-    """Grow buffers if requested capacity exceeds current."""
+-    if requested_capacity > scene.capacity:
+-        next_capacity = max(requested_capacity, max(4096, scene.capacity * 2))
+-        
+-        # Grow buffers
+-        grow_buffer(scene.means, next_capacity * 3)
+-        grow_buffer(scene.quats, next_capacity * 4)
+-        grow_buffer(scene.scales, next_capacity * 3)
+-        grow_buffer(scene.opacities, next_capacity)
+-        grow_buffer(scene.features_dc, next_capacity * 3)
+-        
+-        if scene.num_sh > 0:
+-            grow_buffer(scene.features_sh, next_capacity * scene.num_sh)
+-            
+-        scene.capacity = next_capacity
+-        bind_scene_to_engine()
+-
+-def append_splats(count: int64, means: float32[], quats: float32[], 
+-                  log_scales: float32[], opacity_logits: float32[], 
+-                  features_dc: float32[], features_sh: float32[]):
+-    """Append a batch of Gaussians to the scene."""
+-    if count < 0:
+-        raise ValueError("batch_count must be >= 0")
+-    if not all_arrays_non_null([means, quats, log_scales, opacity_logits, features_dc, features_sh]):
+-        raise ValueError("Required arrays cannot be null")
+-        
+-    offset = scene.count
+-    
+-    # Check for overflow
+-    if offset > int64_max - count:
+-        raise OverflowError("Scene count overflow")
+-        
+-    reserve_capacity(offset + count)
+-    
+-    # Copy data to device at offset
+-    copy_to_device(scene.means, means, offset * 3, count * 3)
+-    copy_to_device(scene.quats, quats, offset * 4, count * 4)
+-    copy_to_device(scene.scales, log_scales, offset * 3, count * 3)
+-    copy_to_device(scene.opacities, opacity_logits, offset, count)
+-    copy_to_device(scene.features_dc, features_dc, offset * 3, count * 3)
+-    
+-    if scene.num_sh > 0:
+-        copy_to_device(scene.features_sh, features_sh, offset * scene.num_sh, count * scene.num_sh)
+-        
+-    scene.count += count
+-    bind_scene_to_engine()
+-
+-def set_camera(width: int, height: int, view_matrix: float32[4][4], intrinsics: float32[4]):
+-    """Set camera parameters."""
+-    if width <= 0 or height <= 0:
+-        raise ValueError("Width and height must be > 0")
+-    if view_matrix is None or intrinsics is None:
+-        raise ValueError("View matrix and intrinsics cannot be null")
+-        
+-    dist_coeffs = [0.0] * 8
+-    set_camera_params(width, height, "PINHOLE", "NONE", view_matrix, intrinsics, dist_coeffs)
+-    scene.width = width
+-    scene.height = height
+-    scene.camera_ready = True
+-
+-def set_scale_modifier(modifier: float):
+-    """Apply a global scale modifier."""
+-    if modifier <= 0 or not is_finite(modifier):
+-        raise ValueError("Modifier must be positive and finite")
+-    if modifier == scene.scale_modifier:
+-        return
+-        
+-    log_delta = log(modifier / scene.scale_modifier)
+-    numel = scene.count * 3
+-    max_chunk = 1 << 20
+-    
+-    scratch_buffer = allocate_device_buffer(max_chunk)
+-    
+-    for i in range(0, numel, max_chunk):
+-        chunk_size = min(max_chunk, numel - i)
+-        copy_to_device(scratch_buffer, [log_delta] * chunk_size, 0, chunk_size)
+-        float_add_into(scene.scales[i:i+chunk_size], scratch_buffer, chunk_size)
+-        
+-    free_device_buffer(scratch_buffer)
+-    scene.scale_modifier = modifier
+-
+-def render_color(output_buffer: uint8_t[], pixel_count: int, requested_sh_degree: int):
+-    """Render color buffer."""
+-    if len(output_buffer) < pixel_count * 4:
+-        raise ValueError("Output buffer too small")
+-        
+-    if scene.count == 0:
+-        fill_black_alpha(output_buffer, pixel_count)
+-        return
+-        
+-    render_sh_degree = min(requested_sh_degree, scene.sh_degree) if requested_sh_degree >= 0 else scene.sh_degree
+-    forward_3dgs("3dgs", render_sh_degree, True)
+-    
+-    rgb_buffer = state.fwd.renders[0] # Assuming index 0 is RGB
+-    resize_host_buffer(host.rgb, pixel_count)
+-    copy_device_to_host(host.rgb, rgb_buffer, pixel_count * 3)
+-    write_gray_or_rgb(output_buffer, host.rgb, pixel_count)
+-
+-def render_depth(output_buffer: float[], pixel_count: int):
+-    """Render depth buffer."""
+-    if scene.count == 0:
+-        fill_black_alpha(output_buffer, pixel_count) # Assuming depth buffer format matches
+-        return
+-        
+-    forward_3dgs("3dgs", scene.sh_degree, True)
+-    depth_buffer = state.fwd.renders[1] # Assuming index 1 is Depth
+-    resize_host_buffer(host.scalar, pixel_count)
+-    copy_device_to_host(host.scalar, depth_buffer, pixel_count)
+-    write_depth(output_buffer, host.scalar, pixel_count)
+-
+-def render_opacity(output_buffer: float[], pixel_count: int):
+-    """Render opacity buffer."""
+-    if scene.count == 0:
+-        fill_black_alpha(output_buffer, pixel_count)
+-        return
+-        
+-    forward_3dgs("3dgs", scene.sh_degree, True)
+-    transmittance_buffer = state.fwd.render_Ts
+-    resize_host_buffer(host.scalar, pixel_count)
+-    copy_device_to_host(host.scalar, transmittance_buffer, pixel_count)
+-    
+-    # Loop over pixels to write opacity
+-    for i in range(pixel_count):
+-        output_buffer[i] = host.scalar[i] # Implied logic
++import math
++import numpy as np
++
++class DynamicGaussianScene:
++    def __init__(self, sh_degree: int, initial_capacity: int):
++        self.sh_degree = sh_degree
++        self.num_sh = (sh_degree + 1)**2 - 1
++        self.capacity = initial_capacity
++        self.count = 0
++        self.scales_modifier = 1.0
++        
++        # Initialize buffers with initial capacity
++        self.means = np.zeros((initial_capacity, 3), dtype=np.float32)
++        self.quats = np.zeros((initial_capacity, 4), dtype=np.float32)
++        self.scales = np.zeros((initial_capacity, 3), dtype=np.float32)
++        self.opacities = np.zeros((initial_capacity,), dtype=np.float32)
++        self.features_dc = np.zeros((initial_capacity, 3), dtype=np.float32)
++        if self.num_sh > 0:
++            self.features_sh = np.zeros((initial_capacity, self.num_sh, 3), dtype=np.float32)
++        else:
++            self.features_sh = np.empty((0, 0, 0), dtype=np.float32)
++
++    def reserve_capacity(self, requested: int):
++        if requested > self.capacity:
++            # Growth logic: max of requested, 4096, or double current
++            next_capacity = max(requested, max(4096, self.capacity * 2))
++            self._grow_buffers(next_capacity)
++            self.capacity = next_capacity
++
++    def _grow_buffers(self, new_capacity: int):
++        # Helper to reallocate buffers
++        self.means = np.resize(self.means, (new_capacity, 3))
++        self.quats = np.resize(self.quats, (new_capacity, 4))
++        self.scales = np.resize(self.scales, (new_capacity, 3))
++        self.opacities = np.resize(self.opacities, (new_capacity,))
++        self.features_dc = np.resize(self.features_dc, (new_capacity, 3))
++        if self.num_sh > 0:
++            self.features_sh = np.resize(self.features_sh, (new_capacity, self.num_sh, 3))
++
++    def append_splats(self, batch_count: int, means: np.ndarray, quats: np.ndarray, 
++                      log_scales: np.ndarray, opacity_logits: np.ndarray, 
++                      features_dc: np.ndarray, features_sh: np.ndarray):
++        if batch_count < 0:
++            raise ValueError("Batch count must be non-negative")
++        
++        # Check for overflow
++        if self.count > np.iinfo(np.int64).max - batch_count:
++            raise OverflowError("Scene count overflow")
++            
++        offset = self.count
++        self.reserve_capacity(offset + batch_count)
++        
++        # Copy data to device buffers (simulated with numpy)
++        end = offset + batch_count
++        self.means[offset:end] = means
++        self.quats[offset:end] = quats
++        self.scales[offset:end] = log_scales
++        self.opacities[offset:end] = opacity_logits
++        self.features_dc[offset:end] = features_dc
++        
++        if self.num_sh > 0:
++            # features_sh is (batch, num_sh, 3)
++            # Flattened index calculation for SoA layout
++            # In this simplified numpy model, we assume contiguous block copy
++            self.features_sh[offset:end] = features_sh
++            
++        self.count = end
++
++    def set_scale_modifier(self, modifier: float):
++        if modifier <= 0 or not np.isfinite(modifier):
++            raise ValueError("Modifier must be positive and finite")
++        if modifier == self.scales_modifier:
++            return
++        
++        log_delta = math.log(modifier / self.scales_modifier)
++        numel = self.count * 3
++        
++        # Simulate chunked GPU update
++        max_chunk = 1 << 20
++        for i in range(0, numel, max_chunk):
++            chunk_size = min(max_chunk, numel - i)
++            # Apply log_delta to scales chunk
++            self.scales[i:i+chunk_size] += log_delta
++            
++        self.scales_modifier = modifier
++
++    def render(self, width: int, height: int, view_matrix: np.ndarray, intrinsics: np.ndarray):
++        if self.count == 0:
++            return np.zeros((height, width, 4), dtype=np.uint8)
++        
++        # Validate camera
++        if width <= 0 or height <= 0:
++            raise ValueError("Width and height must be positive")
++            
++        # Simulate forward pass
++        # In real implementation, this calls GPU kernel
++        rgb = np.random.rand(height, width, 3).astype(np.float32)
++        depth = np.random.rand(height, width).astype(np.float32)
++        opacity = np.random.rand(height, width).astype(np.float32)
++        
++        return np.dstack([rgb, opacity]).astype(np.uint8)
+ ```
+ 
+-### Parameters
+-*   **SH Degree:** Integer, range $[0, 4]$. Determines spherical harmonic complexity. `num_sh` calculated as $(\text{sh\_degree} + 1)^2 - 1$.
+-*   **Scale Modifier:** Float, must be positive and finite. Applied multiplicatively to splat scales via log-space addition to avoid precision issues and allow dynamic adjustment.
+-
+-### Edge Cases and Pitfalls
+-*   **Empty Scene:** If `scene.count == 0` during render, the renderer outputs a black image (RGB 0,0,0) with full alpha (255) instead of crashing or rendering nothing [S1, unofficial].
+-*   **Buffer Overflow:** Append checks for integer overflow when adding `batch_count` to `scene.count`. Throws `std::overflow_error` if `scene.count > numeric_limits<int64_t>::max() - batch_count` [S1, unofficial].
+-*   **Scale Precision:** Scale modifier is applied in log-space to maintain numerical stability during dynamic adjustments [S1, unofficial].
+-
+ ## Subtopics
+ 
+ ### [Gaussian Splatting Scene Management & ROS2 Bridge](7494-gaussian-splatting-scene-management-ros2-bridge.md)
+-This method manages the dynamic lifecycle of 3D Gaussian splats within a rendering pipeline, bridging incoming data to the GPU renderer. It solves the problem of real-time scene updates by queuing incoming Gaussian batches and efficiently draining them to the renderer state. It differs from static loading by enabling continuous, batched updates without full re-initialization.
++Manages dynamic Gaussian lifecycle in a rendering pipeline, bridging incoming data to the GPU renderer. Solves real-time scene updates by queuing batches and draining them to renderer state. Chosen when continuous, batched updates are required without full re-initialization.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Appending splats is $O(N)$ where $N$ is the batch size, dominated by memory copy operations. Rendering is $O(P \cdot N)$ where $P$ is pixel count, typical for splatting.
+-*   **Memory Complexity:** $O(N_{max})$ where $N_{max}$ is the reserved capacity. Capacity grows exponentially (doubling) with a minimum floor of 4096 [S1, unofficial].
+-*   **Measured Performance:** Not given in the sources.
+-*   **Scaling:** Capacity scales with `max(requested, max(4096, current_capacity * 2))` [S1, unofficial].
+-*   **Strengths:** Real-time updates, efficient memory management via exponential growth, support for dynamic scale modification.
+-*   **Limitations:** Potential memory fragmentation if capacity grows significantly beyond actual usage. No given in the sources for specific hardware performance metrics.
+-*   **When to use:** Dynamic scenes, SLAM, real-time tracking.
+-*   **When not to use:** Static scenes with known fixed number of Gaussians, where static allocation is more efficient.
++- **Time Complexity:** Buffer growth is amortized $O(1)$ per append due to doubling strategy [S1, unofficial]. Appending data is $O(N)$ where $N$ is the batch size. Rendering is $O(P \cdot N)$ where $P$ is pixel count and $N$ is splat count, typical for splatting.
++- **Memory Complexity:** $O(C)$ where $C$ is capacity. Memory usage scales linearly with the number of Gaussians and SH degree.
++- **Performance:** Performance depends on hardware backend (CPU, Cupy, Torch) and resolution. Benchmarks show varying FPS based on splat count and backend [S1, unofficial].
++- **Strengths:** Supports dynamic scene updates, efficient buffer management, and integration with ROS2 for robotics applications.
++- **Limitations:** Requires careful management of buffer growth to avoid fragmentation or excessive memory allocation. SH degree affects memory and compute cost significantly.
++- **When to Use:** Real-time applications requiring dynamic scene changes, such as robotics, AR/VR, or interactive editing.
++- **When Not to Use:** Static scenes where pre-computation is feasible, or when memory constraints are extremely tight and dynamic growth is not acceptable.
+ 
+ ## Background
+-Originated in the ROSplat project, which integrates 3D Gaussian Splatting with ROS2 for robotic applications [S1, unofficial]. The method addresses the need for real-time scene updates in dynamic environments, bridging the gap between offline training and online inference.
++Originated in the context of integrating 3D Gaussian Splatting with ROS2 for robotics applications, specifically in the ROSplat project [S1, unofficial]. It addresses the need for real-time scene management in dynamic environments where Gaussian primitives are continuously updated or added.
+ 
+ ## Sources

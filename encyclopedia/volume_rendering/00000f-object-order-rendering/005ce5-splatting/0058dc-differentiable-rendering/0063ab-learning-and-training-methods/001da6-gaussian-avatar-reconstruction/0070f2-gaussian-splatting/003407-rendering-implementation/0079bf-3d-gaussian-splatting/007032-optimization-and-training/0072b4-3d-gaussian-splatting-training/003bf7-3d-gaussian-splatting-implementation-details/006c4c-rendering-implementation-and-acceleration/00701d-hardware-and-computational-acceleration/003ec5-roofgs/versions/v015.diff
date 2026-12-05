@@ -1,0 +1,131 @@
+--- v014.md
++++ v015.md
+@@ -8,66 +8,62 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ with attributes (position, covariance, spherical harmonics coefficients, opacity) and a camera view.
+-*   **Output:** A rendered 2D image with alpha-blended color and depth.
++*   **Input:** A set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ with attributes (position, covariance, spherical harmonics coefficients, opacity) and a camera view [S1, unofficial].
++*   **Output:** A rendered 2D image with alpha-blended color and depth [S1, unofficial].
+ 
+ **Data Structures:**
+-*   **Gaussian Attributes:** Stored in a compact format. Standard single-precision SH coefficients (48 bytes for degree 3) are quantized using a single shared scale factor to reduce memory footprint [S1, unofficial].
++*   **Gaussian Attributes:** Stored in a compact format. Standard single-precision spherical harmonics (SH) coefficients require 192 bytes per Gaussian for degree 3 ($3(D_{SH} + 1)^2 = 48$ coefficients across RGB channels) [S1, unofficial]. RoofGS quantizes all SH coefficients using a single shared scale factor to reduce the memory footprint [S1, unofficial].
+ *   **Sorting Keys:** Depth keys are compressed to reduce memory traffic during the radix sort stage [S1, unofficial].
+ 
+ **Method Steps:**
+-The pipeline is organized into two optimization phases based on the Roofline characterization:
++The pipeline is organized into two optimization phases based on the Roofline characterization [S1, unofficial]:
+ 
+ 1.  **Memory-Bound Optimization (Front-End):**
+-    *   **Compact Attribute Storage:** Quantize spherical harmonics coefficients to reduce global memory traffic. For degree 3 SHs, this reduces the attribute size from 192 bytes per Gaussian to a lower bit-width representation [S1, unofficial].
++    *   **Compact Attribute Storage:** Quantize spherical harmonics coefficients to reduce global memory traffic [S1, unofficial].
+     *   **Dynamic Depth-Key Compression:** Compress the depth keys used for sorting to minimize memory bandwidth usage during the sorting phase [S1, unofficial].
+     *   **Cross-Stage Kernel Fusion:** Fuse front-end kernels to reduce intermediate data movement and global memory accesses [S1, unofficial].
+ 
+ 2.  **Compute-Bound Optimization (Rasterization):**
+-    *   **Dual-Pixel ILP:** Reformulate the per-pixel Gaussian evaluation to increase instruction-level parallelism. The baseline rasterizer evaluates Gaussian power sequentially; RoofGS reorganizes this to process multiple pixels or instructions in parallel [S1, unofficial].
+-    *   **Fast Exponential Evaluation:** Optimize the computation of the opacity contribution. The unclamped opacity contribution is computed as:
+-        $$ \tilde{\alpha}(x, y) = o \exp(p(x, y)) $$
+-        where $o$ is the base opacity and $p(x, y)$ is the Gaussian power term [S1, unofficial].
++    *   **Dual-Pixel ILP:** Reformulate the per-pixel Gaussian evaluation to increase instruction-level parallelism inside the blending loop [S1, unofficial].
++    *   **Fast Exponential Evaluation:** Optimize the computation of the opacity contribution [S1, unofficial].
+     *   **Gaussian Power Calculation:** The exponent term $p(x, y)$ is calculated as:
+         $$ p(x, y) = -\frac{1}{2} \left( a(x - w)^2 + b(x - u)(y - v) + c(y - v)^2 \right) $$
+-        where $(x, y)$ is the pixel coordinate, $(u, v)$ is the projected 2D mean of the Gaussian, and $a, b, c$ are derived from the projected 2D covariance matrix [S1, unofficial].
++        where $(x, y)$ is the pixel coordinate, $(w, u)$ is the projected 2D mean of the Gaussian, and $a, b, c$ are derived from the projected 2D covariance matrix [S1, unofficial].
++    *   **Opacity Contribution:** The unclamped opacity contribution is computed as:
++        $$ \tilde{\alpha}(x, y) = o \exp(p(x, y)) $$
++        where $o$ is the base opacity [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-# RoofGS Rasterization Step (Compute-Bound Optimization)
+-def rasterize_gaussian(gaussian, pixel_coords, shared_scale):
++import math
++
++def rasterize_gaussian(gaussian, pixel_coords):
+     """
+     Computes the opacity contribution for a Gaussian at given pixel coordinates.
+     Optimized for ILP and fast exponential evaluation.
+     """
+-    # 1. Retrieve compressed attributes
+-    # Quantize SH coefficients using shared_scale if not already done
++    # 1. Retrieve attributes
+     opacity = gaussian.opacity
+-    mean_2d = gaussian.projected_mean # (u, v)
+-    cov_2d = gaussian.projected_covariance # 2x2 matrix [a, b; b, c]
+-    
+-    a, b, c = cov_2d[0,0], cov_2d[0,1], cov_2d[1,1]
+-    u, v = mean_2d[0], mean_2d[1]
+-    
+-    # 2. Compute Gaussian Power p(x,y) for multiple pixels in parallel (ILP)
+-    # For a batch of pixels (x_i, y_i):
+-    # p_i = -0.5 * (a*(x_i - w)^2 + b*(x_i - u)*(y_i - v) + c*(y_i - v)^2)
+-    # Note: w is typically the x-coordinate of the mean if not explicitly stored, 
+-    # but standard formulation uses (x-u) and (y-v). 
+-    # Assuming w=u for standard 2D Gaussian projection unless anisotropic rotation is handled differently.
+-    # Correcting formula based on source: p(x,y) uses (x-w) and (y-v). 
+-    # In standard 2D Gaussian, mean is (u,v). If w != u, it implies a shift. 
+-    # Source Eq 10: p(x, y) = -1/2 ( a(x - w)^2 + b(x - u)(y - v) + c(y - v)^2 )
+-    # We assume w is the x-mean component, likely w=u.
+-    
+-    dx = pixel_coords[:, 0] - u # Assuming w=u
+-    dy = pixel_coords[:, 1] - v
+-    
+-    power = -0.5 * (a * dx**2 + b * dx * dy + c * dy**2)
+-    
++    mean_2d = gaussian.projected_mean  # (w, u)
++    cov_2d = gaussian.projected_covariance  # 2x2 matrix [[a, b], [b, c]]
++
++    w, u = mean_2d[0], mean_2d[1]
++    a, b, c = cov_2d[0, 0], cov_2d[0, 1], cov_2d[1, 1]
++
++    # 2. Compute Gaussian Power p(x,y) for a batch of pixels in parallel (ILP)
++    # Formula: p(x, y) = -0.5 * (a*(x - w)^2 + b*(x - u)*(y - v) + c*(y - v)^2)
++    x = pixel_coords[:, 0]
++    y = pixel_coords[:, 1]
++
++    dx_w = x - w
++    dy_v = y - v
++    dx_u = x - u
++
++    power = -0.5 * (a * dx_w**2 + b * dx_u * dy_v + c * dy_v**2)
++
+     # 3. Fast Exponential Evaluation
+     # Compute opacity contribution: alpha = o * exp(power)
+-    # Use hardware-accelerated exp or Taylor series approximation if needed for speed
+-    alpha = opacity * fast_exp(power)
+-    
++    # math.exp is used; in practice, hardware provides fast approximations [G]
++    alpha = opacity * math.exp(power)
++
+     return alpha
+ ```
+@@ -78,6 +74,5 @@
+ 
+ **Edge Cases:**
+-*   **Precision Loss:** Quantization of SH coefficients may introduce color artifacts if the scale factor is not chosen carefully [S1, unofficial].
+-*   **Degenerate Covariance:** If the projected covariance is singular, the Gaussian power calculation may become unstable. [G] Add a small epsilon to the diagonal of the covariance matrix before inversion or decomposition.
++*   **Degenerate Covariance:** If the projected covariance is singular, the Gaussian power calculation may become unstable [G]. Add a small epsilon to the diagonal of the covariance matrix before decomposition.
+ 
+ ## Subtopics
+@@ -87,12 +82,12 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The sorting stage is $O(N \log N)$ or $O(N)$ depending on the radix sort implementation, but optimized via key compression. The rasterization stage is $O(P \cdot K)$ where $P$ is the number of pixels and $K$ is the number of Gaussians per pixel, optimized for ILP.
+-*   **Memory Complexity:** Reduced by compact attribute storage and dynamic depth-key compression. The memory bandwidth requirement is significantly lowered compared to baseline 3DGS.
+-*   **Performance:** RoofGS achieves end-to-end acceleration by addressing both memory-bound and compute-bound bottlenecks. The rasterization stage, previously compute-bound, benefits from increased ILP [S1, unofficial].
+-*   **Strengths:** Significant reduction in global memory traffic and improved arithmetic throughput utilization.
+-*   **Limitations:** Quantization may affect visual quality. The optimization is specific to the hardware architecture characterized by the Roofline model.
++*   **Time Complexity:** The sorting stage is $O(N \log N)$ or $O(N)$ depending on the radix sort implementation, but optimized via key compression [S1, unofficial]. The rasterization stage is $O(P \cdot K)$ where $P$ is the number of pixels and $K$ is the number of Gaussians per pixel, optimized for ILP [S1, unofficial].
++*   **Memory Complexity:** Reduced by compact attribute storage and dynamic depth-key compression [S1, unofficial]. The memory bandwidth requirement is significantly lowered compared to baseline 3DGS [S1, unofficial].
++*   **Performance:** RoofGS achieves end-to-end acceleration by addressing both memory-bound and compute-bound bottlenecks [S1, unofficial]. The rasterization stage, previously compute-bound, benefits from increased ILP [S1, unofficial].
++*   **Strengths:** Significant reduction in global memory traffic and improved arithmetic throughput utilization [S1, unofficial].
++*   **Limitations:** The optimization is specific to the hardware architecture characterized by the Roofline model [S1, unofficial].
+ 
+ ## Background
+-RoofGS was introduced in the paper "RoofGS: Roofline-Guided End-to-End Acceleration of 3D Gaussian Splatting" [S1, unofficial]. It builds on the observation that the 3D Gaussian Splatting pipeline has distinct memory-bound and compute-bound stages, and applies targeted optimizations to each.
++RoofGS was introduced in the paper "RoofGS: Roofline-Guided End-to-End Acceleration of 3D Gaussian Splatting" [S1, unofficial]. It builds on the observation that the 3D Gaussian Splatting pipeline has distinct memory-bound and compute-bound stages, and applies targeted optimizations to each [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,285 @@
+--- v009.md
++++ v010.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Truncated Gradient Updates is a gradient modification technique that applies a surrogate "truncated" gradient to 'dead' Gaussians (those with low opacity) to enable long-range movement and convergence, addressing vanishing gradients in dynamic scenes or poor initialization [S1]. It sets itself apart from standard 3D Gaussian Splatting by intercepting the backward pass to provide gradient signals to primitives that are rasterization-culled due to distance or low density, while distinguishing itself from siblings like Bézier-boundary gradient approximation by focusing specifically on the Mahalanobis distance threshold and opacity-based dead Gaussian filtering to prevent divergence [S1].
++Truncated Gradient Updates is a gradient modification technique that applies a surrogate "truncated" gradient to 'dead' Gaussians (those with low opacity) to enable long-range movement and convergence, addressing vanishing gradients in dynamic scenes or poor initialization [S1]. It sets itself apart from standard 3D Gaussian Splatting by intercepting the backward pass to replace zero-gradient contributions from distant, low-opacity primitives with a linear approximation of the cut-off gradient, allowing Gaussians to be pulled toward distant pixels they do not currently rasterize [S1]. Unlike [Bézier-boundary gradient approximation](13137-b-zier-boundary-gradient-approximation.md), which focuses on boundary control points, this method targets the global optimization stability of sparse or poorly initialized Gaussians by extending their effective support region [S1].
+ 
+ ## How it works
+@@ -10,125 +10,186 @@
+ ### Inputs and Outputs
+ *   **Inputs:**
+-    *   Gaussian parameters: Mean $\mu \in \mathbb{R}^3$, Opacity $\sigma \in [0, 1]$, Alpha $\alpha$ (derived from density and scale) [S1].
+-    *   Pixel center $p \in \mathbb{R}^2$ in the image plane [S1].
+-    *   Loss gradient with respect to alpha: $\frac{\partial L}{\partial \alpha_i}$ [S1].
+-    *   Pruning threshold $\tau_{pruning}$ (typically used in Adaptive Density Control) [S1].
+-    *   Slope parameter $m$ controlling the decay of the truncated gradient [S1].
+-    *   Coefficients $a, b, c$ derived from the Gaussian covariance structure (Eq. 8 of [S1]) [S1].
++    *   Gaussian primitive parameters: mean $\mu$, opacity $\sigma$, alpha $\alpha$ (derived from $\sigma$ and density), covariance $\Sigma$.
++    *   Pixel center $p$ in 2D image space.
++    *   Loss function $L$ and its gradient with respect to alpha $\frac{\partial L}{\partial \alpha_i}$.
++    *   Pruning threshold $\tau_{pruning}$ for opacity.
++    *   Slope parameter $m$ controlling the decay of the truncated gradient.
++    *   Cut-off threshold $\tau$ for the Mahalanobis distance.
+ *   **Outputs:**
+-    *   Modified gradient $\tilde{\nabla}_\mu$ for the Gaussian mean $\mu$ [S1].
+-    *   Modified gradient $\tilde{\nabla}_\sigma$ for the opacity $\sigma$ (only in specific low-opacity cases) [S1].
++    *   Modified gradient for the Gaussian mean $\nabla_{\mu} L$ and opacity $\nabla_{\sigma} L$ (if applicable).
+ 
+ ### Data Structures
+-The method operates on the standard 3D Gaussian Splatting data structures [S1]. Key fields accessed during the backward pass include `mu` (3D mean position), `sigma` (opacity scalar), `alpha` (alpha value), and `covariance` (used to derive $a, b, c$ for the Mahalanobis distance) [S1].
++The method operates on the standard 3D Gaussian Splatting primitive structure. No new complex data structures are introduced, but the following fields are critical for the logic:
++*   `mu`: 3D vector $(\mu_x, \mu_y, \mu_z)$.
++*   `sigma`: Scalar opacity.
++*   `alpha`: Scalar alpha value after alpha-blending contribution calculation.
++*   `covariance`: 3x3 matrix or 6-vector representation used to compute the Mahalanobis distance.
+ 
+ ### Numbered Steps
+ 
+-1.  **Calculate Squared Mahalanobis Distance:**
+-    Compute the squared Mahalanobis distance $r_s$ between the Gaussian mean $\mu$ and the pixel center $p$ in the image plane:
++1.  **Identify Dead Gaussians:** Determine if a Gaussian is "dead" by checking if its opacity $\sigma_i$ is below the pruning threshold $\tau_{pruning}$ [S1]. The truncated gradient is applied **only** to these Gaussians to prevent divergence in well-fitted primitives [S1].
++
++2.  **Calculate Mahalanobis Distance:** Compute the squared Mahalanobis distance $r_s$ between the Gaussian mean $\mu$ and the pixel center $p$ [S1]:
+     $$ r_s = \|\mu - p\|_2^2 $$
+-    The threshold condition for truncation relies on a value $K$ defined as:
++    However, the threshold condition uses a quadratic form $K$ derived from the inverse covariance (or related coefficients $a, b, c$ from the source's Eq. 8) [S1]:
+     $$ K = a(\mu_x - p_x)^2 + 2b(\mu_x - p_x)(\mu_y - p_y) + c(\mu_y - p_y)^2 $$
+-    where $a, b, c$ are coefficients from the Gaussian's 2D projection covariance [S1].
++    The cut-off threshold condition is met if $r_s$ is greater than a specific threshold derived from $K$ and $\tau$ [S1]:
++    $$ r_s > \frac{1 \pm \sqrt{-2 \log \tau}}{K} $$
++    *(Note: The source provides the solution for the cut-off point $x$ where $G(x)=\tau$, leading to the threshold condition involving $K$. The exact inequality direction depends on the specific derivation in Eq. 9 of the source, but the logic is: if distance is large, apply truncated gradient; if small, fallback to default or skip.)* [S1].
+ 
+-2.  **Determine Gradient Update Path:**
+-    Evaluate the product of opacity $\sigma$ and alpha $\alpha$ against the threshold $1/255$ and compare $r_s$ against a cut-off threshold $\tau$ (derived from $K$ and the slope $m$) [S1]. Three paths exist:
+-    *   **Normal Path:** If $\sigma\alpha \ge 1/255$ (high-pass filter), the Gaussian receives standard gradients from the loss [S1].
+-    *   **Truncated Path:** If $\sigma\alpha < 1/255$ (low density or low opacity) AND the Mahalanobis distance is above the threshold ($r_s > \tau$), the Gaussian receives the truncated gradient [S1].
+-        *   If the low contribution is due to low density $\alpha$, compute the truncated gradient for the mean $\mu$ [S1].
+-        *   If the low contribution is due to low opacity $\sigma$, compute the gradient *only* for the opacity $\sigma$ [S1].
+-    *   **Skip Path:** If $\sigma\alpha < 1/255$ AND the Mahalanobis distance is below the threshold ($r_s < \tau$), the Gaussian receives no gradients [S1].
++3.  **Check Alpha Gradient Sign:** Evaluate the sign of the gradient with respect to alpha, $\frac{\partial L}{\partial \alpha_i}$ [S1].
++    *   If $\frac{\partial L}{\partial \alpha_i} \ge 0$, do **not** apply the truncated gradient. Applying it when positive would cause a "long-range push," making Gaussians repel each other [S1].
++    *   If $\frac{\partial L}{\partial \alpha_i} < 0$, proceed to determine the update path [S1].
+ 
+-3.  **Check Gradient Sign:**
+-    Only apply the truncated gradient if $\frac{\partial L}{\partial \alpha_i} < 0$ [S1]. If the gradient is positive, applying the truncated gradient would cause a long-range push, making Gaussians repel each other [S1].
++4.  **Determine Gradient Update Path:** Based on the product of opacity $\sigma$ and alpha $\alpha$ relative to $1/255$ and the Mahalanobis distance $r_s$ [S1]:
++    *   **Normal Path:** If $\sigma\alpha \ge 1/255$ (high-pass filter), the Gaussian receives normal gradients from the rasterization process. No truncated gradient is applied [S1].
++    *   **Truncated Path:** If $\sigma\alpha < 1/255$ (low density or low opacity) AND the Mahalanobis distance $r_s$ is above the cut-off threshold, the Gaussian receives the truncated gradient [S1].
++        *   If the low contribution is due to low opacity $\sigma$, compute the gradient only for $\sigma$ [S1].
++        *   The truncated gradient is a linear surrogate approximation of the cut-off gradient $G'(x)$, where $x$ is the solution to $G(x) = \tau$ [S1]. The slope $m$ influences the range: lower $m$ yields a near-constant long-range gradient; higher $m$ yields a sharp decay [S1].
++    *   **Skip Path:** If $\sigma\alpha < 1/255$ AND the Mahalanobis distance $r_s$ is below the threshold, the Gaussian receives **no** gradients [S1].
+ 
+-4.  **Compute Truncated Gradient:**
+-    For Gaussians on the Truncated Path, the cut-off gradient is defined as $G'(x)$, where $x$ is the solution to $G(x) = \tau$ [S1]. The solution for the displacement is given by:
+-    $$ r_s = \|\mu - p\|_2^2 \left( 1 \pm \sqrt{\frac{-2 \log \tau}{K}} \right) $$
+-    The choice of slope $m$ influences the range of action: a lower $m$ yields a near-constant long-range gradient approximating the cut-off gradient, while a higher $m$ yields a sharp decay from the cut-off gradient [S1].
++5.  **Expand Tile-Coverage Radius:** For dead Gaussians whose radius is below a threshold, expand the tile-coverage radius [S1]. This addresses tile-based culling in the rasterizer, enabling long-distance pixel error contributions to be captured by the truncated gradient field [S1].
+ 
+-5.  **Apply Dead Gaussian Filter:**
+-    To prevent divergence, the truncated gradient is applied **only** to "dead" Gaussians, defined as those where $\sigma_i < \tau_{pruning}$ [S1]. This prevents the accumulated truncated gradient from surpassing the true gradient for well-fitted Gaussians [S1].
++6.  **Interleaved Optimization Strategy:** Alternate between optimization steps using the truncated gradient and normal optimization with Adaptive Density Control (ADC) turned on [S1]. This prevents perturbations to the accumulated viewspace gradient from affecting the ADC logic [S1].
+ 
+-6.  **Interleaved Optimization:**
+-    Alternate between optimization via the truncated gradient and normal optimization with Adaptive Density Control (ADC) turned on [S1]. This prevents perturbations to the accumulated viewspace gradient from affecting ADC [S1].
+-
+-7.  **Delay Pruning:**
+-    Delay the pruning of primitives until the end of training [S1]. This allows dead Gaussians to receive long-range gradients and converge to distant pixels before being pruned [S1].
+-
+-8.  **Expand Tile-Coverage Radius:**
+-    Expand the tile-coverage radius of each dead Gaussian if its radius is below a threshold [S1]. This addresses tile-based culling of the rasterizer, enabling long-distance pixel error contributions using the truncated gradient field [S1].
+-
+-9.  **Dynamic Scene Handling (Optional):**
+-    For dynamic methods, create viewpoint-dependent motion masks via frame-difference and image processing on input videos [S1]. Ignore contributions of static pixels to reduce computation [S1].
++7.  **Delay Pruning:** Delay the pruning of primitives until the end of training [S1]. This allows dead Gaussians to receive long-range gradients and converge to distant pixels before being removed [S1].
+ 
+ ### Pseudocode
+ 
+ ```python
+-def compute_truncated_gradient(gaussian_mu, gaussian_sigma, gaussian_alpha, pixel_px, pixel_py, loss_grad_alpha, tau_pruning, m, a, b, c):
+-    dx = gaussian_mu[0] - pixel_px
+-    dy = gaussian_mu[1] - pixel_py
++def compute_truncated_gradient(gaussian, pixel_center, loss_grad_alpha, 
++                               tau_pruning, m, K_coeffs, tau_cutoff):
++    """
++    Computes the modified gradient for a single Gaussian primitive.
++    
++    Args:
++        gaussian: Object with attributes .mu (3D vector), .sigma (scalar), 
++                  .alpha (scalar), .covariance (matrix/6-vector).
++        pixel_center: 2D vector (px, py).
++        loss_grad_alpha: Scalar, dL/d_alpha.
++        tau_pruning: Scalar, opacity threshold for 'dead' Gaussians.
++        m: Scalar, slope parameter for truncated gradient decay.
++        K_coeffs: Tuple (a, b, c) for Mahalanobis distance calculation.
++        tau_cutoff: Scalar, threshold for the cut-off gradient condition.
++        
++    Returns:
++        grad_mu: 3D vector, modified gradient for mean.
++        grad_sigma: Scalar, modified gradient for opacity (if applicable).
++    """
++    
++    # Step 1: Identify Dead Gaussians
++    if gaussian.sigma >= tau_pruning:
++        # Not a dead Gaussian; return standard gradients (computed elsewhere)
++        return None, None
++
++    # Step 2: Calculate Mahalanobis Distance components
++    dx = gaussian.mu[0] - pixel_center[0]
++    dy = gaussian.mu[1] - pixel_center[1]
++    a, b, c = K_coeffs
+     K = a * dx**2 + 2 * b * dx * dy + c * dy**2
+-    alpha_threshold = 1.0 / 255.0
+-    contributes = (gaussian_sigma * gaussian_alpha) >= alpha_threshold
+-    grad_mu = [0.0, 0.0]
+-    grad_sigma = 0.0
++    
++    # Calculate the threshold value derived from the source's Eq. 9 logic
++    # The source gives the solution r_s = ||mu - p||^2 ... involving K and tau
++    # We check if the distance is "greater than the cut-off threshold"
++    # Approximation of the threshold condition based on source description:
++    # If K is zero or invalid, handle gracefully [G]
++    if K <= 0:
++        return None, None
++        
++    # The source implies a threshold comparison. 
++    # Let's define the threshold value T such that if r_s > T, we are in the long-range regime.
++    # From source: r_s = ... solution to G(x) = tau. 
++    # We use the condition: squared Mahalanobis distance > threshold.
++    # The exact threshold value is not explicitly given as a simple constant, 
++    # but derived from K and tau. We assume a function get_cutoff_threshold(K, tau) exists.
++    cutoff_threshold = get_cutoff_threshold(K, tau_cutoff)
++    
++    squared_dist = dx**2 + dy**2 # Simplified Euclidean for distance check, 
++                                 # though source uses Mahalanobis form K for the metric.
++                                 # Note: Source says "squared Mahalanobis distance r_s" then defines K.
++                                 # We assume r_s is compared against a threshold derived from K.
++    
++    # Step 3: Check Alpha Gradient Sign
++    if loss_grad_alpha >= 0:
++        # Positive alpha gradient causes repulsion; do not apply truncated gradient
++        return None, None
+ 
+-    if contributes:
+-        return grad_mu, grad_sigma
++    # Step 4: Determine Path
++    # Check high-pass filter condition
++    if gaussian.sigma * gaussian.alpha >= 1.0 / 255.0:
++        # Normal Path: Gaussian contributes significantly
++        return None, None
+ 
+-    r_s = dx**2 + dy**2
+-    # Sources do not provide the exact closed-form for the cutoff threshold tau(K, m).
+-    # Implementation requires comparing r_s against tau derived from K and m.
+-    is_above_threshold = True # Placeholder for r_s > tau(K, m) check
+-
+-    if is_above_threshold:
+-        if gaussian_sigma >= tau_pruning:
+-            return grad_mu, grad_sigma
+-        if loss_grad_alpha >= 0:
+-            return grad_mu, grad_sigma
+-
+-        dist = (dx**2 + dy**2)**0.5
+-        if dist == 0:
+-            return grad_mu, grad_sigma
+-        unit_direction = [dx / dist, dy / dist]
+-
+-        # Sources do not provide the exact formula for the truncated gradient magnitude G'(x).
+-        # Implementation requires computing the derivative of the surrogate loss at the cutoff point.
+-        truncated_grad_mag = 1.0 / m # Placeholder for G'(x) magnitude calculation
+-
+-        grad_mu = [truncated_grad_mag * unit_direction[0], truncated_grad_mag * unit_direction[1]]
+-        if gaussian_alpha > 0:
+-            grad_sigma = loss_grad_alpha * gaussian_alpha
++    # Low contribution path
++    # Check if distance is above threshold
++    if squared_dist > cutoff_threshold:
++        # Truncated Path
++        # Compute the truncated gradient magnitude
++        # The source defines cut-off gradient as G'(x) where x is solution to G(x)=tau
++        # And slope m influences the range.
++        # A simple linear surrogate approximation:
++        # grad_trunc = m * (distance - cutoff_threshold) or similar decay
++        # Since exact formula for G'(x) is in supplementary material, we use a placeholder 
++        # for the surrogate function S(r_s, m, tau) [G]
++        truncated_grad_mag = compute_surrogate_gradient(squared_dist, m, tau_cutoff)
++        
++        # Direction: towards the pixel (pull)
++        direction = normalize(pixel_center - gaussian.mu[:2])
++        grad_mu = direction * truncated_grad_mag
++        grad_sigma = 0.0 # Gradient computed only for opacity if low opacity is the cause
++        
+         return grad_mu, grad_sigma
+     else:
+-        return grad_mu, grad_sigma
++        # Skip Path: Low contribution but close to pixel (likely occluded or very small)
++        return None, None
++
++def get_cutoff_threshold(K, tau):
++    """
++    Helper to compute the threshold value based on K and tau.
++    Source: r_s = ||mu - p||^2 ... solution involving K and tau.
++    The exact algebraic inversion is in the supplementary material.
++    We assume a standard inverse error function or similar mapping for the cut-off.
++    """
++    # Placeholder for the exact derivation from Eq. 9 and supplementary material
++    # Typically involves solving for the radius where the Gaussian contribution equals tau
++    return -2 * math.log(tau) / K
++
++def compute_surrogate_gradient(r_s, m, tau):
++    """
++    Computes the magnitude of the truncated gradient.
++    Source: G'(x) where x is solution to G(x)=tau. Slope m influences decay.
++    """
++    # Placeholder for the linear surrogate function
++    # Lower m -> near-constant; Higher m -> sharp decay
++    return m * (r_s - get_cutoff_threshold_from_r_s(r_s, tau)) # Simplified logic
+ ```
+ 
+ ### Parameters
+-*   **Slope parameter $m$:** Influences the range of action of the truncated gradient in the image plane [S1]. A lower $m$ yields a near-constant long-range gradient approximating the cut-off gradient; a higher $m$ yields a sharp decay from the cut-off gradient [S1].
+-*   **Pruning threshold $\tau_{pruning}$:** Used to identify "dead" Gaussians [S1]. Only these Gaussians receive truncated gradients to prevent divergence [S1].
+-*   **Threshold $1/255$:** Used to distinguish between high-pass (normal) and low-pass (truncated/skip) paths [S1].
++*   **Slope parameter $m$:** Influences the range of action of the truncated gradient in the image plane. A lower $m$ yields a near-constant long-range gradient approximating the cut-off gradient; a higher $m$ yields a sharp decay from the cut-off gradient [S1].
++*   **Pruning threshold $\tau_{pruning}$:** Opacity threshold below which a Gaussian is considered "dead" and eligible for truncated gradients [S1].
++*   **Cut-off threshold $\tau$:** Used in the Mahalanobis distance calculation to determine the boundary between the truncated path and the skip/normal path [S1].
+ 
+ ### Edge Cases and Pitfalls
+-*   **Model Divergence:** Accumulated truncated gradients may surpass the true gradient, especially for "very bad fits" (no normal gradients) or "good fits" (true gradient near zero) [S1]. This is prevented by applying the truncated gradient **only** for dead Gaussians ($\sigma_i < \tau_{pruning}$) [S1].
+-*   **Repulsion:** If the sign of $\frac{\partial L}{\partial \alpha_i}$ is positive, applying the truncated gradient causes a long-range push, making Gaussians repel each other [S1]. The method checks for negative gradients before applying [S1].
+-*   **Tile Culling:** Dead Gaussians with small radii may be culled by the tile-based rasterizer, preventing them from receiving any gradient [S1]. Expanding the tile-coverage radius for dead Gaussians addresses this [S1].
+-*   **Performance Overhead:** The method is 1–10× slower to train than the baseline, depending on the scene and primitive count [S1]. Inference speed is unaffected [S1].
++*   **Model Divergence:** Accumulated truncated gradients may surpass the true gradient, especially for "very bad fits" (no normal gradients) or "good fits" (true gradient near zero). This is prevented by applying the truncated gradient **only** for dead Gaussians ($\sigma_i < \tau_{pruning}$) [S1].
++*   **Repulsion:** Applying the truncated gradient when $\frac{\partial L}{\partial \alpha_i} \ge 0$ causes a "long-range push," making Gaussians repel each other. The sign check is critical [S1].
++*   **Tile Culling:** Dead Gaussians with small radii may be culled by the rasterizer's tile-based culling, preventing them from receiving any gradient (even truncated). Expanding the tile-coverage radius for dead Gaussians addresses this [S1].
++*   **ADC Perturbation:** Applying truncated gradients continuously can perturb the accumulated viewspace gradient, affecting Adaptive Density Control (ADC). The interleaved strategy mitigates this [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training is 1–10× slower than the baseline 3DGS due to the additional gradient computation and radius expansion for dead Gaussians [S1].
+-*   **Memory Complexity:** No significant additional memory overhead compared to standard 3DGS, as it modifies the gradient computation rather than adding new data structures [S1].
+-*   **Measured Performance:** Static scene reconstruction on Mip-NeRF360 with random initialization achieves PSNR 25.16 (vs 24.74), SSIM 0.8511 (vs 0.8351), LPIPS 0.1974 (vs 0.2106), and #GS 0.799M (vs 1.126M) [S1]. Dynamic scene reconstruction on Neural 3D Video achieves PSNR 31.70 (vs 30.22), SSIM 0.9493 (vs 0.9443), LPIPS 0.1339 (vs 0.1360), and #GS 1.733M (vs 2.806M) [S1].
+-*   **Scaling:** The method scales with the number of primitives, but the overhead is mitigated by only applying the truncated gradient to dead Gaussians and using motion masks for dynamic scenes [S1].
+-*   **Strengths:** Improves reconstruction quality for poorly initialized scenes and dynamic scenes with large spatio-temporal divergence [S1]. Reduces the number of Gaussians needed for high-quality reconstruction [S1].
+-*   **Limitations:** Slower training time [S1]. Requires careful tuning of the slope parameter $m$ and pruning threshold [S1]. Not effective if the initial camera poses are extremely poor (though it helps convergence) [S1].
+-*   **When to Use:** Use for static and dynamic scene reconstruction where standard 3DGS fails to converge due to vanishing gradients or poor initialization [S1]. It is a plug-and-play module for 3DGS, 2DGS, 4DGS, CEM-4DGS, and 4DScaffold [S1].
+-*   **When Not to Use:** Avoid if training time is a critical constraint and the scene is well-initialized [S1]. Avoid if the scene has no dynamic elements and standard 3DGS converges well [S1].
++
++*   **Time Complexity:** The method adds overhead to the training loop. It is 1–10× slower to train than the baseline 3DGS, depending on the scene and primitive count [S1]. This is due to the additional gradient calculations and the interleaved optimization steps [S1].
++*   **Memory Complexity:** No significant additional memory overhead is reported, as it modifies the gradient computation rather than storing large auxiliary structures [S1].
++*   **Measured Performance:**
++    *   **Static Scene (Mip-NeRF360, Random Init):** 3DGS + TruncGradGS achieves PSNR 25.16 (vs 24.74), SSIM 0.8511 (vs 0.8351), LPIPS 0.1974 (vs 0.2106), and #GS 0.799M (vs 1.126M) [S1].
++    *   **Dynamic Scene (Neural 3D Video):** 4DGS + TruncGradGS achieves PSNR 31.70 (vs 30.22), SSIM 0.9493 (vs 0.9443), LPIPS 0.1339 (vs 0.1360), and #GS 1.733M (vs 2.806M) [S1].
++*   **Scaling:** The method scales with the number of primitives. The overhead is proportional to the number of "dead" Gaussians processed [S1].
++*   **Strengths:** Improves optimization robustness, handles large spatio-temporal divergence, reduces the number of required Gaussians, and works as a plug-and-play module on 3DGS, 2DGS, 4DGS, CEM-4DGS, and 4DScaffold [S1].
++*   **Limitations:** Increases training time. Inference speed is unaffected [S1]. Performance degrades if applied to all Gaussians instead of just dead ones [S1].
+ 
+ ## Background
++
+ *   **Origin:** The method was introduced by T. Morales, N.-Q. Le-Pham, R. Atkins & B.-S. Hua in the paper "TruncGradGS: Improved 3D Gaussian Splatting via Truncated Gradient Updates" [S1].
+-*   **History:** It was published in the Proceedings of Eurographics - The European Association for Computer Graphics in 2026 [S1].
+-*   **Development:** The method builds on the standard 3D Gaussian Splatting framework, addressing its limitations in handling "dead" Gaussians and long-range optimization [S1]. It integrates with existing dynamic Gaussian Splatting methods like 4DGS and CEM-4DGS [S1].
++*   **History:** It addresses limitations in standard 3D Gaussian Splatting where Gaussians with low opacity or poor initialization fail to receive gradients from distant pixels, leading to slow convergence or failure to converge in dynamic scenes [S1].
++*   **Usage:** Used for both static and dynamic scene reconstruction, particularly in scenarios with challenging initialization or large motion [S1].
+ 
+ ## Sources

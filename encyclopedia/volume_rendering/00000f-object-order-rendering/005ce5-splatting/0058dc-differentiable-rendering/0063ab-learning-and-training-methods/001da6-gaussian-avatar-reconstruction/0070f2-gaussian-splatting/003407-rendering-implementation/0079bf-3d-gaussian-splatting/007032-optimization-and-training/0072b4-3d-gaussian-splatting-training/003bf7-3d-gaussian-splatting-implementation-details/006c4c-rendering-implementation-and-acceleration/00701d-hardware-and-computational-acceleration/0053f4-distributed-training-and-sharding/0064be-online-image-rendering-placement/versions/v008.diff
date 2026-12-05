@@ -1,0 +1,291 @@
+--- v007.md
++++ v008.md
+@@ -4,161 +4,168 @@
+ 
+ ## Overview
+-Online Image Rendering Placement is a dynamic optimization step performed during each training iteration of distributed 3D Gaussian Splatting to assign image patches to GPUs [S1, unofficial]. It solves the problem of load imbalance and excessive inter-node communication that arises when rendering a batch of images across multiple devices [S1, unofficial]. Unlike static partitioning methods, it constructs a patch-GPU access pattern matrix in real-time and uses a fast heuristic solver to minimize communication volume while balancing compute and memory loads [S1, unofficial]. It sets itself apart from siblings like [BlitzGS](15088-blitzgs.md) and [Distributed 3D Gaussian Splatting](16979-distributed-3d-gaussian-splatting.md) by explicitly optimizing the assignment of *rendering tasks* (image patches) rather than just the storage of 3D Gaussians, allowing for finer-grained load balancing [S1, unofficial].
++Online Image Rendering Placement is a per-iteration optimization step in distributed 3D Gaussian Splatting training that assigns image patches to GPUs to minimize inter-node communication volume and balance computational load [S1, unofficial]. It distinguishes itself from static graph partitioning by dynamically recomputing assignments for each training batch using a fast heuristic solver, rather than relying on pre-computed static mappings [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:**
+-- Global set of 3D Gaussians $\mathcal{G}$, partitioned into shards $\mathcal{G}_k$ on each GPU $k$ [S1, unofficial].
+-- Batch of $B$ training images, each divided into $p^2$ patches of size $H_p \times W_p$ [S1, unofficial].
+-- Number of GPUs $N$ [S1, unofficial].
++**Inputs and Outputs**
++*   **Inputs:** The current batch of $B$ image patches; the global Gaussian dataset partitioned across $N$ GPUs; the frustum culling results for each GPU.
++*   **Outputs:** A placement vector $W$, where $W_j$ is the GPU index assigned to render image patch $j$.
+ 
+-**Outputs:**
+-- Placement vector $W$, where $W_j$ is the GPU index assigned to render image patch $j$ [S1, unofficial].
++**Data Structures**
++*   **Patch-GPU Access Pattern Matrix ($A$):** A matrix of size $B \times N$. $A_{j,k}$ stores the number of 3D Gaussians required from GPU $k$ to render image patch $j$. This is derived from frustum culling results exchanged across all GPUs [S1, unofficial].
++*   **Placement Vector ($W$):** A vector of length $B$, where each element is an integer in $\{1, \dots, N\}$ representing the assigned GPU [S1, unofficial].
+ 
+-**Data Structures:**
+-- **Patch-GPU Access Pattern Matrix $A$**: A $B \times N$ integer matrix where $A_{j,k}$ is the number of points from GPU $k$ required to render image patch $j$ [S1, unofficial].
+-- **Placement Vector $W$**: A vector of length $B$ storing GPU indices [S1, unofficial].
++**Parameters**
++*   $B$: Batch size of training images. Typical value: 16–64 [S1, unofficial].
++*   $N$: Number of GPUs [S1, unofficial].
++*   $p$: Granularity factor. Each $H \times W$ image is divided into $p^2$ patches of size $H_p \times W_p$. Typical $p$: 2–8 [S1, unofficial].
++*   $\alpha, \beta, \gamma, \delta$: Configurable coefficients for the objective function. $\alpha$ weights communication volume; $\beta, \gamma, \delta$ weight send, receive, and compute load imbalances, respectively [S1, unofficial].
+ 
+-**Parameters:**
+-- $B$: Batch size of training images. Typical value: 16–64 [S1, unofficial].
+-- $p$: Granularity factor. Each image is divided into $p^2$ patches. Typical value: 2–8 [S1, unofficial].
+-- $\alpha, \beta, \gamma, \delta$: Configurable coefficients for the objective function [S1, unofficial].
+-- $p_{norm}$: Exponent for the relaxed objective (typically $p=2$ or similar, though exact value not specified, the norm is used to avoid plateaus) [S1, unofficial].
++**Algorithm Steps**
++1.  **Frustum Culling:** Each GPU $k$ identifies the subset of its locally stored Gaussians that intersect with the frustum of each of the $B$ image patches in the current batch [S1, unofficial].
++2.  **Exchange Access Patterns:** All GPUs exchange their culling results to construct the global matrix $A$, where $A_{j,k}$ is the count of Gaussians needed from GPU $k$ for patch $j$ [S1, unofficial].
++3.  **Initial Placement (LSA):** Solve a Linear Sum Assignment (LSA) problem to minimize total communication volume. This yields an initial placement $W_{init}$ [S1, unofficial].
++4.  **Local Search Refinement:** Iteratively refine $W_{init}$ by swapping GPU assignments of two image patches to improve load balancing. The swap is accepted if it reduces the relaxed objective function. This continues until convergence or a time budget is exhausted [S1, unofficial].
++5.  **Hierarchical Assignment (Optional):** If operating across multiple nodes, first assign patches to machines, then assign machine patches to local GPUs. For intra-node assignment, set $\alpha = 0$ to prioritize load balance over communication [S1, unofficial].
+ 
+-**Steps:**
+-1. **Frustum Culling:** Each GPU $k$ receives the entire batch of $B$ image patches. It performs frustum culling against its local Gaussian shard $\mathcal{G}_k$ to determine which points are needed for each patch [S1, unofficial].
+-2. **Exchange Access Patterns:** All GPUs exchange their culling results to construct the global matrix $A$, where $A_{j,k}$ is the count of points needed from GPU $k$ for patch $j$ [S1, unofficial].
+-3. **Initial Placement (LSA):** Solve a Linear Sum Assignment (LSA) problem to find an initial placement $W_{init}$ that minimizes total communication volume [S1, unofficial].
+-4. **Local Search Refinement:** Iteratively refine $W_{init}$ using a greedy steepest-ascent local search to improve load balancing [S1, unofficial].
+-   - In each step, swap the GPU assignments of two image patches.
+-   - Accept the swap if it improves the relaxed objective function.
+-   - Stop when convergence is reached or a time budget is exceeded [S1, unofficial].
+-5. **Hierarchical Assignment (Optional):** If operating across multiple nodes, first assign patches to machines, then assign machine patches to local GPUs. For intra-node assignment, set $\alpha=0$ to de-prioritize communication [S1, unofficial].
++**Formulas**
++The optimization aims to minimize a composite objective. The raw Integer Linear Programming (ILP) formulation includes:
++$$ \text{minimize } \alpha \cdot \sum_{j=1}^{B} -A_{j,W_j} + \beta \cdot \max_k (\text{send}_k) + \gamma \cdot \max_k (\text{recv}_k) + \delta \cdot \max_k (\text{comp}_k) $$
++Subject to:
++$$ \sum_{j=1}^{B} [W_j = k] = \frac{B}{N}, \quad \forall k \in \{1, \dots, N\} $$
+ 
+-**Formulas:**
+-The optimization aims to minimize the following objective:
+-$$
+-\min \alpha \cdot \sum_{j=1}^{B} \left( - \sum_{i=1}^{N} A_{j,i} \right) + \beta \cdot \|\text{send}\|_p + \gamma \cdot \|\text{recv}\|_p + \delta \cdot \|\text{comp}\|_p
+-$$
+-Subject to:
+-$$
+-\sum_{j=1}^{B} [W_j = k] = \frac{B}{N}, \quad \forall k \in \{1, \dots, N\}
+-$$
+-Where the load metrics for GPU $k$ are defined as:
+-$$
+-\text{send}_k = \sum_{j=1}^{B} [W_j \neq k] \cdot A_{j,k}
+-$$
+-$$
+-\text{recv}_k = \sum_{j=1}^{B} [W_j = k] \cdot \left( \sum_{i=1}^{N} A_{j,i} - A_{j,k} \right)
+-$$
+-$$
+-\text{comp}_k = \sum_{j=1}^{B} [W_j = k] \cdot \sum_{i=1}^{N} A_{j,i}
+-$$
+-And the $p$-norm is:
+-$$
+-\|\text{send}\|_p = \left( \sum_{k=1}^{N} \text{send}_k^p \right)^{1/p}
+-$$
+-(Analogous definitions apply for $\|\text{recv}\|_p$ and $\|\text{comp}\|_p$) [S1, unofficial].
++Where the loads for GPU $k$ are defined as:
++*   **Send Load:** $\text{send}_k = \sum_{j=1}^{B} [W_j \neq k] \cdot A_{j,k}$
++*   **Receive Load:** $\text{recv}_k = \sum_{j=1}^{B} [W_j = k] \cdot \left(\sum_{i=1}^{N} A_{j,i} - A_{j,k}\right)$
++*   **Compute Load:** $\text{comp}_k = \sum_{j=1}^{B} [W_j = k] \cdot \sum_{i=1}^{N} A_{j,i}$
+ 
+-**Pseudocode:**
++To avoid plateaus caused by non-smooth max terms during local search, the objective is relaxed using $p$-norms:
++$$ \text{Objective} = \beta \cdot \|\text{send}\|_p + \gamma \cdot \|\text{recv}\|_p + \delta \cdot \|\text{comp}\|_p $$
++Where $\|\text{send}\|_p = \left(\sum_{k=1}^{N} \text{send}_k^p\right)^{1/p}$, and similarly for recv and comp [S1, unofficial].
++
++**Pseudocode**
++
+ ```python
+-def online_image_rendering_placement(Gaussians_shards, batch_patches, num_gpus, alpha, beta, gamma, delta, p_norm, time_budget):
++def online_image_rendering_placement(A, B, N, alpha, beta, gamma, delta, p_norm=2, time_budget=1.0):
+     """
+-    Gaussians_shards: List of N tensors, each containing local Gaussians.
+-    batch_patches: List of B image patches (metadata: image_id, patch_id, bbox).
+-    num_gpus: N.
+-    Returns: W, a list of length B where W[j] is the GPU index for patch j.
++    A: B x N matrix, A[j, k] is number of points needed from GPU k for patch j
++    B: batch size
++    N: number of GPUs
++    alpha, beta, gamma, delta: objective coefficients
++    p_norm: p for p-norm relaxation
++    time_budget: max seconds for local search
++    Returns: W, vector of length B, W[j] is GPU index for patch j
+     """
+-    # Step 1: Frustum Culling and Access Pattern Construction
+-    # A[j, k] = number of points from GPU k needed for patch j
+-    A = zeros((len(batch_patches), num_gpus), dtype=int)
++    import numpy as np
++    from scipy.optimize import linear_sum_assignment
++    import time
++
++    # Step 1: Linear Sum Assignment for initial placement
++    # Minimize total communication: sum of -A[j, W[j]]
++    # This is equivalent to maximizing sum of A[j, W[j]]
++    # LSA solver minimizes cost, so we use cost = -A
++    cost_matrix = -A
+     
+-    for k in range(num_gpus):
+-        local_gaussians = Gaussians_shards[k]
+-        for j, patch in enumerate(batch_patches):
+-            # Perform frustum culling for patch on local Gaussians
+-            # Returns count of visible points
+-            A[j, k] = count_visible_points(local_gaussians, patch.bbox)
+-            
+-    # Step 2: Linear Sum Assignment for Initial Placement
+-    # Minimize total communication: sum over j of (total_points_for_j - points_from_assigned_gpu)
+-    # This is equivalent to maximizing sum over j of A[j, W[j]]
+-    # Construct cost matrix C where C[j, k] = -A[j, k]
+-    C = -A
+-    W_init = linear_sum_assignment(C) # Returns indices for optimal assignment
++    # Solve LSA using Hungarian method
++    row_ind, col_ind = linear_sum_assignment(cost_matrix)
+     
+-    # Step 3: Local Search Refinement
+-    W = W_init.copy()
++    # Initialize W: col_ind[j] is the GPU assigned to patch j
++    # Note: linear_sum_assignment returns indices for rows and columns
++    # We need to map each patch j to its assigned GPU
++    W = np.zeros(B, dtype=int)
++    for j in range(B):
++        W[j] = col_ind[j]
++        
++    # Step 2: Local Search Refinement
+     start_time = time.time()
++    converged = False
+     
+-    while time.time() - start_time < time_budget:
++    while not converged and (time.time() - start_time) < time_budget:
+         improved = False
+-        # Try swapping assignments of two patches
+-        for i in range(len(batch_patches)):
+-            for j in range(i + 1, len(batch_patches)):
+-                # Calculate current objective
+-                obj_current = compute_objective(W, A, num_gpus, beta, gamma, delta, p_norm)
++        # Try all pairs of patches to swap
++        for i in range(B):
++            for j in range(i + 1, B):
++                # Current assignment
++                gpu_i = W[i]
++                gpu_j = W[j]
+                 
+-                # Try swap
+-                W[i], W[j] = W[j], W[i]
+-                obj_new = compute_objective(W, A, num_gpus, beta, gamma, delta, p_norm)
++                # Calculate current objective contribution of these two patches
++                # We need to calculate the full objective to check improvement
++                # However, for efficiency, we can calculate delta
++                # But for clarity and correctness, we recalculate full objective or use delta
+                 
+-                if obj_new < obj_current:
++                # Swap
++                W[i] = gpu_j
++                W[j] = gpu_i
++                
++                # Calculate new objective
++                new_obj = calculate_relaxed_objective(W, A, N, beta, gamma, delta, p_norm)
++                
++                # Calculate old objective
++                W[i] = gpu_i
++                W[j] = gpu_j
++                old_obj = calculate_relaxed_objective(W, A, N, beta, gamma, delta, p_norm)
++                
++                if new_obj < old_obj:
++                    # Keep swap
+                     improved = True
+-                    # Keep swap
+                 else:
+                     # Revert swap
+-                    W[i], W[j] = W[j], W[i]
++                    W[i] = gpu_i
++                    W[j] = gpu_j
+                     
+         if not improved:
+-            break
++            converged = True
+             
+     return W
+ 
+-def compute_objective(W, A, num_gpus, beta, gamma, delta, p_norm):
+-    send = zeros(num_gpus)
+-    recv = zeros(num_gpus)
+-    comp = zeros(num_gpus)
++def calculate_relaxed_objective(W, A, N, beta, gamma, delta, p_norm):
++    # Calculate send, recv, comp loads
++    send = np.zeros(N)
++    recv = np.zeros(N)
++    comp = np.zeros(N)
+     
+-    for k in range(num_gpus):
+-        for j, gpu_idx in enumerate(W):
+-            if gpu_idx != k:
++    for j in range(len(W)):
++        gpu = W[j]
++        total_points_for_patch = np.sum(A[j, :])
++        points_from_gpu = A[j, gpu]
++        
++        # Compute load
++        comp[gpu] += total_points_for_patch
++        
++        # Send load: if patch j is assigned to gpu, but points are on other GPUs
++        # send_k = sum_{j} [W_j != k] * A_{j,k}
++        # We can compute this by iterating all GPUs for each patch
++        for k in range(N):
++            if k != gpu:
+                 send[k] += A[j, k]
+-            if gpu_idx == k:
+-                total_points = sum(A[j, :])
+-                recv[k] += (total_points - A[j, k])
+-                comp[k] += total_points
+                 
+-    # Relaxed objective using p-norm
+-    send_norm = norm(send, p=p_norm)
+-    recv_norm = norm(recv, p=p_norm)
+-    comp_norm = norm(comp, p=p_norm)
++        # Receive load: if patch j is assigned to gpu, it receives points from other GPUs
++        # recv_k = sum_{j} [W_j == k] * (sum_i A_{j,i} - A_{j,k})
++        # For the assigned GPU 'gpu', it receives total_points - points_from_gpu
++        recv[gpu] += (total_points_for_patch - points_from_gpu)
++        
++    # Calculate p-norms
++    send_norm = np.linalg.norm(send, p=p_norm)
++    recv_norm = np.linalg.norm(recv, p=p_norm)
++    comp_norm = np.linalg.norm(comp, p=p_norm)
+     
+     return beta * send_norm + gamma * recv_norm + delta * comp_norm
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-- **ILP Solver Speed:** Standard ILP solvers (e.g., Gurobi) are too slow and unpredictable for online optimization per iteration [S1, unofficial]. The LSA + local search heuristic is required [S1, unofficial].
+-- **Plateaus:** The non-smooth max terms in the original objective can cause local search to stall. Using $p$-norms ($p > 1$) smooths the landscape and avoids plateaus [S1, unofficial].
+-- **Granularity:** Using whole images limits flexibility, especially with small batch sizes (16–64) and many GPUs. Patching ($p=2-8$) is necessary for effective load balancing [S1, unofficial].
+-
+-## Subtopics
+-
+-### Hierarchical Image Assignment
+-A variant where patches are first assigned to machines, then to local GPUs. Intra-node assignment sets $\alpha=0$ to ignore communication costs due to high intra-node bandwidth [S1, unofficial].
+-
+-### Comparison with Static Partitioning
+-Static methods partition the dataset offline and do not adapt to the random batch selection during training. Online placement adapts to the specific batch of images rendered in each iteration, reducing communication variance [S1, unofficial].
++**Edge Cases and Pitfalls**
++*   **ILP Solver Performance:** Standard ILP solvers (e.g., Gurobi) are too slow and have unpredictable runtimes for online optimization per iteration [S1, unofficial]. The LSA + local search heuristic is required for speed [S1, unofficial].
++*   **Granularity:** Using whole-image assignment limits scalability to many GPUs due to small batch sizes (16–64) in training [S1, unofficial]. Patching allows finer-granularity placement [S1, unofficial].
++*   **Hierarchical Assignment:** For multi-node setups, intra-node communication bandwidth is high, so $\alpha$ should be set to zero during the intra-node assignment phase to de-prioritize communication volume [S1, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** The Linear Sum Assignment step using the Hungarian method has a time complexity of $O(B^3)$ [S1, unofficial]. The local search step's complexity depends on the number of swaps and the time budget, but is designed to be fast enough for online use [S1, unofficial].
+-- **Memory Complexity:** Requires storing the $B \times N$ access pattern matrix $A$ and the placement vector $W$ [S1, unofficial].
+-- **Performance:** Reduces communication volume and balances load across GPUs, enabling efficient scaling to large numbers of GPUs [S1, unofficial].
+-- **Strengths:** Adapts to varying Gaussian densities and camera viewpoints; fine-grained patch placement improves load balance; fast heuristic avoids ILP bottlenecks [S1, unofficial].
+-- **Limitations:** Adds overhead to each training iteration; requires communication of culling results; performance depends on the choice of $p$ and coefficients [S1, unofficial].
+-- **When to Use:** When training 3D Gaussian Splatting on distributed hardware with varying scene densities and camera distributions [S1, unofficial].
+-- **When Not to Use:** When batch sizes are very large and static partitioning is sufficient, or when communication overhead of the placement step outweighs the benefits (e.g., very small scenes) [S1, unofficial].
++*   **Time Complexity:** The Linear Sum Assignment step has a time complexity of $O(B^3)$ using the Hungarian method [S1, unofficial]. The local search step's complexity depends on the number of swaps and convergence, but is bounded by a time budget [S1, unofficial].
++*   **Memory Complexity:** Requires storing the $B \times N$ access pattern matrix $A$ and the placement vector $W$. This is negligible compared to Gaussian storage [S1, unofficial].
++*   **Strengths:** Reduces inter-node communication volume; balances computational load across GPUs; adapts to varying scene densities and camera viewpoints [S1, unofficial].
++*   **Limitations:** Adds CPU overhead per iteration; heuristic solution may not be globally optimal [S1, unofficial].
++*   **When to Use:** Distributed training of 3D Gaussian Splatting with multiple GPUs, especially when scaling to many GPUs or dealing with uneven scene distributions [S1, unofficial].
++*   **When Not to Use:** Single-GPU training; small-scale distributed setups where communication overhead is negligible; offline rendering where pre-computed static placement suffices [S1, unofficial].
+ 
+ ## Background
+-Online Image Rendering Placement was introduced in the paper "Scaling Point-based Differentiable Rendering for Large-scale Reconstruction" (Gaian) [S1, unofficial]. The method addresses the limitations of offline graph partitioning, which clusters points and images for the entire dataset but fails to account for the random batch selection during training [S1, unofficial]. By optimizing placement online, the system can dynamically balance load and minimize communication for each training step [S1, unofficial].
++Online Image Rendering Placement is part of the Gaian system for scaling point-based differentiable rendering for large-scale reconstruction [S1, unofficial]. It addresses the limitations of static graph partitioning, which clusters points and images for the entire dataset but cannot adapt to the random batch selection during training [S1, unofficial]. The method was introduced to handle the dynamic nature of training batches, where different images are rendered in each iteration [S1, unofficial].
+ 
+ ## Sources
