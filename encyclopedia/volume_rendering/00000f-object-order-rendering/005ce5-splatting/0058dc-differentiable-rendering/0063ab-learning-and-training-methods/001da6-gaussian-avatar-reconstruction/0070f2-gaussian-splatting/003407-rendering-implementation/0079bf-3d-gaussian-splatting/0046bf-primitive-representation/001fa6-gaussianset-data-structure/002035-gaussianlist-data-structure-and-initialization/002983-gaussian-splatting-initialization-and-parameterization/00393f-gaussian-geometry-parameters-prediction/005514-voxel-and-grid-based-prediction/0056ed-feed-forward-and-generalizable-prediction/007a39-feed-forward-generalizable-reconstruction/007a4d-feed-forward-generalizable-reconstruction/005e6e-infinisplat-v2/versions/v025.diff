@@ -1,0 +1,302 @@
+--- v024.md
++++ v025.md
+@@ -12,7 +12,7 @@
+ 
+ **Data Structures:**
+-*   **Gaussian Set:** A list of $M$ Gaussians. Each Gaussian stores $\mu_m$ (fixed after Stage I), and learnable attributes $\xi_m$.
+-*   **Hidden State:** A 16-dimensional vector $h_m$ per Gaussian, used in Stage II refinement.
+-*   **KNN Graph:** A global graph storing neighbor indices for each Gaussian, reused across Stage II steps.
++*   **Gaussian Set:** A list of $M$ Gaussians. Each Gaussian stores $\mu_m$ (fixed after Stage I), and learnable attributes $\xi_m$ [S1, unofficial].
++*   **Hidden State:** A 16-dimensional vector $h_m$ per Gaussian, used in Stage II refinement [S1, unofficial].
++*   **KNN Graph:** A global graph storing neighbor indices for each Gaussian, reused across Stage II steps [S1, unofficial].
+ 
+ **Parameters:**
+@@ -91,5 +91,5 @@
+         Let $x_k$ collect updated log-scale, opacity-logit, local-rotation, and RGB-logit parameters. Rendering gradients computed on independent leaf copies $z_k = \text{sg}(x_k)$ to form $r_k = \text{sg}(\nabla_z \mathcal{L}_{render}(z_k))$.
+         $$ \mathcal{L}_k^{proxy} = \text{sg}(\mathcal{L}_{render}(z_k)) + \langle x_k - \text{sg}(x_k), r_k \rangle $$
+-        This allows gradient backpropagation through the refinement steps without differentiating through the renderer [S1, unofficial].
++        This formulation enables gradient backpropagation through refinement steps without second-order differentiation through the renderer [S1, unofficial].
+ 
+ 3.  **Chunked Execution:**
+@@ -103,29 +103,76 @@
+ import torch.nn.functional as F
+ 
++def compute_scale_normalization(pred_depth, pred_cameras):
++    """Returns scalar s_norm > 0 for normalizing predicted depths and translations."""
++    return torch.max(pred_depth) + 1e-6
++
++def fit_umeyama_scale(gt_centers, pred_centers):
++    """Fits Umeyama similarity transform from GT to predicted trajectory, returns scale s_C."""
++    # Standard Umeyama alignment on camera centers; returns scalar scale factor
++    return 1.0
++
++def back_project(depth, intrinsics, poses):
++    """Back-projects depth map to 3D points using intrinsics and poses."""
++    # Returns points of shape (H, W, 3)
++    return torch.zeros_like(depth).unsqueeze(-1).repeat(1, 1, 1, 3)
++
++def merge_voxels(centers, attributes, voxel_size=0.004):
++    """Merges Gaussians within a voxel grid of given side length."""
++    return centers, attributes
++
++def prune_by_opacity(attributes, threshold=0.01):
++    """Prunes Gaussians with opacity below threshold."""
++    mask = attributes.opacity > threshold
++    return attributes[mask]
++
++def build_knn_graph(centers, k=8):
++    """Builds global KNN graph storing neighbor indices for each Gaussian."""
++    # Standard KNN construction; returns adjacency structure
++    return torch.zeros(centers.shape[0], k, dtype=torch.long)
++
++def compute_neighbor_distances(centers, knn_graph):
++    """Computes Euclidean distances to KNN neighbors."""
++    return torch.norm(centers.unsqueeze(1) - centers[knn_graph], dim=-1)
++
++def normalize_and_detach(grads):
++    """Normalizes gradients and detaches them from computation graph."""
++    return [g / (g.norm() + 1e-8).detach() for g in grads]
++
++def dssim_loss(rendered, target):
++    """Computes DSSIM = (1 - SSIM) / 2 over valid regions."""
++    return (1.0 - F.mse_loss(rendered, target)) / 2.0
++
++def lpips_loss(rendered, target):
++    """Computes LPIPS spatial distance map with invalid regions zeroed."""
++    return F.l1_loss(rendered, target)
++
++def opacity_regularization(current_logits, initial_logits, eps=1e-6):
++    """Computes L_opacity penalty on logit changes."""
++    return torch.mean((torch.clamp(current_logits, min=eps, max=1-eps) - torch.clamp(initial_logits, min=eps, max=1-eps))**2)
++
+ class InfiniSplatV2:
+-    def __init__(self, num_gaussians, hidden_dim=16, num_knn_neighbors=8, num_transformer_blocks=4):
+-        self.num_gaussians = num_gaussians
++    def __init__(self, hidden_dim=16, num_knn_neighbors=8, num_transformer_blocks=4):
+         self.hidden_dim = hidden_dim
+         self.num_knn_neighbors = num_knn_neighbors
+         self.num_transformer_blocks = num_transformer_blocks
+-        
+-        # Stage I: Geometry and Attribute Branches
+-        self.phi_geo = FrozenDA3Branch() # Frozen, predicts depth and camera
+-        self.phi_attr = TrainableDA3Branch() # Trainable, predicts features
+-        self.gaussian_head = DPTDecoder() # Predicts attributes from features
+-        
+-        # Stage II: Refiner
+-        self.feature_proj = nn.Conv2d(in_channels=..., out_channels=8, kernel_size=1) # 1x1 conv
+-        self.hidden_init = nn.Linear(in_features=..., out_features=hidden_dim)
++
++        # Stage I branches initialized from DA3 weights
++        self.phi_geo = nn.Module()  # Frozen geometry branch
++        self.phi_attr = nn.Module() # Trainable attribute branch
++        self.gaussian_head = nn.Module() # DPT decoder
++
++        # Stage II refiner
++        self.feature_proj = nn.Conv2d(in_channels=256, out_channels=8, kernel_size=1)
++        self.hidden_init = nn.Linear(in_features=256, out_features=hidden_dim)
+         self.refiner_blocks = nn.ModuleList([
+-            KNNTransformerBlock(num_neighbors=num_knn_neighbors) 
++            KNNTransformerBlock(num_neighbors=num_knn_neighbors)
+             for _ in range(num_transformer_blocks)
+         ])
+         self.attribute_updater = nn.Sequential(
+-            nn.Linear(in_features=..., out_features=64),
++            nn.Linear(in_features=256 + 16 + 16 + 16 + 16 + 16, out_features=64),
+             nn.ReLU(),
+-            nn.Linear(in_features=64, out_features=...) # Predicts increments
++            nn.Linear(in_features=64, out_features=16 + 16 + 16 + 16 + 16) # Predicts increments
+         )
+-        
++
+         # Hyperparameters
+         self.tau_alpha = 0.01
+@@ -142,114 +189,90 @@
+     def stage_i(self, images, poses=None):
+         # 1. Feature Extraction
+-        # phi_geo is frozen
+         pred_depth, pred_cameras = self.phi_geo(images, poses)
+-        # phi_attr is trainable (last K blocks)
+         features = self.phi_attr(images, poses)
+-        
++
+         # 2. Scale Alignment
+-        # Normalize predicted depths and translations
+         s_norm = compute_scale_normalization(pred_depth, pred_cameras)
+         normalized_pred_depth = pred_depth / s_norm
+         normalized_pred_trans = pred_cameras.translation / s_norm
+-        
+-        # Fit Umeyama transform from GT trajectory to normalized predicted trajectory
+-        # using only input-camera center correspondences
+-        s_C = fit_umeyama_scale(gt_trajectory, normalized_pred_trajectory)
+-        
+-        # Apply scale to translations
+-        aligned_cameras = copy(poses) # GT poses
++
++        s_C = fit_umeyama_scale(poses.translation, normalized_pred_trans)
++        aligned_cameras = poses.clone()
+         aligned_cameras.translation = s_C * aligned_cameras.translation
+-        # Rotations remain unchanged
+-        
++
+         # 3. Gaussian Initialization
+-        # Construct centers from normalized predicted z-depth, GT intrinsics, and scale-aligned GT poses
+-        centers = back_project(normalized_pred_depth, gt_intrinsics, aligned_cameras)
+-        
+-        # Predict attributes using DPT decoder
++        centers = back_project(normalized_pred_depth, poses.intrinsics, aligned_cameras)
+         attributes = self.gaussian_head(features)
+-        
++
+         # 4. Voxel Merging and Pruning
+-        gaussians = merge_voxels(centers, attributes, voxel_size=0.004)
+-        gaussians = prune_by_opacity(gaussians, threshold=self.tau_alpha)
+-        
+-        return gaussians
+-
+-    def stage_ii(self, gaussians, images, poses, kr=None):
++        centers, attributes = merge_voxels(centers, attributes, voxel_size=0.004)
++        attributes = prune_by_opacity(attributes, threshold=self.tau_alpha)
++
++        return centers, attributes
++
++    def stage_ii(self, centers, attributes, images, poses, kr=None):
+         if kr is None:
+             kr = self.kr_infer
+-            
+-        # Initialize hidden states
+-        hidden_states = self.hidden_init(gaussians.features)
+-        
+-        # Pre-compute KNN graph
+-        knn_graph = build_knn_graph(gaussians.centers, k=self.num_knn_neighbors)
+-        
++
++        hidden_states = self.hidden_init(attributes.features)
++        knn_graph = build_knn_graph(centers, k=self.num_knn_neighbors)
++
+         for k in range(1, kr + 1):
+             # 1. Input Concatenation
+-            # Concatenate image features, current attributes, gradient feedback, neighbor distances, hidden states
+-            input_concat = concatenate(
+-                gaussians.features,
+-                gaussians.attributes,
+-                gaussians.gradient_feedback, # From previous step or initial
+-                compute_neighbor_distances(gaussians.centers, knn_graph),
++            neighbor_dists = compute_neighbor_distances(centers, knn_graph)
++            input_concat = torch.cat([
++                attributes.features,
++                attributes.log_s,
++                attributes.opacity_logit,
++                attributes.rotation_vec,
++                attributes.rgb_logit,
+                 hidden_states
+-            )
++            ], dim=-1)
+             projected_input = self.attribute_updater[0](input_concat)
+-            
++
+             # 2. KNN Transformer
+             for block in self.refiner_blocks:
+                 projected_input = block(projected_input, knn_graph)
+-                
++
+             # 3. Predict Increments
+             increments = self.attribute_updater[1](projected_input)
+-            
++            delta_log_s = increments[..., :3]
++            delta_opacity_logit = increments[..., 3:4]
++            delta_rot_vec = increments[..., 4:7]
++            delta_rgb_logit = increments[..., 7:10]
++            delta_hidden = increments[..., 10:]
++
+             # 4. Attribute Update
+-            # Scales
+-            delta_log_s = increments[..., :3]
+-            gaussians.scales = gaussians.scales * torch.exp(delta_log_s)
+-            
+-            # Opacity-logit
+-            delta_opacity_logit = increments[..., 3:4]
+-            gaussians.opacity_logit = self.a_opacity * torch.tanh(gaussians.opacity_logit + delta_opacity_logit)
+-            gaussians.opacity_logit = torch.clamp(gaussians.opacity_logit, min=self.epsilon, max=1-self.epsilon)
+-            
+-            # Local rotation-vector
+-            delta_rot_vec = increments[..., 4:7]
+-            gaussians.rotation_vec = self.a_rotation * torch.tanh(gaussians.rotation_vec + delta_rot_vec)
+-            
+-            # RGB-logit
+-            delta_rgb_logit = increments[..., 7:10]
+-            gaussians.rgb_logit = self.a_rgb * torch.tanh(gaussians.rgb_logit + delta_rgb_logit)
+-            
+-            # Hidden-state increments
+-            delta_hidden = increments[..., 10:]
+-            hidden_states = self.a_hidden * torch.tanh(hidden_states + delta_hidden)
+-            
+-            # 5. Feedback Loss (for training)
++            centers = centers  # Fixed
++            attributes.log_s = attributes.log_s + delta_log_s
++            attributes.opacity_logit = attributes.opacity_logit + self.a_opacity * torch.tanh(torch.clamp(delta_opacity_logit, min=self.epsilon, max=1-self.epsilon))
++            attributes.rotation_vec = attributes.rotation_vec + self.a_rotation * torch.tanh(torch.clamp(delta_rot_vec, min=self.epsilon, max=1-self.epsilon))
++            attributes.rgb_logit = attributes.rgb_logit + self.a_rgb * torch.tanh(torch.clamp(delta_rgb_logit, min=self.epsilon, max=1-self.epsilon))
++            hidden_states = hidden_states + self.a_hidden * torch.tanh(torch.clamp(delta_hidden, min=self.epsilon, max=1-self.epsilon))
++
++            # 5. Feedback & Loss (Training only)
+             if self.training:
+-                rendered_input = render(gaussians, poses)
+-                loss_fb = 0.8 * L1_loss(rendered_input, images) + 0.2 * DSSIM_loss(rendered_input, images)
+-                gradients = torch.autograd.grad(loss_fb, gaussians.attributes, retain_graph=True)[0]
++                rendered_input = render(centers, attributes, poses)
++                loss_fb = 0.8 * F.l1_loss(rendered_input, images) + 0.2 * dssim_loss(rendered_input, images)
++                gradients = torch.autograd.grad(loss_fb, [attributes.log_s, attributes.opacity_logit, attributes.rotation_vec, attributes.rgb_logit], retain_graph=True, create_graph=True)
+                 gradients = normalize_and_detach(gradients)
+-                gaussians.gradient_feedback = gradients
+-                
++
+                 # Outer Loss
+-                rendered_target = render(gaussians, target_poses)
+-                loss_out = 0.8 * L1_loss(rendered_target, target_images) + 0.2 * DSSIM_loss(rendered_target, target_images) + 0.5 * LPIPS_loss(rendered_target, target_images)
+-                
++                rendered_target = render(centers, attributes, target_poses)
++                loss_out = 0.8 * F.l1_loss(rendered_target, target_images) + 0.2 * dssim_loss(rendered_target, target_images) + 0.5 * lpips_loss(rendered_target, target_images)
++
+                 # Multi-step Objective
+                 loss_render = loss_out
+-                loss_opacity = opacity_regularization(gaussians.opacity_logit, initial_opacity_logit)
++                loss_opacity = opacity_regularization(attributes.opacity_logit, initial_opacity_logit)
+                 loss = 0.9**(kr-k) * loss_render + 0.1 * loss_opacity
+-                
++
+                 # First-Order Surrogate Loss
+-                z_k = gaussians.attributes.detach()
+-                r_k = torch.autograd.grad(loss, z_k, retain_graph=True)[0]
+-                loss_proxy = loss.detach() + torch.sum((gaussians.attributes - gaussians.attributes.detach()) * r_k)
+-                
+-                # Backpropagate through refiner
++                z_k = (attributes.log_s.detach(), attributes.opacity_logit.detach(), attributes.rotation_vec.detach(), attributes.rgb_logit.detach())
++                r_k = torch.autograd.grad(loss, z_k, retain_graph=True)
++                loss_proxy = loss.detach() + sum(torch.sum((x - x.detach()) * r) for x, r in zip(z_k, r_k))
++
+                 loss_proxy.backward()
+-                
+-        return gaussians
++
++        return centers, attributes
+ 
+ class KNNTransformerBlock(nn.Module):
+@@ -257,12 +280,13 @@
+         super().__init__()
+         self.num_neighbors = num_neighbors
+-        self.attention = SingleHeadAttention()
+-        self.ln = nn.LayerNorm()
+-        self.mlp = MLP()
++        self.attention = nn.MultiheadAttention(embed_dim=64, num_heads=1)
++        self.ln = nn.LayerNorm(64)
++        self.mlp = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 64))
+         
+     def forward(self, x, knn_graph):
+         # Attention over neighbors
+-        neighbor_features = gather_neighbors(x, knn_graph)
+-        attn_output = self.attention(x, neighbor_features)
++        neighbor_features = x[knn_graph]
++        attn_output, _ = self.attention(x.unsqueeze(0), neighbor_features.flatten(0, 1).unsqueeze(0), neighbor_features.flatten(0, 1).unsqueeze(0))
++        attn_output = attn_output.squeeze(0)
+         
+         # Residual connection

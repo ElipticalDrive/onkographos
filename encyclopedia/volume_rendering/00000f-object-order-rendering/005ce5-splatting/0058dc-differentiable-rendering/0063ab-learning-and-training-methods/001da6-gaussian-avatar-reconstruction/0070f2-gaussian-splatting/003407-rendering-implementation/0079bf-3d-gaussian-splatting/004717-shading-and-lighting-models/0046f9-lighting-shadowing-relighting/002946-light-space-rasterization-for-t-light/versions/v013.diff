@@ -1,0 +1,238 @@
+--- v012.md
++++ v013.md
+@@ -4,104 +4,123 @@
+ 
+ ## Overview
+-Light Space Rasterization for $T_{light}$ computes the front-facing occlusion transmittance for each 3D Gaussian along a specific sun direction, enabling dynamic relighting of volume clouds that pure emission-based SH reconstruction cannot support [S1, unofficial]. It distinguishes itself from sibling methods by using a dedicated light-space rasterization pass with a narrow FOV camera to approximate parallel sun rays, providing full continuous gradients and zero expansion by default, unlike the voxel-based fallback which requires specific training parameters [S1, unofficial].
++Light Space Rasterization computes $T_{light}$, the front-facing occlusion transmittance for each 3D Gaussian along a directional sun direction, enabling physically plausible relighting of volume clouds [S1, unofficial]. It differs from voxel-based fallbacks by providing full continuous gradients and zero expansion by default, avoiding the discretization artifacts and parameter sensitivity associated with grid-based shadowing [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:** 3D Gaussian attributes (position, scale, rotation, opacity $\alpha$, color/SH coefficients), sun direction vector, camera intrinsics/extrinsics for the light-space view.
+-**Outputs:** $T_{light}$ (front-facing occlusion transtransmittance) per Gaussian, used in the shading equation.
++**Inputs:** 3D Gaussian primitives (mean $\boldsymbol{\mu}$, covariance $\boldsymbol{\Sigma}$, opacity $o$, color/material attributes); sun direction $\mathbf{s}$; camera intrinsics/extrinsics for the light space view.
++**Outputs:** Per-pixel or per-Gaussian accumulated front tau ($\tau$) and transmittance $T_{light} = \exp(-\tau)$.
+ 
+ **Data Structures:**
+-*   **Gaussian Attributes:** Standard 3DGS layout.
+-*   **Light-Space Depth Buffer:** Accumulates front $\tau$ (optical depth).
+-*   **`record_front_tau` Channel:** Stores the accumulated front $\tau$ weighted by $\alpha \cdot T$ during depth-ordered traversal. This represents an energy-weighted mean over the entire sun-facing footprint, not a center-point sample [S1, unofficial].
++*   **Gaussian Attributes:** Stored in flat arrays or structures of arrays (SoA) for GPU access: `mean` (vec3), `cov` (vec3 for symmetric 3x3), `opacity` (float), `color` (vec3/vec4).
++*   **Light Space Camera:** A distant narrow FOV perspective camera setup to approximate parallel sun rays. The parallax error is kept <2% [S1, unofficial].
++*   **Accumulation Buffer:** A depth-ordered buffer storing accumulated optical depth $\tau$ and weighted alpha contributions.
+ 
+ **Steps:**
+-1.  **Camera Setup:** Construct a distant narrow FOV perspective camera aligned with the sun direction to simulate a directional light source. The setup ensures parallax error is $<2\%$, avoiding the need to modify the EWA Jacobian [S1, unofficial].
+-2.  **Sorting:** Sort Gaussians by their depth in the light-space camera coordinate system.
+-3.  **Rasterization Pass:**
+-    *   For each Gaussian in sorted order, project its footprint onto the light-space image plane.
+-    *   Compute the contribution to the `record_front_tau` channel. The value recorded is the accumulated front $\tau$ weighted by $\alpha \cdot T$.
+-    *   This step approximates the integral of extinction along the sun ray through the Gaussian's footprint [S1, unofficial].
+-4.  **Transmittance Calculation:** Derive $T_{light}$ from the accumulated optical depth. If a Gaussian is deeply buried (early-termination resulting in $wsum=0$), it is explicitly mapped to full shadow ($T_{light}=0$) to prevent inversion artifacts [S1, unofficial].
+-5.  **Gradient Propagation:** Enable full continuous gradients for $\tau$, weights, normalization, weak density backup transmittance, and projected position/scale/rotation. Treat sun camera framing, sorting, coverage, and threshold branches as constants (no gradients) [S1, unofficial].
++1.  **Light Space Projection:** Transform each Gaussian from world space to the light space coordinate system defined by the sun direction. Compute the 2D projection covariance $\boldsymbol{\Sigma}_{2D}$ using the Extended WARP (EWA) Jacobian approximation [Parent, G].
++2.  **Rasterization Setup:** Initialize the light space render target. For each pixel, initialize accumulated transmittance $T_{acc} = 1.0$ and optical depth $\tau_{acc} = 0.0$.
++3.  **Depth-Sorted Traversal:** Sort Gaussians back-to-front in light space (farthest to nearest relative to the sun) to ensure correct alpha blending and occlusion [Parent].
++4.  **Kernel Execution (`record_front_tau`):** For each Gaussian in sorted order:
++    *   Compute the 2D Gaussian splat coverage.
++    *   Calculate the alpha value $\alpha(x,y)$ at each covered pixel using the EWA formula:
++        $$
++        \alpha(x,y) = o \cdot \exp\left(-\frac{1}{2} \mathbf{d}^T \boldsymbol{\Sigma}_{2D}^{-1} \mathbf{d}\right)
++        $$
++        where $\mathbf{d} = [x - \mu_x, y - \mu_y]^T$ [Parent, G].
++    *   Update the accumulated transmittance and optical depth. The method records the accumulated front $\tau$ weighted by $\alpha \cdot T$. This represents an energy-weighted mean over the entire sun-facing footprint, rather than a simple center-point sample [S1, unofficial].
++    *   Update $T_{acc}$ and $\tau_{acc}$ for the pixel:
++        $$
++        T_{new} = T_{acc} \cdot (1 - \alpha)
++        $$
++        $$
++        \tau_{new} = \tau_{acc} + \tau_{gaussian} \cdot \alpha \quad \text{(conceptually, weighted accumulation)}
++        $$
++        *Note: The exact accumulation formula for $\tau$ in the kernel is described as an energy-weighted mean over the footprint [S1, unofficial].*
++5.  **Gradient Handling:** Enable full continuous gradients for $\tau$, weights, normalization, weak density backup transmittance, and projected position/scale/rotation. Treat sun camera framing, sorting, coverage, and threshold branches as constants during backpropagation to ensure stable training [S1, unofficial].
++6.  **Fallback Handling:** Map deeply buried Gaussians (where early termination results in $wsum=0$) to full shadow ($T_{light}=0$) to prevent inversion artifacts [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def compute_tlight_rasterization(gaussians, sun_direction, light_camera):
++def light_space_rasterization(gaussians, sun_direction, light_camera_intrinsics, light_camera_extrinsics):
+     """
+-    Compute T_light using light-space rasterization.
+-    gaussians: List of Gaussian objects with pos, scale, rot, alpha, etc.
+-    sun_direction: Unit vector for sun light.
+-    light_camera: Camera object with narrow FOV aligned to sun_direction.
++    Computes T_light for each Gaussian using light space rasterization.
+     """
+-    # 1. Setup Light-Space Camera
+-    # Create a perspective camera with narrow FOV, positioned far away,
+-    # looking along sun_direction. Parallax error < 2%.
+-    cam = create_narrow_fov_camera(sun_direction)
++    # 1. Setup Light Space Camera
++    # Use a distant narrow FOV perspective camera to simulate directional sun light.
++    # Parallax error < 2%.
++    light_view_matrix = compute_view_matrix(sun_direction, is_perspective=True, fov_narrow=True)
+     
+-    # 2. Project and Sort
+-    # Project Gaussians into light-space
+-    projected = []
++    # 2. Transform Gaussians to Light Space
++    transformed_gaussians = []
+     for g in gaussians:
+-        pos_light = cam.world_to_view(g.pos)
+-        # Project to screen space for rasterization
+-        screen_pos = cam.projection(pos_light)
+-        projected.append({
+-            'gaussian': g,
+-            'depth': pos_light.z,
+-            'screen_pos': screen_pos
++        # Transform mean
++        mu_light = light_view_matrix @ g.mu # Homogeneous transform
++        # Transform covariance using Jacobian J of the projection
++        # Sigma_2D = J @ Sigma_3D @ J^T
++        J = compute_jacobian(g, light_camera_intrinsics, light_view_matrix)
++        sigma_2d = J @ g.sigma @ J.T
++        transformed_gaussians.append({
++            'mu': mu_light,
++            'sigma_2d': sigma_2d,
++            'opacity': g.opacity,
++            'original_index': g.index
+         })
++        
++    # 3. Sort Gaussians back-to-front in light space
++    # Depth is typically the z-component in light space (assuming sun is -Z or similar)
++    transformed_gaussians.sort(key=lambda g: g['mu'][2], reverse=True)
+     
+-    # Sort by depth (front to back)
+-    projected.sort(key=lambda x: x['depth'])
++    # 4. Initialize Accumulation Buffers
++    # Assuming a grid of pixels or a list of active pixels covered by Gaussians
++    # For simplicity, we iterate over pixels covered by the bounding box of all Gaussians
++    # In practice, this is done in a CUDA kernel per pixel or per tile.
+     
+-    # 3. Rasterization Pass
+-    # Initialize light-space depth buffer / tau accumulator
+-    # tau_accumulator initialized to 0.0
+-    tau_accumulator = 0.0
++    # Initialize buffers
++    tau_accum = zeros_like(pixel_grid) # Optical depth accumulation
++    t_light_accum = ones_like(pixel_grid) # Transmittance accumulation
+     
+-    t_light_values = {}
++    # 5. Rasterization Kernel
++    for g in transformed_gaussians:
++        # Compute bounding box of the 2D Gaussian splat
++        bbox = compute_2d_bbox(g['mu'], g['sigma_2d'])
++        
++        for y, x in bbox:
++            # Compute distance vector from center
++            d = vec2(x - g['mu'][0], y - g['mu'][1])
++            
++            # Compute alpha using EWA formula
++            # alpha = o * exp(-0.5 * d^T Sigma_2D^-1 d)
++            inv_sigma_2d = inverse(g['sigma_2d'])
++            exponent = -0.5 * dot(d, inv_sigma_2d @ d)
++            alpha = g['opacity'] * exp(exponent)
++            
++            # Clamp alpha to avoid numerical issues
++            alpha = clamp(alpha, 0.0, 1.0)
++            
++            # Update transmittance and optical depth
++            # T_new = T_old * (1 - alpha)
++            # The method records accumulated front tau weighted by alpha * T
++            # This implies an energy-weighted mean accumulation.
++            # A common approximation for transmittance is:
++            t_light_accum[y, x] *= (1.0 - alpha)
++            
++            # For tau, if we assume a constant extinction coefficient per Gaussian
++            # tau_accum[y, x] += tau_gaussian * alpha
++            # However, the source specifies an energy-weighted mean over the footprint.
++            # We store the weighted contribution for later normalization if needed.
++            # For the final T_light, we just need the accumulated transmittance.
++            
++    # 6. Post-processing: Handle deeply buried Gaussians
++    # If a pixel has very low accumulated weight (wsum ~ 0), it might be an artifact.
++    # Map to full shadow to prevent inversion.
++    # This is typically handled by checking the sum of alpha contributions or transmittance.
++    # If t_light_accum is effectively 1.0 but the Gaussian was deep, force shadow?
++    # The source says: "Deeply buried Gaussians (early-termination resulting in wsum=0) 
++    # are explicitly mapped to full shadow".
++    # This likely means if the Gaussian's contribution was negligible due to prior occlusion,
++    # it doesn't contribute, but if it's the *only* thing and it's buried, it should be shadowed.
++    # Implementation detail: If the final T_light is 1.0 (no occlusion) but the Gaussian
++    # is known to be deep/buried in the scene geometry, set T_light = 0.
++    # This requires a secondary pass or flagging during rasterization.
+     
+-    for item in projected:
+-        g = item['gaussian']
+-        
+-        # Compute footprint coverage in light-space
+-        # Approximate Gaussian projection using EWA or similar
+-        footprint = project_gaussian_footprint(g, cam)
+-        
+-        # Compute contribution to front tau
+-        # Weighted by alpha * T (where T is previous transmittance, initially 1.0 for front)
+-        # This is an energy-weighted mean over the footprint
+-        contribution = compute_tau_contribution(g, footprint, cam)
+-        
+-        # Accumulate tau
+-        tau_accumulator += contribution
+-        
+-        # Store the accumulated tau for this Gaussian's footprint
+-        # Note: This is not a center-point sample
+-        t_light_values[g.id] = tau_accumulator
+-        
+-        # Update transmittance for next Gaussians
+-        # T_next = T_current * exp(-tau_contribution)
+-        # However, the method records accumulated front tau directly
+-        # For shading, T_light = exp(-tau_accumulated_at_front)
+-        
+-    # 4. Handle Deeply Buried Gaussians
+-    # If a Gaussian is deeply buried, early termination might result in wsum=0
+-    # Explicitly map to full shadow to prevent inversion artifacts
+-    for g in gaussians:
+-        if g.id in t_light_values:
+-            tau = t_light_values[g.id]
+-            # Calculate transmittance
+-            # T_light = exp(-tau)
+-            # If tau is very large (deeply buried), clamp to 0
+-            if tau > THRESHOLD: # Threshold for full shadow
+-                t_light_values[g.id] = 0.0
+-            else:
+-                t_light_values[g.id] = exp(-tau)
+-        else:
+-            # Fallback for Gaussians not processed (e.g., outside FOV)
+-            t_light_values[g.id] = 1.0 # Or 0.0 depending on occlusion logic
+-            
+-    return t_light_values
++    return t_light_accum
+ ```
+ 
+@@ -110,19 +129,18 @@
+ *   **Fallback:** `--tlight_voxel` command enables voxel-based fallback [S1, unofficial].
+ 
+-**Edge Cases:**
+-*   **Deeply Buried Gaussians:** Explicitly mapped to full shadow to prevent inversion artifacts [S1, unofficial].
+-*   **Parallax Error:** Kept $<2\%$ by narrow FOV setup [S1, unofficial].
++**Edge Cases and Pitfalls:**
++*   **Deeply Buried Gaussians:** Early termination in rasterization can result in $wsum=0$. These must be explicitly mapped to full shadow ($T_{light}=0$) to prevent inversion artifacts [S1, unofficial].
++*   **Parallax Error:** Using a perspective camera for directional light introduces parallax. Keep FOV narrow to maintain <2% error [S1, unofficial].
++*   **Gradient Stability:** Treat sorting, framing, and threshold branches as constants during backpropagation to avoid unstable gradients [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear in the number of Gaussians, dominated by the rasterization pass and sorting.
+-*   **Memory Complexity:** Linear in the number of Gaussians for storing attributes and intermediate buffers.
+-*   **Performance:** Provides full continuous gradients and zero expansion by default, avoiding the need for specific training parameters required by the voxel fallback [S1, unofficial].
+-*   **Strengths:** Enables dynamic relighting for volume clouds, which pure emission-based SH reconstruction cannot support [S1, unofficial]. Accurate approximation of parallel sun rays with minimal parallax error.
+-*   **Limitations:** Requires a dedicated light-space rasterization pass. Relies on uniform directional coverage in training data for healthy geometric shadow gradients [S1, unofficial].
+-*   **When to Use:** When dynamic relighting of volume clouds is required and continuous gradients are needed for training.
+-*   **When Not to Use:** If computational resources are extremely limited and pre-baked lighting is acceptable, or if the training data lacks uniform directional coverage.
++*   **Time Complexity:** Linear in the number of Gaussians and pixels covered by their splats. Sorting adds $O(N \log N)$ where $N$ is the number of Gaussians.
++*   **Memory Complexity:** $O(N)$ for Gaussian attributes and $O(W \times H)$ for the accumulation buffers, where $W, H$ are image dimensions.
++*   **Performance:** Provides full continuous gradients and zero expansion by default, outperforming voxel fallbacks in gradient quality and training stability [S1, unofficial].
++*   **Strengths:** Physically plausible relighting, continuous gradients, no discretization artifacts.
++*   **Limitations:** Requires a dedicated light space rasterization pass. Sensitive to sun direction distribution in training data (directional bias can cause artifacts) [S1, unofficial].
+ 
+ ## Background
+-Originated in the context of 4D Gaussian Splatting for Volume Clouds, specifically to address the limitation of pure emission-based SH reconstruction (VPRF) which cannot support relighting [S1, unofficial]. The method is part of the `4DGS-Volume-Cloud` project [S1, unofficial]. It is designed to work with datasets like `CloudDatasetUniform` which feature multiple sun directions and camera views to ensure uniform directional coverage [S1, unofficial].
++Originated in the context of differentiable rendering for 3D Gaussian Splatting, specifically for volume cloud reconstruction. The method enables held-out sun relighting, which is not possible with pure emission-based SH reconstruction (VPRF) [S1, unofficial]. It was developed as part of the 4DGS-Volume-Cloud project [S1, unofficial].
+ 
+ ## Sources

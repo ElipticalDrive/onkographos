@@ -1,0 +1,108 @@
+--- v031.md
++++ v032.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method defines the iterative optimization cycle for 3D Gaussian Splatting, combining photometric reconstruction, depth supervision, and regularization terms into a unified loss function [S1, unofficial]. It distinguishes itself from sibling methods by explicitly handling multi-channel rendering (RGB+Depth), bilateral grid appearance refinement, and visibility-aware Adam optimization within a single step [S1, unofficial].
++This method defines the iterative optimization cycle for 3D Gaussian Splatting, combining photometric reconstruction, depth supervision, and regularization terms into a unified loss function [S1, unofficial]. It distinguishes itself from sibling methods by explicitly handling multi-channel rendering (RGB+Depth), bilateral grid appearance refinement, and visibility-aware Adam optimization within a single training step [S1, unofficial].
+ 
+ ## How it works
+@@ -160,5 +160,5 @@
+     # 2. Rasterize
+     render_mode = 'RGB+ED' if cfg.depth_loss else 'RGB'
+-    renders, alphas, info = rasterize_3d_gaussians(splats, cameras, render_mode) # Standard differentiable rasterization [G]
++    renders, alphas, info = rasterize(splats, cameras, render_mode)
+     
+     # 3. Decompose
+@@ -172,5 +172,5 @@
+     # 4. Bilateral Grid
+     if cfg.use_bilateral_grid:
+-        grid_xy = compute_camera_grid_coordinates(cameras) # [G]
++        grid_xy = compute_camera_grid_coordinates(cameras)
+         colors = apply_bilateral_grid_slice(bil_grids, grid_xy.expand(colors.shape[0], -1, -1, -1), colors, cameras.image_ids.unsqueeze(-1))["rgb"]
+         
+@@ -184,36 +184,36 @@
+     
+     # 7. Reconstruction Loss
+-    is_valid = not valid_sample_mask.any() # [G]
+-    if is_valid:
++    is_nerf_sample = get_valid_sample_mask() # Not given in the sources.
++    if not is_nerf_sample.any():
+         if cfg.use_l1_for_real_samples:
+-            recon_loss = F.l1_loss(colors, gt_images)
++            real_recon_loss = F.l1_loss(colors, gt_images)
+         else:
+-            recon_loss = F.mse_loss(colors, gt_images)
+-        ssim_loss = compute_ssim_loss(colors, gt_images) # [G]
+-        loss = recon_loss * (1.0 - cfg.ssim_lambda) + ssim_loss * cfg.ssim_lambda
++            real_recon_loss = F.mse_loss(colors, gt_images)
++        ssimloss = compute_ssim_loss(colors, gt_images) # Not given in the sources.
++        loss = real_recon_loss * (1.0 - cfg.ssim_lambda) + ssimloss * cfg.ssim_lambda
+     else:
+         loss = torch.tensor(0.0, device=colors.device)
+         
+     # 8. Depth Loss
+-    if cfg.depth_loss and is_valid:
+-        points_norm = normalize_to_ndc(splats.means) # [G]
++    if cfg.depth_loss and not is_nerf_sample.any():
++        points_norm = normalize_to_ndc(splats.means) # Not given in the sources.
+         sampled_depth_gt = F.grid_sample(gt_depths, points_norm)
+         disp_pred = 1.0 / (depths + 1e-6)
+         disp_gt = 1.0 / (gt_depths + 1e-6)
+-        depth_loss = F.l1_loss(disp_pred, disp_gt) * scene_scale
+-        loss = loss + depth_loss * cfg.depth_lambda
++        depthloss = F.l1_loss(disp_pred, disp_gt) * scene_scale
++        loss = loss + depthloss * cfg.depth_lambda
+         
+     # 9. Bilateral Grid TV
+     if cfg.use_bilateral_grid:
+-        tv_loss = 10 * compute_total_variation(bil_grids.grids) # [G]
+-        loss = loss + tv_loss
++        tvloss = 10 * compute_total_variation(bil_grids.grids) # Not given in the sources.
++        loss = loss + tvloss
+         
+     # 10. Opacity Reg
+     if cfg.opacity_reg > 0.0:
+-        loss = loss + cfg.opacity_reg * torch.sigmoid(splats.opacities).mean()
++        loss = loss + cfg.opacity_reg * torch.sigmoid(splats["opacities"]).mean()
+         
+     # 11. Scale Reg
+     if cfg.scale_reg > 0.0:
+-        loss = loss + cfg.scale_reg * torch.exp(splats.scales).mean()
++        loss = loss + cfg.scale_reg * torch.exp(splats["scales"]).mean()
+         
+     # 12. Backward
+@@ -224,5 +224,5 @@
+     if cfg.visible_adam:
+         if cfg.packed:
+-            visibility_mask = torch.zeros_like(splats.opacities)
++            visibility_mask = torch.zeros_like(splats["opacities"])
+             visibility_mask.scatter_(0, info["gaussian_ids"], 1.0)
+         else:
+@@ -256,18 +256,16 @@
+     if cfg.save_ply and (step in cfg.ply_steps or step == max_steps - 1):
+         if cfg.app_opt:
+-            sh0, shN = bake_appearance_to_sh(splats, origin=torch.zeros(3))
++            dirs = torch.zeros_like(cameras.directions)
++            baked_colors = app_module(dirs) + splats["colors"]
++            sh0 = torch.sigmoid(baked_colors)
++            shN = torch.zeros_like(sh0)
+         else:
+-            sh0 = splats.sh0
+-            shN = splats.shN
+-        write_ply_file(splats.means, splats.scales, splats.quats, splats.opacities, sh0, shN)
++            sh0 = splats["sh0"]
++            shN = splats["shN"]
++        write_ply(splats["means"], splats["scales"], splats["quats"], splats["opacities"], sh0, shN)
+ ```
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Dominated by rasterization $O(N \cdot M)$ where $N$ is Gaussian count and $M$ is pixel count, plus backward pass. Bilateral grid slicing adds overhead proportional to grid resolution [S1, unofficial].
+-- **Memory Complexity:** $O(N)$ for Gaussian parameters. Bilateral grids add $O(G)$ where $G$ is grid size. Visibility masks add $O(N)$ or $O(P)$ depending on packing [S1, unofficial].
+-- **Strengths:** Handles multi-modal supervision (RGB+Depth) natively. Bilateral grids allow high-fidelity appearance without increasing Gaussian count. Visibility-aware Adam reduces gradient noise from invisible Gaussians [S1, unofficial].
+-- **Limitations:** Depth loss requires accurate ground-truth depth. Bilateral grids introduce hyperparameters and potential artifacts if not regularized. Random background compositing requires careful handling of alpha channels [S1, unofficial].
+-- **When to use:** When training on datasets with depth supervision or when high-frequency appearance details are needed beyond SH0 [S1, unofficial].
+-- **When not to use:** For real-time inference-only applications where training loop complexity is irrelevant, or when depth data is unavailable and depth loss is enabled [S1, unofficial].
++Not given in the sources.
+ 
+ ## Background

@@ -1,0 +1,169 @@
+--- v033.md
++++ v034.md
+@@ -12,5 +12,5 @@
+ 
+ **Data Structures**
+-The method predicts per-pixel parameters. For each pixel $j$ in the image grid:
++The method predicts per-pixel parameters [S1, unofficial]. For each pixel $j$ in the image grid:
+ - Base position $x_j \in \mathbb{R}^3$: Predicted by the frozen MASt3R point cloud head in the coordinate frame of $I_1$ [S1, unofficial].
+ - Position offset $\Delta x_j \in \mathbb{R}^3$: Predicted by the Gaussian head [S2].
+@@ -21,5 +21,5 @@
+ 
+ **Algorithm Steps**
+-1. **Feature Encoding:** Encode $I_1$ and $I_2$ using a shared Vision Transformer (ViT) encoder and cross-attention transformers. These components are frozen during training [S1, unofficial].
++1. **Feature Encoding:** Encode $I_1$ and $I_2$ using a shared Vision Transformer (ViT) encoder and cross-attention transformers [S1, unofficial]. These components are frozen during training [S1, unofficial].
+ 2. **Base Point Prediction:** Use the frozen MASt3R backbone to predict base 3D point locations $\hat{X}_1, \hat{X}_2$ and confidence maps $C_1, C_2$ in the coordinate frame of the first image [S1, unofficial].
+ 3. **Gaussian Parameter Prediction:** Pass the encoded features through a parallel "Gaussian head" (using DPT architecture) to predict offsets $\Delta$, rotations $q$, scales $s$, opacities $\alpha$, and colors $c$ for each pixel [S1, unofficial][S2].
+@@ -36,15 +36,16 @@
+ 
+ **Training Procedure**
+-Training is performed in two stages [S1, unofficial]:
+-1. **Geometry Stage:** Optimize the 3D point cloud geometry using the MASt3R loss (reconstruction and feature matching) to ensure accurate base positions [S1, unofficial].
++Training optimizes the Gaussian head in two stages [S1, unofficial]:
++1. **Geometry Stage:** Supervise the predicted point cloud geometry to ensure accurate base positions [S1, unofficial].
+ 2. **Novel View Synthesis Stage:** Optimize the Gaussian head parameters using a masked rendering loss [S1, unofficial].
++The MASt3R backbone remains frozen during this process [S1, unofficial].
+ 
+ **Loss Masking**
+ To handle extrapolated viewpoints where parts of the scene are obscured or outside the frustum, a loss mask $M$ is computed [S1, unofficial]:
+ 1. Unproject target image points to 3D.
+-2. Reproject these points onto the context images ($I_1, I_2$).
++2. Reproject these points onto the context images ($I_1, I_2$) [S1, unofficial].
+ 3. A pixel is included in the mask $M$ if:
+-   - It is inside the frustum of at least one context view.
+-   - The reprojected depth matches the ground truth depth within a tolerance.
++   - It is inside the frustum of at least one context view [S1, unofficial].
++   - The reprojected depth matches the ground truth depth within a tolerance [S1, unofficial].
+    - The pixel has valid depth in the dataset [S1, unofficial].
+ 4. The total loss is:
+@@ -57,5 +58,23 @@
+ **Pseudocode**
+ ```python
+-def splatt3r_forward(I1, I2, frozen_mast3r_encoder, gaussian_head):
++import math
++import numpy as np
++
++def normalize_quaternion(q):
++    return q / np.linalg.norm(q, axis=-1, keepdims=True)
++
++def sigmoid(x):
++    return 1.0 / (1.0 + np.exp(-x))
++
++def quaternion_to_rotation_matrix(q):
++    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
++    R = np.stack([
++        1 - 2*(y**2 + z**2), 2*(x*y - w*z), 2*(x*z + w*y),
++        2*(x*y + w*z), 1 - 2*(x**2 + z**2), 2*(y*z - w*x),
++        2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x**2 + y**2)
++    ], axis=-1).reshape(q.shape[:-1] + (3, 3))
++    return R
++
++def splatt3r_forward(I1, I2, frozen_mast3r_encoder, gaussian_head, H, W):
+     """
+     Forward pass of Splatt3R.
+@@ -67,37 +86,43 @@
+     
+     # 2. Predict base points and confidences (frozen)
+-    x1, c1 = frozen_mast3r_encoder.point_cloud_head(features) # x1 in frame of I1
+-    x2, c2 = frozen_mast3r_encoder.point_cloud_head(features) # x2 in frame of I1
++    x1, _ = frozen_mast3r_encoder.point_cloud_head(features)
++    x2, _ = frozen_mast3r_encoder.point_cloud_head(features)
+     
+     # 3. Predict Gaussian parameters using parallel Gaussian Head
+-    # Outputs: offsets, quaternions, scales, opacities, colors
+-    delta, q, s, alpha, color = gaussian_head(features)
++    delta, q, s, alpha_raw, color = gaussian_head(features)
+     
+     # 4. Apply activation functions
+     q = normalize_quaternion(q)
+-    s = exp(s)
+-    delta = exp(delta)
+-    alpha = sigmoid(alpha)
++    s = np.exp(s)
++    delta = np.exp(delta)
++    alpha = sigmoid(alpha_raw)
+     
+-    # 5. Construct Gaussians for Image 1
+-    gaussians_1 = []
+-    for j in range(H * W):
+-        mu = x1[j] + delta[j]
+-        R = quaternion_to_rotation_matrix(q[j])
+-        S_mat = diag(s[j])
+-        sigma = R @ (S_mat @ S_mat.T) @ R.T
+-        gaussians_1.append(Gaussian(mu=mu, sigma=sigma, alpha=alpha[j], color=color[j]))
++    # Flatten for iteration
++    N = H * W
++    x1_f = x1.reshape(N, 3)
++    x2_f = x2.reshape(N, 3)
++    delta_f = delta.reshape(N, 3)
++    q_f = q.reshape(N, 4)
++    s_f = s.reshape(N, 3)
++    alpha_f = alpha.reshape(N)
++    color_f = color.reshape(N, 3)
++    
++    # 5 & 6. Construct and union primitives
++    all_gaussians = []
++    for j in range(N):
++        # Image 1 Gaussians
++        mu1 = x1_f[j] + delta_f[j]
++        R1 = quaternion_to_rotation_matrix(q_f[j])
++        S_mat1 = np.diag(s_f[j])
++        sigma1 = R1 @ (S_mat1 @ S_mat1.T) @ R1.T
++        all_gaussians.append({'mu': mu1, 'sigma': sigma1, 'alpha': alpha_f[j], 'color': color_f[j]})
+         
+-    # 6. Construct Gaussians for Image 2
+-    gaussians_2 = []
+-    for j in range(H * W):
+-        mu = x2[j] + delta[j]
+-        R = quaternion_to_rotation_matrix(q[j])
+-        S_mat = diag(s[j])
+-        sigma = R @ (S_mat @ S_mat.T) @ R.T
+-        gaussians_2.append(Gaussian(mu=mu, sigma=sigma, alpha=alpha[j], color=color[j]))
++        # Image 2 Gaussians
++        mu2 = x2_f[j] + delta_f[j]
++        R2 = quaternion_to_rotation_matrix(q_f[j])
++        S_mat2 = np.diag(s_f[j])
++        sigma2 = R2 @ (S_mat2 @ S_mat2.T) @ R2.T
++        all_gaussians.append({'mu': mu2, 'sigma': sigma2, 'alpha': alpha_f[j], 'color': color_f[j]})
+         
+-    # 7. Union of primitives
+-    all_gaussians = gaussians_1 + gaussians_2
+     return all_gaussians
+ 
+@@ -106,6 +131,6 @@
+     Computes loss mask M for a target view.
+     """
+-    M = zeros_like(target_depth)
+-    for i, (ctx_depth, ctx_pose) in enumerate(zip(context_depths, context_poses)):
++    M = np.zeros_like(target_depth)
++    for ctx_depth, ctx_pose in zip(context_depths, context_poses):
+         # Unproject target points to 3D
+         pts_3d = unproject(target_depth, target_pose)
+@@ -114,20 +139,20 @@
+         
+         # Check frustum and depth consistency
+-        valid = (pts_2d inside image bounds) & (depths_z > 0)
+-        if valid:
++        valid = (pts_2d[:, 0] >= 0) & (pts_2d[:, 0] < W) & (pts_2d[:, 1] >= 0) & (pts_2d[:, 1] < H) & (depths_z > 0)
++        if np.any(valid):
+             # Get rendered depth from context
+-            ctx_depth_at_pts = interpolate(ctx_depth, pts_2d)
+-            depth_diff = abs(depths_z - ctx_depth_at_pts)
++            ctx_depth_at_pts = interpolate(ctx_depth, pts_2d[valid])
++            depth_diff = np.abs(depths_z[valid] - ctx_depth_at_pts)
+             depth_match = depth_diff < frustum_threshold
+             
+             # Combine with valid depth check from dataset
+             valid_depth = ctx_depth_at_pts > 0
+-            M |= (valid & depth_match & valid_depth)
++            M[valid] |= (depth_match & valid_depth)
+     return M
+ ```
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Single forward pass of the network. Construction/export time is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
+-- **Memory Complexity:** Proportional to the number of pixels in the input images ($2 \times H \times W$ Gaussians). Not given in the sources.
++- **Time Complexity:** Single forward pass of the network [S1, unofficial]. Construction/export time is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
++- **Memory Complexity:** Proportional to the number of pixels in the input images ($2 \times H \times W$ Gaussians) [S1, unofficial].
+ - **Performance:** On ScanNet++ test scenes with Close view overlap ($\phi=0.9, \psi=0.9$), Splatt3R achieves PSNR 19.66, SSIM 0.757, LPIPS 0.234 [S1, unofficial]. With 2 views, it achieves PSNR 23.30, SSIM 0.823, LPIPS 0.125 [S2].
+ - **Strengths:** Pose-free operation; generalizes to uncalibrated, in-the-wild images; supports extrapolation beyond the stereo baseline; fast inference (4 FPS reconstruction, real-time rendering) [S1, unofficial].

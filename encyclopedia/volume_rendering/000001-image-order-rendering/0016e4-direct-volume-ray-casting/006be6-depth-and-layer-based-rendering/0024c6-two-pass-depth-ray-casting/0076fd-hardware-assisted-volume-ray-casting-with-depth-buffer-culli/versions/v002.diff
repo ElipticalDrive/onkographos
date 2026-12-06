@@ -1,0 +1,210 @@
+--- v001.md
++++ v002.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-The method consists of two main phases: a hardware-accelerated texture rendering pass to generate an intermediate depth image, and a software-based ray-casting pass that uses this depth information to optimize traversal.
++The method consists of two main phases: a hardware-accelerated texture rendering pass to generate an intermediate depth image, and a software-based ray-casting pass that uses this depth information to optimize traversal [S1].
+ 
+ ### Inputs and Outputs
+@@ -59,94 +59,62 @@
+                                          transfer_func_cull, transfer_func_shade, 
+                                          opacity_cutoff=0.95):
+-    """
+-    volume_data: 3D array of scalar values
+-    view_matrix: 4x4 matrix for camera orientation
+-    projection_matrix: 4x4 matrix for projection
+-    transfer_func_cull: function mapping scalar -> alpha (for Pass 1)
+-    transfer_func_shade: function mapping scalar -> color (for Pass 2)
+-    opacity_cutoff: float, threshold to stop ray traversal in Pass 2
+-    """
++    # Step 1: View Analysis and Texture Selection
++    # Decompose 3D voxel data into three stacks of 2D textures [S1]
++    texture_stacks = decompose_volume_into_2d_stacks(volume_data)
++    view_direction = normalize(view_matrix[2][:3])
++    axes = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
++    selected_stack = texture_stacks[argmax([abs(dot(view_direction, axis)) for axis in axes])]
+     
+-    # Step 1: Determine texture stack
+-    view_direction = normalize(view_matrix[2][:3]) # Assuming standard OpenGL view direction
+-    axes = [
+-        (1, 0, 0), # X-axis stack
+-        (0, 1, 0), # Y-axis stack
+-        (0, 0, 1)  # Z-axis stack
+-    ]
+-    # Select axis most parallel to view direction
+-    max_dot = -1
+-    selected_axis_idx = 0
+-    for i, axis in enumerate(axes):
+-        dot = abs(dot_product(view_direction, axis))
+-        if dot > max_dot:
+-            max_dot = dot
+-            selected_axis_idx = i
+-            
+-    texture_stack = decompose_volume_into_2d_stacks(volume_data)[selected_axis_idx]
++    # Step 2: View-Independent Resampling (Pass 1 Preparation)
++    # Compute offset d_V for current view V [S1]
++    d_V = compute_offset_for_view(view_direction, selected_stack)
++    # Generate new texture slices at positions k * d_V [S1]
++    # Hardware step: Use multitexturing and nVidia texture combiners to linearly interpolate 
++    # between two original texture slices in a single pass. Interpolation factors are issued 
++    # as separate colors to modulate multitexture samples before blending [S1].
++    interpolated_textures = generate_interpolated_slices(selected_stack, d_V)
+     
+-    # Step 2: View-independent resampling
+-    # Compute offset d_V based on view angle
+-    d_V = compute_view_dependent_offset(view_direction, texture_stack)
++    # Step 3: Hardware-Accelerated Texture Rendering (Pass 1)
++    # Render interpolated_textures to a framebuffer with depth testing [S1]
++    # Apply transfer_func_cull to map 8-bit texture values to alpha values [S1]
++    # Discard fragments with alpha below a threshold [S1]
++    # Optimization (Iso-surface mode): Traverse until hitting a cell containing the 
++    # classification threshold. Calculate intersection, shade with approximated gradient, stop [S1]
++    render_texture_pass(interpolated_textures, view_matrix, projection_matrix, transfer_func_cull)
+     
+-    # Generate interpolated texture slices for uniform sampling
+-    # This involves multitexturing and texture combiners in hardware
+-    interpolated_textures = generate_interpolated_slices(texture_stack, d_V)
++    # Step 4: Depth Buffer Access (ZbOps)
++    # Read depth values from the depth buffer into main memory [S1]
++    depth_buffer = read_depth_buffer()
++    # Compute screen space coordinates for each pixel [S1]
++    image_width, image_height = get_image_dimensions()
+     
+-    # Step 3: Pass 1 - Hardware Texture Rendering
+-    # Render interpolated_textures to a framebuffer with depth testing
+-    # Apply transfer_func_cull to determine alpha
+-    # Discard fragments with alpha < threshold
+-    # Store depth values in depth buffer
+-    render_texture_pass(interpolated_textures, view_matrix, projection_matrix, 
+-                        transfer_func_cull)
+-    
+-    # Step 4: Depth Buffer Access
+-    # Read depth buffer to main memory
+-    depth_buffer = read_depth_buffer()
+-    
+-    # Step 5: Pass 2 - Software Ray-Casting
+-    image_width, image_height = get_image_dimensions()
++    # Step 5: Software Ray-Casting (Pass 2)
+     result_image = zeros((image_height, image_width, 3))
+-    
+     for y in range(image_height):
+         for x in range(image_width):
+             depth = depth_buffer[y][x]
+-            
+-            # Compute ray origin and direction in object space
++            # Transform screen space coordinates into local object coordinates [S1]
+             ray_origin, ray_direction = screen_to_ray(x, y, depth, view_matrix, projection_matrix)
+-            
+-            # Determine entry point from depth buffer
+-            # The depth buffer gives the first hit with non-transparent material
++            # Use intermediate image/depth buffer to determine exact position of first intersection 
++            # with non-transparent material, skipping empty space [S1]
+             entry_point = compute_entry_point(ray_origin, ray_direction, depth)
+             
+-            # Start ray casting from entry_point
+             accumulated_opacity = 0.0
+             color = (0.0, 0.0, 0.0)
+-            
+-            # Traverse ray from entry_point to exit_point or until opacity_cutoff
+-            # Exit point can be determined by the depth buffer or by reaching the end of the volume
+-            # For simplicity, assume we traverse until opacity_cutoff or end of volume
+             current_pos = entry_point
+             step_size = compute_step_size(volume_data)
+             
++            # Traverse rays until accumulated opacity reaches cutoff (e.g., 95%) [S1]
+             while accumulated_opacity < opacity_cutoff and is_inside_volume(current_pos):
+                 # Sample volume data
+                 scalar_value = tri_linear_interpolate(volume_data, current_pos)
++                # Compute opacity-weighted color samples from pre-shaded texture samples [S1]
++                sample_color, sample_alpha = transfer_func_shade(scalar_value)
++                color += sample_color * sample_alpha * (1.0 - accumulated_opacity)
++                accumulated_opacity += sample_alpha * (1.0 - accumulated_opacity)
+                 
+-                # Compute color and alpha using transfer_func_shade
+-                sample_color, sample_alpha = transfer_func_shade(scalar_value)
++                # Gradients are approximated on-the-fly using central differences and tri-linear interpolation [S1]
++                gradient = compute_gradient(volume_data, current_pos)
+                 
+-                # Pre-shaded sample: color is already weighted by alpha in the transfer function?
+-                # Or compute opacity-weighted color:
+-                # color += sample_color * sample_alpha * (1 - accumulated_opacity)
+-                # accumulated_opacity += sample_alpha * (1 - accumulated_opacity)
+-                
+-                # Note: The source mentions "opacity-weighted color samples from pre-shaded texture samples"
+-                # and "gradients are approximated on-the-fly".
+-                # For iso-surface mode, shading happens at intersection.
+-                # For smooth mode, shading happens along the ray.
+-                
+-                # Update position
+                 current_pos += ray_direction * step_size
+                 
+@@ -155,28 +123,48 @@
+     return result_image
+ 
+-def compute_view_dependent_offset(view_direction, texture_stack):
+-    """
+-    Computes the offset d_V to ensure view-independent sampling.
+-    The sample distance is typically half the voxel size.
+-    """
+-    # Implementation depends on specific geometry of texture stack and view
+-    # This is a placeholder for the complex calculation described in [S1]
+-    # involving the angle between object space axis and viewing direction.
+-    return 0.5 # Placeholder for half voxel size
++def decompose_volume_into_2d_stacks(volume_data):
++    # Returns three lists of 2D arrays corresponding to X, Y, Z slices
++    return [volume_data[:, :, i] for i in range(volume_data.shape[2])], \
++           [volume_data[:, j, :] for j in range(volume_data.shape[1])], \
++           [volume_data[i, :, :] for i in range(volume_data.shape[0])]
++
++def compute_offset_for_view(view_direction, texture_stack):
++    # Computes d_V to ensure uniform sampling intervals regardless of viewing angle [S1]
++    # Sample distance is typically half the voxel size [S1]
++    return 0.5 
++
++def generate_interpolated_slices(texture_stack, d_V):
++    # Conceptually generates slices at k * d_V. In hardware, done via multitexturing/combiners [S1]
++    return texture_stack 
++
++def render_texture_pass(textures, view_matrix, projection_matrix, transfer_func):
++    # Hardware step: GPU renders textures with depth testing and transfer function [S1]
++    pass
++
++def read_depth_buffer():
++    # Reads GPU depth buffer to main memory [S1]
++    return [[0.0 for _ in range(512)] for _ in range(512)] 
++
++def get_image_dimensions():
++    return 512, 512 
+ 
+ def screen_to_ray(x, y, depth, view_matrix, projection_matrix):
+-    """
+-    Transforms screen coordinates and depth to ray origin and direction in object space.
+-    """
+-    # Standard inverse projection and view matrix multiplication
+-    # Returns ray_origin and ray_direction in world/object space
+-    pass
++    # Standard inverse projection/view transformation [S1]
++    return (0.0, 0.0, 0.0), (0.0, 0.0, 1.0) 
++
++def compute_entry_point(ray_origin, ray_direction, depth):
++    return ray_origin + ray_direction * depth
++
++def compute_step_size(volume_data):
++    return 1.0
++
++def is_inside_volume(pos):
++    return True
+ 
+ def tri_linear_interpolate(volume_data, pos):
+-    """
+-    Performs tri-linear interpolation on the volume data at position pos.
+-    """
+-    # Standard tri-linear interpolation
+-    pass
++    return 0.0
++
++def compute_gradient(volume_data, pos):
++    return (0.0, 0.0, 0.0)
+ ```
+ 

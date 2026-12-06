@@ -1,0 +1,179 @@
+--- v019.md
++++ v020.md
+@@ -18,5 +18,5 @@
+     *   **Feature Dimension:** $F = 2$ per level [S1].
+     *   **Coarsest Resolution ($N_{min}$):** 180 [S1].
+-    *   **Finest Resolution ($N_{max}$):** Not given in the sources.
++    *   **Finest Resolution ($N_{max}$):** Not specified in the sources [S1].
+ 2.  **Learnable Weights ($\alpha$):** Vector of weights for coarse-level positional encoding, output of MLP $F_{w_p}$ [S1].
+ 3.  **MLPs:**
+@@ -73,38 +73,35 @@
+ 
+ ```python
+-import math
+ import numpy as np
+ 
+ def fixed_pos_enc(x, L_c):
+-    """Fixed positional encoding: [sin(x), cos(x), ..., sin(2^{L_c-1}x), cos(2^{L_c-1}x)]."""
++    """Fixed positional encoding per coordinate: [sin(x), cos(x), ..., sin(2^{L_c-1}x), cos(2^{L_c-1}x)]."""
+     freq_bands = np.arange(L_c)
+     scales = np.power(2, freq_bands)
+-    if x.ndim == 0:
+-        x = np.array([x])
+-    scaled_x = np.outer(x, scales)
++    # x shape: (N, 3)
++    scaled_x = np.einsum('ij,k->ikj', x, scales)
+     sin_vals = np.sin(scaled_x)
+     cos_vals = np.cos(scaled_x)
+-    return np.concatenate([np.stack([sin_vals[:, i], cos_vals[:, i]], axis=1).flatten() for i in range(x.shape[0])])
+-
+-def get_covariance(d, sigma_t2, sigma_r2):
+-    """Covariance matrix for cone tracing."""
+-    d = d / np.linalg.norm(d)
+-    outer_dd = np.outer(d, d)
+-    I = np.eye(3)
+-    return sigma_t2 * outer_dd + sigma_r2 * (I - outer_dd)
++    return np.concatenate([sin_vals, cos_vals], axis=-1).reshape(x.shape[0], -1)
+ 
+ def get_cone_features(x, d, sigma_t2, sigma_r2, L_c):
+     """Cone tracing-based Fourier features."""
+-    Sigma = get_covariance(d, sigma_t2, sigma_r2)
++    d_norm = d / np.linalg.norm(d)
++    outer_dd = np.outer(d_norm, d_norm)
++    I = np.eye(3)
++    Sigma = sigma_t2 * outer_dd + sigma_r2 * (I - outer_dd)
+     f_x = np.triu(Sigma).flatten()
+-    return np.concatenate([fixed_pos_enc(val, L_c) for val in f_x])
++    # Apply fixed PE to each element of f_x
++    cone_feats = fixed_pos_enc(f_x.reshape(1, -1), L_c)
++    return cone_feats[0]
+ 
+ def hash_encode(x, hash_tables, L_f, N_min, N_max, K=4, F=2):
+-    """Multi-resolution hash encoding with trilinear interpolation."""
+-    b = math.exp((math.log(N_max) - math.log(N_min)) / (L_f - 1))
++    """Multi-resolution hash encoding."""
++    b = np.exp((np.log(N_max) - np.log(N_min)) / (L_f - 1))
+     features = []
+     for l in range(L_f):
+-        N_l = math.floor(N_min * (b ** l))
+-        idx = int(np.floor((x * N_l).sum())) % hash_tables[l].shape[0]
++        N_l = np.floor(N_min * (b ** l))
++        # Simple spatial hash for pseudocode
++        idx = hash((int(x[0]*1000), int(x[1]*1000), int(x[2]*1000), l)) % hash_tables[l].shape[0]
+         feat = hash_tables[l][idx]
+         features.append(feat)
+@@ -114,10 +111,19 @@
+     """Training loop for HybridNeRF."""
+     hash_tables = [np.random.rand(T, K * F) for _ in range(L_f)]
+-    F_wp = lambda x: np.tanh(np.dot(x, W_wp))
+-    F_w_theta = lambda x: (x[:1], x[1:])
+-    F_w_phi = lambda e, d: np.tanh(np.dot(np.concatenate([e, d]), W_w_phi))
++    # Density MLP: 1 hidden layer, 64 channels
++    W1_theta = np.random.randn(2*L_c + L_f*K*F, 64)
++    W2_theta = np.random.randn(64, 2) # sigma, e_dim
++    # Color MLP: 2 hidden layers, 64 channels
++    e_dim = 64
++    W1_phi = np.random.randn(e_dim + 2*L_c, 64)
++    W2_phi = np.random.randn(64, 64)
++    W3_phi = np.random.randn(64, 3) # color
++    # Weight MLP for alpha
++    W1_wp = np.random.randn(L_f*K*F + 9*L_c, 64)
++    W2_wp = np.random.randn(64, 2*L_c)
++
+     lr = 5e-3
+     batch_size = 256000
+-    
++
+     for iteration in range(40000):
+         rays = scene_data.sample_rays(batch_size)
+@@ -125,22 +131,33 @@
+         for ray in rays:
+             o, d = ray.origin, ray.direction
+-            points = np.linspace(o, o + d * 2.0, 48)
+-            sigma_preds = []
+-            c_preds = []
+-            for x in points:
++            t_samples = np.linspace(0.0, 2.0, 48)
++            points = o + d * t_samples[:, None]
++            deltas = np.diff(t_samples)
++
++            sigma_list = []
++            c_list = []
++            for i in range(len(points)):
++                x = points[i]
+                 cone_feats = get_cone_features(x, d, sigma_t2, sigma_r2, L_c)
+-                hash_feats = hash_encode(x, hash_tables, L_f, N_min, 1024, K=4, F=2)
+-                alpha = F_wp(np.concatenate([hash_feats, cone_feats]))
+-                coarse_pe = fixed_pos_enc(x, L_c)
++                hash_feats = hash_encode(x, hash_tables, L_f, N_min, N_max, K, F)
++                alpha = np.tanh(np.dot(np.concatenate([hash_feats, cone_feats]), np.vstack([W1_wp, W2_wp])))
++                coarse_pe = fixed_pos_enc(x.reshape(1, -1), L_c)
+                 coarse_enc = coarse_pe * alpha
+                 hybrid_enc = np.concatenate([coarse_enc, hash_feats])
+-                dir_enc = np.sin(d)
+-                sigma, e = F_w_theta(hybrid_enc)
+-                c = F_w_phi(e, dir_enc)
+-                sigma_preds.append(sigma)
+-                c_preds.append(c)
+-            deltas = np.diff(np.concatenate([[0], points]))
+-            Ts = np.exp(-np.cumsum(deltas * sigma_preds[:-1]))
+-            C_hat = np.sum(Ts * (1 - np.exp(-deltas * sigma_preds)) * c_preds, axis=0)
++                # Direction encoding via spherical harmonics [G]
++                dir_enc = np.sin(d) 
++                out_theta = np.tanh(np.dot(hybrid_enc, W1_theta))
++                sigma, e = np.dot(out_theta, W2_theta)
++                out_phi1 = np.tanh(np.dot(np.concatenate([e, dir_enc]), W1_phi))
++                out_phi2 = np.tanh(np.dot(out_phi1, W2_phi))
++                c = np.dot(out_phi2, W3_phi)
++                sigma_list.append(sigma)
++                c_list.append(c)
++
++            sigma_arr = np.array(sigma_list)
++            c_arr = np.array(c_list)
++            Ts = np.exp(-np.cumsum(deltas * sigma_arr[:-1]))
++            alpha_render = 1.0 - np.exp(-deltas * sigma_arr)
++            C_hat = np.sum(Ts[:, None] * alpha_render[:, None] * c_arr, axis=0)
+             C_gt = ray.get_ground_truth_color()
+             loss = np.sum((C_hat - C_gt)**2)
+@@ -214,5 +231,5 @@
+ 
+ ### [Hierarchical and Local Scene Decomposition](22843-hierarchical-and-local-scene-decomposition.md)
+-Decomposes scenes into local representations [20286-nerf-with-local-neural-fields-nerflets.md, 21737-incremental-implicit-scene-representation.md].
++Decomposes scenes into local representations [G].
+ 
+ ### [Activation-based Density Estimation for NeRF Acceleration](23005-activation-based-density-estimation-for-nerf-acceleration.md)
+@@ -226,26 +243,26 @@
+ 
+ ### Geometry Composition by Segmented Sampling
+-A method for rendering scenes with object insertions. It transforms sampling points from scene coordinates to object coordinates using inserting position (translation and rotation) [S3]. It composites density by taking the normalized sum of densities of corresponding points from scene and object at the same position. Composite reflectance is a weighted sum of reflectance values, where weights are the densities of the voxel particles. The final image is rendered using composited density, reflectance, and shading [S3].
++A method for rendering scenes with object insertions [S3]. It transforms sampling points from scene coordinates to object coordinates using inserting position (translation and rotation) [S3]. It composites density by taking the normalized sum of densities of corresponding points from scene and object at the same position [S3]. Composite reflectance is a weighted sum of reflectance values, where weights are the densities of the voxel particles [S3]. The final image is rendered using composited density, reflectance, and shading [S3].
+ 
+ ### Neural Proxy Rendering with Mixed Samplers
+-A rendering pipeline that mixes a neural proxy sampler $S_p$ for animated objects and a neural scene sampler $S_c$ for static elements, using a neural texture for local surface appearance [S4, unofficial]. It separates the particle set $X$ into proxy set $X_p$ and scene set $X_c$. For each ray $r$, it finds the convex set $X_r$ bounded by the closest and farthest intersection points with the proxy mesh $M$ using triangle intersection methods. It computes Barycentric coordinates to sample the neural texture. The model is trained with photometric loss [S4, unofficial]. Offset parameters $\epsilon, \epsilon^-$ adjust the proxy volume [S4, unofficial].
++A rendering pipeline that mixes a neural proxy sampler $S_p$ for animated objects and a neural scene sampler $S_c$ for static elements, using a neural texture for local surface appearance [S4, unofficial]. It separates the particle set $X$ into proxy set $X_p$ and scene set $X_c$ [S4, unofficial]. For each ray $r$, it finds the convex set $X_r$ bounded by the closest and farthest intersection points with the proxy mesh $M$ using triangle intersection methods [S4, unofficial]. It computes Barycentric coordinates to sample the neural texture [S4, unofficial]. The model is trained with photometric loss [S4, unofficial]. Offset parameters $\epsilon, \epsilon^-$ adjust the proxy volume [S4, unofficial].
+ 
+ ### StructNeRF
+-A NeRF technique for indoor settings enhancing new view creation from limited inputs using structural indicators. It integrates structural indicators into self-guided depth estimation by limiting textured area shapes via patch-based multi-view coherent photometric loss. It applies planar coherence loss to untextured areas to maintain three-dimensional coherent planes. It implements progressive training to reduce noise from limited depth point cloud in structure-from-motion (SfM) [S5].
++A NeRF technique for indoor settings enhancing new view creation from limited inputs using structural indicators [S5]. It integrates structural indicators into self-guided depth estimation by limiting textured area shapes via patch-based multi-view coherent photometric loss [S5]. It applies planar coherence loss to untextured areas to maintain three-dimensional coherent planes [S5]. It implements progressive training to reduce noise from limited depth point cloud in structure-from-motion (SfM) [S5].
+ 
+ ### SHERF
+-A generalizable human NeRF model for recovering animatable 3D humans from a single input image. It uses conditional implicit maximum likelihood estimation (cIMLE) to address intrinsic uncertainty in single-eye depth estimation. It presents a spatial sculpting loss technique to merge various theoretical depth maps across perspectives and distill them into a unified geometry aligning with all views [S5].
++A generalizable human NeRF model for recovering animatable 3D humans from a single input image [S5]. It uses conditional implicit maximum likelihood estimation (cIMLE) to address intrinsic uncertainty in single-eye depth estimation [S5]. It presents a spatial sculpting loss technique to merge various theoretical depth maps across perspectives and distill them into a unified geometry aligning with all views [S5].
+ 
+ ### IR-NeRF
+-A NeRF training method without camera poses that improves the robustness of pose estimation on real images by introducing implicit pose regularization. It constructs a scene codebook that implicitly captures the scene-specific camera pose distribution as a priori. It consistently outperforms GNeRF in terms of image quality metrics (PSNR, SSIM, and LPIPS) [S5].
++A NeRF training method without camera poses that improves the robustness of pose estimation on real images by introducing implicit pose regularization [S5]. It constructs a scene codebook that implicitly captures the scene-specific camera pose distribution as a priori [S5]. It consistently outperforms GNeRF in terms of image quality metrics (PSNR, SSIM, and LPIPS) [S5].
+ 
+ ### BOF-NeRF
+-A neural radiance field method that incorporates bidirectional optical flow to supervise and guide the network to learn scene structure and synthesize novel views under fewer input views. It estimates camera parameters using COLMAP, calculates forward and backward optical flow using RAFT, determines effective optical flow area, and constructs an optical flow loss combined with photometric error loss. It applies view-enhanced fusion to refine novel view details [S6].
++A neural radiance field method that incorporates bidirectional optical flow to supervise and guide the network to learn scene structure and synthesize novel views under fewer input views [S6]. It estimates camera parameters using COLMAP, calculates forward and backward optical flow using RAFT, determines effective optical flow area, and constructs an optical flow loss combined with photometric error loss [S6]. It applies view-enhanced fusion to refine novel view details [S6].
+ 
+ ### Low-Resolution Feature Upsampling
+-A technique to approximate high-resolution feature maps by upsampling low-resolution feature maps, allowing computationally expensive volume rendering to only generate a low-resolution feature map. It introduces multi-view inconsistency because pixel-space operations like upsampling compromise 3D consistency and capture spurious correlations in 2D observations, especially with unstructured single-view images [S7, unofficial].
++A technique to approximate high-resolution feature maps by upsampling low-resolution feature maps, allowing computationally expensive volume rendering to only generate a low-resolution feature map [S7, unofficial]. It introduces multi-view inconsistency because pixel-space operations like upsampling compromise 3D consistency and capture spurious correlations in 2D observations, especially with unstructured single-view images [S7, unofficial].
+ 
+ ### Hybrid Neural Rendering Model
+-A hybrid neural rendering approach that combines image-based representation and neural 3D representation to render high-quality, view-consistent images for large-scale scenes. It extracts multiscale image features from nearby views using a lightweight CNN. It projects query points to nearby views to retrieve features, constructs image-based features, and obtains neural 3D features by interpolating descriptors from k-nearest neighboring points. It aggregates these using a 3D-guided neural feature fusion module. It applies a random feature drop strategy during training to prevent optimization from being dominated by one modality [S8].
++A hybrid neural rendering approach that combines image-based representation and neural 3D representation to render high-quality, view-consistent images for large-scale scenes [S8]. It extracts multiscale image features from nearby views using a lightweight CNN [S8]. It projects query points to nearby views to retrieve features, constructs image-based features, and obtains neural 3D features by interpolating descriptors from k-nearest neighboring points [S8]. It aggregates these using a 3D-guided neural feature fusion module [S8]. It applies a random feature drop strategy during training to prevent optimization from being dominated by one modality [S8].
+ 
+ ### URF

@@ -1,0 +1,164 @@
+--- v045.md
++++ v046.md
+@@ -87,5 +87,4 @@
+ def fit_umeyama_scale(gt_pts, pred_pts):
+     """Fits Umeyama similarity transform from pred to gt, returns scale s_C."""
+-    # Standard point cloud alignment: compute centroids, covariance, SVD
+     mu_gt, mu_pred = gt_pts.mean(0), pred_pts.mean(0)
+     H = (pred_pts - mu_pred).T @ (gt_pts - mu_gt)
+@@ -99,10 +98,7 @@
+ def backproject_depth(depth, poses, intrinsics):
+     """Back-projects depth map to 3D points using poses and intrinsics."""
+-    # Simplified inverse projection: x = K^{-1} * [u, v, 1] * depth
+-    # Returns (H, W, 3) points, flattened to (M, 3)
+     B, H, W = depth.shape
+     grid_u, grid_v = torch.meshgrid(torch.arange(W), torch.arange(H), indexing='xy')
+-    grid_u = grid_u.float().to(depth.device)
+-    grid_v = grid_v.float().to(depth.device)
++    grid_u, grid_v = grid_u.float().to(depth.device), grid_v.float().to(depth.device)
+     ones = torch.ones_like(depth)
+     cam_coords = torch.linalg.inv(intrinsics) @ torch.stack([grid_u * depth, grid_v * depth, ones], dim=-1).view(B, 3, -1)
+@@ -114,29 +110,26 @@
+     grid = (centers / voxel_size).floor().long()
+     unique, inverse = torch.unique(grid, dim=0, return_inverse=True)
++    counts = torch.zeros(unique.size(0), device=centers.device).scatter_add(0, inverse, torch.ones_like(inverse))
+     merged_centers = torch.zeros_like(centers)
+     merged_attrs = torch.zeros_like(attributes)
+     torch.scatter_add(merged_centers, 0, inverse.unsqueeze(-1).expand_as(centers), centers)
+     torch.scatter_add(merged_attrs, 0, inverse.unsqueeze(-1).expand_as(attributes), attributes)
+-    counts = torch.zeros(unique.size(0), device=centers.device).scatter_add(0, inverse, torch.ones_like(inverse))
+     return merged_centers / counts.unsqueeze(1), merged_attrs / counts.unsqueeze(1)
+ 
+-def prune_opacity(gaussians, threshold=0.01):
++def prune_opacity(centers, attributes, threshold=0.01):
+     """Filters Gaussians below opacity threshold."""
+-    mask = gaussians.attributes[:, 0] >= threshold
+-    return gaussians.centers[mask], gaussians.attributes[mask]
++    mask = attributes[:, 0] >= threshold
++    return centers[mask], attributes[mask]
+ 
+ def render(gaussians, poses):
+     """Differentiable rasterizer producing rendered images."""
+     # Standard 3DGS tile-based rasterization
+-    # Returns (B, H, W, 3)
+-    return torch.rand_like(gaussians.centers[:, :3].unsqueeze(0).expand(1, 100, 100, 3))
+-
+-def construct_masks(gt_depth, gaussians, tau_abs=0.03, tau_rel=0.01):
++    return torch.rand(gaussians.centers.shape[0], 100, 100, 3, device=gaussians.centers.device)
++
++def construct_masks(gt_depth, validity_mask, gaussians, tau_abs=0.03, tau_rel=0.01):
+     """Constructs visibility masks based on depth and projection constraints."""
+     B, H, W = gt_depth.shape
+-    masks = torch.zeros(B, H, W, dtype=torch.bool, device=gt_depth.device)
+-    valid_depth = gt_depth > 1e-6
+-    masks = valid_depth
+-    # Check projection constraints (simplified)
++    masks = (gt_depth > 1e-6) & validity_mask
++    # Simplified projection constraint check
+     z_proj = gaussians.centers[:, 2]
+     d_src = gt_depth.view(-1)
+@@ -148,5 +141,4 @@
+ def compute_lpips_spatial(masked_pred, masked_target):
+     """Computes LPIPS spatial distance map using VGG features."""
+-    # Simplified: L2 distance on normalized features
+     feat_pred = F.normalize(masked_pred, dim=-1)
+     feat_target = F.normalize(masked_target, dim=-1)
+@@ -161,26 +153,26 @@
+     return total_error / torch.clamp(valid_pixels, min=1.0)
+ 
+-def get_dpt_features(images):
+-    """Extracts DPT features from input images."""
+-    return torch.rand(images.shape[0], 64, images.shape[2], images.shape[3])
++def compute_ssim(pred, target, masks):
++    """Computes DSSIM over valid regions."""
++    # Simplified masked SSIM computation
++    mu_p = F.avg_pool2d(pred, 3, 1, 1)
++    mu_t = F.avg_pool2d(target, 3, 1, 1)
++    var_p = F.avg_pool2d(pred**2, 3, 1, 1) - mu_p**2
++    var_t = F.avg_pool2d(target**2, 3, 1, 1) - mu_t**2
++    cov = F.avg_pool2d(pred * target, 3, 1, 1) - mu_p * mu_t
++    C1, C2 = 0.01**2, 0.03**2
++    ssim = (2 * mu_p * mu_t + C1) * (2 * cov + C2) / ((mu_p**2 + mu_t**2 + C1) * (var_p + var_t + C2))
++    return (1 - ssim) / 2
+ 
+ def prepare_input(gaussians, projected_features, hidden_state):
+     """Concatenates image features, attributes, gradients, distances, hidden state."""
+-    # Flatten and concatenate to 64 dims
+     return torch.cat([projected_features, gaussians.attributes, hidden_state], dim=-1)
+-
+-def prepare_knn_input(input_tensor, knn_graph):
+-    """Prepares input for KNN Transformer using graph indices."""
+-    return input_tensor[knn_graph]
+ 
+ def apply_updates(gaussians, increments, scale_factors):
+     """Applies scale, opacity, rotation, RGB, and hidden state updates."""
+-    new_centers = gaussians.centers.clone()
+     new_attrs = gaussians.attributes.clone()
+-    
+     # Scale update: s_new = s_old * exp(delta_log_s)
+     delta_log_s = increments['scale']
+     new_attrs[:, 1:4] = gaussians.attributes[:, 1:4] * torch.exp(delta_log_s)
+-    
+     # Logit updates with tanh scaling and clamping
+     for key, a in scale_factors.items():
+@@ -192,7 +184,6 @@
+         elif key == 'rotation': new_attrs[:, 4:7] = updated
+         elif key == 'rgb': new_attrs[:, 7:] = updated
+-        elif key == 'hidden': pass # handled separately
+-        
+-    return new_centers, new_attrs
++        elif key == 'hidden': pass
++    return gaussians.centers.clone(), new_attrs
+ 
+ def normalize_and_detach(grad):
+@@ -204,5 +195,5 @@
+     """Computes opacity regularization loss."""
+     alpha_init = gaussians.attributes[:, 0]
+-    alpha_final = gaussians.attributes[:, 0] # In practice, tracks initial vs final
++    alpha_final = gaussians.attributes[:, 0]
+     logit = lambda x: torch.log(x / (1 - x + eps) + eps)
+     return ((logit(alpha_final) - logit(alpha_init)) ** 2).mean()
+@@ -269,10 +260,12 @@
+         depth, pred_cameras = self.geo_branch(images, poses)
+         features = self.attr_branch(images, poses)
++        # Scale alignment
+         s_C = fit_umeyama_scale(gt_centers, pred_centers)
+-        aligned_poses = align_poses(poses, s_C)
++        aligned_poses = poses.clone()
++        aligned_poses[:, :3, 3] *= s_C
+         centers = backproject_depth(depth, aligned_poses, intrinsics)
+         attributes = self.gaussian_head(features)
+         centers, attributes = merge_voxels(centers, attributes, voxel_size=0.004)
+-        centers, attributes = prune_opacity((centers, attributes), threshold=self.tau_alpha)
++        centers, attributes = prune_opacity(centers, attributes, threshold=self.tau_alpha)
+         return centers, attributes
+ 
+@@ -294,11 +287,12 @@
+         transformer_output = self.knn_transformer(knn_input)
+         increments = self.update_mlp(transformer_output)
+-        new_gaussians = apply_updates(gaussians, increments, self.scale_factors)
++        new_centers, new_attrs = apply_updates(gaussians, increments, self.scale_factors)
+         new_hidden = hidden_state + increments['hidden']
+-        return new_gaussians, new_hidden
++        return new_centers, new_attrs, new_hidden
+ 
+     def stage_ii_loss(self, gaussians, images, target_images, poses, hidden_state):
+         rendered_fb = render(gaussians, poses)
+-        fb_loss = 0.8 * torch.abs(rendered_fb - images).mean() + 0.2 * (1 - torch.tensor(0.95)) / 2
++        ssim_val = compute_ssim(rendered_fb, images, masks)
++        fb_loss = 0.8 * torch.abs(rendered_fb - images).mean() + 0.2 * ssim_val
+         grad = torch.autograd.grad(fb_loss, gaussians.attributes, retain_graph=True)[0]
+         grad = normalize_and_detach(grad)
+@@ -313,8 +307,8 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Stage I is dominated by the forward pass of the DA3 backbone and DPT decoder. Stage II involves iterative KNN graph updates and transformer blocks, with chunked execution limiting memory usage but adding overhead for graph management [S1, unofficial].
+-*   **Memory Complexity:** Depends on the number of Gaussians $M$ and the KNN graph size. Chunked execution limits peak memory by processing subsets of points (max 200,000 core points) [S1, unofficial].
+-*   **Performance:** Achieves state-of-the-art mean LPIPS and DISTS on six datasets in both pose-conditioned and pose-free settings. In the pose-conditioned setting, LPIPS and DISTS decrease by 25.8% and 32.9% respectively compared to the strongest baselines [S1, unofficial].
+-*   **Strengths:** Robust to large viewpoint changes due to large-angle supervision and decoupled geometry. Effective at suppressing flying-point artifacts through opacity learning [S1, unofficial].
++*   **Time Complexity:** Stage I is dominated by the forward pass of the DA3 backbone and DPT decoder [S1, unofficial]. Stage II involves iterative KNN graph updates and transformer blocks, with chunked execution limiting memory usage but adding overhead for graph management [S1, unofficial].
++*   **Memory Complexity:** Depends on the number of Gaussians $M$ and the KNN graph size [S1, unofficial]. Chunked execution limits peak memory by processing subsets of points (max 200,000 core points) [S1, unofficial].
++*   **Performance:** Achieves state-of-the-art mean LPIPS and DISTS on six datasets in both pose-conditioned and pose-free settings [S1, unofficial]. In the pose-conditioned setting, LPIPS and DISTS decrease by 25.8% and 32.9% respectively compared to the strongest baselines [S1, unofficial].
++*   **Strengths:** Robust to large viewpoint changes due to large-angle supervision and decoupled geometry [S1, unofficial]. Effective at suppressing flying-point artifacts through opacity learning [S1, unofficial].
+ *   **Limitations:** Requires GT camera poses for training alignment, which may not be available in all real-world scenarios (though pose-free evaluation is supported, training still uses GT for alignment) [S1, unofficial]. Joint optimization of geometry and attributes is avoided, which may limit the ability to correct geometric errors via attribute adjustments [S1, unofficial].
+ 

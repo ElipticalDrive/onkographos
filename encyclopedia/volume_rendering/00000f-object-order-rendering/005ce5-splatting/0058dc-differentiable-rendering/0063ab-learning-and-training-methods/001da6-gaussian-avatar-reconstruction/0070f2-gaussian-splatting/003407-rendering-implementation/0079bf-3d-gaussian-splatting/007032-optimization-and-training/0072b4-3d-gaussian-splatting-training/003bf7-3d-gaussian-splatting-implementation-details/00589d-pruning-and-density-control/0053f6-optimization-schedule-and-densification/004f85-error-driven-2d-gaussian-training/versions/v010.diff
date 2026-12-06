@@ -1,0 +1,206 @@
+--- v009.md
++++ v010.md
+@@ -8,6 +8,6 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Standard 3DGS training state including rendered images $I = \{I_i\}_{i=1}^M$, depth maps $D = \{D_i\}_{i=1}^M$ for all $M$ training views, and the current 3D Gaussian scene representation.
+-*   **Outputs:** A set of new 3D Gaussian primitives initialized with position, scale, rotation, opacity, and color, derived from optimized 2D kernels.
++*   **Inputs:** Standard 3DGS training state including rendered images $I = \{I_i\}_{i=1}^M$, depth maps $D = \{D_i\}_{i=1}^M$ for all $M$ training views, and the current 3D Gaussian scene representation [S1, unofficial].
++*   **Outputs:** A set of new 3D Gaussian primitives initialized with position, scale, rotation, opacity, and color, derived from optimized 2D kernels [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -23,5 +23,5 @@
+ 
+ 1.  **Pre-rendering:** Obtain rendered images $I_i$ and depth maps $D_i$ from the standard 3DGS training pipeline for all training views [S1, unofficial].
+-2.  **Allocation:** Predefine the total number of supplementary 2D Gaussians for the scene. Allocate the count across views proportional to their respective rendering loss values, assigning more kernels to higher-loss views [S1, unofficial].
++2.  **Allocation:** Predefine the total number of supplementary 2D Gaussians for the scene [S1, unofficial]. Allocate the count across views proportional to their respective rendering loss values, assigning more kernels to higher-loss views [S1, unofficial].
+ 3.  **Initialization:** For each view, initialize new 2D Gaussian kernels:
+     *   **Position:** Sample pixel coordinates $(u, v)$ via multinomial sampling. The probability $p(u, v)$ for each pixel is proportional to the squared composite loss:
+@@ -35,7 +35,7 @@
+     *   **Augmentation:** Periodically augment the kernel set by introducing 20% new primitives at fixed intervals [S1, unofficial].
+     *   **Pruning:** Prune primitives that exhibit excessive transparency or occupy insufficient pixels [S1, unofficial].
+-5.  **Depth Map Rendering (for sorting):** Render depth maps for the 2D Gaussians to ensure correct rendering order. Compute depth values at points where transmittance first drops below 0.5 during rasterization. This represents positions where 3D Gaussians attain maximal response along camera rays [S1, unofficial]. Median depth is preferred over expected depth for robustness to outliers [S1, unofficial].
+-6.  **Back-projection:** Back-project optimized 2D primitives into world space to initialize 3D Gaussians. This involves:
+-    *   Foreground-background separation through point cloud clustering.
++5.  **Depth Map Rendering (for sorting):** Render depth maps for the 2D Gaussians to ensure correct rendering order [S1, unofficial]. Compute depth values at points where transmittance first drops below 0.5 during rasterization [S1, unofficial]. This represents positions where 3D Gaussians attain maximal response along camera rays [S1, unofficial]. Median depth is preferred over expected depth for robustness to outliers [S1, unofficial].
++6.  **Back-projection:** Back-project optimized 2D primitives into world space to initialize 3D Gaussians [S1, unofficial]. This involves:
++    *   Foreground-background separation through point cloud clustering [S1, unofficial].
+     *   Determination of 3D Gaussian rotations and scales via Weighted Principal Component Analysis (WPCA) [S1, unofficial].
+     *   Final calibration of scales [S1, unofficial].
+@@ -44,113 +44,95 @@
+ 
+ ```python
+-def error_driven_2d_training(scene, training_views, num_supplementary_gaussians, lambda_ssim):
+-    """
+-    scene: Current 3DGS scene state
+-    training_views: List of training view cameras
+-    num_supplementary_gaussians: Total number of new 2D Gaussians to add
+-    lambda_ssim: Weight for SSIM loss
+-    """
++def error_driven_2d_training(scene, training_views, total_supplementary, lambda_ssim, opt_steps, augment_interval):
+     # Step 1: Pre-render
+-    rendered_images = {}
+-    depth_maps = {}
+-    for view in training_views:
+-        rendered_images[view.id] = render_image(scene, view)
+-        depth_maps[view.id] = render_depth(scene, view)
++    rendered_images = {v.id: render_3dgs(scene, v) for v in training_views}
++    depth_maps = {v.id: render_depth_3dgs(scene, v) for v in training_views}
+ 
+     # Step 2: Allocate Gaussians per view based on loss
+-    view_losses = compute_view_losses(rendered_images, training_views)
+-    allocations = allocate_proportional(view_losses, num_supplementary_gaussians)
++    view_losses = {v.id: compute_composite_loss(rendered_images[v.id], rendered_images[v.id], lambda_ssim) for v in training_views}
++    total_loss = sum(view_losses.values())
++    allocations = {v.id: int(total_supplementary * view_losses[v.id] / total_loss) for v in training_views}
+ 
+     new_3d_gaussians = []
+ 
+     for view in training_views:
+-        num_gaussians = allocations[view.id]
+-        
++        num_g = allocations[view.id]
++        gt_img = rendered_images[view.id]  # Fixed background
++        d_map = depth_maps[view.id]
++
+         # Step 3: Initialize 2D Gaussians
+-        # Compute probability distribution over pixels
+-        loss_map = compute_composite_loss(rendered_images[view.id], view, lambda_ssim)
+-        pixel_probs = normalize(loss_map ** 2)
+-        
+-        # Sample positions
+-        sampled_pixels = multinomial_sample(pixel_probs, num_gaussians)
+-        
+-        # Initialize parameters
++        loss_map = compute_composite_loss(gt_img, gt_img, lambda_ssim)
++        probs = loss_map / loss_map.sum()
++        sampled_pixels = multinomial_sample(probs, num_g)
++
+         gaussians_2d = []
+         for u, v in sampled_pixels:
+-            g = {
+-                'x': (u, v),
+-                'alpha': MIN_OPACITY, # Conservative initialization
+-                'c': sampled_color(rendered_images[view.id], u, v),
+-                'd': depth_maps[view.id][u, v], # Initial depth from pre-render
+-                'r': 0.0,
+-                's': INITIAL_SCALE
+-            }
+-            gaussians_2d.append(g)
++            gaussians_2d.append({
++                'x': (u, v), 'alpha': 0.01, 'c': gt_img[u, v],
++                'd': d_map[u, v], 'r': 0.0, 's': (0.1, 0.1)
++            })
+ 
+         # Step 4: Optimize 2D Gaussians
+-        # Periodic augmentation and pruning handled within optimization loop
+-        for iteration in range(NUM_OPT_STEPS):
+-            # Render current 2D Gaussians over fixed background
+-            rendered_2d = render_2d_gaussians(gaussians_2d, view, fixed_background=rendered_images[view.id])
+-            
+-            # Compute loss
+-            loss = compute_loss(rendered_2d, rendered_images[view.id])
+-            
+-            # Update parameters via gradient descent
+-            gaussians_2d = optimize_parameters(gaussians_2d, loss, view)
+-            
+-            # Update depth via nearest-neighbor sampling on pre-rendered depth map
++        for step in range(opt_steps):
++            rendered_2d = render_2d_gaussians(gaussians_2d, view, fixed_background=gt_img)
++            loss = compute_composite_loss(rendered_2d, gt_img, lambda_ssim)
++            grads = compute_gradients(loss, gaussians_2d)
++            gaussians_2d = apply_optimizer(gaussians_2d, grads)
++
++            # Depth update via nearest-neighbor sampling on pre-rendered depth map
+             for g in gaussians_2d:
+-                g['d'] = nearest_neighbor_sample(depth_maps[view.id], g['x'])
+-            
+-            # Periodic augmentation (e.g., every K steps)
+-            if iteration % AUGMENT_INTERVAL == 0:
+-                add_new_gaussians(gaussians_2d, num_gaussians, rendered_images[view.id], lambda_ssim)
+-            
+-            # Pruning
++                g['d'] = nearest_neighbor(d_map, g['x'])
++
++            # Periodic augmentation (20% new primitives)
++            if step % augment_interval == 0:
++                add_new_gaussians(gaussians_2d, gt_img, d_map, lambda_ssim, num_g)
++
++            # Pruning: remove excessive transparency or insufficient coverage
+             gaussians_2d = prune_gaussians(gaussians_2d)
+ 
+-        # Step 5 & 6: Back-project to 3D
+-        # Note: Exact back-projection details (clustering, WPCA) are described in source but 
+-        # implementation requires specific geometric libraries. We outline the logical flow.
++        # Step 5 & 6: Back-projection to 3D
+         for g in gaussians_2d:
+-            # Back-project 2D Gaussian to 3D
+-            # Requires: foreground-background separation, WPCA for rotation/scale
+-            g_3d = back_project_to_3d(g, view, depth_maps[view.id])
++            g_3d = back_project(g, view, d_map)
+             new_3d_gaussians.append(g_3d)
+ 
+     return new_3d_gaussians
+ 
+-def compute_composite_loss(rendered_image, view, lambda_ssim):
+-    # L1 and SSIM losses per pixel
+-    # L1 and L_SSIM weights match original 3DGS paper
+-    l1_loss = compute_l1_loss(rendered_image, ground_truth_image(view))
+-    ssim_loss = compute_ssim_loss(rendered_image, ground_truth_image(view))
+-    return (1 - lambda_ssim) * l1_loss + lambda_ssim * ssim_loss
++def compute_composite_loss(rendered, target, lambda_ssim):
++    l1 = mean_absolute_error(rendered, target)
++    ssim = compute_ssim(rendered, target)  # Standard SSIM [G]
++    return (1 - lambda_ssim) * l1 + lambda_ssim * ssim
+ 
+-def add_new_gaussians(gaussians_2d, base_count, rendered_image, lambda_ssim):
+-    # Introduce 20% new primitives
++def add_new_gaussians(gaussians_2d, gt_img, d_map, lambda_ssim, base_count):
+     num_new = int(base_count * 0.2)
+-    loss_map = compute_composite_loss(rendered_image, None, lambda_ssim) # View context needed
+-    pixel_probs = normalize(loss_map ** 2)
+-    new_pixels = multinomial_sample(pixel_probs, num_new)
+-    
++    loss_map = compute_composite_loss(gt_img, gt_img, lambda_ssim)
++    probs = loss_map / loss_map.sum()
++    new_pixels = multinomial_sample(probs, num_new)
+     for u, v in new_pixels:
+-        g = {
+-            'x': (u, v),
+-            'alpha': MIN_OPACITY,
+-            'c': sampled_color(rendered_image, u, v),
+-            'd': 0.0, # To be updated during optimization
+-            'r': 0.0,
+-            's': INITIAL_SCALE
+-        }
+-        gaussians_2d.append(g)
++        gaussians_2d.append({
++            'x': (u, v), 'alpha': 0.01, 'c': gt_img[u, v],
++            'd': d_map[u, v], 'r': 0.0, 's': (0.1, 0.1)
++        })
++
++def prune_gaussians(gaussians_2d):
++    return [g for g in gaussians_2d if g['alpha'] > 0.05 and pixel_coverage(g) > 1.0]
++
++def back_project(g, view, d_map):
++    # Foreground-background separation via clustering [G]
++    points = cluster_around_pixel(g['x'], d_map)
++    # WPCA for rotation and scale [S1, unofficial]
++    cov = weighted_covariance(points, weights=compute_weights(points))
++    eigen_vals, eigen_vecs = pca(cov)
++    scale = eigen_vals
++    rotation = eigen_vecs
++    # Final scale calibration [S1, unofficial]
++    scale = calibrate_scales(scale)
++    return {'p': project_to_world(g['x'], view, g['d']), 's': scale, 'q': rotation_to_quaternion(rotation), 'alpha': g['alpha'], 'c': g['c']}
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Adds an additional optimization phase per training stage. The cost is proportional to the number of supplementary Gaussians and the number of optimization steps. The periodic augmentation (20%) increases the number of primitives to optimize over time [S1, unofficial].
++*   **Time Complexity:** Adds an additional optimization phase per training stage [S1, unofficial]. The cost is proportional to the number of supplementary Gaussians and the number of optimization steps [S1, unofficial]. The periodic augmentation (20%) increases the number of primitives to optimize over time [S1, unofficial].
+ *   **Memory Complexity:** Requires storing pre-rendered images and depth maps for all training views during the initialization phase [S1, unofficial].
+ *   **Strengths:** Effective for reconstructing complex specular radiance and view-dependent details by leveraging image-space error signals [S1, unofficial]. Avoids flattening regularizations by using depth from transmittance drops [S1, unofficial].
+-*   **Limitations:** Requires a differentiable rasterizer capable of emulating 3DGS rendering in 2D space. The back-projection step involves complex geometric operations (clustering, WPCA) which may be computationally intensive [S1, unofficial].
++*   **Limitations:** Requires a differentiable rasterizer capable of emulating 3DGS rendering in 2D space [S1, unofficial]. The back-projection step involves complex geometric operations (clustering, WPCA) which may be computationally intensive [S1, unofficial].
+ *   **When to use:** When standard 3DGS densification fails to capture high-frequency specular details or correct depth ordering in complex scenes [S1, unofficial].
+ 

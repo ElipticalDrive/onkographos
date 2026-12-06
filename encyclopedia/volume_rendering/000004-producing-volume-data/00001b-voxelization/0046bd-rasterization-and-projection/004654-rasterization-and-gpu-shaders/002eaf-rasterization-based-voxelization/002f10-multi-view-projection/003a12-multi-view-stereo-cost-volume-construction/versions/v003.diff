@@ -1,0 +1,116 @@
+--- v002.md
++++ v003.md
+@@ -17,14 +17,14 @@
+ **Data Structures:**
+ *   **Feature Volume $\{Vf_i\}$:** A 3D tensor for each reference view $i$, storing extracted features [S1].
+-*   **Cost Volume $V_c$:** A 3D tensor of shape $(H, W, L)$ or $(R_x, R_y, R_z)$ depending on discretization, storing the final fused feature vector per voxel [S1].
++*   **Cost Volume $V_c$:** A 3D tensor of shape $(H, W, L)$, storing the final fused feature vector per voxel [S1].
+ 
+ **Steps:**
+ 1.  **Feature Extraction:** Extract 2D features from each reference view $i$ using a convolutional network (e.g., Res-UNet) [S1]. Let $f_i^{fe}$ be the feature map for view $i$ [G].
+-2.  **Depth Warping:** For each voxel in the target view's depth range, warp the features from each reference view $i$ to the target view's coordinate system based on the hypothesized depth layer $l \in \{1, \dots, L\}$ [S1]. This produces warped feature vectors $\tilde{f}_i^{fe}$ for each view and depth layer [G].
++2.  **Depth Warping:** For each depth layer $l \in \{1, \dots, L\}$, warp the features from each reference view $i$ to the target view's coordinate system based on the hypothesized depth [S1]. This produces warped feature vectors $\tilde{f}_i^{fe}$ for each view and depth layer [G].
+ 3.  **Global Statistics Calculation:** Compute the mean $\bar{f}^{fe}$ and variance $f^{var}$ of the warped features across all $N$ reference views for each voxel [S1]:
+     $$ \bar{f}^{fe} = \frac{1}{N} \sum_{i=1}^{N} \tilde{f}_i^{fe} $$
+     $$ f^{var} = \frac{1}{N} \sum_{i=1}^{N} (\tilde{f}_i^{fe} - \bar{f}^{fe})^2 $$
+     These statistics represent global information and inter-view differences [S1].
+-4.  **Weight Inference:** Use a Multi-Layer Perceptron (MLP) $f_e$ to infer mixing weights $\{w_i\}$ for each view and compress features [S1]. The MLP takes the concatenated input of the warped feature, the mean feature, and the variance feature [S1]:
++4.  **Weight Inference:** Use a Multi-Layer Perceptron (MLP) $f_e$ to infer mixing weights and compress features [S1]. The MLP takes the concatenated input of the warped feature, the mean feature, and the variance feature [S1]:
+     $$ \tilde{f}_i^{fe} = \text{MLP}_{f_e}(f_i^{fe} \oplus \bar{f}^{fe} \oplus f^{var}) $$
+     Here, $\oplus$ denotes concatenation [S1].
+@@ -36,7 +36,6 @@
+ ```python
+ import torch
+-from typing import List, Tuple
+ 
+-def construct_cost_volume(features: List[torch.Tensor], poses: List[Tuple], L: int) -> torch.Tensor:
++def construct_cost_volume(features: list, poses: list, L: int) -> torch.Tensor:
+     """
+     Construct a multi-view stereo cost volume from N reference views.
+@@ -50,55 +49,58 @@
+     cost_volume = torch.zeros(H, W, L, C)
+ 
+-    # 1. Warp features to target view for each depth layer
+-    warped_features = []
+     for l in range(L):
+-        warped_view = []
++        warped = []
+         for i in range(N):
+-            # [G] Standard perspective projection and bilinear sampling
+-            w_feat = warp_to_target(features[i], poses[i], depth_layer=l)
+-            warped_view.append(w_feat)
+-        warped_features.append(torch.stack(warped_view, dim=0))  # Shape: (N, H, W, C)
++            # [G] Standard inverse projection: map 2D pixel grid to 3D rays,
++            # offset by depth layer l, transform by inverse pose,
++            # project to reference view i, and bilinearly sample features[i].
++            w_feat = warp_to_target(features[i], poses[i], l, H, W, C)
++            warped.append(w_feat)
++        warped_tensor = torch.stack(warped, dim=0)  # Shape: (N, H, W, C)
+ 
+-    # 2. Compute global statistics across views for each depth layer
+-    mean_feat = torch.mean(warped_features, dim=0)  # Shape: (H, W, C)
+-    var_feat = torch.mean((warped_features - mean_feat.unsqueeze(0)) ** 2, dim=0)  # Shape: (H, W, C)
++        # Compute mean and variance across views
++        mean_feat = torch.mean(warped_tensor, dim=0)  # Shape: (H, W, C)
++        var_feat = torch.mean((warped_tensor - mean_feat.unsqueeze(0)) ** 2, dim=0)  # Shape: (H, W, C)
+ 
+-    # 3. MLP inference and fusion for each depth layer
+-    for l in range(L):
+-        w_feats = warped_features[l]  # Shape: (N, H, W, C)
+-        # Concatenate warped feature, mean, and variance for each view
+-        concat_input = torch.cat([w_feats, mean_feat.unsqueeze(0), var_feat.unsqueeze(0)], dim=-1)
+-        # MLP infers mixing weights and compresses features
+-        transformed_feats = MLP(concat_input)  # Shape: (N, H, W, C)
++        # Concatenate warped feature, mean, and variance
++        concat_input = torch.cat([warped_tensor, mean_feat.unsqueeze(0), var_feat.unsqueeze(0)], dim=-1)
++        # [G] Standard MLP implementation for feature compression and weight inference
++        trans_feats = apply_mlp(concat_input)  # Shape: (N, H, W, C)
++
+         # Normalize mixing weights along the view dimension
+-        weights = torch.softmax(transformed_feats.mean(dim=-1), dim=0)  # Shape: (N, H, W)
+-        # Fuse features
+-        fused = torch.sum(weights.unsqueeze(-1).unsqueeze(-1) * transformed_feats, dim=0)  # Shape: (H, W, C)
++        weights = torch.softmax(trans_feats.mean(dim=-1), dim=0)  # Shape: (N, H, W)
++        weights = weights.unsqueeze(-1).unsqueeze(-1)  # Shape: (N, 1, 1)
++
++        # Weighted fusion
++        fused = torch.sum(weights * trans_feats, dim=0)  # Shape: (H, W, C)
+         cost_volume[:, :, l, :] = fused
+     return cost_volume
+ 
+-def warp_to_target(feature: torch.Tensor, pose: Tuple, depth_layer: int) -> torch.Tensor:
+-    # [G] Projects feature map to target view using depth layer l and camera pose
++def warp_to_target(feature: torch.Tensor, pose: torch.Tensor, depth_layer: int, H: int, W: int, C: int) -> torch.Tensor:
++    # [G] Standard computer vision projection routine
+     pass
+ 
+-class MLP(torch.nn.Module):
+-    # [G] Standard feedforward network for feature compression and weight inference
++def apply_mlp(x: torch.Tensor) -> torch.Tensor:
++    # [G] Standard feedforward network with ReLU activations
+     pass
+ ```
+ 
+ **Pitfalls:**
++*   **Depth Resolution:** Depth resolution parameter $L$ (number of depth layers) controls granularity and memory usage [S1].
+ *   **Checkerboard Artifacts:** Using deconvolution (transposed convolution) layers in the UNet processing the cost volume can cause checkerboard artifacts. This is eliminated by replacing deconvolution with combinations of upsampling and convolution layers [S1].
+-*   **Precision:** Warping requires accurate depth-to-pixel mapping. Not given in the sources.
++*   **Precision:** Warping requires accurate depth-to-pixel mapping [G].
++*   **Time Complexity:** Not given in the sources [S1][S2, unofficial].
++*   **Memory Complexity:** Not given in the sources [S1][S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Single-Reference Cost-Volume MVS
+-A lightweight MVS stage using a single reference view per target to recover dense geometry under mobile budgets, addressing sparse tracking clouds [S2, unofficial]. It differs from the standard multi-reference approach by selecting only one reference view to minimize memory and compute, making it suitable for on-device training [S2, unofficial]. Choose this when computational resources are limited or when the input sparse point cloud is too sparse for reliable multi-view initialization [S2, unofficial]. It uses a probabilistic depth range estimation based on 5% and 95% quantiles of sparse BA points, set to $[q_{0.5} \cdot 0.5, q_{0.95} \cdot 1.5]$ [S2, unofficial]. Matching cost uses the Census Transform for illumination robustness, and depth estimation uses plane-sweep with Semi-Global Matching (SGM) aggregation [S2, unofficial]. The reference view is selected to maximize the score:
++A lightweight MVS stage using a single reference view per target to recover dense geometry under mobile budgets, addressing sparse tracking clouds [S2, unofficial]. It differs from the standard multi-reference approach by selecting only one reference view to minimize memory and compute, making it suitable for on-device training [S2, unofficial]. Choose this when computational resources are limited or when the input sparse point cloud is too sparse for reliable multi-view initialization [S2, unofficial]. It uses a probabilistic depth range estimation based on 5% and 95% quantiles of sparse BA points, set to $[q_{0.05} \cdot 0.5, q_{0.95} \cdot 1.5]$ [S2, unofficial]. Matching cost uses the Census Transform for illumination robustness, and depth estimation uses plane-sweep with Semi-Global Matching (SGM) aggregation [S2, unofficial]. The reference view is selected to maximize the score:
+ $$ S_{ref} = \exp\left(-\frac{(b - b_{target})^2}{2\sigma_b^2}\right) \cdot \text{norm}\left(\frac{\alpha}{\alpha_{min}}, 1\right) $$
+ where $b$ is the candidate baseline, $b_{target}$ is the preferred baseline, and $\alpha$ is the viewing angle [S2, unofficial]. Depth maps are filtered at a confidence threshold of 0.4 [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources.
+-*   **Memory Complexity:** Not given in the sources.
++*   **Time Complexity:** Not given in the sources [S1][S2, unofficial].
++*   **Memory Complexity:** Not given in the sources [S1][S2, unofficial].
+ *   **Performance:** Trained on Nvidia GeForce RTX 3090 with batch size 500 for 250,000 steps [S1].
+ *   **Strengths:** Provides rich geometric priors, skips blank areas, and handles illumination variations (with Census Transform) [S1][S2, unofficial].

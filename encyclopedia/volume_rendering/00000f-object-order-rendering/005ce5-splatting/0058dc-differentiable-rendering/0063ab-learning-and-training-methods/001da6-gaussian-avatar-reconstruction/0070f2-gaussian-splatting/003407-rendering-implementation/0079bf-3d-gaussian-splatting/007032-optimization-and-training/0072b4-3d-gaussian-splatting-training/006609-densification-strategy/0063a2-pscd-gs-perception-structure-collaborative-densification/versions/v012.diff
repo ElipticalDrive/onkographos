@@ -1,0 +1,162 @@
+--- v011.md
++++ v012.md
+@@ -1,4 +1,3 @@
+ # PSCD-GS (Perception-Structure Collaborative Densification)
+-Also called: Role-Aware Perception-Structure Collaborative Densification
+ 
+ ## Overview
+@@ -101,9 +100,10 @@
+     return 1.0 / (1.0 + math.exp(-x))
+ 
+-def pscd_gs_densification(G_k, training_views, k, beta_q, tau_g, tau_s, m_min, lambda_e, lambda_d, tau_z, sigma_z, sigma_h, tau_C, K_vis, sigma_X, eps_cal, eps_z, a_P, tau_P, a_Q, tau_Q):
++def pscd_gs_densification(G_k, training_views, k, beta_q, tau_g, tau_s, m_min, lambda_e, lambda_d, tau_z, sigma_z, sigma_h, tau_C, K_vis, sigma_X, eps_cal, eps_z, a_P, tau_P, a_Q, tau_Q, quantile_state):
+     """
+     G_k: List of Gaussian primitives
+     training_views: List of (image, depth, pose) tuples
+     k: Current densification event index
++    quantile_state: Dict storing q_P_low, q_P_high, q_Q_low, q_Q_high from previous step
+     """
+     G_next = []
+@@ -117,12 +117,16 @@
+     for v in training_views:
+         # Perceptual: VGG-16 features [G]
+-        features = v.image # Placeholder for VGG features [G]
++        features = extract_vgg_features(v.image) # [G]
+         
+         # Compute perceptual response R^A_v(u)
+-        A_v = compute_perceptual_response(v.image, features) 
++        grad_features = compute_gradient(features)
++        numerator = np.sum(grad_features**2, axis=0)
++        denominator = np.sum(grad_features**2, axis=0) # Scalar division as per evidence intent
++        response = numerator / (denominator + 1e-6)
++        A_v = robust_normalize(response)
+         A_maps[v.id] = A_v
+         
+         # Structural: Luminance + Depth + Cross-view
+-        Y_v = v.image_to_luminance()
++        Y_v = image_to_luminance(v.image)
+         Z_kv = v.depth
+         E_v = robust_normalize(laplacian_norm(Y_v))
+@@ -138,5 +142,5 @@
+         g_E = normalize_gradient(Y_v)
+         g_D = normalize_gradient(log_depth_gradient(Z_kv))
+-        R_B_kv = (m_min + (1 - m_min) * M_kv) * (lambda_e * outer(g_E, g_E) + lambda_d * outer(g_D, g_D))
++        R_B_kv = (m_min + (1 - m_min) * M_kv)[:, :, np.newaxis] * (lambda_e * np.einsum('ij,ik->ijk', g_E, g_E) + lambda_d * np.einsum('ij,ik->ijk', g_D, g_D))
+         R_B_maps[v.id] = R_B_kv
+ 
+@@ -160,6 +164,6 @@
+ 
+     # Update Quantiles
+-    q_P_low, q_P_high = update_quantile_ema(raw_P, beta_q, k)
+-    q_Q_low, q_Q_high = update_quantile_ema(raw_Q, beta_q, k)
++    q_P_low, q_P_high = update_quantile_ema(raw_P, beta_q, k, quantile_state['q_P_low'], quantile_state['q_P_high'])
++    q_Q_low, q_Q_high = update_quantile_ema(raw_Q, beta_q, k, quantile_state['q_Q_low'], quantile_state['q_Q_high'])
+     
+     # Calibrate
+@@ -218,17 +222,22 @@
+             
+     G_next.extend(new_primitives)
+-    return G_next
++    
++    # Update state for next call
++    quantile_state['q_P_low'] = q_P_low
++    quantile_state['q_P_high'] = q_P_high
++    quantile_state['q_Q_low'] = q_Q_low
++    quantile_state['q_Q_high'] = q_Q_high
++    
++    return G_next, quantile_state
+ 
+ # Helper definitions
+-def compute_perceptual_response(image, features):
+-    # R^A_v(u) = R_Norm_Omega_v ( sum_l beta_l U_pl [ sum_c (grad phi)^2 ] / sum_l beta_l U_pl [ sum_c grad phi grad phi^T ] )
+-    grad_features = compute_gradient(features)
+-    numerator = np.sum(grad_features**2, axis=0)
+-    denominator = np.sum(grad_features * grad_features.T, axis=0) # Approximation
+-    response = numerator / (denominator + 1e-6)
+-    return robust_normalize(response)
++def extract_vgg_features(image):
++    # [G] Placeholder for actual VGG-16 forward pass
++    return np.random.rand(1, 256, 64, 64)
++
++def compute_gradient(features):
++    return np.gradient(features, axis=(2, 3))
+ 
+ def robust_normalize(response):
+-    # Clip at fixed lower/upper quantiles within view and linearly map to [0, 1]
+     q_low = np.percentile(response, 1)
+     q_high = np.percentile(response, 99)
+@@ -240,7 +249,5 @@
+     for v_prime in training_views:
+         if v_prime.id == Z_kv.view_id: continue
+-        # Back-project u from v using Z_kv to v'
+         u_prime, z_transferred = back_project(Z_kv, v_prime.pose)
+-        # Check validity
+         if is_inside_image(u_prime, v_prime) and is_valid_depth(Z_kv, u_prime) and is_valid_depth(z_transferred, u_prime):
+             delta_z = abs(Z_kv[u_prime] - z_transferred[u_prime])
+@@ -249,5 +256,4 @@
+                 a_vv_prime = math.exp(-delta_z / sigma_z) * math.exp(-delta_H / sigma_h)
+                 M_kv += a_vv_prime
+-    # Normalize
+     M_kv = M_kv / (np.sum(M_kv > 0) + 1e-6)
+     return M_kv
+@@ -259,12 +265,9 @@
+ 
+ def aggregate_evidence(g, evidence_maps, training_views):
+-    # Alpha-compositing aggregation
+     total_weight = 0.0
+     aggregated = 0.0
+     for v in training_views:
+         if g.is_visible_in(v):
+-            # Get alpha-compositing contribution weight omega_iv
+             omega_iv = g.alpha_compositing_contribution(v)
+-            # Aggregate evidence at projected location
+             u = g.project_to_image(v)
+             evidence_val = evidence_maps[v.id][u]
+@@ -273,13 +276,12 @@
+     return aggregated / (total_weight + 1e-6)
+ 
+-def update_quantile_ema(raw_scores, beta_q, k):
++def update_quantile_ema(raw_scores, beta_q, k, prev_low, prev_high):
+     if k == 0:
+         return np.percentile(raw_scores, 10), np.percentile(raw_scores, 90)
+-    # Assume previous quantiles are stored in a global state or passed
+-    # For simplicity, we compute new quantiles and blend
+     q_low_new = np.percentile(raw_scores, 10)
+     q_high_new = np.percentile(raw_scores, 90)
+-    # In practice, these would be maintained across calls
+-    return q_low_new, q_high_new
++    q_low = beta_q * prev_low + (1 - beta_q) * q_low_new
++    q_high = beta_q * prev_high + (1 - beta_q) * q_high_new
++    return q_low, q_high
+ 
+ def clone(g):
+@@ -287,5 +289,4 @@
+ 
+ def split(g, direction):
+-    # Sample children from covariance support along direction
+     child1 = Gaussian(center=g.center + direction * 0.5, covariance=g.covariance * 0.5, opacity=g.opacity * 0.5, sh=g.sh)
+     child2 = Gaussian(center=g.center - direction * 0.5, covariance=g.covariance * 0.5, opacity=g.opacity * 0.5, sh=g.sh)
+@@ -299,9 +300,7 @@
+ 
+ def get_dominant_view(g, training_views):
+-    # Return view with highest alpha contribution
+     return max(training_views, key=lambda v: g.alpha_compositing_contribution(v))
+ 
+ def compute_split_direction(g, R_B):
+-    # Eigenvector of R_B corresponding to largest eigenvalue
+     eigenvalues, eigenvectors = np.linalg.eigh(R_B)
+     return eigenvectors[:, -1]
+@@ -309,5 +308,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Adds overhead per densification event due to VGG-16 feature extraction and cross-view reprojection. VGG-16 is frozen and can be cached. Cross-view reliability computation is $O(N_v \cdot N_p)$ where $N_v$ is number of views and $N_p$ is pixels [S1, unofficial].
++*   **Time Complexity:** Adds overhead per densification event due to VGG-16 feature extraction and cross-view reprojection [S1, unofficial]. VGG-16 is frozen and can be cached [S1, unofficial]. Cross-view reliability computation is $O(N_v \cdot N_p)$ where $N_v$ is number of views and $N_p$ is pixels [S1, unofficial].
+ *   **Memory Complexity:** Requires storing evidence maps $A_v, B_{kv}$ and direction tensors $R^B_{v,k}$ for all training views during densification events [S1, unofficial].
+ *   **Performance:** Improves reconstruction quality in texture-rich and geometrically complex regions compared to baseline 3DGS by providing more targeted densification signals [S1, unofficial].
+@@ -316,5 +315,5 @@
+ 
+ ## Background
+-PSCD-GS was introduced as an extension to 3D Gaussian Splatting's adaptive density control. It addresses the limitation of using a single metric (gradient magnitude) for densification, which fails to distinguish between different types of reconstruction errors. By incorporating perceptual (appearance) and structural (geometry) cues, it provides a more nuanced guide for adding and refining Gaussian primitives. The method was proposed in "PSCD-GS: Role-Aware Perception-Structure Collaborative Densification for 3D Gaussian Splatting" [S1, unofficial].
++PSCD-GS was introduced as an extension to 3D Gaussian Splatting's adaptive density control [S1, unofficial]. It addresses the limitation of using a single metric (gradient magnitude) for densification, which fails to distinguish between different types of reconstruction errors [S1, unofficial]. By incorporating perceptual (appearance) and structural (geometry) cues, it provides a more nuanced guide for adding and refining Gaussian primitives [S1, unofficial]. The method was proposed in "PSCD-GS: Role-Aware Perception-Structure Collaborative Densification for 3D Gaussian Splatting" [S1, unofficial].
+ 
+ ## Sources

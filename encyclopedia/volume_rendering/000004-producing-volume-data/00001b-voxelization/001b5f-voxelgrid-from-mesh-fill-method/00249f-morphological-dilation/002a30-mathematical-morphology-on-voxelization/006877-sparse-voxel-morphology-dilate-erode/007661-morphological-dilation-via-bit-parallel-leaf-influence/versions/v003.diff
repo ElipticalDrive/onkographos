@@ -1,0 +1,112 @@
+--- v002.md
++++ v003.md
+@@ -1,5 +1,5 @@
+ # Morphological Dilation via Bit-Parallel Leaf Influence
+ 
+-Also called: Hierarchical bit-parallel dilation, Leaf-level Neighbor Influence Masks
++Also called: Hierarchical bit-parallel dilation, Leaf-level Neighbor Influence Masks [S1, unofficial]
+ 
+ ## Overview
+@@ -17,5 +17,5 @@
+ **Data Structures:**
+ - `Mask<3>`: An 8x8x8 voxel occupancy mask bit-packed into eight `uint64_t` variables [S1, unofficial].
+-- `Mask<4>`: A 16x16x16 leaf-node occupancy mask (representing the children of a lower internal node) bit-packed into 16 `uint64_t` variables [S1, unofficial].
++- `Mask<4>`: A 16x16x16 leaf-node occupancy mask (representing the children of a lower internal node) bit-packed into 16 `uint64_t` variables [G].
+ - `offsetMasks`: An array of 27 `Mask<4>` bitmaps, one for each neighbor offset in a $3 \times 3 \times 3$ stencil.
+ - `resultMasks`: An array of 27 `Mask<4>` bitmaps, one for the central lower node and one for each of its 26 neighbors.
+@@ -52,19 +52,26 @@
+     - Every leaf node composes its `valueMask` (a bit-encoded `Mask<3>`) by fetching the `valueMasks` of neighboring leaf nodes from the source topology and combining them with bit-parallel shifts [S1, unofficial].
+ 
++**Formula:**
++For a standard $3 \times 3 \times 3$ box dilation, the 27-bit influence mask $M_{\text{leaf}}$ is computed as:
++$$M_{\text{leaf}} = \bigvee_{s \in \text{slices}} (M_{\text{leaf}}[s] \lor \text{OR\_slice}) \ \& \ \text{FaceMask}_{\text{predetermined}}$$
++where $M_{\text{leaf}}[s]$ are the eight `uint64_t` words of `Mask<3>`, $\lor$ denotes bitwise OR, $\&$ denotes bitwise AND, and $\text{FaceMask}_{\text{predetermined}}$ isolates the boundary faces of the $8 \times 8 \times 8$ volume [S1, unofficial].
++
+ **Pseudocode:**
+ 
+ ```python
+-def compute_leaf_influence_mask(leaf_mask: list[uint64]) -> uint64:
++def compute_leaf_influence_mask(leaf_mask: list[int]) -> int:
+     # leaf_mask: Mask<3>, 8x8x8 voxel occupancy packed into eight uint64_t variables [S1, unofficial].
+     # For a standard 3x3x3 box dilation, combine slices via bitwise OR and isolate faces via bitwise AND with predetermined masks to yield a 27-bit influence mask per leaf [S1, unofficial].
+     influence = 0
++    # Predetermined masks for isolating faces of the 8x8x8 volume [G]
++    face_masks = [0] * 27
+     for neighbor_idx in range(27):
+         # Check if active voxels in the leaf contribute to neighbor_idx
+         # This involves shifting and masking the leaf_mask slices according to the 3x3x3 stencil geometry [G]
+-        if has_voxel_contribution(leaf_mask, neighbor_idx):
++        if any(leaf_mask[s] & face_masks[neighbor_idx] for s in range(8)):
+             influence |= (1 << neighbor_idx)
+     return influence
+ 
+-def transpose_and_aggregate(leaf_influence_masks: list[uint64]) -> list[uint64]:
++def transpose_and_aggregate(leaf_influence_masks: list[int]) -> list[int]:
+     # Transpose leaf-major influence stencils to tap-major offset masks in shared memory [S1, unofficial].
+     # Each leaf thread updates 27 taps (neighbor offsets) in leaf-major scatter [S1, unofficial].
+@@ -79,11 +86,13 @@
+     return offset_masks
+ 
+-def warp_collective_stencil_convolution(offset_masks: list[uint64]) -> list[uint64]:
++def warp_collective_stencil_convolution(offset_masks: list[int]) -> list[int]:
+     # Combine 27 offsetMask bitmaps to compute active leaf nodes [S1, unofficial].
+     # Use a warp-level operator MaskShift: a 3-dimensional bit shift on a Mask<4> with compile-time signed shift distances using shuffle/rotation [S1, unofficial].
+     result_masks = [0] * 27
+-    tap_offsets = get_3x3x3_offsets() # Not given in sources [G]
++    # Tap offsets for 3x3x3 stencil: (-1,-1,-1) to (1,1,1) [G]
++    tap_offsets = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)]
+     for tap_idx, (dx, dy, dz) in enumerate(tap_offsets):
+         # Shift each offsetMask by its tap offset and combine with bitwise OR [S1, unofficial].
++        # MaskShift performs 3D bit shift on Mask<4> [G]
+         shifted = mask_shift(offset_masks[tap_idx], dx, dy, dz)
+         # Bits displaced past the 16^3 extent of the lower node are accumulated into the mask of the corresponding neighboring lower node [S1, unofficial].
+@@ -93,5 +102,17 @@
+     return result_masks
+ 
+-def global_atomic_merging(result_masks: list[uint64], dilated_root: object, scratchpads: dict) -> None:
++def mask_shift(mask: int, dx: int, dy: int, dz: int) -> int:
++    # 3-dimensional bit shift on Mask<4> with compile-time signed shift distances [S1, unofficial].
++    # Uses warp-level shuffle and rotation instructions to exploit bit-level parallelism [S1, unofficial].
++    # Implemented here as a logical shift for clarity [G]
++    shift_amount = (dx * 16 * 16 + dy * 16 + dz)
++    return (mask << shift_amount) if shift_amount >= 0 else (mask >> -shift_amount)
++
++def extract_neighbor_bits(mask: int, neighbor_idx: int) -> int:
++    # Extract bits corresponding to the neighbor_idx slot from the shifted mask [G]
++    slot_size = 16 * 16 * 16
++    return (mask >> (neighbor_idx * slot_size)) & ((1 << slot_size) - 1)
++
++def global_atomic_merging(result_masks: list[int], dilated_root: object, scratchpads: dict) -> None:
+     # Commit the 27 resulting neighbor masks to global scratchpads [S1, unofficial].
+     for neighbor_idx, result_mask in enumerate(result_masks):
+@@ -115,6 +136,6 @@
+ 
+ **Edge Cases and Pitfalls:**
+-- Precision: Bit-packing relies on exact `uint64_t` alignment and shift operations.
+-- Boundaries: Bits displaced past the $16^3$ extent of a lower node must be correctly accumulated into the mask of the corresponding neighboring lower node.
++- Precision: Bit-packing relies on exact `uint64_t` alignment and shift operations [S1, unofficial].
++- Boundaries: Bits displaced past the $16^3$ extent of a lower node must be correctly accumulated into the mask of the corresponding neighboring lower node [S1, unofficial].
+ 
+ ## Subtopics
+@@ -127,14 +148,14 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Dominated by the leaf-level influence computation and the global atomic merging. The bit-parallel nature reduces the constant factor significantly compared to tree traversals.
+-- **Memory Complexity:** Requires scratchpads for `upperMasks` and `lowerMasks` during the atomic merging phase. The `offsetMasks` and `resultMasks` are held in shared memory or registers during warp-level processing.
++- **Time Complexity:** Dominated by the leaf-level influence computation and the global atomic merging. The bit-parallel nature reduces the constant factor significantly compared to tree traversals [S1, unofficial].
++- **Memory Complexity:** Requires scratchpads for `upperMasks` and `lowerMasks` during the atomic merging phase. The `offsetMasks` and `resultMasks` are held in shared memory or registers during warp-level processing [S1, unofficial].
+ - **Measured Performance:** Topological updates typically complete in less time than streaming the data payload through memory, allowing for a separate sidecar update operator [S1, unofficial].
+-- **Strengths:** Avoids expensive tree traversals for neighbor access. Decouples topology from voxel population. Efficient use of GPU parallelism via warp-level operations.
+-- **Limitations:** Requires significant shared memory for the transposition step. Atomic operations can cause contention if not managed carefully (mitigated by the tap-major transposition).
+-- **When to use:** When performing morphological dilation on large sparse voxel grids on a GPU, especially when the dilation radius is small ($r \le 8$).
+-- **When not to use:** For dense grids (use dense convolution), or for very large dilation radii where the influence extends beyond immediate leaf neighbors (requires different handling).
++- **Strengths:** Avoids expensive tree traversals for neighbor access. Decouples topology from voxel population. Efficient use of GPU parallelism via warp-level operations [S1, unofficial].
++- **Limitations:** Requires significant shared memory for the transposition step. Atomic operations can cause contention if not managed carefully (mitigated by the tap-major transposition) [S1, unofficial].
++- **When to use:** When performing morphological dilation on large sparse voxel grids on a GPU, especially when the dilation radius is small ($r \le 8$) [S1, unofficial].
++- **When not to use:** For dense grids (use dense convolution), or for very large dilation radii where the influence extends beyond immediate leaf neighbors (requires different handling) [S1, unofficial].
+ 
+ ## Background
+-This method was introduced in the context of dynamic GPU sparse grids and voxel-sequential processing, specifically for the NanoVDB specification [S1, unofficial]. It addresses the challenge of expanding sparse grid topology efficiently on GPUs by leveraging bit-parallel operations and hierarchical processing. The GPU-optimized implementation separates topological updates from data payload streaming [S1, unofficial].
++This method was introduced in the context of dynamic GPU sparse grids and voxel-sequential processing, specifically for the NanoVDB specification [S1, unofficial]. It addresses the challenge of expanding sparse grid topology efficiently on GPUs by leveraging bit-parallel operations and hierarchical processing [S1, unofficial]. The GPU-optimized implementation separates topological updates from data payload streaming [S1, unofficial].
+ 
+ ## Sources

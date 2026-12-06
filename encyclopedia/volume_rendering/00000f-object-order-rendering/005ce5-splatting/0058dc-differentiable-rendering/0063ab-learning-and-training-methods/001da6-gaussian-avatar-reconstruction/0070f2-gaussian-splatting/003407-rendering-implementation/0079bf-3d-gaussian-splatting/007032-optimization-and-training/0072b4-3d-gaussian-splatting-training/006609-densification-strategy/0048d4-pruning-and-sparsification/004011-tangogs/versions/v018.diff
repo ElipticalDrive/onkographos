@@ -1,0 +1,189 @@
+--- v017.md
++++ v018.md
+@@ -1,5 +1,4 @@
+ # TangoGS
+ 
+-Also called: Gauss What You Need
+ 
+ ## Overview
+@@ -8,13 +7,13 @@
+ ## How it works
+ **Inputs:**
+-- Sparse reconstruction model (tracks, image list).
+-- Training images (resolution $W \times H$).
+-- Training configuration (total iterations, seeds).
++- Sparse reconstruction model (tracks, image list) [S1, unofficial].
++- Training images (resolution $W \times H$) [S1, unofficial].
++- Training configuration (total iterations, seeds) [S1, unofficial].
+ 
+ **Outputs:**
+-- A set of 3D Gaussians optimized for the scene.
++- A set of 3D Gaussians optimized for the scene [S1, unofficial].
+ 
+ **Data Structures:**
+-- **Gaussian Population:** Parameters (position, covariance, opacity, SH coefficients) and Adam optimizer buffers.
++- **Gaussian Population:** Parameters (position, covariance, opacity, SH coefficients) and Adam optimizer buffers [S1, unofficial].
+ - **Cluster Alignment:** Parameters are organized into Morton-ordered groups of 128 elements to align with batch removal operations [S1, unofficial].
+ - **Sensitivity Scores:** Accumulated per-Gaussian scores during the backward pass, stored in a buffer aligned with the Gaussian population [S1, unofficial].
+@@ -33,6 +32,6 @@
+ 
+ 1. **Calculate Learning Allowance:**
+-   Compute the track-adjusted pixel count $\Pi_{\text{adj}}$ from the sparse model. The linear allowance $T_{\text{lin}}$ is:
+-   $$ T_{\text{lin}} = \text{round} \left[ 0.90 \cdot \text{round}(0.07040234 \cdot \Pi_{\text{adj}}) \right] $$
++   Compute the track-adjusted pixel count from the sparse model. The linear allowance $T_{\text{lin}}$ is:
++   $$ T_{\text{lin}} = \text{round} \left[ 0.90 \cdot \text{round}(0.07040234 \cdot N_{\text{img}}) \right] $$
+    The cap allowance $T_{\text{cap}}$ is:
+    $$ T_{\text{cap}} = \text{round} \left[ T_{\text{ref}} \cdot \left( \frac{T_{\text{lin}}}{T_{\text{ref}}} \right)^{0.5} \right] $$
+@@ -44,5 +43,5 @@
+ 3. **Training Loop (Iterative):**
+    For each training iteration:
+-   - Render image and compute photometric loss.
++   - Render image and compute photometric loss [S1, unofficial].
+    - Backward pass: Accumulate sensitivity scores for each Gaussian. The scoring kernel substitutes a unit upstream image multiplier during the loss backward pass [S1, unofficial].
+    - Update parameters using Adam. Apply opacity decay (factor 0.5, floor 1/128) instead of reset [S1, unofficial]. Reduce SH learning rate by divisor 20 [S1, unofficial].
+@@ -51,5 +50,5 @@
+    After processing all training views (one epoch):
+    - Compute mean per-image PSNR $P$ over the training views [S1, unofficial].
+-   - Check if a growth or pruning event is scheduled.
++   - Check if a growth or pruning event is scheduled [S1, unofficial].
+ 
+ 5. **Growth Event (Densification):**
+@@ -82,62 +81,56 @@
+ ```python
+ def train_tango_gs(scene, total_iterations, seeds):
+-    # 1. Pre-compute Allowance
+-    pi_adj = compute_track_adjusted_pixels(scene.sparse_model)
+-    t_lin = round(0.90 * round(0.07040234 * pi_adj))
++    import random
++    random.seed(seeds[0]) # [G] Fix training-view order and stochastic draws
++    
++    N_img = scene.image_count # Capture image count including held-out images
++    t_lin = round(0.90 * round(0.07040234 * N_img))
+     t_ref = 2462476
+     t_cap = round(t_ref * (t_lin / t_ref) ** 0.5)
+     
+-    # 2. Initialize
+-    gaussians = initialize_from_sfm(scene.sparse_model)
+-    set_seeds(seeds)
+-    sensitivity_scores = zeros_like(gaussians.opacity)
++    gaussians = scene.sparse_model.points # [G] Initialize from SfM points
++    sensitivity_scores = [0.0] * len(gaussians)
++    views = scene.training_views
++    epoch_size = len(views)
+     
+-    # 3. Training Loop
+     for iter in range(total_iterations):
+-        view = get_next_training_view(iter)
++        view = views[iter % epoch_size]
++        rendered_img = render(gaussians, view) # [G] Standard differentiable rasterization
++        loss = photometric_loss(rendered_img, view.gt) # [G] Standard photometric loss
++        loss.backward() # [G] Standard gradient computation
+         
+-        # Forward
+-        rendered_img = render(gaussians, view)
+-        loss = photometric_loss(rendered_img, view.gt)
+-        
+-        # Backward with Sensitivity Scoring
+-        # Substitute unit upstream multiplier for sensitivity accumulation
+-        loss.backward(sensitivity_mode=True)
+-        
+-        # Update
+-        update_adam(gaussians)
+-        apply_opacity_decay(gaussians, factor=0.5, floor=1/128)
+-        apply_sh_lr_divisor(gaussians, divisor=20)
+-        
+-        # Epoch boundary check
+-        if is_epoch_end(iter):
+-            p = compute_mean_psnr(gaussians, scene.training_views)
++        for i, g in enumerate(gaussians):
++            sensitivity_scores[i] += g.opacity * g.gradient_magnitude # [G] Accumulate opacity-weighted effect
+             
+-            # Growth Schedule: 5 epochs apart (scaled)
+-            if is_growth_event(iter):
++        update_adam(gaussians) # [G] Standard Adam optimizer step
++        for g in gaussians:
++            g.opacity = max(1/128, g.opacity * 0.5) # Opacity decay
++            g.sh_lr /= 20 # SH learning-rate divisor
++            
++        if (iter + 1) % epoch_size == 0:
++            p = compute_mean_psnr(gaussians, scene.validation_views) # [G] Render held-out views and compute PSNR
++            
++            epochs_elapsed = (iter + 1) // epoch_size
++            spacing = max(1, 150 // max(1, total_iterations // epoch_size))
++            
++            if 0.02 * total_iterations <= iter <= 0.80 * total_iterations and epochs_elapsed % spacing == 0:
+                 rho = compute_rho(p)
+                 t_adapt = rho * t_cap
+-                densify_budgeted(gaussians, t_adapt, grad_threshold=0.001)
++                densify_budgeted(gaussians, t_adapt, grad_threshold=0.001) # [G] Split/clone Gaussians with gradient > 0.001
+                 
+-            # Pruning Schedule: Starts at 9%
+-            if is_prune_event(iter):
++            if iter >= 0.09 * total_iterations and epochs_elapsed % spacing == 0:
+                 rho = compute_rho(p)
+                 if rho < 1.0:
+-                    # Rank pre-growth gaussians
+-                    scores = get_accumulated_sensitivity_scores()
+-                    indices = argsort_descending(scores)
++                    indices = sorted(range(len(gaussians)), key=lambda i: sensitivity_scores[i], reverse=True)
+                     n_keep = int(len(gaussians) * rho)
+-                    n_keep = (n_keep // 128) * 128 # Round down to multiple of 128
++                    n_keep = (n_keep // 128) * 128
++                    if n_keep < 0.1 * len(gaussians):
++                        continue # Guard abort >90% removal
++                    keep_indices = set(indices[:n_keep])
++                    gaussians = [g for i, g in enumerate(gaussians) if i in keep_indices]
++                    sensitivity_scores = [sensitivity_scores[i] for i in range(len(gaussians))]
++                    reclustering(gaussians, group_size=128) # [G] Recluster into Morton-ordered groups of 128
+                     
+-                    if n_keep < 0.1 * len(gaussians):
+-                        abort_pruning() # Guard >90% removal
+-                    else:
+-                        keep_indices = indices[:n_keep]
+-                        gaussians = filter_gaussians(gaussians, keep_indices)
+-                        reclustering(gaussians, group_size=128)
+-                        
+-    # 4. Final Selection
+-    # Densification ends at 80%
+-    if is_final_selection(iter):
++    if iter >= 0.80 * total_iterations:
+         rho = compute_rho(p)
+         s = 1.7
+@@ -146,17 +139,13 @@
+         n_pre = len(gaussians)
+         n_g = n_pre * (f ** h)
+-        
+-        scores = get_accumulated_sensitivity_scores()
+-        indices = argsort_descending(scores)
++        indices = sorted(range(len(gaussians)), key=lambda i: sensitivity_scores[i], reverse=True)
+         n_g = int(n_g)
+-        final_indices = indices[:n_g]
+-        gaussians = filter_gaussians(gaussians, final_indices)
++        keep_indices = set(indices[:n_g])
++        gaussians = [g for i, g in enumerate(gaussians) if i in keep_indices]
+         
+     return gaussians
+ 
+ def compute_rho(psnr):
+-    # Intercept rounded to 0.7382, threshold ~19.995 dB
+-    rho = 0.7382 - 0.0075 * psnr
+-    return max(1.0, rho) # Implicitly, if psnr <= 19.995, rho >= 1
++    return max(1.0, 0.7382 - 0.0075 * psnr)
+ ```
+ 
+@@ -170,11 +159,11 @@
+ - **Memory Complexity:** Proportional to the final Gaussian count $N_G$. TangoGS typically uses 48% fewer Gaussians than baselines like LeGS on standard scenes [S1, unofficial].
+ - **Performance:** Matches the mean PSNR of the best-performing baseline (LeGS) on 13 standard benchmark scenes [S1, unofficial]. Automatically scales to larger models on 8 large captures without retuning [S1, unofficial].
+-- **Strengths:** Single configuration for all scenes; no per-capture tuning; handles varying capture sizes robustly; reduces memory footprint.
++- **Strengths:** Single configuration for all scenes; no per-capture tuning; handles varying capture sizes robustly; reduces memory footprint [S1, unofficial].
+ - **Limitations:** Requires accurate sparse reconstruction (tracks) for allowance calculation; sensitivity scoring relies on LiteGS implementation details [S1, unofficial].
+-- **When to use:** When deploying 3DGS across diverse captures with unknown complexity and limited tuning resources.
+-- **When not to use:** When strict real-time inference constraints require a fixed, pre-determined model size independent of training quality feedback.
++- **When to use:** When deploying 3DGS across diverse captures with unknown complexity and limited tuning resources [S1, unofficial].
++- **When not to use:** When strict real-time inference constraints require a fixed, pre-determined model size independent of training quality feedback [S1, unofficial].
+ 
+ ## Background
+-TangoGS was introduced in the paper "Gauss What You Need: Compact Gaussian Splatting Across Scene Scales" [S1, unofficial]. It builds on the Adaptive Density Control principles of 3D Gaussian Splatting [16882-3d-gaussian-splatting-optimization-heuristics.md] and integrates sensitivity-based pruning from LiteGS/Speedy-Splat [S1, unofficial]. The method addresses the limitation of fixed Gaussian counts by deriving a scale-invariant budget from capture metadata and refining it with training quality metrics.
++TangoGS was introduced in the paper "Gauss What You Need: Compact Gaussian Splatting Across Scene Scales" [S1, unofficial]. It builds on the Adaptive Density Control principles of 3D Gaussian Splatting [16882-3d-gaussian-splatting-optimization-heuristics.md] and integrates sensitivity-based pruning from LiteGS/Speedy-Splat [S1, unofficial]. The method addresses the limitation of fixed Gaussian counts by deriving a scale-invariant budget from capture metadata and refining it with training quality metrics [S1, unofficial].
+ 
+ ## Sources

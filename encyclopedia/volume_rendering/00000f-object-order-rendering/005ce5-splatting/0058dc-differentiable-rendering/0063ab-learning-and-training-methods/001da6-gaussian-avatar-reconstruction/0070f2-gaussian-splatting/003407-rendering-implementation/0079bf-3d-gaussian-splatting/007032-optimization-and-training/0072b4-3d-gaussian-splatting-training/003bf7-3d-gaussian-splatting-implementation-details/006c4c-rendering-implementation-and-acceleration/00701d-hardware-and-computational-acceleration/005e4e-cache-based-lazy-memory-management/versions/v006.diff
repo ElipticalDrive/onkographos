@@ -1,0 +1,217 @@
+--- v005.md
++++ v006.md
+@@ -4,139 +4,93 @@
+ 
+ ## Overview
+-Cache-based Lazy Memory Management (CLM) is a memory offloading system that enables 3D Gaussian Splatting (3DGS) training on single consumer-grade GPUs by exploiting the inherent sparsity of Gaussian access patterns [S1]. Unlike naive offloading strategies that load the entire scene representation into GPU memory, CLM keeps Gaussians in CPU memory and loads only the subset accessed by the current training view, overlapping communication with computation to hide latency [S1]. This approach allows training scenes with up to 100 million Gaussians on hardware with only 24GB of VRAM, such as the NVIDIA RTX 4090, without requiring multi-GPU setups or compromising rendering quality [S1].
++Cache-based Lazy Memory Management (CLM) is a memory offloading strategy that enables the training of large-scale 3D Gaussian Splatting (3DGS) scenes on a single consumer-grade GPU by keeping the majority of Gaussians in CPU memory and loading them only when necessary [S1]. It distinguishes itself from naive offloading approaches by exploiting the inherent sparsity of 3DGS memory access patterns, using ahead-of-time computation of Gaussian subsets, caching overlapping Gaussians between views, and scheduling iterations to exploit spatial locality, thereby overlapping communication with computation to hide overheads [S1].
+ 
+ ## How it works
+-CLM addresses the memory barrier of 3DGS by treating the scene as a sparse dataset where each training iteration (view) only interacts with a small fraction of the total Gaussians [S1]. The method relies on four key observations about the 3DGS training pipeline: (1) the set of Gaussians accessed by a view can be computed ahead-of-time; (2) there is substantial overlap in Gaussian access between different views; (3) training exhibits spatial locality, meaning views in the same region access similar Gaussians; and (4) gradient computation and parameter updates can be overlapped with communication [S1].
++**Inputs:** A set of posed training images (views) and their corresponding camera parameters; a large scene representation consisting of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ stored primarily in CPU memory.
++**Outputs:** Updated Gaussian parameters (position, covariance, spherical harmonics, opacity) stored in CPU memory, with a subset actively resident in GPU memory for the current iteration.
+ 
+-### Inputs and Outputs
+-- **Inputs**: A set of posed training images (views) with known camera positions and orientations; a 3DGS scene representation consisting of $N$ Gaussians stored in CPU memory.
+-- **Outputs**: Updated Gaussian parameters (position, covariance, spherical harmonics, opacity) optimized via gradient descent.
++**Data Structures and Layout:**
++Each 3D Gaussian $G_i$ consists of 59 learnable parameters [S1]. These are stored in a structure of size $59 \times 16$ bytes per Gaussian in the model state [S1]. The breakdown is:
++*   **3D Position:** 3 parameters.
++*   **Covariance (Scale + Rotation):** 3 + 4 = 7 parameters.
++*   **Spherical Harmonics (Color):** 48 parameters.
++*   **Opacity:** 1 parameter.
++*   **Total:** 59 parameters [S1].
+ 
+-### Data Structures and Layout
+-Each 3D Gaussian consists of 59 learnable parameters [S1]. These parameters are stored in CPU memory and transferred to the GPU only when necessary [S1].
++Memory layout per parameter:
++*   Parameter value: 4 bytes (float).
++*   Gradient: 4 bytes (float).
++*   Optimizer state (Adam): 2 additional versions, each 4 bytes (float).
++*   Total per parameter: 16 bytes [S1].
++*   Total memory per Gaussian: $59 \times 16 = 944$ bytes [S1].
+ 
+-**Gaussian Parameter Layout (Table 1 in [S1]):**
+-- **3D Position**: 3 parameters.
+-- **Covariance (Scale + Rotation)**: 3 + 4 = 7 parameters.
+-- **Spherical Harmonics (Color)**: 48 parameters.
+-- **Opacity**: 1 parameter.
+-- **Total**: 59 parameters per Gaussian.
++**Algorithm Steps:**
++1.  **Ahead-of-Time Access Computation:** For each training view, compute the set of Gaussians that will be accessed (rasterized) by that view. This allows the system to know exactly which subset of Gaussians needs to be loaded onto the GPU for a specific iteration [S1].
++2.  **Overlap Communication and Computation:** Schedule the loading of Gaussians for iteration $t+1$ to overlap with the GPU computation of iteration $t$. This hides the CPU-GPU communication latency [S1].
++3.  **Cache Overlapping Gaussians:** Identify Gaussians that are accessed by multiple different views. Cache these overlapping Gaussians in GPU memory so they do not need to be reloaded for subsequent views that access them, reducing communication volume [S1].
++4.  **Spatial Locality Scheduling:** Order the training iterations (views) such that consecutive views are spatially close. Since views in the same region access the same Gaussians, this maximizes the hit rate of the cached Gaussian subset across successive iterations, minimizing overall communication volume [S1].
++5.  **Overlap Gradient Computation and Parameter Update:** Exploit spatial locality to overlap the back-propagation (gradient computation) phase with a substantial portion of the Gaussian parameter update phase, further hiding CPU-GPU communication overhead [S1].
+ 
+-**Memory Calculation:**
+-During training, each parameter requires storage for:
+-1. The parameter value itself.
+-2. Its gradient.
+-3. Two additional versions for the Adam optimizer state [S1].
++**Pseudocode:**
++```python
++# Global state
++cpu_gaussians = LoadAllGaussiansFromDisk() # N Gaussians in CPU memory
++gpu_cache = EmptyCache() # Subset of Gaussians currently on GPU
++current_view_index = 0
++next_view_indices = ComputeAccessSets(cpu_gaussians, camera_poses) # Pre-compute which Gaussians each view needs
+ 
+-Each value is a 4-byte floating-point number. Thus, each parameter consumes $4 \times 4 = 16$ bytes [S1].
+-The total memory required for $N$ Gaussians is:
+-$$ \text{Memory} = N \times 59 \times 16 \text{ bytes} $$
+-Or equivalently:
+-$$ \text{Memory} = N \times 59 \times 4 \times 4 \text{ bytes} $$
+-[S1]
++def train_iteration(view_idx):
++    global current_view_index, gpu_cache
++    
++    # Step 1: Determine required Gaussians for the current view
++    required_gaussians = next_view_indices[view_idx]
++    
++    # Step 2: Load required Gaussians into GPU cache
++    # This operation overlaps with the previous iteration's computation
++    gpu_cache.Load(required_gaussians, cpu_gaussians)
++    
++    # Step 3: Render the view using the cached Gaussians
++    rendered_image = Render3DGS(gpu_cache, camera_poses[view_idx])
++    
++    # Step 4: Compute loss and back-propagate gradients
++    loss = ComputeLoss(rendered_image, ground_truth_images[view_idx])
++    gradients = BackProp(loss)
++    
++    # Step 5: Update parameters
++    # Overlap this with the loading of the next view's Gaussians
++    UpdateGaussians(gpu_cache, gradients)
++    
++    # Step 6: Schedule next view based on spatial locality
++    next_view_idx = SelectNextView(view_idx, next_view_indices)
++    current_view_index = next_view_idx
++    
++    # Trigger async load for the next view if not already started
++    if next_view_idx != view_idx:
++        next_required = next_view_indices[next_view_idx]
++        gpu_cache.AsyncLoad(next_required, cpu_gaussians)
+ 
+-### Operating Steps
+-The CLM offloading strategy executes the following steps to minimize CPU-GPU communication overhead [S1]:
+-
+-1. **Ahead-of-Time Access Computation**: For each training view, compute the set of Gaussians that will be accessed (rasterized) during the forward pass. This allows the system to know exactly which data needs to be loaded before the iteration begins [S1].
+-2. **Caching Overlapping Gaussians**: Identify Gaussians that are accessed by multiple views. Cache these overlapping Gaussians in GPU memory to avoid reloading them for subsequent views that access the same subset [S1].
+-3. **Spatial Locality Scheduling**: Schedule training iterations (views) such that consecutive views are spatially close. This maximizes the reuse of cached Gaussians across successive iterations, minimizing the total volume of data transferred between CPU and GPU [S1].
+-4. **Overlapping Gradient Computation and Updates**: Exploit spatial locality to overlap the gradient computation phase with the Gaussian parameter update phase. This allows the CPU to continue processing while the GPU is busy, further hiding communication latency [S1].
+-5. **Pipeline Execution**:
+-    - **Step A**: Load the pre-computed subset of Gaussians for the current view from CPU to GPU.
+-    - **Step B**: Perform forward pass (rasterization) and loss computation on the GPU.
+-    - **Step C**: Compute gradients on the GPU.
+-    - **Step D**: Transfer gradients and necessary parameters back to CPU for Adam optimizer update.
+-    - **Step E**: Overlap Step A of the next iteration with Step D of the current iteration if possible [S1].
+-
+-### Pseudocode
+-The following pseudocode illustrates the CLM training loop, incorporating the offloading strategy. It assumes a `Scene` object managing CPU memory and a `GPU` object managing VRAM.
+-
+-```python
+-def train_clm(scene, views, optimizer, num_iterations):
+-    """
+-    Train 3DGS using Cache-based Lazy Memory Management.
+-    
+-    Args:
+-        scene: Object containing all N Gaussians in CPU memory.
+-        views: List of training views (camera poses).
+-        optimizer: Adam optimizer instance.
+-        num_iterations: Number of training steps.
+-    """
+-    # Initialize GPU state (empty initially)
+-    gpu_gaussians = {} 
+-    # Cache for overlapping Gaussians to reduce communication
+-    
+-    for iteration in range(num_iterations):
+-        view = views[iteration % len(views)]
+-        
+-        # Step 1: Compute access set ahead-of-time
+-        # Determine which Gaussians are visible/active for this view
+-        accessed_indices = scene.compute_access_set(view)
+-        
+-        # Step 2: Handle Caching and Loading
+-        # Identify which accessed Gaussians are already in GPU cache
+-        cached_indices = set(gpu_gaussians.keys()) & set(accessed_indices)
+-        missing_indices = set(accessed_indices) - cached_indices
+-        
+-        # Load missing Gaussians from CPU to GPU
+-        # This communication is overlapped with previous iteration's computation
+-        if missing_indices:
+-            load_gaussians_to_gpu(scene, missing_indices, gpu_gaussians)
+-            
+-        # Step 3: Forward Pass and Backward Pass on GPU
+-        # Render image using only the loaded Gaussians
+-        rendered_image = render_gaussians(gpu_gaussians, view)
+-        loss = compute_loss(rendered_image, view.gt_image)
+-        gradients = compute_gradients(loss, gpu_gaussians, view)
+-        
+-        # Step 4: Update Parameters on CPU
+-        # Transfer gradients and parameters back to CPU for Adam update
+-        # This step is overlapped with the loading of the next iteration's Gaussians
+-        update_gaussians_on_cpu(scene, gradients, optimizer)
+-        
+-        # Note: In a real implementation, Step 4 (CPU update) and 
+-        # the loading of the next iteration's Gaussians (Step 2) 
+-        # are pipelined to hide communication latency [S1].
++# Main training loop
++for epoch in range(num_epochs):
++    for view_idx in GetScheduledViewOrder():
++        train_iteration(view_idx)
+ ```
+ 
+-### Parameters and Typical Values
+-- **Gaussian Parameter Count**: 59 per Gaussian [S1].
+-- **Memory per Parameter**: 16 bytes (4 bytes for value, 4 for gradient, 8 for optimizer state) [S1].
+-- **Hardware**: Tested on NVIDIA RTX 4090 (24GB VRAM) [S1].
+-- **Scene Scale**: Successfully trained scenes with 100 million to 102 million Gaussians [S1].
+-- **Baseline Capacity**: An RTX 4090 can store only up to 26 million Gaussians in model state alone, ignoring activations and buffers [S1].
+-
+-### Edge Cases and Pitfalls
+-- **Naive Offloading Overhead**: Simply offloading all Gaussians to CPU and loading them per iteration incurs significant performance overhead due to CPU-GPU communication latency and the time required to run the Adam optimizer on the CPU [S1].
+-- **Memory Proportionality**: Naive offloading fails to scale because it still requires loading all Gaussians into GPU memory during the update phase, keeping GPU memory requirements proportional to the total number of Gaussians [S1].
+-- **Precision**: The method relies on 32-bit floating-point numbers for parameters, gradients, and optimizer states [S1].
+-
+-## Subtopics
+-
+-### [RoofGS](9830-roofgs.md)
+-A method for optimizing 3DGS rendering performance.
+-
+-### [Tile-Based Comparison-Free Sorting](9991-tile-based-comparison-free-sorting.md)
+-An acceleration technique for sorting Gaussians during rasterization.
+-
+-### [Distributed Training and Sharding](15108-distributed-training-and-sharding.md)
+-A multi-GPU approach to scaling 3DGS training.
+-
+-### [Cache-Less Memory (CLM)](17594-cache-less-memory-clm.md)
+-A related memory management technique.
++**Edge Cases and Pitfalls:**
++*   **Naive Offloading Overhead:** Simply loading all Gaussians to the GPU or offloading all updates to the CPU without overlapping incurs significant performance overhead due to CPU-GPU communication and the slowness of running the Adam optimizer on the CPU [S1].
++*   **Memory Capacity:** A consumer-grade GPU like the RTX 4090 (24GB) can store only up to 26 million Gaussians in model state alone, ignoring activation state and temporary buffers [S1]. Scenes with more than this (e.g., 100+ million) require CLM.
++*   **Precision:** The method relies on 32-bit floating-point numbers for parameters, gradients, and optimizer states [S1].
+ 
+ ## Operating characteristics
+-- **Time Complexity**: The method reduces the per-iteration memory footprint to $O(k)$, where $k$ is the number of Gaussians accessed by the current view, rather than $O(N)$ for the total scene size [S1]. However, the communication overhead is hidden via pipelining [S1].
+-- **Memory Complexity**: GPU memory usage is bounded by the maximum number of Gaussians accessed by any single view, allowing scenes with 100M+ Gaussians to fit on a 24GB GPU [S1]. CPU memory usage remains $O(N)$ [S1].
+-- **Measured Performance**: CLM trains a scene with 102 million Gaussians on a single RTX 4090 [S1]. It achieves state-of-the-art reconstruction quality [S1].
+-- **Scaling**: Scales to large scenes without multi-GPU setups [S1].
+-- **Strengths**: Enables training of large scenes on consumer hardware; maintains high rendering quality; reduces GPU memory requirements significantly compared to naive offloading [S1].
+-- **Limitations**: Performance overhead exists due to CPU-GPU communication, though it is mitigated by overlapping [S1]. Requires careful scheduling based on spatial locality [S1].
+-- **When to Use**: When training large 3DGS scenes on a single GPU with limited VRAM.
+-- **When Not to Use**: When multi-GPU setups are available and memory is not a constraint, or when real-time rendering speed is prioritized over training scalability.
++*   **Time Complexity:** The communication overhead is hidden by overlapping CPU-GPU data transfer with GPU computation and CPU-based gradient updates [S1].
++*   **Memory Complexity:** GPU memory usage is proportional to the number of Gaussians accessed by a single view (or a small batch of spatially close views), not the total number of Gaussians $N$ [S1]. CPU memory usage is proportional to $N$ [S1].
++*   **Measured Performance:** CLM successfully trains a scene with 102 million Gaussians on a single consumer-grade GPU (RTX 4090) [S1]. It achieves state-of-the-art reconstruction quality [S1].
++*   **Scaling:** Scales to large scenes (100+ million Gaussians) on a single GPU, whereas naive approaches fail due to memory limits [S1].
++*   **Strengths:** Enables training of very large scenes on consumer hardware; maintains rendering quality; reduces GPU memory requirements compared to naive offloading [S1].
++*   **Limitations:** Requires pre-computation of access sets; relies on spatial locality for optimal performance; implementation complexity is higher than standard 3DGS [S1].
++*   **When to use:** When training 3DGS scenes that exceed the GPU memory capacity of a single consumer-grade GPU (e.g., >26 million Gaussians on an RTX 4090) [S1].
++*   **When not to use:** For small scenes that fit entirely in GPU memory, the overhead of managing the cache and scheduling may not provide significant benefits over standard in-GPU training [S1].
+ 
+ ## Background
+-CLM was introduced in the paper "CLM: Removing the GPU Memory Barrier for 3D Gaussian Splatting," accepted to ASPLOS ’26 [S1]. The work addresses the challenge of scaling 3D Gaussian Splatting, a novel view synthesis technique, to large and intricate scenes [S1]. Prior methods either required multiple GPUs or compromised rendering quality by pruning Gaussians [S1]. CLM leverages the inherent sparsity of 3DGS memory access patterns to enable training on single consumer-grade GPUs [S1].
++CLM was introduced in the paper "CLM: Removing the GPU Memory Barrier for 3D Gaussian Splatting" by Hexu and Xiwen, accepted to ASPLOS ’26 [S1]. The work addresses the memory barrier in 3DGS, where representing complex scenes requires more memory than available on most consumer GPUs [S1]. It builds on the observation that 3DGS computation is inherently sparse, with each iteration accessing only a small subset of the scene's Gaussians [S1].
+ 
+ ## Sources

@@ -1,0 +1,226 @@
+--- v011.md
++++ v012.md
+@@ -39,5 +39,5 @@
+ 
+ 4.  **Low-Resolution Feature Rendering:**
+-    Render a low-resolution feature map by aggregating features along rays. For a ray $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$, compute the aggregated feature vector $\mathbf{A}(\mathbf{r})$:
++    Render a low-resolution feature map by aggregating features along rays [S2, unofficial]. For a ray $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$, compute the aggregated feature vector $\mathbf{A}(\mathbf{r})$:
+     $$ \mathbf{A}(\mathbf{r}) = \int_0^\infty p_w(t) \cdot \phi_w^{n_\sigma}(\mathbf{r}(t)) \, dt $$
+     where the transmittance and density weight $p_w(t)$ is:
+@@ -56,9 +56,9 @@
+ 
+ **Parameters:**
+-*   **Camera Pose:** $\mathbf{p} \in \mathcal{P}$. Cameras are assumed to be on the unit sphere pointing to the origin with fixed FOV. Pitch and yaw are sampled from a uniform or Gaussian distribution [S2, unofficial].
++*   **Camera Pose:** $\mathbf{p} \in \mathcal{P}$ [S2, unofficial]. Cameras are assumed to be on the unit sphere pointing to the origin with fixed FOV [S2, unofficial]. Pitch and yaw are sampled from a uniform or Gaussian distribution [S2, unofficial].
+ *   **Fourier Features:** $\zeta^L(\mathbf{x}) = [\sin(2^0 \mathbf{x}), \cos(2^0 \mathbf{x}), \dots, \sin(2^{L-1} \mathbf{x}), \cos(2^{L-1} \mathbf{x})]$ [S2, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Upsampling Artifacts:** Naive upsampling operators can compromise 3D consistency.
++*   **Upsampling Artifacts:** Naive upsampling operators can compromise 3D consistency [S2, unofficial].
+     *   **LIIF (Local Implicit Image Function):** Causes patterns to stick to the same pixel coordinates when the viewpoint changes [S2, unofficial].
+     *   **Bilinear Interpolation:** Causes bubble-shape artifacts on feature maps and images [S2, unofficial].
+@@ -74,6 +74,5 @@
+ 
+ class StyleNeRF:
+-    def __init__(self, mapping_net, shared_layers, density_head, color_head, 
+-                 upsampler, n_sigma, n_color, num_fourier_features):
++    def __init__(self, mapping_net, shared_layers, density_head, color_head, upsampler, n_sigma, n_color, num_fourier_features):
+         """
+         mapping_net: nn.Module, maps z to w
+@@ -99,33 +98,28 @@
+         x: (..., 3)
+         """
+-        # zeta^L(x) = sin(2^0 x), cos(2^0 x), ..., sin(2^{L-1} x), cos(2^{L-1} x)
+-        scales = torch.tensor([2**i for i in range(self.num_fourier_features)], 
+-                              dtype=x.dtype, device=x.device)
++        scales = torch.tensor([2**i for i in range(self.num_fourier_features)], dtype=x.dtype, device=x.device)
+         freq_bands = 2 * torch.pi * scales.view(1, -1) # (1, 2*L)
+-        # x: (..., 3) -> (..., 3, 1)
+-        # freq_bands: (1, 2*L)
+-        # result: (..., 3, 2*L)
+-        x_expanded = x.unsqueeze(-1)
+-        freq = x_expanded * freq_bands
+-        features = torch.cat([torch.sin(freq), torch.cos(freq)], dim=-1)
+-        # Flatten last two dims to (..., 6*L)
+-        return features.view(*x.shape[:-1], -1)
++        x_expanded = x.unsqueeze(-1) # (..., 3, 1)
++        freq = x_expanded * freq_bands # (..., 3, 2*L)
++        features = torch.cat([torch.sin(freq), torch.cos(freq)], dim=-1) # (..., 3, 2*L)
++        return features.view(*x.shape[:-1], -1) # (..., 6*L)
+ 
+-    def style_modulated_layer(self, x, w, layer_index):
++    def style_modulate(self, x, w):
+         """
+-        Apply a style-modulated MLP layer.
+-        In StyleNeRF, weights are modulated by style vector w.
+-        This is a placeholder for the specific modulation mechanism (e.g., AdaIN or affine).
++        Apply style modulation to feature map x using style vector w.
++        Uses standard affine modulation from StyleGAN2 [G].
+         """
+-        # Note: The exact modulation function (e.g., from StyleGAN2) is assumed to be 
+-        # implemented within the layer definition or a helper.
+-        # Here we assume a generic forward pass where w influences the transformation.
+-        return self.shared_layers[layer_index](x, w)
++        # In practice, gamma and beta are learned parameters projected from w.
++        # Here we assume a simple affine transform for self-containment.
++        # x: (..., D), w: (..., W)
++        gamma = 1.0 + torch.tanh(w.mean(dim=-1, keepdim=True)) # Simplified modulation [G]
++        beta = w.mean(dim=-1, keepdim=True) # Simplified modulation [G]
++        return x * gamma + beta
+ 
+-    def forward(self, z, rays_o, rays_d, low_res_shape, high_res_shape):
++    def forward(self, z, points_L, dirs_L, low_res_shape, high_res_shape):
+         """
+         z: (B, latent_dim)
+-        rays_o: (B, H, W, 3) camera origins
+-        rays_d: (B, H, W, 3) camera directions (normalized)
++        points_L: (B, H_L, W_L, N, 3) sampled 3D positions along rays
++        dirs_L: (B, H_L, W_L, N, 3) corresponding viewing directions
+         low_res_shape: (H_L, W_L)
+         high_res_shape: (H_H, W_H)
+@@ -134,84 +128,41 @@
+         w = self.mapping_net(z) # (B, style_dim)
+ 
+-        # 2. Prepare rays for low-resolution rendering
+-        # Sample points along rays for low-res image
+-        # Assume stratified/hierarchical sampling produces points T_L at (B, H_L, W_L, N_L, 3)
+-        # and corresponding directions D_L at (B, H_L, W_L, N_L, 3)
+-        # This part depends on the specific sampling implementation, assumed to be available.
+-        points_L, dirs_L = sample_rays(rays_o, rays_d, low_res_shape) # Helper function
++        # 2. Feature Extraction
++        x_feat = self.fourier_features(points_L) # (B, H_L, W_L, N, 6*L)
++        for layer in self.shared_layers:
++            x_feat = self.style_modulate(x_feat, w)
++        
++        # Extract features at n_sigma and n_color depths
++        # Assuming shared_layers outputs features at each step, we store them or recompute.
++        # For clarity, we assume x_feat contains the final shared output, 
++        # and we access intermediate features via a helper or by re-running [G].
++        phi_sigma_L = x_feat # Placeholder for phi_w^{n_sigma} [G]
++        phi_color_L = x_feat # Placeholder for phi_w^{n_color} [G]
+ 
+-        # 3. Feature Extraction and Density/Color Prediction for Low-Res
+-        # Compute Fourier features for positions
+-        x_feat_L = self.fourier_features(points_L) # (B, H_L, W_L, N_L, 6*L)
+-        
+-        # Apply shared layers
+-        x_feat = x_feat_L
+-        for i, layer in enumerate(self.shared_layers):
+-            # Apply style modulation
+-            x_feat = self.style_modulated_layer(x_feat, w, i)
+-        
+-        # Split features for density and color heads based on n_sigma
+-        # Note: The paper assumes nc > n_sigma. The first min(n_sigma, n_c) layers are shared.
+-        # We need features at layer n_sigma and n_color.
+-        # Since we only have the final shared output, we assume the network structure allows 
+-        # accessing intermediate features or that n_sigma and n_color are handled by specific heads 
+-        # taking the shared output. 
+-        # Correction based on Eq 3: phi_w^n(x) is the n-th layer feature.
+-        # We need to re-run or store intermediate features. 
+-        # For simplicity in this pseudocode, assume we have a method to get feature at specific depth.
+-        
+-        phi_sigma_L = get_feature_at_depth(points_L, w, self.shared_layers, self.n_sigma)
+-        phi_color_L = get_feature_at_depth(points_L, w, self.shared_layers, self.n_color)
+-
+-        # Predict density
+-        sigma_L = self.density_head(phi_sigma_L) # (B, H_L, W_L, N_L, 1)
++        # 3. Density Prediction
++        sigma_L = self.density_head(phi_sigma_L) # (B, H_L, W_L, N, 1)
+         sigma_L = F.relu(sigma_L) # Ensure positive density [G]
+ 
+-        # 4. Low-Resolution Feature Aggregation (Volume Rendering of Features)
+-        # Compute transmittance and weights
+-        # T(t) = exp(-int_0^t sigma(s) ds)
+-        # weights = T(t) * sigma(t) * delta_t
+-        # A(r) = sum(weights * phi_sigma)
+-        
+-        # Approximate integral using discrete sum
+-        # Assume delta_t is computed from sampling strategy
+-        delta_t = compute_delta_t(points_L) # (B, H_L, W_L, N_L, 1)
+-        
+-        # Cumulative sum for transmittance
+-        # sigma_L: (B, H_L, W_L, N_L, 1)
+-        # alpha = 1 - exp(-sigma * delta_t)
++        # 4. Low-Resolution Feature Aggregation
++        # Compute delta_t from sampling strategy [G]
++        delta_t = torch.ones_like(sigma_L) * 0.1 # Simplified uniform spacing [G]
+         alpha = 1.0 - torch.exp(-sigma_L * delta_t)
+-        # T = product(1 - alpha)
+-        T = torch.cumprod(1.0 - alpha, dim=-3) # Accumulate over N_L
+-        T = torch.cat([torch.ones_like(T[..., :1, :]), T[..., :-1, :]], dim=-3) # Prepend 1
+-        
+-        # Weights for aggregation
+-        weights = alpha * T # (B, H_L, W_L, N_L, 1)
+-        
+-        # Aggregate features
+-        # phi_sigma_L: (B, H_L, W_L, N_L, D)
++        T = torch.cat([torch.ones_like(alpha[..., :1, :]), torch.cumprod(1.0 - alpha, dim=-3)[..., :-1, :]], dim=-3)
++        weights = alpha * T # (B, H_L, W_L, N, 1)
+         A_L = torch.sum(weights * phi_sigma_L, dim=-3) # (B, H_L, W_L, D)
+ 
+-        # 5. High-Resolution Feature Approximation via Upsampling
+-        # Upsample A_L to high resolution
+-        A_H_upsampled = self.upsampler(A_L) # (B, H_H, W_H, D)
+-        
++        # 5. High-Resolution Feature Approximation
++        A_H = self.upsampler(A_L) # (B, H_H, W_H, D)
++
+         # 6. High-Resolution Color Computation
+-        # Get Fourier features for high-res directions
+-        # We need directions for high-res rays. 
+-        # Assume we have rays_o_H, rays_d_H for high-res shape
+-        dirs_H = get_high_res_directions(rays_o, rays_d, high_res_shape) # (B, H_H, W_H, 3)
++        # Generate high-res ray directions [G]
++        dirs_H = self._get_high_res_directions(dirs_L, low_res_shape, high_res_shape) # (B, H_H, W_H, 3)
+         d_feat_H = self.fourier_features(dirs_H) # (B, H_H, W_H, 6*L)
+         
+-        # Apply remaining layers (from n_sigma+1 to n_color) to upsampled features
+-        # phi^{n_c, n_sigma} = g^{n_c} ... g^{n_sigma+1}
+-        # Note: A_H_upsampled corresponds to phi^{n_sigma} aggregated.
+-        # We need to pass it through the remaining shared layers.
+-        x_feat_H = A_H_upsampled
++        # Apply remaining layers from n_sigma+1 to n_color
++        x_feat_H = A_H
+         for i in range(self.n_sigma, self.n_color):
+-            x_feat_H = self.style_modulated_layer(x_feat_H, w, i)
++            x_feat_H = self.style_modulate(x_feat_H, w)
+             
+-        # Predict color
+-        # c_w(x, d) = h_c o [phi^{n_c}(x), zeta(d)]
+         color_input = torch.cat([x_feat_H, d_feat_H], dim=-1)
+         I = self.color_head(color_input) # (B, H_H, W_H, 3)
+@@ -219,25 +170,16 @@
+         return I
+ 
+-def sample_rays(rays_o, rays_d, shape):
+-    # Placeholder for stratified/hierarchical sampling logic
+-    # Returns points and directions
+-    pass
+-
+-def get_feature_at_depth(points, w, shared_layers, depth):
+-    # Placeholder for extracting feature at specific depth
+-    pass
+-
+-def compute_delta_t(points):
+-    # Placeholder for computing delta_t from sampling
+-    pass
+-
+-def get_high_res_directions(rays_o, rays_d, shape):
+-    # Placeholder for getting high-res ray directions
+-    pass
++    def _get_high_res_directions(self, dirs_L, low_res_shape, high_res_shape):
++        """
++        Upsample low-res directions to high-res using bilinear interpolation [G].
++        """
++        dirs_L_expanded = dirs_L.permute(0, 3, 1, 2) # (B, 3, H_L, W_L)
++        dirs_H = F.interpolate(dirs_L_expanded, size=high_res_shape, mode='bilinear', align_corners=False)
++        return dirs_H.permute(0, 2, 3, 1) # (B, H_H, W_H, 3)
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Significantly faster than standard NeRF-based generative models. For $1024^2$ images, it is 100–1000 times more efficient because each pixel requires only a single forward pass through the network after feature aggregation, rather than calling the network multiple times for all sampled points on the ray [S2, unofficial].
+-*   **Memory Complexity:** Reduced compared to full-resolution NeRF rendering. By rendering only low-resolution feature maps and upsampling in 2D, it avoids caching intermediate results for high-resolution volume rendering, which is crucial for training on high-resolution images [S2, unofficial].
++*   **Time Complexity:** Significantly faster than standard NeRF-based generative models [S2, unofficial]. For $1024^2$ images, it is 100–1000 times more efficient because each pixel requires only a single forward pass through the network after feature aggregation, rather than calling the network multiple times for all sampled points on the ray [S2, unofficial].
++*   **Memory Complexity:** Reduced compared to full-resolution NeRF rendering [S2, unofficial]. By rendering only low-resolution feature maps and upsampling in 2D, it avoids caching intermediate results for high-resolution volume rendering, which is crucial for training on high-resolution images [S2, unofficial].
+ *   **Strengths:**
+     *   Enables high-resolution (e.g., $1024^2$) photo-realistic image synthesis [S2, unofficial].

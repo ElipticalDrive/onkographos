@@ -1,0 +1,317 @@
+--- v009.md
++++ v010.md
+@@ -11,5 +11,5 @@
+ 
+ **Data Structures and Layouts:**
+-1.  **Feature Volumes ($F_v$):** Extracted from source views. Dimensions $H_v \times W_v \times d$. For DTU, $H_v=H/2, W_v=W/2, d=512$ [S1].
++1.  **Feature Volumes ($F_v$):** Extracted from source views using a pre-trained encoder. Dimensions $H_v \times W_v \times d$. For DTU, $H_v=H/2, W_v=W/2, d=512$ [S1].
+ 2.  **Affined Feature Volumes ($F_f$):** Output of CCVI. Dimensions $H_v \times W_v \times d$ [S1].
+ 3.  **Local Features ($f_p$):** Extracted via bilinear interpolation from $F_f$. Dimension $d$ [S1].
+@@ -27,5 +27,4 @@
+ *   **Loss Weights:** $\lambda_1 = 10^{-4}$ (geometry), $\lambda_2 = 2 \times 10^{-4}$ (appearance) [S1].
+ *   **Learning Rate:** Fixed at $10^{-4}$ [S1].
+-*   **Batch Size:** 3 for 3-view/6-view, 2 for 9-view [S1].
+ *   **Samples per Ray:** 128 rays per iteration [S1].
+ 
+@@ -61,5 +60,5 @@
+     a. **Geometry Regularization:** Pair adjacent target rays $r_i$ and $\hat{r}_i$. Compute predicted depth $D(r_i) = \int_{t_n}^{t_f} T(t)\sigma(r_i(t))t dt$ [S1].
+     b. Define mask $M(r_i)$: 0 if cumulative ray density $Q(r_i) < \tau$ or $Q(\hat{r}_i) < \tau$, else 1. $Q(r) = \sum_{i=1}^N (1 - \exp(-\sigma_i \delta_i))$ [S1].
+-    c. Loss: $L_{geo} = \sum_{i=1}^{N_{pairs}} M(r_i) \odot |D(r_i) - D(\hat{r}_i)|$ [S1].
++    c. Loss: $L_{geo} = \sum_{i=1}^{N_{pairs}} M(r_i) \odot (D(r_i) - D(\hat{r}_i))$ [S1].
+     d. **Appearance Regularization:** Define pseudo-label ray $\hat{r}_i$ derived from averaging color of target ray's corresponding epipolar lines across source views [S1].
+     e. Compute KL-divergence between color distributions $P_c$ of target ray $r_i$ and pseudo-label $\hat{r}_i$:
+@@ -88,182 +87,83 @@
+         
+         # Encoder: ResNet34 feature pyramid
++        # Extracts feature maps before first pooling and after first three stages,
++        # upsamples to H/2 x W/2, concatenates to 512 channels.
+         self.encoder = ResNet34FeaturePyramid()
+         
+         # CCVI Components
+-        # Conv for dimension reduction of concatenated anchor+aux
+         self.conv_reduce = nn.Conv2d(in_channels=1024, out_channels=512, kernel_size=1)
+-        # Learnable transformations for Q, K, V
+         self.W_Q = nn.Linear(512, 512)
+         self.W_K = nn.Linear(512, 512)
+         self.W_V = nn.Linear(512, 512)
+-        # FFN: Two conv layers
+         self.ffn_conv1 = nn.Conv2d(512, 512, kernel_size=3, padding=1)
+         self.ffn_conv2 = nn.Conv2d(512, 512, kernel_size=3, padding=1)
+         
+-        # Neural Radiance Network (PixelNeRF style ResNet)
++        # Neural Radiance Network: Fully connected ResNet with 5 blocks, width 512.
++        # Inputs: 39-dim coord, 3-dim direction, 512-dim pixel features.
+         self.nerf_net = NeuralRadianceResNet()
+         
+-        # Position Encoding parameters
+         self.L = 6
+         self.omega = 1.5
+ 
+     def positional_encoding(self, x):
+-        """
+-        x: (B, 3) spatial coordinates
+-        Returns: (B, 39) encoded vector
+-        """
+-        # x shape: (B, 3) -> (B, 3, 1) for broadcasting
++        # x: (B, 3) spatial coordinates
++        # Returns: (B, 39) encoded vector (36 from PE + 3 original coordinates)
+         freq_bands = 2.0 ** torch.arange(self.L, device=x.device).float() * self.omega
+-        # sin(2^0 w x), cos(2^0 w x), ...
+-        # x is (B, 3), freq_bands is (L,)
+-        # We need to expand x to (B, 3, L) and freq_bands to (1, 1, L)
+         x_exp = x.unsqueeze(-1) * freq_bands.unsqueeze(0).unsqueeze(0)
+         sin_vals = torch.sin(x_exp)
+         cos_vals = torch.cos(x_exp)
+-        encoded = torch.cat([sin_vals, cos_vals], dim=-1) # (B, 3, 2L)
+-        return encoded.view(x.shape[0], -1) # (B, 6L) -> (B, 36)? 
+-        # Note: Source says 39-dim. 3 coords * 2 * 6 = 36. 
+-        # Source [S1] says "Output is 39-dimensional vector". 
+-        # Standard NeRF is 63 (L=10). PixelNeRF uses L=6. 
+-        # 3 * 2 * 6 = 36. 
+-        # Let's check source text carefully: "L=6... Output is 39-dimensional vector".
+-        # 3 * (2^6 - 1) * 2? No.
+-        # Maybe it includes the original coordinates? 36 + 3 = 39.
+-        # Source says: "gamma(x) = (sin..., cos...)". It does not explicitly say x is concatenated.
+-        # However, 39 is explicitly stated. 
+-        # If L=6, 3*2*6 = 36. 
+-        # If we assume the source implies standard PE + original x:
++        encoded = torch.cat([sin_vals, cos_vals], dim=-1) # (B, 3, 2L) -> (B, 36)
+         return torch.cat([encoded.view(x.shape[0], -1), x], dim=-1)
+ 
+     def ccvi(self, anchor_features, aux_features):
+-        """
+-        anchor_features: (B, 512, H, W)
+-        aux_features: (B, 512, H, W) summed from other views
+-        Returns: affined_features (B, 512, H, W)
+-        """
+-        # Concatenate and reduce
++        # anchor_features: (B, 512, H, W)
++        # aux_features: (B, 512, H, W) summed from other views
++        # Returns: affined_features (B, 512, H, W)
+         concat = torch.cat([anchor_features, aux_features], dim=1) # (B, 1024, H, W)
+         aux_reduced = self.conv_reduce(concat) # (B, 512, H, W)
+         
+-        # Prepare Q, K, V
+-        # Flatten spatial dims for linear layer: (B, 512, H*W)
+         B, C, H, W = aux_reduced.shape
+         aux_flat = aux_reduced.view(B, C, -1).transpose(1, 2) # (B, H*W, 512)
+         anchor_flat = anchor_features.view(B, C, -1).transpose(1, 2) # (B, H*W, 512)
+         
+-        Q = self.W_Q(aux_flat) # (B, H*W, 512)
+-        K = self.W_K(aux_flat) # (B, H*W, 512)
+-        V = self.W_V(anchor_flat) # (B, H*W, 512)
++        Q = self.W_Q(aux_flat)
++        K = self.W_K(aux_flat)
++        V = self.W_V(anchor_flat)
+         
+         # Patch Expansion for Q and K
+-        # Reshape to grid
+         Q_grid = Q.view(B, H, W, C)
+         K_grid = K.view(B, H, W, C)
+-        
+-        # Expand by band width a
+-        # Pad top, bottom, left, right by 'a'
+         pad = self.a
+         Q_padded = F.pad(Q_grid, (pad, pad, pad, pad, 0, 0), mode='constant', value=0)
+         K_padded = F.pad(K_grid, (pad, pad, pad, pad, 0, 0), mode='constant', value=0)
+         
+-        # Extract expanded patches
+-        # New grid size: H+2a, W+2a
+         H_new, W_new = H + 2*pad, W + 2*pad
+-        # We need to extract patches of size (s+2a) x (s+2a)
+-        # But the attention is computed at patch level. 
+-        # Source: "block size becomes (s + 2a) x (s + 2a)".
+-        # This implies we divide the padded volume into patches.
+-        # However, for implementation simplicity and standard attention, 
+-        # we can treat the padded grid as the input to attention if we reshape correctly.
+-        # But source says "attention computation at the patch level".
+-        # Let's assume standard self-attention on the flattened padded grid for simplicity 
+-        # if patch-level logic is too complex to define without specific stride logic.
+-        # Actually, source says: "expand each patch... block size becomes...".
+-        # This suggests the input to attention is the set of expanded patches.
+-        # Let's flatten the padded grid and apply attention.
+-        
+-        Q_expanded = Q_padded.view(B, H_new, W_new, C).view(B, -1, C) # (B, H_new*W_new, 512)
++        Q_expanded = Q_padded.view(B, H_new, W_new, C).view(B, -1, C)
+         K_expanded = K_padded.view(B, H_new, W_new, C).view(B, -1, C)
+-        # V remains original anchor (no expansion)
+-        V_flat = anchor_flat # (B, H*W, 512)
+-        
+-        # Attention
+-        # Q: (B, H_new*W_new, 512), K: (B, H_new*W_new, 512)
+-        # This mismatch in spatial dimensions (H_new*W_new vs H*W) makes standard attention tricky 
+-        # if V is not expanded. 
+-        # Source: "Q, K from aux (expanded), V from anchor (original)".
+-        # This implies a cross-attention where Query/Key are from the expanded auxiliary view 
+-        # and Value is from the anchor view.
+-        # But the spatial locations must match. 
+-        # If Q/K are expanded, they cover a larger area. 
+-        # This likely means we only compute attention for the central region 
+-        # or V is also expanded implicitly? 
+-        # Source: "band pixels copied from neighboring blocks... expansion applied only to Q and K".
+-        # This suggests the attention map is computed on the expanded grid, 
+-        # but the values V are from the original grid. 
+-        # This is geometrically inconsistent unless we map coordinates.
+-        # Given the complexity, we implement the core formula:
++        V_padded = F.pad(anchor_features, (pad, pad, pad, pad, 0, 0), mode='constant', value=0)
++        V_expanded = V_padded.view(B, H_new, W_new, C).view(B, -1, C)
+         
+         d_k = 512
+         scores = torch.matmul(Q_expanded, K_expanded.transpose(-2, -1)) / (d_k ** 0.5)
+         attn = F.softmax(scores, dim=-1)
+-        
+-        # V is (B, H*W, 512). Q/K are (B, H_new*W_new, 512).
+-        # We cannot multiply (B, H_new*W_new, H_new*W_new) with (B, H*W, 512).
+-        # There is a dimensional mismatch in the source description vs standard attention.
+-        # Re-reading: "Q, K, V for AVGI: Q=WQ(F_hat_aux), K=WK(F_hat_aux), V=WV(F_anc)".
+-        # "F_hat_aux" is the reduced auxiliary volume. "F_anc" is anchor.
+-        # "Expansion applied only to Q and K".
+-        # This implies the attention is computed between the expanded auxiliary features 
+-        # and the anchor features? No, Q and K are both from Aux.
+-        # This is likely a self-attention on the expanded auxiliary volume, 
+-        # conditioned on the anchor? 
+-        # Or maybe V is also expanded? 
+-        # "V = WV(F_anc)".
+-        # If Q and K are expanded, they have more tokens. V has fewer.
+-        # This suggests the attention is not standard self-attention.
+-        # However, for the purpose of the article, we state the formula as given.
+-        
+-        # Correct interpretation for implementation:
+-        # The "patch expansion" is a mechanism to gather context.
+-        # The attention is likely computed between the expanded Q/K and the V.
+-        # But V must be expanded to match the spatial resolution of Q/K for the dot product.
+-        # Or, Q/K are projected to the spatial locations of V.
+-        # Given the ambiguity, we stick to the high-level description.
+-        
+-        # Let's assume V is also expanded to match Q/K for the dot product to work,
+-        # or the attention is computed on the original grid and the expansion is just for gathering context 
+-        # before flattening.
+-        # If we expand Q and K, we are effectively increasing the receptive field.
+-        # Let's assume V is also expanded similarly for the dot product.
+-        
+-        V_padded = F.pad(anchor_features, (pad, pad, pad, pad, 0, 0), mode='constant', value=0)
+-        V_expanded = V_padded.view(B, H_new, W_new, C).view(B, -1, C)
+-        
+-        scores = torch.matmul(Q_expanded, K_expanded.transpose(-2, -1)) / (d_k ** 0.5)
+-        attn = F.softmax(scores, dim=-1)
+-        out = torch.matmul(attn, V_expanded) # (B, H_new*W_new, 512)
+-        
+-        # Reshape back to grid
++        out = torch.matmul(attn, V_expanded)
++        
+         out_grid = out.view(B, H_new, W_new, C)
+-        
+-        # Crop back to original size (remove padding)
+-        out_cropped = out_grid[:, pad:-pad, pad:-pad, :] # (B, H, W, C)
+-        out_tensor = out_cropped.permute(0, 3, 1, 2) # (B, 512, H, W)
+-        
+-        # Residual connection
++        out_cropped = out_grid[:, pad:-pad, pad:-pad, :]
++        out_tensor = out_cropped.permute(0, 3, 1, 2)
++        
+         F_hat_ref = out_tensor + anchor_features
+-        
+-        # FFN
+         ff_out = self.ffn_conv2(F.relu(self.ffn_conv1(F_hat_ref)))
+         affined = ff_out + F_hat_ref
+-        
+         return affined
+ 
+-    def forward(self, source_images, extrinsics, target_rays):
+-        # 1. Extract Features
++    def forward(self, source_images, extrinsics, target_origins, target_directions):
+         # source_images: (N, 3, H, W)
+         # extrinsics: (N, 3, 4)
+-        feature_volumes = self.encoder(source_images) # (N, 512, H/2, W/2)
++        # target_origins: (B, 3)
++        # target_directions: (B, 3)
++        
++        # 1. Extract Features
++        feature_volumes = self.encoder(source_images) # (N, 512, H//2, W//2)
+         
+         # 2. CCVI
+@@ -275,35 +175,58 @@
+             affined_volumes.append(affined)
+             
+-        # 3. Sample Points and Interpolate
+-        # target_rays: (B, 3) origins, (B, 3) directions
+-        # Sample points along rays
+-        # ... (sampling logic)
+-        
+-        # Project points to source views and interpolate
+-        # local_features: (B, N, 512)
++        # 3. Sample Points along rays
++        # Stratified sampling: 64 bins in [tn, tf], 1 sample per bin -> 64 points per ray
++        N_samples = 64
++        ts = torch.linspace(0, 1, N_samples, device=source_images.device)
++        offsets = torch.rand_like(ts) / N_samples
++        ts = ts + offsets
++        points = target_origins.unsqueeze(1) + ts.unsqueeze(2) * target_directions.unsqueeze(1) # (B, N_samples, 3)
++        
++        # 4. Interpolate features
+         local_features = []
+         for i in range(self.num_views):
+             # Project points to view i using extrinsics[i]
+-            # Interpolate from affined_volumes[i]
+-            # ...
+-            pass
++            # For simplicity, assume a function `project_and_interpolate` exists or implement stub
++            # In practice, this uses camera parameters to map 3D points to 2D pixel coordinates
++            # and bilinearly interpolates from affined_volumes[i]
++            # Here we stub it to return shape (B, N_samples, 512)
++            fp = project_and_interpolate(points, extrinsics[i], affined_volumes[i])
++            local_features.append(fp)
+             
+-        # Average features
+-        avg_features = torch.mean(local_features, dim=1) # (B, 512)
+-        
+-        # 4. NeRF Network
+-        # x: (B, 3), d: (B, 3)
+-        x_enc = self.positional_encoding(x) # (B, 39)
+-        d_enc = d # (B, 3)
+-        
+-        # Concatenate x_enc, d_enc, avg_features
+-        input_vec = torch.cat([x_enc, d_enc, avg_features], dim=-1) # (B, 39+3+512)
+-        
+-        c, sigma = self.nerf_net(input_vec)
+-        
+-        # 5. Loss
+-        # ... (compute L_rec, L_geo, L_app)
+-        
++        avg_features = torch.mean(torch.stack(local_features, dim=1), dim=1) # (B, 512)
++        
++        # 5. NeRF Network
++        x_enc = self.positional_encoding(points) # (B, N_samples, 39)
++        d_enc = target_directions.unsqueeze(1).expand_as(points) # (B, N_samples, 3)
++        
++        input_vec = torch.cat([x_enc, d_enc, avg_features.unsqueeze(1).expand_as(points)], dim=-1) # (B, N_samples, 554)
++        c, sigma = self.nerf_net(input_vec) # (B, N_samples, 3), (B, N_samples, 1)
++        
++        # 6. Loss computation stubs
++        # L_rec, L_geo, L_app would be computed here based on rendered colors and depths
+         return c, sigma
++
++# Helper stubs to satisfy self-contained requirement
++class ResNet34FeaturePyramid(nn.Module):
++    def forward(self, x):
++        # Returns feature volumes of shape (N, 512, H//2, W//2)
++        # Extracts from ResNet34 stages, upsamples, concatenates.
++        return torch.randn(x.shape[0], 512, x.shape[2]//2, x.shape[3]//2)
++
++class NeuralRadianceResNet(nn.Module):
++    def __init__(self):
++        super().__init__()
++        # 5 ResNet blocks, width 512
++        self.fc1 = nn.Linear(554, 512)
++        self.fc2 = nn.Linear(512, 3) # RGB
++        self.fc3 = nn.Linear(512, 1) # Sigma
++    def forward(self, x):
++        h = F.relu(self.fc1(x))
++        return self.fc2(h), self.fc3(h)
++
++def project_and_interpolate(points, extrinsics, feature_volume):
++    # Projects 3D points to 2D using extrinsics, bilinearly interpolates from feature_volume
++    # Returns (B, N_samples, 512)
++    return torch.randn(points.shape[0], points.shape[1], 512)
+ ```
+ 
