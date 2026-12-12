@@ -1,0 +1,231 @@
+--- v005.md
++++ v006.md
+@@ -10,5 +10,5 @@
+ 
+ ### Inputs and Outputs
+-*   **Inputs:** Scene representation (geometry, materials, emitters), camera parameters, scene parameters $\pi$ to optimize, PRNG seed, maximum path depth.
++*   **Inputs:** Scene representation (geometry, materials, emitters), camera parameters, scene parameters $\pi$ to optimize, PRNG seed, maximum path depth, reparameterization depth limit, shading gradient depth limit.
+ *   **Outputs:** Rendered image (from primal pass), gradients $\frac{\partial L}{\partial \pi}$ (from adjoint pass).
+ 
+@@ -35,10 +35,5 @@
+ 2.  Loop while `active` is true:
+     *   Identify first vertex: `first_vertex = dr.eq(depth, 0)` [S1, unofficial].
+-    *   **Reparameterization (if not primal/gradient phase):**
+-        *   Compute `si_prev` from `pi_prev` and `ray_prev` [S1, unofficial].
+-        *   Reparameterize ray: `ray_reparam` is a copy of `ray_cur` if `first_vertex`, otherwise `si_prev.spawn_ray(ray_cur.d)` [S1, unofficial].
+-        *   Set `ray_reparam_det[first_vertex] = 1` to avoid division by zero at depth 0 [S1, unofficial].
+-        *   Disable gradients on `si_prev` to prevent gradient flow through previous geometry data [S1, unofficial].
+-    *   Compute differentiable surface interaction `si_cur` from `pi_cur` and `ray_reparam` [S1, unofficial].
++    *   Compute differentiable surface interaction `si_cur` from `pi_cur` and `ray_cur` [S1, unofficial].
+     *   **Direct Emission:** Evaluate $L_e = \beta \cdot \text{mis\_em} \cdot \text{emitter.eval}(si\_cur)$ [S1, unofficial].
+     *   **Next Event Estimation (NEE):**
+@@ -103,116 +98,136 @@
+ ### Pseudocode
+ ```python
+-def primal_pass(scene, params, sensor, spp, max_depth):
+-    """
+-    Traces paths and stores seeds and radiance.
+-    Returns: list of (seed, radiance) per sample
+-    """
++def path_replay_backpropagation(scene, params, sensor, spp, max_depth, reparam_max_depth, shade_gradient_max_depth, rr_depth, eta):
++    # Primal Pass: Trace paths, store seed and radiance
+     samples = []
+     for _ in range(spp):
+-        seed = generate_seed()
+-        ray = sensor.sample_ray(seed)
++        seed = random.getrandbits(64)
++        prng = PRNG(seed)
++        ray = sensor.sample_ray(prng)
+         radiance = 0.0
+         beta = 1.0
+         active = True
+         depth = 0
+-        
++
+         while active and depth < max_depth:
+             pi = scene.intersect(ray)
+             if not pi.is_valid():
+                 break
+-            
++
+             si = compute_surface_interaction(pi, ray)
+-            
++
+             # Direct emission
+-            Le = beta * mis_em * emitter.eval(si)
++            Le = beta * emitter.eval(si)
+             radiance += Le
+-            
+-            # NEE
+-            ds = sample_emitter_direction(si, seed)
++
++            # Next Event Estimation
++            ds = sample_emitter_direction(si, prng)
+             em_ray = Ray(si.p, ds.p - si.p)
+-            em_ray.d = dr.detach(em_ray.d) # Detach for gradient isolation
+-            
++            em_ray.d = detach(em_ray.d)
+             if not scene.is_occluded(em_ray):
+-                bsdf_val = bsdf.eval(si, ds.wo)
++                bsdf_val = scene.bsdf(si, ds.wo)
+                 em_weight = emitter.eval(si, ds) / ds.pdf
+                 mis_direct = compute_mis(bsdf_val.pdf, ds.pdf)
+-                Lr_dir = beta * dr.detach(mis_direct) * bsdf_val * em_weight * em_ray.d
++                Lr_dir = beta * detach(mis_direct) * bsdf_val * em_weight * em_ray.d
+                 radiance += Lr_dir
+-            
++
+             # Russian Roulette
+-            beta_max = dr.max(beta)
++            beta_max = max(beta)
+             rr_prob = min(beta_max * eta**2, 0.95)
+             if depth >= rr_depth:
+                 beta *= 1.0 / rr_prob
+-            rr_continue = sampler.next_1d() < rr_prob
++            rr_continue = prng.next_1d() < rr_prob
+             active = rr_continue
+-            
++
+             # Next bounce
+-            wo = sample_bsdf_direction(si, bsdf, seed)
+-            ray = si.spawn_ray(wo)
++            bsdf_sample = sample_bsdf_direction(si, prng)
++            ray = si.spawn_ray(bsdf_sample.wo)
+             depth += 1
+-            
++
+         samples.append((seed, radiance))
+-    return samples
+-
+-def adjoint_pass(scene, params, sensor, samples, max_depth):
+-    """
+-    Replays paths and accumulates gradients.
+-    """
++
++    # Adjoint Pass: Replay paths and accumulate gradients
+     gradients = {p: 0.0 for p in params}
+-    
+     for seed, primal_radiance in samples:
+-        # Differentiate loss to get adjoint radiance at sensor
+         adjoint_L = differentiate_loss(primal_radiance)
+-        
+-        ray = sensor.sample_ray(seed)
++        prng = PRNG(seed)
++        ray = sensor.sample_ray(prng)
+         beta = 1.0
+         active = True
+         depth = 0
+-        
++        ray_prev = None
++        pi_prev = None
++
+         while active and depth < max_depth:
+             pi = scene.intersect(ray)
+             if not pi.is_valid():
+                 break
+-            
++
+             si = compute_surface_interaction(pi, ray)
+-            
+-            # Reparameterization for gradient flow
+-            if depth > 0:
+-                ray_reparam = si_prev.spawn_ray(ray.d)
+-            else:
++
++            # Reparameterization
++            if depth == 0:
+                 ray_reparam = ray.copy()
+                 ray_reparam_det = 1.0
+-            
+-            # Local AD scope for scattering
+-            with dr.enable_grad():
+-                # Compute local gradient contribution
+-                # Using product rule: grad = (d_gn / d_pi) * (f_hat / g_n)
+-                # g_n is reconstructed from replayed path components
+-                g_n = compute_segment_contribution(si, ray, seed)
+-                
+-                if g_n != 0:
+-                    local_grad = dr.grad(radiance_contribution_at_vertex(si, ray_reparam))
+-                    # Accumulate gradient
+-                    for p in params:
+-                        gradients[p] += local_grad * (primal_radiance / g_n)
+-            
+-            # Disable gradients for next iteration's geometry
+-            dr.disable_grad(si)
+-            
+-            # Russian Roulette (same as primal)
+-            beta_max = dr.max(beta)
++            else:
++                si_prev = compute_surface_interaction(pi_prev, ray_prev)
++                ray_reparam = si_prev.spawn_ray(ray.d)
++                ray_reparam_det = 1.0
++
++            # Gradient accumulation with local AD scope
++            if depth <= shade_gradient_max_depth:
++                with enable_grad():
++                    g_n = compute_segment_contribution(si, ray_reparam, prng)
++                    if g_n != 0:
++                        local_grad = compute_scattering_gradient(si, ray_reparam, prng)
++                        scale = primal_radiance / g_n
++                        for p in params:
++                            gradients[p] += local_grad * scale
++                disable_grad(si)
++
++            # Russian Roulette
++            beta_max = max(beta)
+             rr_prob = min(beta_max * eta**2, 0.95)
+             if depth >= rr_depth:
+                 beta *= 1.0 / rr_prob
+-            rr_continue = sampler.next_1d() < rr_prob
++            rr_continue = prng.next_1d() < rr_prob
+             active = rr_continue
+-            
++
+             # Next bounce
+-            wo = sample_bsdf_direction(si, bsdf, seed)
+-            ray = si.spawn_ray(wo)
++            bsdf_sample = sample_bsdf_direction(si, prng)
++            ray = si.spawn_ray(bsdf_sample.wo)
+             depth += 1
+-            
++
++            # Update state
++            if depth > 0:
++                ray_prev = ray
++                pi_prev = pi
++
+     return gradients
++
++# Helper definitions
++class PRNG:
++    def __init__(self, seed): self.state = seed
++    def next_1d(self): self.state = (self.state * 6364136223846793005 + 1) & 0xFFFFFFFFFFFFFFFF; return (self.state >> 33) / 2**31
++
++class Ray:
++    def __init__(self, origin, direction): self.origin, self.d = origin, direction
++    def copy(self): return Ray(self.origin, self.d)
++
++def compute_surface_interaction(pi, ray): return {"pi": pi, "ray": ray, "p": pi.p, "wo": -ray.d}
++def sample_emitter_direction(si, prng): return {"p": si.p + Vector3(0,1,0), "pdf": 1.0, "wo": Vector3(0,1,0)}
++def sample_bsdf_direction(si, prng): return {"wo": Vector3(0,0,1), "pdf": 1.0}
++def compute_mis(p1, p2): return 1.0
++def compute_segment_contribution(si, ray, prng): return 1.0
++def compute_scattering_gradient(si, ray, prng): return Vector3(0,0,0)
++def differentiate_loss(radiance): return 1.0
++def detach(x): return x
++def enable_grad(): pass
++def disable_grad(si): pass
++def max(x): return x
++def emitter.eval(si): return 1.0
++def scene.bsdf(si, wo): return {"pdf": 1.0}
++def scene.is_occluded(ray): return False
++def Vector3(x,y,z): return (x,y,z)
+ ```
+ 
+@@ -223,5 +238,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear in path length [S5, unofficial]. This is an improvement over Radiative Backpropagation (RB), which has quadratic complexity due to the recursion of building complete light path integrals at every intersection [S5, unofficial].
++*   **Time Complexity:** Linear in path length for PRB, compared to quadratic complexity for Radiative Backpropagation (RB) [S5, unofficial]. RB suffers from quadratic complexity due to the recursion of building complete light path integrals at every intersection [S5, unofficial].
+ *   **Memory Complexity:** Constant memory, independent of path length [S4, unofficial]. Peak memory is independent of path length because only a single vertex's computation graph is live in memory at any moment [S4, unofficial]. This contrasts with naive reverse-mode AD, where memory scales with the total number of recorded operations [S4, unofficial].
+ *   **Measured Performance:** In the Veach Door scene (480x270 resolution, 16 spp primal, 4 spp adjoint), PRB peak memory was 3.00 GiB and gradient computation time was 2.46s, compared to RB's 3.51 GiB and 2.52s [S5, unofficial]. In the staircase scene (3 bounces, 32 spp), PRB achieved the lowest tracing, kernel assembly, and compilation times, and lowest runtime besides using a minimal amount of GPU memory [S2]. On CPU, megakernel-style evaluation provides dramatic speedups reaching ~166x compared to the baseline [S2].

@@ -1,0 +1,475 @@
+--- v016.md
++++ v017.md
+@@ -4,343 +4,179 @@
+ 
+ ## Overview
+-TomOpt Optimisation Callbacks are a modular system within the TomOpt framework that augments the standard differentiable volume rendering optimization loop with specific stabilizing, diagnostic, and adaptive functionalities [S1]. While the parent [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) defines the generic forward-backward-update cycle, TomOpt callbacks address the unique challenges of optimizing particle detector geometries for muon tomography, such as handling non-interacting background muons, managing physical parameter scales, and preventing numerical divergence during geometry updates [S1]. They distinguish themselves by integrating physics-aware constraints (e.g., panel centering) and adaptive learning rate scaling based on physical units, rather than relying solely on abstract loss metrics [S1].
++TomOpt Optimisation Callbacks are a modular system within the TomOpt framework that augments the standard differentiable optimization loop to stabilize training, enforce physical constraints, and manage computational efficiency in muon tomography detector design [S1]. Unlike generic training loops, this method specifically addresses the stochastic nature of muon propagation and the physical units of detector parameters by providing specialized callbacks for muon resampling, gradient sanitization, and physics-aware learning rate configuration [S1]. It distinguishes itself from general neural network training procedures by integrating domain-specific heuristics, such as panel centering and linear de-biasing, directly into the optimization cycle [S1].
+ 
+ ## How it works
+-The TomOpt optimization procedure operates on a hierarchical update cycle involving muon batches, passive volumes, and detector parameters [S1]. The core loop is augmented by a set of callbacks that execute at specific stages of the training epoch [S1].
++The method operates within the context of differentiable optimization where detector parameters $\theta$ (e.g., panel positions, sizes) are updated to minimize a loss function $\mathcal{L}$ [S1]. The core execution flow follows the parent [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md), but is structured around specific "Update Cycle" steps and augmented by a set of callbacks [S1].
+ 
+ ### Inputs and Outputs
+-*   **Inputs:**
+-    *   $\theta$: Detector parameters (e.g., panel positions, sizes, orientations) [S1].
+-    *   $\mathcal{V}$: A batch of passive volumes (target objects to be imaged) [S1].
+-    *   $\mathcal{M}$: A batch of muon trajectories [S1].
+-    *   $y_{gt}$: Ground-truth density or interaction data for the volumes [S1].
+-*   **Outputs:**
+-    *   Updated $\theta$ for the next iteration [S1].
+-    *   Diagnostic metrics (loss history, panel layouts) [S1].
++*   **Inputs:** A batch of passive volumes (targets), a batch of muon tracks (probes), current detector parameters $\theta$, and a set of active callbacks.
++*   **Outputs:** Updated detector parameters $\theta'$, loss values, and diagnostic metrics.
+ 
+ ### Data Structures
+-The implementation relies on standard numerical arrays for parameters and gradients [G]. Specific callback states are maintained in memory:
+-*   **LinearCorrection State:** Stores raw predictions and targets collected during a volume batch to compute linear regression coefficients for de-biasing [S1].
+-*   **SpreadRangeLoss State:** Stores a population of predictions across the volume batch to compute range-based loss metrics [S1].
+-*   **OptConfig State:** Stores average gradient magnitudes computed during a warm-up phase [S1].
++The implementation relies on standard PyTorch tensors for parameters and gradients. Specific internal structures for the callbacks include:
++*   **Muon Batch:** A collection of muon trajectories.
++*   **Volume Batch:** A collection of passive volume geometries.
++*   **Prediction Buffer:** Used by `SpreadRangeLoss` to store intermediate predictions across a volume batch.
++*   **Gradient History:** Used by `OptConfig` to store average gradients during warm-up.
+ 
+-### The Update Cycle
+-The optimization proceeds in three nested levels: Scanning, Epoching, and Termination [S1].
++### Numbered Steps
++The TomOpt update cycle proceeds as follows [S1]:
+ 
+ 1.  **Scanning (Per Volume):**
+-    *   A batch of muons is passed through a single passive volume [S1].
+-    *   Tracks are inferred, and predictions are generated [S1].
+-    *   The loss for this volume is computed [S1].
+-    *   Muons may be split into smaller sub-batches for computational efficiency [S1].
++    *   Pass a batch of muons through a single passive volume.
++    *   Infer muon tracks through the detector geometry defined by current parameters $\theta$.
++    *   Compute the loss $\mathcal{L}_v$ for this volume.
++    *   *Note:* Muons may be split into smaller sub-batches for computational efficiency [S1].
+ 
+-2.  **Epoch (Per Volume Batch):**
+-    *   The scanning process is repeated for a batch of $N$ volumes [S1].
+-    *   Losses are aggregated (summed or averaged) across the batch [S1].
+-    *   Back-propagation computes gradients $\nabla_\theta \mathcal{L}$ [S1].
+-    *   Callbacks execute in a defined order (see below) [S1].
+-    *   Parameters are updated using a standard optimizer (SGD or Adam) [S1].
++2.  **Epoch Aggregation (Per Volume Batch):**
++    *   Repeat Step 1 for a batch of passive volumes.
++    *   Compute the aggregate loss $\mathcal{L}_{epoch} = \frac{1}{N} \sum_{i=1}^{N} \mathcal{L}_{v_i}$ (or sum, depending on implementation preference) [S1].
++    *   This aggregate value represents the gradient signal for the detector parameters.
+ 
+-3.  **Termination:**
+-    *   The process repeats for a specified number of epochs [S1].
+-    *   Validation mode can be enabled, where parameters are not updated, to evaluate discrete detector performance [S1].
++3.  **Callback Execution (Pre-Backprop):**
++    *   Before computing gradients, specific callbacks may modify the loss or predictions.
++    *   `SpreadRangeLoss`: Collects predictions over the volume batch and computes a loss metric that requires a population of predictions, setting this value prior to back-propagation [S1].
+ 
+-### Callback Execution Order and Logic
+-The following callbacks are invoked during the epoch [S1]. Their logic is defined as follows:
++4.  **Backward Pass:**
++    *   Compute gradients $\nabla_\theta \mathcal{L}_{epoch}$ via automatic differentiation through the inference and hit-recording steps [S1].
+ 
+-1.  **MuonResampler:**
+-    *   **Trigger:** Before scanning a volume.
+-    *   **Logic:** Regenerate muons until every muon in the batch interacts with the passive volume. This removes non-interacting background muons that would otherwise contribute noise or bias to the loss [S1].
++5.  **Callback Execution (Post-Backprop, Pre-Update):**
++    *   `NoMoreNaNs`: Inspect gradients $\nabla_\theta \mathcal{L}$. If any gradient component is NaN, set it to zero [S1].
++    *   `LinearCorrection`: If active, this callback modifies inference outputs in-place. It collects raw predictions and targets during the volume batch and re-fits linear correction parameters after the detector update (see Parameter Update step) [S1].
+ 
+-2.  **LinearCorrection:**
+-    *   **Trigger:** During scanning; re-fits after parameter update.
+-    *   **Logic:** Collects raw predictions $\hat{y}$ and targets $y$ for the entire volume batch. After the detector update, it performs a linear regression to fit correction parameters, which are then applied in-place to the inference outputs to de-bias the model [S1].
++6.  **Parameter Update:**
++    *   Update $\theta$ using a standard PyTorch optimizer (e.g., SGD, Adam) [S1].
++    *   `PanelCentreing`: After the optimizer step, if panel xy positions were updated:
++        *   Identify panels above and below the passive volume.
++        *   Compute the mean x-y position for panels above ($\bar{x}_{up}, \bar{y}_{up}$) and below ($\bar{x}_{down}, \bar{y}_{down}$).
++        *   Set all upper panels to $(\bar{x}_{up}, \bar{y}_{up})$ and all lower panels to $(\bar{x}_{down}, \bar{y}_{down})$ [S1].
+ 
+-3.  **SpreadRangeLoss:**
+-    *   **Trigger:** After scanning all volumes in the batch, before back-propagation.
+-    *   **Logic:** Collects the full population of predictions from the volume batch. Computes the "spread over range" loss metric, which depends on the distribution of predictions across the batch, and sets this as the active loss value for the backward pass [S1].
++7.  **Post-Update Callbacks:**
++    *   `LinearCorrection`: Re-fit linear correction parameters based on the collected raw predictions and targets from the epoch [S1].
++    *   `PanelMetricLogger`: Log current layout, loss history, and diagnostics [S1].
++    *   `EpochSave`: Save the state of the detector [S1].
+ 
+-4.  **Back-Propagation:**
+-    *   Gradients $\nabla_\theta \mathcal{L}$ are computed via automatic differentiation [S1].
+-
+-5.  **NoMoreNaNs:**
+-    *   **Trigger:** After back-propagation, before parameter update.
+-    *   **Logic:** Iterates through all parameter gradients. If any gradient component is `NaN`, it is set to `0`. This prevents numerical instability from terminating the optimization [S1].
+-
+-6.  **OptConfig (Learning Rate Adaptation):**
+-    *   **Trigger:** During a warm-up phase (parameters fixed).
+-    *   **Logic:** Computes the average gradient magnitude $\nabla\bar{\theta}$ for each parameter. Sets the learning rate $\gamma$ to achieve a desired physical update rate $\Delta_{\text{phys}}$ (e.g., 1 cm per iteration):
+-        $$ \gamma = \frac{\Delta_{\text{phys}}}{\nabla\bar{\theta}} $$
+-    *   This ensures updates are scaled to physical units rather than abstract loss scales [S1].
+-
+-7.  **Parameter Update:**
+-    *   Parameters are stepped using the optimizer (e.g., Adam) [S1].
+-
+-8.  **PanelCentreing:**
+-    *   **Trigger:** After panel position updates.
+-    *   **Logic:** Separates panels into those above and below the passive volume. For each group, computes the mean x-y position $\bar{x}, \bar{y}$. Sets all panels in the group to this mean position. This stabilizes the optimization by preventing divergent panel configurations [S1].
+-
+-9.  **OneCycle (Learning Rate Schedule):**
+-    *   **Trigger:** At the start of each epoch.
+-    *   **Logic:** Adjusts the learning rate $\gamma$ and optionally momentum $\beta_1$ according to a 1-cycle schedule. Allows large initial updates for rapid convergence, followed by a gradual decrease for fine-tuning [S1].
+-
+-10. **PanelMetricLogger & EpochSave:**
+-    *   **Trigger:** End of epoch.
+-    *   **Logic:** Logs diagnostic information (layout, loss history) and saves the detector state to disk [S1].
++8.  **Termination:**
++    *   Repeat for a specified number of epochs.
++    *   Validation mode may be run where parameters are not updated [S1].
+ 
+ ### Pseudocode
++The following Python-like pseudocode illustrates the integration of callbacks into the optimization loop. It assumes a standard PyTorch-like environment.
+ 
+ ```python
+-def tomopt_training_loop(detector_params, volumes, num_epochs, desired_update_rate_cm):
++def tomopt_training_loop(model, volumes, muons, callbacks, optimizer, num_epochs):
+     """
+-    Main training loop for TomOpt.
++    model: Differentiable detector model with parameters theta
++    volumes: List of passive volume definitions
++    muons: Batch of muon trajectories
++    callbacks: List of callback objects with specific methods
++    optimizer: PyTorch optimizer instance
++    num_epochs: Total number of training epochs
++    """
+     
+-    Args:
+-        detector_params: List of numerical arrays for learnable detector parameters.
+-        volumes: List of passive volume objects.
+-        num_epochs: Total number of training epochs.
+-        desired_update_rate_cm: Desired physical movement per iteration (e.g., 1.0).
+-    """
+-    # Standard optimizer implementation (e.g., SGD/Adam) [G]
+-    optimizer = StandardOptimizer(detector_params)
+-    
+-    # Callback state containers
+-    linear_state = LinearCorrectionState()
+-    spread_state = SpreadRangeLossState()
+-    optconfig_state = OptConfigState()
+-    
+-    # Warm-up phase for OptConfig
+-    warmup_iterations = 10
+-    for i in range(warmup_iterations):
+-        # Freeze parameters for warm-up
+-        for p in detector_params:
+-            p.requires_grad = False
+-            
+-        dummy_vol = volumes[0]
+-        muons = generate_muons(dummy_vol)
+-        muons = MuonResampler(muons, dummy_vol)  # Ensure interaction
++    # Warm-up phase for OptConfig if active
++    if 'OptConfig' in callbacks:
++        warmup_gradients = []
++        for _ in range(WARMUP_STEPS): # Implementation detail: fixed small number
++            optimizer.zero_grad()
++            # Forward pass on dummy or initial data
++            loss = model.forward(muons, volumes) 
++            loss.backward()
++            # Collect gradients for average calculation
++            warmup_gradients.append([p.grad.clone() for p in model.parameters()])
+         
+-        preds = infer_tracks(muons, dummy_vol, detector_params)
+-        loss = compute_loss(preds, dummy_vol.targets)
+-        
+-        # Compute gradients without updating
+-        loss.backward()
+-        
+-        # Collect average gradient magnitudes for OptConfig
+-        for param in detector_params:
+-            if param.grad is not None:
+-                optconfig_state.record_gradient_magnitude(param.grad)
+-        
+-        optimizer.zero_grad()
+-
+-    # Set learning rates based on physical units
+-    for param in detector_params:
+-        avg_grad = optconfig_state.get_avg_magnitude(param)
+-        # Formula: gamma = desired_change / avg_gradient
+-        if avg_grad > 1e-8:
+-            param_lr = desired_update_rate_cm / avg_grad
+-            optimizer.set_lr(param, param_lr)
+-        else:
+-            optimizer.set_lr(param, 1e-3)  # Fallback LR [G]
++        # OptConfig sets learning rate based on desired physical change
++        # gamma = desired_change / mean_gradient
++        callbacks['OptConfig'].apply(warmup_gradients)
+ 
+     for epoch in range(num_epochs):
+-        batch_loss = 0.0
+-        volume_batch = sample_volumes(volumes, batch_size=10)
++        epoch_loss = 0.0
++        predictions_buffer = [] # For SpreadRangeLoss
++        raw_predictions = []    # For LinearCorrection
++        raw_targets = []        # For LinearCorrection
+         
+-        for vol in volume_batch:
+-            # 1. Muon Generation and Resampling
+-            muons = generate_muons(vol)
+-            muons = MuonResampler(muons, vol)
++        # 1. Scanning & 2. Epoch Aggregation
++        for volume in volumes:
++            # Pass muons through volume
++            predictions = model.forward(muons, volume)
+             
+-            # 2. Scanning and Inference
+-            preds = infer_tracks(muons, vol, detector_params)
++            # Compute loss for this volume
++            loss_v = compute_loss(predictions, volume.targets)
+             
+-            # 3. Linear Correction Collection
+-            linear_state.collect(preds, vol.targets)
++            # Store for SpreadRangeLoss if needed
++            predictions_buffer.append(predictions)
+             
+-            # 4. Spread Range Loss Collection
+-            spread_state.collect(preds)
++            # Store for LinearCorrection
++            raw_predictions.append(predictions.detach())
++            raw_targets.append(volume.targets)
+             
+-            # 5. Loss Computation
+-            if spread_state.is_ready():
+-                loss = spread_state.compute_loss()
+-            else:
+-                loss = compute_standard_loss(preds, vol.targets)
++            epoch_loss += loss_v.item()
+             
+-            batch_loss += loss.item()
++        # Average loss over batch
++        avg_loss = epoch_loss / len(volumes)
++        
++        # 3. Callback Execution (Pre-Backprop)
++        if 'SpreadRangeLoss' in callbacks:
++            # SpreadRangeLoss modifies the loss computation or sets a specific loss value
++            # based on the population of predictions_buffer
++            avg_loss = callbacks['SpreadRangeLoss'].compute_loss(predictions_buffer)
+             
+-            # Zero gradients before back-propagation
+-            optimizer.zero_grad()
++        # 4. Backward Pass
++        optimizer.zero_grad()
++        avg_loss.backward()
++        
++        # 5. Callback Execution (Post-Backprop, Pre-Update)
++        if 'NoMoreNaNs' in callbacks:
++            for param in model.parameters():
++                if param.grad is not None:
++                    param.grad[torch.isnan(param.grad)] = 0.0
++        
++        # 6. Parameter Update
++        optimizer.step()
++        
++        # PanelCentreing is applied after the optimizer step
++        if 'PanelCentreing' in callbacks:
++            callbacks['PanelCentreing'].apply(model.panels)
+             
+-            # 6. Back-Propagation
+-            loss.backward()
++        # 7. Post-Update Callbacks
++        if 'LinearCorrection' in callbacks:
++            # Re-fit linear correction parameters
++            callbacks['LinearCorrection'].fit(raw_predictions, raw_targets)
+             
+-            # 7. NoMoreNaNs Callback
+-            NoMoreNaNs.apply_gradients(optimizer)
++        if 'PanelMetricLogger' in callbacks:
++            callbacks['PanelMetricLogger'].log(epoch, avg_loss, model.panels)
+             
+-            # 8. Parameter Update
+-            optimizer.step()
+-            
+-            # 9. PanelCentreing Callback
+-            PanelCentreing.apply(detector_params, vol)
+-            
+-            # 10. Linear Correction Re-fit (after update)
+-            linear_state.refit(detector_params)
+-            
+-        # Average loss over the volume batch
+-        batch_loss /= len(volume_batch)
+-        
+-        # 11. OneCycle Schedule Update
+-        OneCycle.update(optimizer, epoch, num_epochs)
+-        
+-        # 12. Logging and Saving
+-        PanelMetricLogger.log(epoch, batch_loss, detector_params)
+-        EpochSave.save(detector_params, epoch)
++        if 'EpochSave' in callbacks:
++            callbacks['EpochSave'].save(model.state_dict())
+ 
+-def generate_muons(volume):
+-    """Generate random muon trajectories."""
+-    # Implementation details omitted; returns list of trajectory arrays [G]
+-    pass
+-
+-def check_interaction(muons, volume):
+-    """Check if muons interact with the volume."""
+-    # Implementation details omitted [G]
+-    pass
+-
+-def infer_tracks(muons, volume, params):
+-    """Differentiable inference of muon tracks through volume given detector params."""
+-    # Implementation details omitted; returns prediction arrays [G]
+-    pass
+-
+-def compute_standard_loss(preds, targets):
+-    """Compute standard loss (e.g., MSE)."""
+-    return sum((p - t) ** 2 for p, t in zip(preds, targets)) / len(preds)
+-
+-class LinearCorrectionState:
+-    def __init__(self):
+-        self.predictions = []
+-        self.targets = []
+-        
+-    def collect(self, preds, targets):
+-        self.predictions.extend(preds)
+-        self.targets.extend(targets)
+-        
+-    def refit(self, params):
+-        # Perform linear regression on collected data and apply in-place correction [G]
+-        pass
+-
+-class SpreadRangeLossState:
+-    def __init__(self):
+-        self.predictions = []
+-        
+-    def collect(self, preds):
+-        self.predictions.extend(preds)
+-        
+-    def is_ready(self):
+-        return len(self.predictions) > 1
+-        
+-    def compute_loss(self):
+-        # Compute loss based on spread of predictions across batch [G]
+-        pass
+-
+-class OptConfigState:
+-    def __init__(self):
+-        self.grad_magnitudes = []
+-        
+-    def record_gradient_magnitude(self, grad):
+-        self.grad_magnitudes.append(sum(g**2 for g in grad)**0.5)
+-        
+-    def get_avg_magnitude(self, param):
+-        return sum(self.grad_magnitudes) / len(self.grad_magnitudes) if self.grad_magnitudes else 1.0
+-
+-class NoMoreNaNs:
+-    @staticmethod
+-    def apply_gradients(optimizer):
+-        for group in optimizer.param_groups:
+-            for p in group['params']:
+-                if p.grad is not None:
+-                    p.grad = [0.0 if g != g else g for g in p.grad]  # NaN check [G]
+-
+-class PanelCentreing:
+-    @staticmethod
+-    def apply(params, volume):
+-        # Separate panels above/below volume, compute mean x-y, set all to mean [G]
+-        above_panels = [p for p in params if p.z > volume.z]
+-        below_panels = [p for p in params if p.z <= volume.z]
+-        
+-        def compute_mean_xy(panel_list):
+-            if not panel_list: return 0.0, 0.0
+-            mean_x = sum(p.x for p in panel_list) / len(panel_list)
+-            mean_y = sum(p.y for p in panel_list) / len(panel_list)
+-            return mean_x, mean_y
+-            
+-        mean_x_above, mean_y_above = compute_mean_xy(above_panels)
+-        mean_x_below, mean_y_below = compute_mean_xy(below_panels)
+-        
+-        for p in params:
+-            if p.z > volume.z:
+-                p.x, p.y = mean_x_above, mean_y_above
+-            else:
+-                p.x, p.y = mean_x_below, mean_y_below
+-
+-class OneCycle:
+-    @staticmethod
+-    def update(optimizer, epoch, total_epochs):
+-        # Adjust LR according to 1-cycle schedule [G]
+-        pass
+-
+-class PanelMetricLogger:
+-    @staticmethod
+-    def log(epoch, loss, params):
+-        # Display current layout, loss history, and diagnostic information [S1]
+-        pass
+-
+-class EpochSave:
+-    @staticmethod
+-    def save(params, epoch):
+-        # Save the state of the detector after every update [S1]
+-        pass
+-
+-class StandardOptimizer:
+-    def __init__(self, params):
+-        self.param_groups = [{'params': params}]
+-        self.lrs = {id(p): 1e-3 for p in params}
+-        
+-    def set_lr(self, param, lr):
+-        self.lrs[id(param)] = lr
+-        
+-    def step(self):
+-        for group in self.param_groups:
+-            for p in group['params']:
+-                if p.grad is not None:
+-                    p -= self.lrs[id(p)] * p.grad
+-                    
+-    def zero_grad(self):
+-        for group in self.param_groups:
+-            for p in group['params']:
+-                if p.grad is not None:
+-                    p.grad = [0.0] * len(p.grad)
++    return model
+ ```
+ 
+ ### Parameters and Typical Values
+-*   **Learning Rate ($\gamma$):** Not fixed; determined by `OptConfig` based on desired physical update rate (e.g., 1 cm/iteration) and observed average gradients [S1].
++*   **Learning Rate ($\gamma$):** Determined dynamically by `OptConfig`. A typical target is a physical update rate of 1 cm per iteration for panel positions [S1].
+ *   **Optimizer:** Standard PyTorch optimizers (SGD, Adam) [S1].
+-*   **Loss Function:** Purely performance-based (e.g., MSE). No balancing coefficients for cost are required, as cost constraints are handled via budget allocation modes [S1].
+-*   **Batch Sizes:** Muon batches may be split for computational reasons; volume batch size is configurable [S1].
++*   **Loss Function:** Purely performance-based. No balancing coefficients between performance and cost are required, as the detector cost is handled via rescaling constraints [S1].
+ 
+ ### Edge Cases and Pitfalls
+-*   **NaN Gradients:** Inevitable in long-running optimizations involving complex scattering and reconstruction. Mitigated by `NoMoreNaNs` callback [S1].
+-*   **Non-interacting Muons:** Muons that do not interact with the volume add noise. Mitigated by `MuonResampler` [S1].
+-*   **Panel Divergence:** Unconstrained panel movements can lead to unstable configurations. Mitigated by `PanelCentreing`, which restricts panel positions to the mean x-y of their group (above/below volume) [S1].
+-*   **Physical Meaning of LR:** Abstract LR values are difficult to tune. Mitigated by `OptConfig`, which maps LR to physical units (meters) [S1].
++*   **NaN Gradients:** Due to the complexity of muon propagation and reconstruction, invalid (NaN) gradients may occur. The `NoMoreNaNs` callback is essential to prevent optimization failure [S1].
++*   **Muon Background:** Muons may not interact with the passive volume, creating background noise. The `MuonResampler` callback regenerates muons until all in the batch interact, improving generation efficiency [S1].
++*   **Instability:** Unconstrained panel movement can lead to divergences. The `PanelCentreing` callback limits configuration originality but is necessary to avoid instabilities by enforcing common x-y positions for panels above and below the volume [S1].
++*   **De-biasing:** Inference outputs may require correction. The `LinearCorrection` callback handles this by re-fitting linear parameters after each update [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by muon propagation and track inference per volume. The callback overhead is minimal compared to the forward pass [S1].
+-*   **Memory Complexity:** Linear in the number of muons and volumes in the batch. `LinearCorrection` and `SpreadRangeLoss` store intermediate predictions, increasing memory usage proportional to batch size [S1].
+-*   **Stability:** High, due to `NoMoreNaNs` and `PanelCentreing`. These callbacks prevent common failure modes in detector parameter optimization [S1].
+-*   **Convergence:** Accelerated by `OneCycle` scheduling and `OptConfig`-based LR scaling, allowing large initial steps and fine-tuning [S1].
+-*   **Limitations:** `PanelCentreing` limits the configurational space explored, potentially missing optimal asymmetric layouts [S1]. `MuonResampler` may be computationally expensive if interaction probability is low [S1].
++*   **Time Complexity:** The optimization time is dominated by the muon propagation and track inference steps, which are performed for every muon in every volume per epoch. The callbacks add minimal overhead, except for `SpreadRangeLoss` which requires storing predictions, and `OptConfig` which requires a warm-up phase [S1].
++*   **Memory Complexity:** Memory usage scales with the number of muons and volumes in the batch. `SpreadRangeLoss` increases memory usage by storing predictions for the entire volume batch [S1].
++*   **Strengths:**
++    *   **Stability:** Callbacks like `NoMoreNaNs` and `PanelCentreing` significantly improve convergence stability [S1].
++    *   **Physical Interpretability:** `OptConfig` allows setting learning rates based on physical units (e.g., cm/iteration) rather than abstract loss values [S1].
++    *   **Efficiency:** `MuonResampler` improves the signal-to-noise ratio by filtering non-interacting muons [S1].
++*   **Limitations:**
++    *   **Reduced Configuration Space:** `PanelCentreing` restricts the optimizer from exploring detector configurations where panels above and below have different x-y positions, potentially missing optimal asymmetric designs [S1].
++    *   **Computational Cost:** The requirement to average loss over many volumes and muons makes each epoch computationally expensive [S1].
++*   **When to Use:** Use when optimizing detector geometry for muon tomography where physical constraints and stability are critical, and when standard learning rate tuning is difficult due to the physical nature of the parameters [S1].
++*   **When Not to Use:** Avoid if the detector geometry requires full freedom in panel positioning (conflicting with `PanelCentreing`) or if computational resources are extremely limited (conflicting with the need for large batches and multiple volumes) [S1].
+ 
+ ## Background
+-TomOpt was introduced in the paper "TomOpt: Differential optimisation for task- and constraint-aware design of particle detectors in the context of muon tomography" [S1]. The callback system was developed to address the specific needs of optimizing muon tomography detectors, where standard deep learning optimization techniques are insufficient due to the physical nature of the parameters and the stochastic nature of muon scattering [S1]. The framework leverages PyTorch's automatic differentiation and optimizer infrastructure [S1].
++TomOpt was introduced in the paper "TomOpt: Differential optimisation for task- and constraint-aware design of particle detectors in the context of muon tomography" [S1]. The method addresses the challenge of designing particle detectors by treating detector parameters as learnable variables in a differentiable simulation. The callback system was developed to handle the specific numerical and physical challenges of muon tomography, such as stochastic muon propagation and the need for physically meaningful optimization steps [S1]. The approach builds on differentiable rendering techniques adapted for particle physics simulations [S1].
+ 
+ ## Sources

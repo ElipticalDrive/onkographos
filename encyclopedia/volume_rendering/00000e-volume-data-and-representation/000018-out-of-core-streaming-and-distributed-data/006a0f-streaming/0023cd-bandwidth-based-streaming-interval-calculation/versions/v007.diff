@@ -1,0 +1,163 @@
+--- v006.md
++++ v007.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Bandwidth-based Streaming Interval Calculation is a method for determining the minimum time interval between data fetches and the number of simulation slices to skip, based on system bandwidth limits to ensure real-time streaming from HDD to GPU [S1, unofficial]. It solves the problem of loading large volumetric datasets that exceed GPU and RAM capacity by calculating a safe skip count ($N_{\text{skip}}$) that accounts for transfer latency and user-defined time multipliers [S1, unofficial]. It sets itself apart from [Hardware-Assisted Volume Streaming](2119-hardware-assisted-volume-streaming.md) by relying on explicit bandwidth estimation and multi-layer synchronization rather than hardware occlusion queries, and from [Tide: Trajectory-Adaptive Differential Streaming](10150-tide-trajectory-adaptive-differential-streaming.md) by using a fixed interval based on throughput rather than trajectory-adaptive differential updates [S1, unofficial].
++Bandwidth-based Streaming Interval Calculation is a method for determining the minimum time interval between data fetches and the number of simulation slices to skip, based on system bandwidth limits to ensure real-time streaming from HDD to GPU [S1, unofficial]. It solves the problem of loading large volumetric datasets that exceed GPU and RAM capacity by calculating a safe skip count ($N_{\text{skip}}$) that accounts for transfer latency and user-defined time multipliers [S1, unofficial]. It sets itself apart from direct full-upload approaches by using a multi-layered ring-buffer architecture with explicit bandwidth estimation and asynchronous CUDA transfers rather than attempting to hold the entire simulation in memory [S1, unofficial].
+ 
+ ## How it works
+@@ -25,10 +25,10 @@
+     *   Capacity: 6 items in heap memory [S1, unofficial].
+     *   Layout: Each item stores one flow slice [S1, unofficial].
+-    *   State: Items 2 and 4 are the center items containing slices before and after the current function time $t_{\text{func}}$ [S1, unofficial].
++    *   State: Logical item IDs 2 and 4 are the center items containing slices before and after the current function time $t_{\text{func}}$ [S1, unofficial].
+     *   Management: A queue manages more than 6 items for smooth buffering [S1, unofficial].
+ 2.  **Device Layer Ring Buffer:**
+     *   Capacity: 4 items [S1, unofficial].
+     *   Layout: Each item is a composition of one host-layer item and a chunk of allocated device memory [S1, unofficial].
+-    *   State: Items 1 and 2 are the center items corresponding to time slices around $t_{\text{func}}$ [S1, unofficial].
++    *   State: Logical item IDs 1 and 2 are the center items corresponding to time slices around $t_{\text{func}}$ [S1, unofficial].
+     *   Management: Managed by a CUDA queue [S1, unofficial].
+ 
+@@ -45,5 +45,5 @@
+     $$t_S = \frac{t_1 - t_0}{N_S - 1}$$
+     [S1, unofficial]
+-    *Note: The source text writes $t_1 - t_0 / N_S - 1$, but standard interpolation spacing implies division by the number of intervals ($N_S-1$). The formula for $N_{\text{skip}}$ uses $t_S$ as the denominator, confirming this interpretation.*
++    *Note: The source text writes $t_1 - t_0 / N_S - 1$, but standard interpolation spacing implies division by the number of intervals ($N_S-1$). The formula for $N_{\text{skip}}$ uses $t_S$ as the denominator, confirming this interpretation [S1, unofficial].*
+ 
+ 4.  Number of Slices to Skip:
+@@ -82,29 +82,15 @@
+ ```python
+ def calculate_streaming_params(B_hdd_ram, B_ram_gpu, size_S, t0, t1, N_S, m_app, m_func):
+-    """
+-    Calculate bandwidth-based streaming parameters.
+-    """
+-    # 1. Calculate Minimum Bandwidth
++    """Calculate bandwidth-based streaming parameters."""
+     B_min = min(B_hdd_ram, B_ram_gpu)
+-    
+-    # 2. Calculate Minimum Time Interval
+     t_delta = size_S / B_min
+-    
+-    # 3. Calculate Data Time Spacing
+-    # Note: Source formula t1 - t0 / N_S - 1 is interpreted as (t1 - t0) / (N_S - 1)
+     t_S = (t1 - t0) / (N_S - 1)
+-    
+-    # 4. Calculate N_skip
+     N_skip = (t_delta / t_S) * m_app * m_func
+-    
+     return B_min, t_delta, t_S, N_skip
+ 
+ def host_layer_update(buffer_host, t_func, N_skip):
+-    """
+-    Manage the host layer ring buffer.
+-    buffer_host: List of 6 items, indices 0-5.
+-    """
+-    # Check if t_func has left the valid interval between items 2 and 3
+-    # Assuming items are ordered by time and item 2 is before t_func, item 3 is after
++    """Manage the host layer ring buffer."""
++    # Check if t_func has left the valid interval between logical items 2 and 3
++    # Assuming buffer_host[2].time < t_func <= buffer_host[3].time is the valid range
+     if t_func > buffer_host[3].time:
+         # Pop item 0 from left and push to right
+@@ -112,38 +98,32 @@
+         buffer_host.append(item_0)
+         
+-        # Shift indices: old 1->0, 2->1, 3->2, 4->3, 5->4
+-        # New item will be at index 5
+-        
+-    # Insert new item at ID 5 (end of list)
+-    # The ID of the time slice to load is determined by N_skip
+-    new_item = create_host_item(slice_id=N_skip)
++    # Insert new item at logical ID 5 (end of list)
++    new_item = {'slice_id': N_skip, 'time': t_func, 'data': None, 'loaded': False}
+     buffer_host.append(new_item)
+     
+     # Schedule load from HDD for new_item
+-    schedule_hdd_load(new_item)
++    # In a real implementation, this would trigger an async disk read
++    new_item['data'] = read_from_hdd(new_item['slice_id'])
++    new_item['loaded'] = True
+ 
+ def device_layer_update(buffer_device, buffer_host):
+-    """
+-    Manage the device layer ring buffer.
+-    buffer_device: List of 4 items.
+-    buffer_host: List of 6 items.
+-    """
++    """Manage the device layer ring buffer."""
+     # Pop one item from left of device buffer
+     popped_device_item = buffer_device.pop(0)
+     
+     # Send associated memory chunk back to CUDA queue
+-    release_cuda_memory(popped_device_item.memory_chunk)
++    cuda_queue.release(popped_device_item['memory_chunk'])
+     
+     # Get the previously last (fully loaded) host-buffer item
+-    # In the source, this is the item that was just inserted or the last valid one
+-    # Assuming buffer_host has been updated, the last item is the one to copy
+     last_host_item = buffer_host[-1]
+     
+     # Copy by reference to device layer
+-    new_device_item = create_device_item(host_item=last_host_item)
++    new_device_item = {'host_ref': last_host_item, 'memory_chunk': None, 'stream': None}
+     
+     # Combine with CUDA memory object and schedule for async transfer
+-    new_device_item.memory_chunk = allocate_cuda_memory()
+-    schedule_cuda_transfer(new_device_item)
++    new_device_item['memory_chunk'] = cuda_malloc(last_host_item['data'].nbytes)
++    new_device_item['stream'] = cuda_create_stream()
++    cuda_memcpy_async(new_device_item['memory_chunk'], last_host_item['data'], 
++                      last_host_item['data'].nbytes, new_device_item['stream'])
+     
+     # Add to device buffer
+@@ -151,19 +131,16 @@
+ 
+ def synchronize_layers(buffer_device):
+-    """
+-    Synchronize device layer items before CUDA launch.
+-    """
+-    # Synchronize device layer items with IDs 1 and 2
+-    # Assuming IDs correspond to indices 1 and 2 in the buffer
++    """Synchronize device layer items before CUDA launch."""
++    # Synchronize device layer items with logical IDs 1 and 2
+     item_1 = buffer_device[1]
+     item_2 = buffer_device[2]
+     
+     # Synchronize CUDA streams for these items
+-    synchronize_cuda_stream(item_1.stream)
+-    synchronize_cuda_stream(item_2.stream)
++    cuda_stream_synchronize(item_1['stream'])
++    cuda_stream_synchronize(item_2['stream'])
+     
+     # Assert fully loaded
+-    assert item_1.loaded
+-    assert item_2.loaded
++    assert item_1['host_ref']['loaded']
++    assert item_2['host_ref']['loaded']
+ ```
+ 
+@@ -174,15 +151,15 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The calculation of $N_{\text{skip}}$ is $O(1)$. Buffer management is $O(1)$ per frame. Synchronization depends on CUDA stream latency [S1, unofficial].
+-*   **Memory Complexity:** Host layer uses 6 items, Device layer uses 4 items. Total memory is proportional to the size of a single time slice $\mathcal{S}$ [S1, unofficial].
+-*   **Measured Performance:** The method allows real-time streaming from HDD to GPU. Typical throughput values are 1.2 GB/s (HDD->RAM) and 1.6 GB/s (RAM->GPU) [S1, unofficial].
+-*   **Scaling:** The method scales with system bandwidth. If $B_{\text{HDD} \rightarrow \text{RAM}}$ or $B_{\text{RAM} \rightarrow \text{GPU}}$ decreases, $t_\Delta$ increases, leading to larger $N_{\text{skip}}$ and fewer slices loaded per unit time [S1, unofficial].
+-*   **Strengths:** Handles large simulations that exceed GPU/RAM capacity. Asynchronous transfer allows continuous data loading [S1, unofficial].
+-*   **Limitations:** Highly dependent on system specifications. Assumes constant transfer rates, which may not hold under system load [S1, unofficial].
++*   **Time Complexity:** The calculation of $N_{\text{skip}}$ is $O(1)$ [S1, unofficial]. Buffer management is $O(1)$ per frame [S1, unofficial]. Synchronization depends on CUDA stream latency [S1, unofficial].
++*   **Memory Complexity:** Host layer uses 6 items, Device layer uses 4 items [S1, unofficial]. Memory usage is fixed by the ring buffer capacities, with each item holding one time slice [S1, unofficial].
++*   **Measured Performance:** The method allows real-time streaming from HDD to GPU [S1, unofficial]. Typical throughput values are 1.2 GB/s (HDD->RAM) and 1.6 GB/s (RAM->GPU) [S1, unofficial].
++*   **Scaling:** The method scales with system bandwidth [S1, unofficial]. If $B_{\text{HDD} \rightarrow \text{RAM}}$ or $B_{\text{RAM} \rightarrow \text{GPU}}$ decreases, $t_\Delta$ increases, leading to larger $N_{\text{skip}}$ and fewer slices loaded per unit time [S1, unofficial].
++*   **Strengths:** Handles large simulations that exceed GPU/RAM capacity [S1, unofficial]. Asynchronous transfer allows continuous data loading [S1, unofficial].
++*   **Limitations:** Highly dependent on system specifications [S1, unofficial]. Assumes constant transfer rates, which may not hold under system load [S1, unofficial].
+ *   **When to use:** When rendering large volumetric datasets in real-time and GPU/RAM memory is insufficient for the entire dataset [S1, unofficial].
+ *   **When not to use:** When the dataset fits entirely in GPU memory and real-time streaming is not required [S1, unofficial].
+ 
+ ## Background
+-The method originates from the work of Dirk Sowinski in "Real-Time Smoke Volume Rendering" (2012) [S1, unofficial]. It was developed to enable real-time visualization of large smoke simulation data sets that could not be fully loaded into GPU memory. The approach uses a multi-layered streaming architecture with explicit bandwidth-based interval calculation to manage data flow from disk to GPU [S1, unofficial].
++The method originates from the work of Dirk Sowinski in "Real-Time Smoke Volume Rendering" (2012) [S1, unofficial]. It was developed to enable real-time visualization of large smoke simulation data sets that could not be fully loaded into GPU memory [S1, unofficial]. The approach uses a multi-layered streaming architecture with explicit bandwidth-based interval calculation to manage data flow from disk to GPU [S1, unofficial].
+ 
+ ## Sources

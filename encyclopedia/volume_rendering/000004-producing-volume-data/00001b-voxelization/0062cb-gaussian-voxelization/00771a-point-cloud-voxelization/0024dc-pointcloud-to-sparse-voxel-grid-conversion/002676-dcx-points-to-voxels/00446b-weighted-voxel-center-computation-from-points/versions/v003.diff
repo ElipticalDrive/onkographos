@@ -1,0 +1,175 @@
+--- v002.md
++++ v003.md
+@@ -4,36 +4,39 @@
+ 
+ ## Overview
+-This method computes the spatial center of each voxel in a sparse grid by calculating the weighted mean of 3D points falling within that voxel, using depth confidence as weights [S1, unofficial]. It differs from simple averaging by prioritizing points with higher depth confidence, which mitigates noise and outliers in regions with uncertain geometry [S1, unofficial].
++This method computes the spatial center of a voxel by calculating the weighted mean of 3D points falling within that voxel, using depth confidence scores as weights. It differs from simple arithmetic averaging by prioritizing points with higher depth reliability, which mitigates bias from noisy or occluded points. It builds on [DCX Points-to-Voxels](3783-dcx-points-to-voxels.md) by introducing confidence-based weighting into the aggregation step.
+ 
+ ## How it works
+ **Inputs:**
+-- `points`: Tensor of shape $(N, 3)$ containing 3D coordinates of $N$ points [S1, unofficial].
+-- `voxel_indices`: Tensor mapping each point to a voxel index [S1, unofficial].
+-- `depth_conf`: Optional tensor containing depth confidence values for each point [S1, unofficial].
+-- `inverse_id`: Optional tensor providing inverse mapping for unique voxel indices; if `None`, computed internally [S1, unofficial].
+-- `num_voxels`: Optional integer specifying the total number of voxels; if `None`, inferred from `inverse_id` [S1, unofficial].
++- `points`: Tensor of shape $(N, 3)$ containing 3D coordinates.
++- `voxel_indices`: Tensor of shape $(N,)$ mapping each point to a voxel ID.
++- `depth_conf`: Tensor of shape $(N,)$ or $(N, 1)$ containing depth confidence weights. Optional.
++- `inverse_id`: Tensor of shape $(N,)$ mapping points to compressed voxel indices. Optional.
++- `num_voxels`: Integer, total number of unique voxels. Optional.
+ 
+ **Outputs:**
+-- `centers`: Tensor containing the computed center for each active voxel [S1, unofficial].
++- `centers`: Tensor of shape $(K, 3)$ containing the computed voxel centers, where $K$ is the number of active voxels.
+ 
+ **Data Structures:**
+-- `weighted_point_sums`: Accumulates $\sum (p_i \cdot w_i)$ [S1, unofficial].
+-- `weight_sums`: Accumulates $\sum w_i$ [S1, unofficial].
+-- `point_sums`: Accumulates $\sum p_i$ [S1, unofficial].
+-- `point_counts`: Accumulates $\sum 1$ [S1, unofficial].
+-All accumulators are initialized to size $(num\_voxels, 3)$ or $(num\_voxels, 1)$ [S1, unofficial].
++- `weighted_point_sums`: Tensor $(K, 3)$, accumulates $\sum (p_i \cdot w_i)$.
++- `weight_sums`: Tensor $(K, 1)$, accumulates $\sum w_i$.
++- `point_sums`: Tensor $(K, 3)$, accumulates $\sum p_i$.
++- `point_counts`: Tensor $(K, 1)$, accumulates $\sum 1$.
+ 
+ **Steps:**
+-1. Validate input shape: Ensure `points` has shape $(N, 3)$; raise `ValueError` otherwise [S1, unofficial].
+-2. Determine voxel indexing: If `inverse_id` is `None`, compute it from `voxel_indices` using `torch.unique(..., return_inverse=True)` and determine `num_voxels` [S1, unofficial]. If `inverse_id` is provided but `num_voxels` is `None`, compute `num_voxels` from the maximum value in `inverse_id` [S1, unofficial].
+-3. Construct weights: If `depth_conf` is `None`, use uniform weights; otherwise, move to the target device, reshape to $(N, 1)$ by taking the mean over the last dimension if needed, and clamp the minimum to $0$ [S1, unofficial].
+-4. Initialize accumulators: Create `weighted_point_sums`, `weight_sums`, `point_sums`, and `point_counts` with the specified shapes [S1, unofficial].
+-5. Accumulate weighted points: `weighted_point_sums.index_add_(0, inverse_id, points * weights)` [S1, unofficial].
+-6. Accumulate weights: `weight_sums.index_add_(0, inverse_id, weights)` [S1, unofficial].
+-7. Accumulate raw points: `point_sums.index_add_(0, inverse_id, points)` [S1, unofficial].
+-8. Accumulate point counts: `point_counts.index_add_(0, inverse_id, torch.ones_like(weights))` [S1, unofficial].
+-9. Compute weighted centers: `weighted_centers = weighted_point_sums / weight_sums.clamp_min(1e-12)` [S1, unofficial].
+-10. Compute mean centers: `mean_centers = point_sums / point_counts.clamp_min(1)` [S1, unofficial].
+-11. Select final centers: If `weight_sums > 0`, use `weighted_centers`; otherwise, use `mean_centers` [S1, unofficial].
++1. Validate `points` shape is $(N, 3)$. Raise `ValueError` if not.
++2. Determine `inverse_id` and `num_voxels`:
++   - If `inverse_id` is `None`, compute it using `torch.unique(voxel_indices, return_inverse=True)` and set `num_voxels` to the number of unique values.
++   - If `inverse_id` is provided but `num_voxels` is `None`, set `num_voxels` to `inverse_id.max() + 1`.
++3. Construct weights `W`:
++   - If `depth_conf` is `None`, set $W_i = 1$ for all $i$.
++   - Otherwise, move `depth_conf` to the same device as `points`. If shape is $(N, D)$, reshape to $(N, 1)$ by taking the mean over the last dimension. Clamp minimum value to 0.
++4. Initialize accumulators of size $(num\_voxels, 3)$ for `weighted_point_sums`, `point_sums`, and $(num\_voxels, 1)$ for `weight_sums`, `point_counts` with zeros.
++5. Accumulate weighted points: `weighted_point_sums.index_add_(0, inverse_id, points * W)`.
++6. Accumulate weights: `weight_sums.index_add_(0, inverse_id, W)`.
++7. Accumulate raw points: `point_sums.index_add_(0, inverse_id, points)`.
++8. Accumulate point counts: `point_counts.index_add_(0, inverse_id, torch.ones_like(W))`.
++9. Compute weighted centers: $C_{weighted} = \frac{weighted\_point\_sums}{clamp(weight\_sums, 10^{-12})}$.
++10. Compute mean centers: $C_{mean} = \frac{point\_sums}{clamp(point\_counts, 1)}$.
++11. Select final centers: For each voxel $k$, if $weight\_sums_k > 0$, use $C_{weighted}[k]$, else use $C_{mean}[k]$.
+ 
+ **Pseudocode:**
+@@ -42,50 +45,85 @@
+ 
+ def compute_weighted_voxel_centers(points, voxel_indices, depth_conf=None, inverse_id=None, num_voxels=None):
++    # 1. Validate input
+     if points.shape[1] != 3:
+         raise ValueError("Points must have shape (N, 3)")
++    
+     N = points.shape[0]
++    device = points.device
++    
++    # 2. Determine inverse_id and num_voxels
+     if inverse_id is None:
+-        unique_indices, inverse_id = torch.unique(voxel_indices, return_inverse=True)
+-        if num_voxels is None:
+-            num_voxels = unique_indices.shape[0]
++        unique_voxels, inverse_id = torch.unique(voxel_indices, return_inverse=True)
++        num_voxels = unique_voxels.shape[0]
+     else:
+         if num_voxels is None:
+             num_voxels = inverse_id.max().item() + 1
++            
++    # 3. Construct weights
+     if depth_conf is None:
+-        weights = torch.ones(N, 1, device=points.device, dtype=points.dtype)
++        weights = torch.ones(N, 1, device=device)
+     else:
+-        weights = depth_conf.to(points.device)
+-        if weights.dim() > 1 and weights.shape[1] > 1:
+-            weights = weights.mean(dim=1, keepdim=True)
++        weights = depth_conf.to(device)
++        if weights.dim() > 1:
++            weights = weights.mean(dim=-1, keepdim=True)
+         weights = torch.clamp(weights, min=0.0)
+-    weighted_point_sums = torch.zeros(num_voxels, 3, device=points.device, dtype=points.dtype)
+-    weight_sums = torch.zeros(num_voxels, 1, device=points.device, dtype=points.dtype)
+-    point_sums = torch.zeros(num_voxels, 3, device=points.device, dtype=points.dtype)
+-    point_counts = torch.zeros(num_voxels, 1, device=points.device, dtype=points.dtype)
++        
++    # 4. Initialize accumulators
++    weighted_point_sums = torch.zeros(num_voxels, 3, device=device)
++    weight_sums = torch.zeros(num_voxels, 1, device=device)
++    point_sums = torch.zeros(num_voxels, 3, device=device)
++    point_counts = torch.zeros(num_voxels, 1, device=device)
++    
++    # 5-8. Accumulate
+     weighted_point_sums.index_add_(0, inverse_id, points * weights)
+     weight_sums.index_add_(0, inverse_id, weights)
+     point_sums.index_add_(0, inverse_id, points)
+     point_counts.index_add_(0, inverse_id, torch.ones_like(weights))
+-    weighted_centers = weighted_point_sums / weight_sums.clamp_min(1e-12)
+-    mean_centers = point_sums / point_counts.clamp_min(1)
+-    mask = (weight_sums > 0).expand_as(weighted_centers)
+-    centers = torch.where(mask, weighted_centers, mean_centers)
+-    return centers
++    
++    # 9. Compute weighted centers
++    # Clamp to avoid division by zero
++    safe_weight_sums = torch.clamp(weight_sums, min=1e-12)
++    weighted_centers = weighted_point_sums / safe_weight_sums
++    
++    # 10. Compute mean centers
++    safe_point_counts = torch.clamp(point_counts, min=1)
++    mean_centers = point_sums / safe_point_counts
++    
++    # 11. Select final centers
++    # Use weighted if weight_sum > 0, else mean
++    # Note: Since weights are clamped >= 0, weight_sums > 0 implies at least one positive weight
++    use_weighted = weight_sums > 0
++    
++    # Expand boolean mask to match center dimensions
++    use_weighted_expanded = use_weighted.expand_as(weighted_centers)
++    
++    final_centers = torch.where(use_weighted_expanded, weighted_centers, mean_centers)
++    
++    return final_centers
+ ```
+ 
+ **Parameters:**
+-- `clamp_min` for weights: $0.0$ [S1, unofficial].
+-- `clamp_min` for division denominators: $1e-12$ for weights, $1$ for counts [S1, unofficial].
++- `depth_conf`: Confidence values. Typical values are in $[0, 1]$. Not given in the sources.
++- `clamp_min`: Minimum value for weight sum denominator. Default $10^{-12}$ [S1, unofficial].
+ 
+-**Edge Cases and Pitfalls:**
+-- If `depth_conf` has multiple dimensions, it is averaged over the last dimension [S1, unofficial].
+-- Division by zero is prevented by clamping denominators [S1, unofficial].
+-- If a voxel has no points, `weight_sums` is $0$, and `mean_centers` is used; `clamp_min(1)` on `point_counts` prevents division by zero, resulting in a zero vector [S1, unofficial].
++**Edge Cases:**
++- **No points in voxel:** `weight_sums` and `point_counts` are zero. The method falls back to `mean_centers` (which is $0/0$ handled by clamping `point_counts` to 1, resulting in $0$) or `weighted_centers` (which is $0/10^{-12}$ resulting in $0$). The final result is zero vector.
++- **Zero confidence weights:** If all `depth_conf` are 0, `weight_sums` is 0. The method falls back to `mean_centers`.
++- **Negative confidence:** Clamped to 0 [S1, unofficial].
++
++## Subtopics
++
++### [Fill-Height Inference via PoCA](21377-fill-height-inference-via-poca.md)
++Fill-Height Inference via PoCA is a regression method that predicts the fill-level of a furnace by computing a weighted average of the z-positions of Points of Closest Approach (PoCAs) from muon trajectories.
+ 
+ ## Operating characteristics
+-Not given in the sources.
++- **Time Complexity:** $O(N)$ for accumulation, $O(K)$ for final selection, where $N$ is number of points and $K$ is number of voxels.
++- **Memory Complexity:** $O(K)$ for accumulators.
++- **Performance:** Depends on hardware (GPU/CPU) and implementation efficiency of `index_add_`. [S1, unofficial] uses PyTorch for GPU acceleration.
++- **Strengths:** Incorporates confidence information; handles sparse voxels efficiently via indexing.
++- **Limitations:** Requires `voxel_indices` or ability to compute them; sensitive to confidence scale if not normalized.
+ 
+ ## Background
+-This method is part of the VGGT (Vision Geometry Grounded Transformer) pipeline, specifically within the `demo_colmap.py` script used for converting depth maps and poses into sparse voxel representations [S1, unofficial]. It leverages PyTorch's efficient tensor operations for accumulation [S1, unofficial].
++This method is used in the VGGT (Video Gaussian Gaussian Transformer) pipeline for converting depth maps and images into 3D Gaussian representations. It is part of the process to initialize 3D Gaussians from multi-view images. [S1, unofficial]
+ 
+ ## Sources

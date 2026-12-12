@@ -1,0 +1,212 @@
+--- v139.md
++++ v140.md
+@@ -4,99 +4,96 @@
+ 
+ ## Overview
+-The NeRF Training Loop is the iterative optimization procedure that minimizes the photometric error between rendered images and ground-truth observations to learn an implicit neural radiance field [S6, S12, S16, unofficial]. It solves the inverse problem of reconstructing a 3D scene from 2D images by treating the neural network as a continuous volumetric function that is differentiable with respect to its parameters [S6, S16, unofficial]. It sets itself apart from [Optimization Baselines](6675-optimization-baselines.md) by relying on gradient-based backpropagation through the differentiable volume rendering integral, rather than evolutionary or finite-difference strategies [S6, S12, unofficial].
++The NeRF Training Loop is the iterative optimization procedure that minimizes the photometric discrepancy between rendered images and ground-truth training views by updating the parameters of a neural radiance field [S6, S7, S16, unofficial]. It solves the inverse problem of reconstructing a 3D scene representation from 2D observations by differentiating through the volume rendering integral [S1][S3, unofficial][S5, S10, unofficial]. It sets itself apart from [NeRF Evaluation and Metric Calculation](3079-nerf-evaluation-and-metric-calculation.md) by enabling stochastic perturbations and adaptive sampling to facilitate gradient-based learning, rather than producing deterministic results for metric computation [S2][S3, unofficial][S5, S10, unofficial].
+ 
+ ## How it works
+-The training loop optimizes the parameters $\theta$ of a coordinate MLP (or hash grid) that maps 3D position $\mathbf{x}$ and viewing direction $\mathbf{d}$ to volume density $\sigma$ and color $\mathbf{c}$ [S6, S12, unofficial]. The core mechanism involves sampling rays, rendering them via discrete volume integration, computing a loss against ground truth, and updating weights via gradient descent [S6, S7, S16, unofficial].
++The training loop optimizes a coordinate MLP (or other implicit representation) to map 3D spatial coordinates and viewing directions to volume density $\sigma$ and color $\mathbf{c}$ [G]. The core mechanism involves sampling rays, rendering them via differentiable volume integration, computing a loss against ground-truth pixels, and updating weights via gradient descent [S6, S7, S16, unofficial].
+ 
+ ### Inputs and Outputs
+-*   **Inputs:** A set of $N$ training images $\{I_k\}$ with known camera poses $P_k$ and intrinsics $K_k$ [S2][S6, unofficial].
+-*   **Outputs:** Optimized network weights $\theta$ representing the radiance field [S6, unofficial].
++*   **Inputs:** A set of $N$ training images $\mathcal{I} = \{I_k\}_{k=1}^N$, their corresponding camera poses $\mathcal{P} = \{P_k\}_{k=1}^N$ (extrinsics), and intrinsic parameters $\mathcal{K} = \{K_k\}_{k=1}^N$ [S2].
++*   **Outputs:** Optimized network weights $\theta$ (and potentially camera poses or other auxiliary parameters) that minimize the reconstruction loss [S6, S16, unofficial].
+ 
+ ### Data Structures
+-*   **Rays Array:** Pre-computed array of shape $[(N-1) \cdot H \cdot W, 3, 3]$ containing flattened pixel indices, ray origins, ray directions, and target RGB colors [S6, S16, unofficial]. Axis 0 is the flattened pixel index; Axis 1 is the channel type (0: origin, 1: direction, 2: target RGB); Axis 2 is the XYZ/RGB components [S16, unofficial]. Data type is `float32` [S16, unofficial].
+-*   **Batch:** During iteration, a subset of rays is sliced into a tensor of shape $[3, B, 3]$ where $B$ is the batch size (number of rays) [S16, unofficial]. Axis 0 is channel type (0: origin, 1: direction, 2: target); Axis 1 is batch index; Axis 2 is component [S16, unofficial].
+-*   **Checkpoint:** Dictionary containing 'model' (state dict), 'optimizer' (state dict), and 'epoch' or 'step' [S11, S12, unofficial]. For coarse-to-fine models, it includes 'coarse' and 'fine' model states [S12, unofficial].
++*   **Rays:** A batch of rays is typically stored as a tensor of shape $[B, 3, 3]$ or $[B, 6]$, where $B$ is the batch size (number of rays). The first 3 components are the ray origin $(o_x, o_y, o_z)$, the next 3 are the ray direction $(d_x, d_y, d_z)$ [S6, S16, unofficial]. In some implementations, target RGB values are stacked, forming a shape of $[B, 3, 3]$ where axis 1 is `[origin, direction, target_rgb]` [S6, S16, unofficial].
++*   **Pre-computed Rays:** To accelerate training, rays and targets are often pre-computed into a flat array `rays_rgb` of shape $[(N-1) \cdot H \cdot W, 3, 3]$ (for $N$ images of resolution $H \times W$), shuffled once at initialization [S6, S16, unofficial].
++*   **Checkpoint:** A dictionary containing the model state dict, optimizer state dict, and current step/epoch [S11, S12, unofficial].
+ 
+ ### Numbered Steps
+-1.  **Initialization:** Initialize the neural network parameters (e.g., with zeros or SIREN initialization) [S17, S4, unofficial]. Initialize the optimizer (typically Adam) and learning rate scheduler [S6, S12, S19, unofficial]. Load training and validation datasets [S12, S17, unofficial]. Precompute all rays (origins, directions) and target pixels from training images [S12, unofficial].
+-2.  **Ray Sampling:** For each iteration, sample a batch of $N_{rand}$ rays from the pre-computed rays array [S6, S16, unofficial]. If batching is enabled, slice the array; otherwise, randomly select pixels from a random image [S16, unofficial]. If `precrop_iters` is active, sample from a central crop of the image [S16, unofficial].
+-3.  **Forward Pass (Rendering):** Pass the sampled rays through the NeRF model to predict density and color [S7, S15, unofficial]. The model outputs raw values which are integrated into final RGB and depth using the volume rendering equation [S2][S6, unofficial]:
++1.  **Initialization:** Initialize the neural network weights $\theta$. Common initializations include random weights or specific schemes for SIRENs [S4, S14, unofficial]. Initialize the optimizer (typically Adam) and learning rate scheduler [S6, unofficial][S9][S12, unofficial]. Precompute ray bundles from training images [S6, S12, unofficial].
++2.  **Ray Sampling:** For each iteration, sample a batch of $N_{rand}$ rays. This can be done by slicing the pre-computed `rays_rgb` array [S6, S16, unofficial] or by randomly selecting pixel coordinates from training images and converting them to rays using camera intrinsics [S5, S16, unofficial]. If `use_batching` is False, rays are sampled directly from a single image per step [S16, unofficial].
++3.  **Forward Pass (Rendering):** Pass the sampled ray origins, directions, and potentially viewing directions through the neural network to predict density $\hat{\sigma}$ and color $\hat{\mathbf{c}}$ at sampled points along the rays [S7, S15, unofficial]. Compute the rendered color $\hat{c}(r)$ using volume rendering integration:
+     $$ \hat{c}(r) = \sum_{i=1}^{\Gamma} s(i) (1 - e^{-\hat{\sigma}(r)_i \delta_i}) \hat{c}(r)_i $$
+-    where $\hat{c}(r)_i$ is predicted color, $\hat{\sigma}(r)_i$ is predicted density, $\delta_i = t_{i+1} - t_i$ is the distance between samples, and $s(i) = e^{-\sum_{j=1}^{i-1} \hat{\sigma}(r)_j \delta_j}$ is the accumulated transmittance [S2].
+-4.  **Loss Calculation:** Compute the Mean Squared Error (MSE) between the predicted RGB $\hat{c}(r)$ and the ground truth target color $c(r)$ [S6, S16, unofficial]:
+-    $$ \mathcal{L}_{MSE} = \frac{1}{N} \sum_{i=1}^{N} (\hat{c}_i - c_i)^2 $$
+-    [S19, unofficial]. If a coarse-to-fine strategy is used, compute the loss for both coarse and fine predictions and sum them [S12, S20, unofficial]. Additional losses (e.g., Eikonal, Total Variation) may be added [S9][S8, unofficial].
+-5.  **Backpropagation and Update:** Compute gradients of the loss with respect to the network parameters using automatic differentiation [S6, S20, unofficial]. Update the parameters using the optimizer (e.g., Adam) [S6, S20, unofficial].
+-6.  **Logging and Checkpointing:** Log loss metrics (e.g., PSNR) and render validation images at specified intervals [S12, S3, unofficial]. Save model checkpoints periodically [S12, S11, unofficial].
+-
+-### Formulas
+-*   **MSE Loss:** $\text{img2mse}(x, y) = \text{mean}((x - y)^2)$ [S16, unofficial].
+-*   **PSNR:** $\text{mse2psnr}(x) = -10 \cdot \log_{10}(x)$ [S16, unofficial].
+-*   **Volume Rendering:** As defined in Step 3 [S2].
+-*   **Composite Loss (e.g., ToRF):** $\mathcal{L} = \sum \|L_{\text{RGB}} - \hat{L}_{\text{RGB}}\|^2 + \lambda \|L_{\text{ToF}} - \hat{L}_{\text{ToF}}\|^2$ [S21, unofficial].
+-
+-### Parameters
+-*   **Learning Rate (`lr`):** Default $5 \times 10^{-4}$ [S12, unofficial] or $10^{-3}$ [S14, unofficial].
+-*   **Batch Size (`N_rand`):** Typically 1024 or 2048 rays per iteration [S6, S12, unofficial].
+-*   **Iterations (`n_iters`):** Default 100,000 [S12, unofficial] or 1,000,000 [S16, unofficial].
+-*   **Positional Encoding Frequency (`pos_freq`):** Default 10 for position, 4 for direction [S12, unofficial].
+-*   **Near/Far Bounds:** Scene-dependent (e.g., near=2, far=6 for Blender) [S3, S15, unofficial].
+-*   **Decay:** Exponential decay with `decay_rate`=0.1 and `decay_steps`=$1000 \times$ `lrate_decay` [S6, S20, unofficial].
+-
+-### Edge Cases and Pitfalls
+-*   **VRAM Overflow:** Mitigated by chunking ray batches during the forward pass [S6, S8, unofficial].
+-*   **Gradient Computation Order:** Higher-order derivatives (for logging) must be computed *before* `loss.backward()` to avoid freeing the autograd graph [S4, unofficial].
+-*   **Resuming Training:** When loading a checkpoint, the learning rate scheduler's last epoch must be set to `start_epoch - 1` to ensure correct scheduling [S10, unofficial].
+-*   **Empty Checkpoints:** If a checkpoint is loaded but the step is 0, it is treated as empty and training restarts [S17, unofficial].
+-*   **Instability in Growth:** Directly growing a randomly initialized network can cause density to drop to zero; grown sub-networks should inherit alpha linear weights from the parent [S1].
++    where $\delta_i = t_{i+1} - t_i$ is the distance between samples, and $s(i) = e^{-\sum_{j=1}^{i-1} \hat{\sigma}(r)_j \delta_j}$ is the accumulated transmittance [S2][S6, unofficial].
++4.  **Loss Computation:** Compute the loss between the rendered color $\hat{c}(r)$ and the ground-truth color $c(r)$ sampled from the training images [S5, S7, unofficial]. The standard loss is Mean Squared Error (MSE):
++    $$ \mathcal{L} = \text{MSE}(\hat{c}(r), c(r)) = \frac{1}{N} \sum_{i=1}^N (\hat{c}_i - c_i)^2 $$
++    [S14, S19, unofficial]. In coarse-to-fine training, the total loss is the sum of coarse and fine losses: $\mathcal{L} = \mathcal{L}_{coarse} + \mathcal{L}_{fine}$ [S12, unofficial]. Additional losses (e.g., Eikonal, sparsity, or ToF phasor errors) may be added [S9][S21, unofficial].
++5.  **Backpropagation and Update:** Compute gradients $\nabla_\theta \mathcal{L}$ using automatic differentiation (reverse mode) [S1]. Update the network weights $\theta$ using the optimizer (e.g., Adam) [S6, S20, unofficial].
++6.  **Logging and Checkpointing:** Log metrics (loss, PSNR) and optionally render validation images or save model checkpoints at specified intervals [S12, S16, unofficial].
+ 
+ ### Pseudocode
+ ```python
+-# Initialize model, optimizer, scheduler
+-model = create_model()
+-optimizer = Adam(model.parameters(), lr=lr)
+-scheduler = CosineAnnealingLR(optimizer, T_max=n_iters)
+-
+-# Precompute rays: shape [num_pixels, 3, 3] -> [origin, direction, target_rgb]
+-rays_rgb = precompute_rays(training_images, poses, intrinsics)
+-
+-for step in range(n_iters):
+-    # 1. Sample Batch
+-    if use_batching:
+-        # Slice from pre-computed array
+-        batch_indices = slice(step * N_rand, (step + 1) * N_rand)
+-        batch = rays_rgb[batch_indices]
+-        # Transpose to [3, N_rand, 3]
+-        batch = batch.transpose(0, 1)
+-        rays_o_d = batch[:2] # Origins and Directions
+-        targets = batch[2]   # Target RGB
+-    else:
+-        # Random image and crop logic
+-        rays_o_d, targets = sample_random_rays(rays_rgb, N_rand)
++# Initialization
++# model: Neural Radiance Field MLP
++# optimizer: Adam optimizer
++# dataset: Collection of training images and poses
++# N_iters: Total number of training steps
++# batch_size: Number of rays per step (N_rand)
++
++model = initialize_model()
++optimizer = Adam(model.parameters(), lr=learning_rate)
++rays_rgb = precompute_rays(dataset) # Shape: [Total_Pixels, 3, 3]
++i_batch = 0
++
++for step in range(N_iters):
++    # 1. Ray Sampling
++    # Slice batch from pre-computed rays
++    batch = rays_rgb[i_batch : i_batch + batch_size]
++    
++    # Transpose to [3, batch_size, 3]: [origin, direction, target_rgb]
++    batch = batch.transpose(0, 1)
++    
++    rays_o = batch[0] # [batch_size, 3]
++    rays_d = batch[1] # [batch_size, 3]
++    target_s = batch[2] # [batch_size, 3]
++    
++    i_batch += batch_size
++    
++    # Reset and shuffle if exhausted
++    if i_batch >= rays_rgb.shape[0]:
++        i_batch = 0
++        rays_rgb = shuffle(rays_rgb)
+ 
+     # 2. Forward Pass
+-    # Render rays through NeRF
+-    predictions = model(rays_o_d) # Returns rgb, depth, etc.
+-    rgb_pred = predictions['rgb']
+-
+-    # 3. Loss Calculation
+-    loss = mse(rgb_pred, targets)
+-    
+-    # Optional: Add coarse loss if coarse-to-fine
+-    if 'rgb_coarse' in predictions:
+-        loss += mse(predictions['rgb_coarse'], targets)
+-
+-    # 4. Backpropagation
++    # Predict RGB using volume rendering
++    # render_rays handles sampling, network query, and integration
++    rgb_pred = render_rays(model, rays_o, rays_d)
++    
++    # 3. Loss Computation
++    # MSE Loss
++    loss = mean_squared_error(rgb_pred, target_s)
++    
++    # 4. Backpropagation and Update
+     optimizer.zero_grad()
+     loss.backward()
+     optimizer.step()
+     
+-    # 5. Logging
++    # 5. Logging (optional)
+     if step % log_interval == 0:
+         psnr = -10 * log10(loss.item())
+-        log_metric('psnr', psnr)
+-        
+-    scheduler.step()
++        log_metrics(step, loss.item(), psnr)
+ ```
++
++### Parameters
++*   **Learning Rate (`lr`):** Typically $5 \times 10^{-4}$ for Adam [S12, unofficial].
++*   **Batch Size (`N_rand`):** Number of rays sampled per iteration. Typical values are 1024 or 2048 [S6, S12, unofficial].
++*   **Number of Iterations (`N_iters`):** Default 100,000 steps [S12, unofficial].
++*   **Positional Encoding Frequencies:** `pos_freq` (for position) default 10, `dir_freq` (for direction) default 4 [S12, unofficial].
++*   **Near/Far Bounds:** Scene-dependent. For Blender synthetic data, near=2.0, far=6.0 [S15, unofficial]. For LLFF, computed from bounding depths [S3, unofficial].
++*   **Learning Rate Decay:** Exponential decay with `decay_rate=0.1` every `decay_steps` (e.g., `args.lrate_decay * 1000`) [S6, S20, unofficial].
++
++### Edge Cases and Pitfalls
++*   **VRAM Overflow:** Rendering large batches can exceed GPU memory. Mitigated by chunking rays during the forward pass (`chunk=args.chunk`) [S6, S8, unofficial].
++*   **Gradient Computation Order:** Higher-order derivatives (e.g., for logging gradients) must be computed *before* `loss.backward()` to avoid freeing the autograd graph [S4, unofficial].
++*   **Checkpoint Resumption:** When resuming, the scheduler's last epoch must be set to `start_epoch - 1` to ensure correct scheduling [S10, unofficial]. If a checkpoint is loaded but the step is 0, it is treated as empty [S17, unofficial].
++*   **Instability in Growing Networks:** Directly growing sub-networks with random initialization can cause density to drop to zero. Weights of grown sub-networks should be initialized to match the parent network [S1].
+ 
+ ## Subtopics
+@@ -189,15 +186,30 @@
+ This family extends NeRF training to predict semantic features or segmentation logits alongside color and density, enabling object-level understanding and editing [G]. It differs from standard NeRF training by incorporating external vision-language models (e.g., CLIP) or foundation models (e.g., SAM) to provide semantic supervision, addressing the challenge of view-inconsistent 2D labels through 3D-consistent refinement strategies like Cross-view Self-enhancement (CSE) and Region Semantic Ranking (RSR) [G].
+ 
++### Supersampling Baseline
++A baseline method for evaluating NeRF on multiscale data by training on full-resolution images and using brute-force supersampling during evaluation, or training on multiscale data with supersampling during both training and evaluation [S24]. For every pixel, multiple jittered rays are sampled uniformly at random through the spatial footprint of the pixel. The mean of those rendered values is used as the predicted color in the loss function [S24]. This baseline relies on 'oracle' scale information that does not exist for most datasets [S24]. The 16x supersampling baseline performs worse than mip-NeRF and is significantly more expensive during both training and evaluation [S24].
++
++### Two-stage training for proposers
++A training schedule split into two equal-duration phases to stabilize learning of a trainable proposer network in NeRF-ID [S25, unofficial]. Phase 1 trains the learnt proposer to mimic the heuristic proposer by minimizing the L2 matching loss between their proposal sets [S25, unofficial]. Phase 2 trains all network components end-to-end, resetting the optimizer state and performing a linear warmup for 1,000 steps to reduce shock from switching regimes [S25, unofficial]. Training from scratch sometimes works but often fails; two-stage training is consistently effective [S25, unofficial].
++
++### JaxNeRF
++A re-implementation of the original NeRF in JAX, used as a benchmark comparison for early works seeking to improve on training and rendering speed [S26]. It is slightly faster and more suited for distributed computing than the original TensorFlow implementation of NeRF [S26].
++
++### Gradient Detachment in Training
++A training strategy where the object field component is detached from the backbone to prevent gradient backpropagation to the rendering part, ensuring independent optimization [S27, unofficial]. With detach, gradients do not backpropagate to the NeRF backbone; without detach, gradients from the object field component backpropagate to the NeRF backbone, causing mutual influence [S27, unofficial]. With detach achieves better scene rendering and decomposition quality. Without detach causes significant drop in rendering quality [S27, unofficial]. The hyper-parameter $\Delta d$ for empty 3D point losses is optimized at 0.05 meters [S27, unofficial].
++
++### Ray Generator Network (RGN)
++Used in MEIL-NeRF for incremental learning of NeRF [S28]. During training on task $T$, the RGN $f_T^{RGN}$ learns to map past principal rays from $f_{T-1}^{RGN}$ and current GT principal rays [S28]. During inference, a principal ray is generated using RGN, and non-principal rays are generated around it using camera intrinsics $K$ to form a cone [S28]. The network architecture has 3 hidden layers with 16, 64, and 32 hidden units respectively [S28]. Estimated camera poses accumulate errors over tasks, but the generated approximate rays still effectively direct to the scene of interest near past task cameras, so exact reconstruction of past rays is not required [S28]. Unlike methods that reproduce exact past rays, RGN creates approximate rays directed to the scene of interest, allowing errors under a certain level to reduce the learning burden at a small accuracy cost [S28].
++
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N_{iters} \cdot N_{rays} \cdot N_{samples})$, where $N_{iters}$ is the number of training steps, $N_{rays}$ is the batch size, and $N_{samples}$ is the number of points sampled per ray [S6, S16, unofficial].
+-*   **Memory Complexity:** $O(N_{rays} \cdot N_{samples})$ for the forward pass, plus memory for the neural network weights and optimizer states [S6, unofficial].
+-*   **Performance:** Standard NeRF training typically requires 100,000 to 1,000,000 iterations [S12, S16, unofficial]. PSNR improvements are measurable, e.g., up to 1.8dB gain with sparse views using VM-NeRF [S2].
+-*   **Strengths:** End-to-end differentiable, handles complex geometry and appearance, produces photorealistic results [S6, S16, unofficial].
+-*   **Limitations:** Slow training and rendering due to dense sampling and MLP evaluation; prone to overfitting with sparse views [S2][S19, unofficial].
+-*   **When to Use:** When high-fidelity novel view synthesis is required and ground-truth camera poses are available [S6, S12, unofficial].
+-*   **When Not to Use:** When real-time training is required, or when camera poses are unknown and cannot be optimized jointly .
++*   **Time Complexity:** $O(N_{iters} \cdot N_{rand} \cdot N_{samples})$, where $N_{iters}$ is the number of training steps, $N_{rand}$ is the batch size (rays per step), and $N_{samples}$ is the number of samples per ray [S6, S16, unofficial].
++*   **Memory Complexity:** $O(N_{rand} \cdot N_{samples})$ for the forward pass, plus memory for the neural network weights and optimizer states [S6, unofficial]. Pre-computing all rays requires $O(N_{images} \cdot H \cdot W)$ memory [S6, S16, unofficial].
++*   **Performance:** Standard NeRF training typically requires 100,000 iterations [S12, unofficial]. Performance is measured in PSNR (Peak Signal-to-Noise Ratio) and SSIM (Structural Similarity Index) on held-out test views [S6, S12, unofficial].
++*   **Strengths:** End-to-end differentiable, handles complex geometry and appearance, produces photorealistic results [S2][S6, unofficial].
++*   **Limitations:** Slow training and rendering due to dense sampling and MLP evaluation [S6, S16, unofficial]. Prone to overfitting with sparse views [S2]. Requires careful tuning of hyperparameters like learning rate and sampling strategy [S1].
++*   **When to Use:** When high-fidelity novel view synthesis is required and ground-truth camera poses are available.
++*   **When Not to Use:** When real-time rendering is required, or when camera poses are unknown and cannot be optimized jointly [S1].
+ 
+ ## Background
+-The NeRF Training Loop was introduced by Mildenhall et al. in 2020 in the paper "NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis" [S6, S12, unofficial]. It established the paradigm of optimizing a coordinate MLP via stochastic gradient descent to minimize photometric loss [S6, unofficial]. Subsequent works have refined the loop with coarse-to-fine sampling [S12, unofficial], hash grids [S8, unofficial], and various regularization techniques [S9][S21, unofficial].
++The NeRF Training Loop was introduced in the seminal paper "NeRF: Representing Scenes as Neural Radiance Fields for View Synthesis" by Mildenhall et al. in 2020 [S6, S12, unofficial]. It builds on the concept of implicit neural representations and differentiable volume rendering [S1][S3, unofficial][S5, S10, unofficial]. The method has since been extended with various optimizations, including coarse-to-fine sampling [S6, S12, unofficial], positional encoding [S23], and different accelerators [S17, unofficial]. It is widely used in computer vision and graphics for novel view synthesis, 3D reconstruction, and scene editing [S2][S12, unofficial].
+ 
+ ## Sources

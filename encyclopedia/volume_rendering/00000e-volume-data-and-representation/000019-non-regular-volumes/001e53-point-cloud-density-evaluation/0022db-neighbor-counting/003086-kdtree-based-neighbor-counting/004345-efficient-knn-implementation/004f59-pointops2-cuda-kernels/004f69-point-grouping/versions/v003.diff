@@ -1,0 +1,175 @@
+--- v002.md
++++ v003.md
+@@ -1,90 +1,116 @@
+ # Point Grouping
+ 
++Also called: grouping, feature grouping, neighborhood gathering
+ 
+ ## Overview
+-Point Grouping gathers feature vectors for neighboring points based on pre-computed neighbor indices [S1, unofficial]. It is implemented as a CUDA kernel and performs only the gathering step without applying reduction or transformation functions to the features [S1, unofficial]. It is distinct from [PointOps2 Aggregation Kernels](13922-pointops2-aggregation-kernels.md) in that it does not apply any reduction or transformation functions to the gathered features [S1, unofficial].
++Point Grouping is a CUDA-based operation that gathers feature vectors for neighboring points based on pre-computed indices. It solves the problem of assembling local neighborhood tensors from sparse source data, serving as the foundational data gathering primitive for local feature aggregation in point cloud networks [S1, unofficial]. It differs from pure neighbor counting by returning the actual grouped feature tensors rather than just counts, and from Ball Point Query by supporting arbitrary $k$-NN indices rather than strictly radius-based containment [S1, unofficial].
+ 
+ ## How it works
+-The method consists of two primary operations: a forward pass to gather features and a backward pass to scatter gradients [S1, unofficial].
++**Inputs:**
++1. `input`: A tensor of shape $(n, c)$ containing features for $n$ points, where $c$ is the feature dimension.
++2. `idx`: A tensor of shape $(m, \text{nsample})$ containing indices. Each of the $m$ query points references $\text{nsample}$ neighbors from the $n$ input points.
+ 
+-**Inputs and Outputs:**
+-*   **Input:** `input` tensor of shape $(n, c)$, where $n$ is the number of points and $c$ is the feature dimension [S1, unofficial]. `idx` tensor of shape $(m, \text{nsample})$, containing the indices of the neighbors for $m$ query points [S1, unofficial].
+-*   **Output:** `output` tensor of shape $(m, \text{nsample}, c)$ [S1, unofficial].
++**Outputs:**
++1. `output`: A tensor of shape $(m, \text{nsample}, c)$ containing the gathered features.
+ 
+ **Data Structures:**
+-The `idx` tensor is a 2D integer array where each row $i$ contains $\text{nsample}$ indices pointing into the first dimension of the `input` tensor [S1, unofficial].
++- The `input` tensor is stored in row-major order (C-style) in device memory.
++- The `idx` tensor stores integer indices mapping to rows in `input`.
++- The `output` tensor is allocated with dimensions $m \times \text{nsample} \times c$.
+ 
+ **Steps:**
+-1.  **Forward Pass:** Call the CUDA kernel `grouping_forward_cuda` to gather features [S1, unofficial]. This kernel iterates over each query point $i$ from $0$ to $m-1$ and each neighbor index $j$ from $0$ to $\text{nsample}-1$ [G]. It reads the index $k = \text{idx}[i, j]$ and copies the feature vector $\text{input}[k]$ to $\text{output}[i, j]$ [G].
+-2.  **Backward Pass:** Call the CUDA kernel `grouping_backward_cuda` to scatter gradients [S1, unofficial]. This kernel iterates over the output tensor [G]. For each element $\text{output}[i, j, d]$, it adds the gradient value to $\text{grad\_input}[\text{idx}[i, j], d]$ [G]. This effectively scatters the gradients back to the original points [S1, unofficial].
++1. **Forward Pass:**
++   - Launch the CUDA kernel `pointops_cuda.grouping_forward_cuda`.
++   - For each query point $i$ in $0 \dots m-1$:
++     - For each neighbor index $j$ in $0 \dots \text{nsample}-1$:
++       - Retrieve the source point index $p = \text{idx}[i, j]$.
++       - Copy the feature vector `input[p]` to `output[i, j]`.
++   - This operation is memory-bound and typically uses coalesced memory access patterns if `idx` is sorted or structured appropriately, though arbitrary indices may cause uncoalesced access [S1, unofficial].
++
++2. **Backward Pass:**
++   - Launch the CUDA kernel `pointops_cuda.grouping_backward_cuda`.
++   - For each query point $i$ in $0 \dots m-1$:
++     - For each neighbor index $j$ in $0 \dots \text{nsample}-1$:
++       - Retrieve the source point index $p = \text{idx}[i, j]$.
++       - Add the gradient from `grad_output[i, j]` to `grad_input[p]`.
++   - Since multiple query points may reference the same source point, gradients are accumulated (scatter-add operation) [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def grouping_forward(input, idx):
++import torch
++import torch.nn.functional as F
++
++def point_grouping_forward(input_features: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+     """
+-    Gathers features for neighbors based on indices.
+-    input: list of lists of shape (n, c)
+-    idx: list of lists of shape (m, nsample)
+-    returns: list of lists of shape (m, nsample, c)
++    Gather features for neighboring points based on pre-computed indices.
++    
++    Args:
++        input_features: Tensor of shape (n, c)
++        idx: Tensor of shape (m, nsample) containing indices into input_features
++        
++    Returns:
++        Tensor of shape (m, nsample, c)
+     """
+-    n, c = len(input), len(input[0])
+-    m, nsample = len(idx), len(idx[0])
+-    output = [[[0.0] * c for _ in range(nsample)] for _ in range(m)]
+-    for i in range(m):
+-        for j in range(nsample):
+-            src_idx = idx[i][j]
+-            for k in range(c):
+-                output[i][j][k] = input[src_idx][k]
+-    return output
++    # Ensure inputs are on the same device
++    device = input_features.device
++    idx = idx.to(device)
++    
++    # Gather features using advanced indexing
++    # input_features[idx] expands the last dimension automatically if idx is integer tensor
++    # Shape: (m, nsample, c)
++    grouped_features = input_features[idx]
++    
++    return grouped_features
+ 
+-def grouping_backward(grad_output, idx, n):
++def point_grouping_backward(grad_output: torch.Tensor, idx: torch.Tensor, n: int, c: int) -> torch.Tensor:
+     """
+-    Scatters gradients from grouped features back to original points.
+-    grad_output: list of lists of shape (m, nsample, c)
+-    idx: list of lists of shape (m, nsample)
+-    n: int, number of original points
+-    returns: grad_input of shape (n, c)
++    Scatter gradients back to the original points.
++    
++    Args:
++        grad_output: Tensor of shape (m, nsample, c)
++        idx: Tensor of shape (m, nsample) containing indices into input_features
++        n: Number of input points
++        c: Feature dimension
++        
++    Returns:
++        Tensor of shape (n, c) containing accumulated gradients
+     """
+-    c = len(grad_output[0][0])
+-    grad_input = [[0.0] * c for _ in range(n)]
+-    m, nsample = len(idx), len(idx[0])
+-    for i in range(m):
+-        for j in range(nsample):
+-            src_idx = idx[i][j]
+-            for k in range(c):
+-                grad_input[src_idx][k] += grad_output[i][j][k]
++    device = grad_output.device
++    idx = idx.to(device)
++    
++    # Initialize gradient tensor
++    grad_input = torch.zeros((n, c), device=device, dtype=grad_output.dtype)
++    
++    # Scatter add gradients
++    # Use index_put_ with accumulate=True to handle multiple references to the same point
++    grad_input.index_put_((idx,), grad_output, accumulate=True)
++    
+     return grad_input
+ ```
+ 
+ **Parameters:**
+-*   `nsample`: The number of neighbors to group, determined by the second dimension of `idx` [S1, unofficial].
++- `nsample`: The number of neighbors to group. Typical values depend on the network architecture (e.g., 16, 32, 64). Not given in the sources.
++- `c`: Feature dimension. Not given in the sources.
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Index Out of Bounds:** If `idx` contains values $\ge n$, the kernel will read invalid memory [S1, unofficial]. The caller must ensure `idx` is valid [G].
+-*   **Gradient Accumulation:** The backward pass uses atomic addition or simple addition assuming no concurrent writes to the same `grad_input` element from different threads in a way that causes race conditions without atomics [G]. In standard PointOps2 implementations, the kernel is designed such that each `src_idx` is accessed by multiple threads, requiring atomic addition or a reduction step if multiple neighbors map to the same source point [G].
++- **Duplicate Indices:** If `idx` contains duplicate indices for the same source point, the forward pass copies the same feature multiple times. The backward pass accumulates gradients for that source point, which is the correct behavior for differentiable grouping [S1, unofficial].
++- **Out-of-Bounds Indices:** If `idx` contains indices $\ge n$, the operation will raise an error or produce undefined behavior. Input validation is required [G].
++- **Memory Coalescing:** Unsorted `idx` can lead to uncoalesced memory accesses in the forward pass, reducing throughput. Sorting `idx` or using specific kernel optimizations can mitigate this [G].
+ 
+ ## Subtopics
+ 
+-### Query and Group
+-A combined operation that finds k-nearest neighbors and groups their features and coordinates, optionally computing relative coordinates [S1, unofficial]. It is chosen when neighbor indices are not pre-computed [G]. It differs from basic Point Grouping by including the KNN search step and coordinate handling [G].
+-*   **Definition:** Combines `knnquery` and `grouping` [S1, unofficial].
+-*   **Steps:**
+-    1.  If `idx` is None, compute it using `knnquery` on `xyz` and `new_xyz` [S1, unofficial].
+-    2.  Gather source coordinates: `grouped_xyz = xyz[idx.view(-1).long(), :].view(m, nsample, 3)` [S1, unofficial].
+-    3.  If `relative` is True, subtract query point coordinates: `grouped_xyz -= new_xyz.unsqueeze(1)` [S1, unofficial].
+-    4.  Gather source features: `grouped_feat = feat[idx.view(-1).long(), :].view(m, nsample, c)` [S1, unofficial].
+-    5.  Concatenate `grouped_xyz` and `grouped_feat` along the feature dimension if `use_xyz` is True [S1, unofficial].
+-*   **Parameters:**
+-    *   `use_xyz`: Boolean flag to include coordinates in the output. Default is True [S1, unofficial].
+-    *   `relative`: Boolean flag to compute relative coordinates (neighbor - query). Default is True [S1, unofficial].
+-*   **Layout:**
+-    *   **Input:** `xyz` $(n, 3)$, `new_xyz` $(m, 3)$, `feat` $(n, c)$, `idx` $(m, \text{nsample})$, `offset` $(b)$, `new_offset` $(b)$ [S1, unofficial].
+-    *   **Output:** `new_feat` $(m, c+3, \text{nsample})$ if `use_xyz` is True, else $(m, c, \text{nsample})$ [S1, unofficial].
++### [Query and Group](13948-query-and-group.md)
++Combines neighbor querying and feature grouping into a single operation, computing relative coordinates optionally. It is the foundational data gathering primitive for Point Grouping, enabling local feature aggregation by assembling neighborhood tensors from sparse source data.
+ 
+ ## Operating characteristics
+-Not given in the sources.
++- **Time Complexity:** $O(m \cdot \text{nsample} \cdot c)$ for the forward pass, as each output element requires one memory read from `input` and one write to `output`. The backward pass is also $O(m \cdot \text{nsample} \cdot c)$ but involves atomic adds or scatter operations, which may be slower due to memory contention [S1, unofficial].
++- **Memory Complexity:** $O(m \cdot \text{nsample} \cdot c)$ for the output tensor. The input and index tensors are read-only and do not scale with the operation's memory footprint beyond their initial allocation [S1, unofficial].
++- **Performance:** The operation is memory-bound, as it primarily moves data from global memory to registers and back. Performance depends heavily on memory bandwidth and the efficiency of the CUDA kernel in handling coalesced accesses [S1, unofficial].
++- **Strengths:** Efficiently gathers local features for arbitrary neighborhood structures defined by pre-computed indices. Integrates seamlessly with PyTorch's autograd system via custom CUDA kernels [S1, unofficial].
++- **Limitations:** Does not perform neighbor search; requires pre-computed indices. Performance may degrade with highly irregular or unsorted index patterns due to uncoalesced memory accesses [S1, unofficial].
++- **When to Use:** When local feature aggregation is needed based on pre-computed neighborhoods (e.g., in PointNet++, DGCNN, or Gaussian Splatting variants). Not suitable for dynamic neighbor search without pre-computation [S1, unofficial].
+ 
+ ## Background
+-Point Grouping is part of the PointOps2 CUDA kernels collection [S1, unofficial]. It is used in deep learning models for point cloud analysis [G]. The method is implemented in the `pointops_cuda` module [S1, unofficial].
++Point Grouping is part of the PointOps2 CUDA kernels collection, which provides efficient implementations for point cloud operations. It is used in deep learning architectures for point clouds, such as those based on 4D Gaussian Splatting, where local feature aggregation is crucial for rendering and reconstruction [S1, unofficial]. The method was developed to optimize the performance of feature grouping operations in GPU-accelerated point cloud processing pipelines [S1, unofficial].
+ 
+ ## Sources

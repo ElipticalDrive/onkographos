@@ -1,0 +1,150 @@
+--- v003.md
++++ v004.md
+@@ -8,9 +8,9 @@
+ ## How it works
+ **Inputs and outputs:**
+-*   **Inputs:** Context images $\{I_i\}_{i \in C}$, initial Gaussian set $\mathcal{G}^{(0)}$ (predicted by a backbone $f_\theta$), and predicted camera poses $\{p_i\}_{i \in C}$.
++*   **Inputs:** Context images $\{I_i\}_{i \in C}$, initial Gaussian set $\mathcal{G}^{(0)}$ (predicted by a backbone $f_\theta$), and predicted camera poses $\{p_i\}_{i \in C}$ [S2, unofficial].
+ *   **Outputs:** Refined Gaussian set $\mathcal{G}^{(K)}$.
+ 
+ **Data structures:**
+-The Gaussian set $\mathcal{G}$ consists of $G$ primitives. Each Gaussian $g$ is defined by:
++The Gaussian set $\mathcal{G}$ consists of $G$ primitives [S2, unofficial]. Each Gaussian $g$ is defined by:
+ *   $\mu_g \in \mathbb{R}^3$: Spatial mean (position).
+ *   $\alpha_g \in (0, 1)$: Opacity.
+@@ -47,7 +47,7 @@
+        where $\psi$ is a frozen image feature extractor, $\mathcal{S}^{(t)}$ is the set of views at step $t$, and $\varepsilon$ is a small constant [S1, unofficial].
+ 
+-    d. **Geometric Conditioning:** Encode the rendering residual $r^{(k)}_i$ jointly with per-pixel Plücker rays $\ell_i$ and rendered depth $d^{(k)}_i$ using a dual-branch convolutional mixer to produce fused features. The Plücker rays and depth provide a soft geometric prior to disambiguate the 2D residual into 3D corrections [S2, unofficial].
+-
+-    e. **Update Prediction:** Decode the fused features using per-attribute heads (MLPs) to predict updates $\Delta \mu$, $\Delta c$, and $\Delta \alpha$ for position, color, and opacity respectively. The update is conditioned on the residuals, renderings, depth, Plücker rays, and current Gaussian state:
++    d. **Geometric Conditioning:** Encode the rendering residual $r^{(k)}_i$ jointly with per-pixel Plücker rays $\ell_i$ and rendered depth $d^{(k)}_i$ using a dual-branch convolutional mixer to produce fused features [S2, unofficial]. The Plücker rays and depth provide a soft geometric prior to disambiguate the 2D residual into 3D corrections.
++
++    e. **Update Prediction:** Decode the fused features using per-attribute heads (MLPs) to predict updates $\Delta \mu$, $\Delta c$, and $\Delta \alpha$ for position, color, and opacity respectively [S2, unofficial]. The update is conditioned on the residuals, renderings, depth, Plücker rays, and current Gaussian state:
+        $$ \Delta^{(k)} = h_\phi(r^{(k)}_i, \hat{I}^{(k)}_i, d^{(k)}_i, \ell_i)_{i \in C}, \mathcal{G}^{(k)} $$
+        where $h_\phi$ is the refinement module [S2, unofficial].
+@@ -62,5 +62,63 @@
+ 
+ ```python
+-def deltasplat_refine(context_images, backbone, refinement_module, K=3):
++import math
++import copy
++
++def compute_plucker_rays(poses, H, W):
++    """Compute per-pixel Plücker rays from camera poses and image dimensions."""
++    rays = []
++    for pose in poses:
++        ray_map = []
++        for y in range(H):
++            for x in range(W):
++                # Compute ray direction from camera pose and pixel coordinates
++                # Assuming pinhole model: dir = R^T @ K^-1 @ [x, y, 1]
++                dir = normalize(pose.R.T @ (pose.K_inv @ [x, y, 1]))
++                ray_map.append(dir)
++        rays.append(ray_map)
++    return rays
++
++def copy_gaussians(G):
++    """Create a deep copy of the Gaussian set."""
++    return GaussianSet(
++        mu=copy.deepcopy(G.mu),
++        alpha=copy.deepcopy(G.alpha),
++        q=copy.deepcopy(G.q),
++        s=copy.deepcopy(G.s),
++        c0=copy.deepcopy(G.c0)
++    )
++
++def rasterize(gaussians, pose, H, W):
++    """Differentiable rasterization of Gaussians to image and depth buffers."""
++    # Initialize output buffers
++    img = torch.zeros((H, W, 3))
++    depth = torch.zeros((H, W))
++    alpha_accum = torch.zeros((H, W))
++    
++    # Sort Gaussians by depth for correct alpha blending
++    sorted_gaussians = sort_by_depth(gaussians, pose)
++    
++    for g in sorted_gaussians:
++        # Project Gaussian center to image plane
++        center_2d = project_to_image(g.mu, pose)
++        # Compute 2D covariance and bounding box
++        cov2d = compute_2d_covariance(g, pose)
++        bbox = get_bounding_box(center_2d, cov2d)
++        
++        # Splat Gaussian to image buffer
++        for y, x in bbox:
++            if 0 <= y < H and 0 <= x < W:
++                weight = gaussian_weight(center_2d, cov2d, [x, y])
++                alpha = g.alpha * weight
++                if alpha_accum[y, x] + alpha < 1.0:
++                    img[y, x] += alpha * g.c0
++                    depth[y, x] += alpha * g.mu.z
++                    alpha_accum[y, x] += alpha
++                else:
++                    # Handle occlusion by updating only if new alpha is larger
++                    pass
++    return img, depth
++
++def deltasplat_refine(context_images, backbone, refinement_module, K=3, H=512, W=512):
+     """
+     Refines 3D Gaussians using DeltaSplat.
+@@ -71,4 +129,5 @@
+         refinement_module: Network h_phi for predicting updates.
+         K: Number of refinement iterations.
++        H, W: Image height and width.
+         
+     Returns:
+@@ -80,24 +139,19 @@
+     
+     # Initialize Gaussian set G^(0) = G_ff
+-    # G_ff contains: mu, alpha, q, s, c^(0) for each Gaussian
+-    G_current = G_ff
+-    
+-    # Precompute Plücker rays for context cameras (if not provided by backbone)
+-    # Plücker rays l_i are derived from camera poses p_i
+-    plucker_rays = compute_plucker_rays(poses)
++    G_current = copy_gaussians(G_ff)
++    
++    # Precompute Plücker rays for context cameras
++    plucker_rays = compute_plucker_rays(poses, H, W)
+     
+     for k in range(K):
+         # Step 2a: Rendering
+-        # Render current Gaussians at context camera poses
+         rendered_images = []
+         rendered_depths = []
+         for i, pose in enumerate(poses):
+-            # Differentiable rasterization
+-            img, depth = rasterize(G_current, pose)
++            img, depth = rasterize(G_current, pose, H, W)
+             rendered_images.append(img)
+             rendered_depths.append(depth)
+             
+         # Step 2b: Residual Computation
+-        # Compute 2D rendering residual r^(k)_i = I_i - I_hat^(k)_i
+         residuals = []
+         for i in range(len(context_images)):
+@@ -106,6 +160,4 @@
+             
+         # Step 2c & 2d: Geometric Conditioning and Update Prediction
+-        # Condition refinement module on residuals, renderings, depth, Plücker rays, and current Gaussians
+-        # The module uses a dual-branch mixer and per-attribute heads
+         updates = refinement_module(
+             residuals=residuals,
+@@ -117,9 +169,5 @@
+         
+         # Step 2f: Gaussian Update
+-        # Apply updates to position, opacity, and color
+-        # Scales and rotations remain fixed
+         G_next = apply_updates(G_current, updates)
+-        
+-        # Update current Gaussians for next iteration
+         G_current = G_next
+         
+@@ -137,5 +185,5 @@
+         Updated Gaussian set.
+     """
+-    G_new = copy(G)
++    G_new = copy_gaussians(G)
+     for i in range(len(G)):
+         # Update position

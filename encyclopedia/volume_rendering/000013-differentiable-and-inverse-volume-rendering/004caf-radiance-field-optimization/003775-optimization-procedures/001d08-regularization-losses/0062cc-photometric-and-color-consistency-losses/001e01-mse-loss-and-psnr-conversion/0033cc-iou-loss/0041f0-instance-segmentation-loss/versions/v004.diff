@@ -1,0 +1,274 @@
+--- v003.md
++++ v004.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Instance Segmentation Loss trains the instance branch of a radiance field to produce 3D-consistent instance segmentation maps by minimizing a cross-entropy loss against multi-view 2D ground truth labels [S1]. It addresses the inherent 3D inconsistency of 2D segmentation predictions by combining instance classification with a depth-aware smoothness regularization term [S1]. Unlike [IoU Loss](7110-iou-loss.md), which measures overlap on discrete voxel grids, this method operates on continuous ray-based volume predictions and is specifically designed for differentiable volume rendering pipelines where the density and color fields are pre-trained [S1].
++Instance Segmentation Loss trains the instance branch of a radiance field to produce 3D-consistent instance segmentation maps by minimizing a cross-entropy loss against multi-view 2D ground truth labels [S1]. It addresses the inherent 3D inconsistency of 2D segmentation predictions by optimizing the instance branch with a cross-entropy loss and a depth-aware smoothness regularization term [S1]. Unlike [IoU Loss](7110-iou-loss.md), which measures overlap on discrete voxel grids, this method operates on continuous ray-based volume predictions and is specifically designed for differentiable volume rendering pipelines where the density and color fields are pre-trained [S1].
+ 
+ ## How it works
+@@ -27,5 +27,5 @@
+ 5.  **Probability Calculation:** Apply softmax to $\hat{I}(r)$ to get $\hat{p}_l(r)$ for each class $l$ [S1].
+ 6.  **Loss Computation:** Calculate the instance loss $L_i$ and the instance regularization loss $L_r$ [S1].
+-7.  **Optimization:** Update $\Theta_i$ to minimize the total loss $L = L_p + \lambda L_i$ [S1]. Note: $L_p$ is the appearance loss from the pre-training stage, but during instance field training, the focus is on $L_i$ and $L_r$ while keeping other branches static [S1].
++7.  **Optimization:** Update $\Theta_i$ to minimize the total loss $L = L_p + \lambda L_i$ [S1]. The regularization loss $L_r$ is computed and added during optimization to enforce smoothness [S1].
+ 
+ **Formulas:**
+@@ -55,15 +55,13 @@
+ *   **3D Inconsistency:** 2D segmentation maps from existing models are not 3D geometry-consistent across views [S1]. This is mitigated by the regularization loss $L_r$, which encourages smoothness based on depth similarity [S1].
+ *   **Depth Dependency:** The regularization weights rely on the accuracy of the pre-trained density branch's depth predictions $\hat{D}(r)$ [S1].
++*   **Boundary Conditions:** The regularization loss requires adjacent pixels; rays at image boundaries lack neighbors in one direction and must be excluded from the corresponding difference term [G].
++*   **Last Sample Delta:** The source defines $\delta_k = t_{k+1} - t_k$; for the final sample $k=K$, $\delta_K$ is typically set equal to $\delta_{K-1}$ to close the volume rendering integral [G].
+ 
+ **Pseudocode:**
+ ```python
+-def instance_segmentation_loss_step(
+-    rays, 
+-    gt_instance_probs, 
+-    pre_trained_density_net, 
+-    pre_trained_color_net, 
+-    instance_net, 
+-    lambda_inst,
+-    num_classes
++import math
++
++def instance_segmentation_loss(
++    rays, gt_probs, sigma_net, instance_net, lambda_inst, num_classes, H, W
+ ):
+     """
+@@ -71,123 +69,112 @@
+     
+     Args:
+-        rays: List of Ray objects, each containing origin o and direction d.
+-        gt_instance_probs: Tensor of shape (num_rays, num_classes), ground truth probabilities.
+-        pre_trained_density_net: Fixed network returning sigma.
+-        pre_trained_color_net: Fixed network returning color (not used in instance loss directly but part of pipeline).
+-        instance_net: Network to be optimized, returning instance logits i.
+-        lambda_inst: Weight for instance loss.
+-        num_classes: Number of instance classes.
++        rays: List of dicts with keys 'origin', 'direction', 'i', 'j', 'img_idx'.
++        gt_probs: Dict mapping (img_idx, i, j) to numpy-like array of shape (num_classes,).
++        sigma_net: Callable returning scalar sigma for a point on a ray.
++        instance_net: Callable returning array of shape (num_classes,) for a point on a ray.
++        lambda_inst: Float weight for instance loss.
++        num_classes: Integer number of instance classes.
++        H, W: Integer image height and width.
+         
+     Returns:
+-        total_loss: Scalar loss value.
++        L_i: Scalar instance loss.
++        L_r: Scalar regularization loss.
+     """
+-    # 1. Sample points along rays
+-    # Assume K quadrature points are pre-sampled or sampled uniformly within traceable volume
+-    K = 128 # Not given in sources, typical value for NeRF
+-    t_k = sample_quadrature_points(rays, K) # Returns shape (num_rays, K)
+-    
+-    # 2. Query networks
+-    # sigma: (num_rays, K)
+-    sigma = pre_trained_density_net(rays, t_k)
+-    
+-    # i: (num_rays, K, num_classes)
+-    i = instance_net(rays, t_k)
+-    
+-    # 3. Compute transmittance and opacity
+-    # delta_k: distance between samples
+-    delta_k = t_k[:, 1:] - t_k[:, :-1]
+-    delta_k = torch.cat([delta_k, delta_k[:, -1:]], dim=1) # Approximation for last point
+-    
+-    # alpha: (num_rays, K)
+-    alpha = 1.0 - torch.exp(-sigma * delta_k)
+-    
+-    # T_hat: (num_rays, K)
+-    # T_hat[k] = exp(-sum_{a=1}^{k-1} sigma[a] * delta[a])
+-    # Using cumulative sum for efficiency
+-    sigma_delta = sigma * delta_k
+-    cum_sum = torch.cumsum(sigma_delta, dim=1)
+-    T_hat = torch.exp(-torch.cat([torch.zeros_like(cum_sum[:, :1]), cum_sum[:, :-1]], dim=1))
+-    
+-    # 4. Volume Render Instance Logits
+-    # I(r) = sum(T_hat[k] * alpha[k] * i[k])
+-    # weights: (num_rays, K, 1)
+-    weights = T_hat.unsqueeze(-1) * alpha.unsqueeze(-1)
+-    
+-    # I_accum: (num_rays, num_classes)
+-    I_accum = torch.sum(weights * i, dim=1)
+-    
+-    # 5. Compute Probabilities
+-    # p_hat: (num_rays, num_classes)
+-    p_hat = torch.softmax(I_accum, dim=1)
+-    
+-    # 6. Compute Instance Loss (Cross Entropy)
+-    # L_i = -1/(|R||L|) * sum(sum(p_l * log(p_hat_l)))
+-    # Note: gt_instance_probs should be log-probabilities or handled via NLLLoss
+-    # Assuming gt_instance_probs are probabilities, we use manual CE
+-    log_p_hat = torch.log(p_hat + 1e-8)
+-    L_i = -torch.mean(gt_instance_probs * log_p_hat)
+-    
+-    # 7. Compute Regularization Loss
+-    # Requires depth predictions for adjacent pixels
+-    # This step assumes rays are organized by image grid (i, j)
+-    # We need to reshape rays and I_accum to image dimensions
+-    # Let's assume rays are sorted by image and pixel coordinates
+-    H, W = get_image_dimensions(rays)
+-    
+-    # Reshape I_accum to (num_images, H, W, num_classes)
+-    # This requires grouping rays by image
+-    I_image = reshape_to_image(I_accum, rays, H, W) # Shape: (N_img, H, W, C)
+-    
+-    # Get depth predictions
+-    # D(r) = sum(T_hat[k] * alpha[k] * t_k)
+-    depth_weights = T_hat.unsqueeze(-1) * alpha.unsqueeze(-1)
+-    t_k_expanded = t_k.unsqueeze(-1) # (num_rays, K, 1)
+-    D_accum = torch.sum(depth_weights * t_k_expanded, dim=1) # (num_rays,)
+-    D_image = reshape_to_image(D_accum, rays, H, W) # Shape: (N_img, H, W)
+-    
+-    L_r = 0.0
+-    for img_idx in range(I_image.shape[0]):
+-        I_img = I_image[img_idx] # (H, W, C)
+-        D_img = D_image[img_idx] # (H, W)
+-        
+-        # Horizontal neighbors
+-        # w_{i,j} based on depth similarity between (i,j) and (i,j+1)
+-        # delta_w = exp(-(D(i,j) - D(i,j+1))^2)
+-        D_right = torch.roll(D_img, shifts=-1, dims=1)
+-        delta_w = torch.exp(-(D_img - D_right)**2)
+-        w = delta_w / torch.sum(delta_w)
+-        
+-        # Vertical neighbors
+-        # h_{i,j} based on depth similarity between (i,j) and (i+1,j)
+-        D_down = torch.roll(D_img, shifts=-1, dims=0)
+-        delta_h = torch.exp(-(D_img - D_down)**2)
+-        h = delta_h / torch.sum(delta_h)
+-        
+-        # Compute squared differences
+-        # Horizontal: I(i,j) - I(i,j+1)
+-        I_right = torch.roll(I_img, shifts=-1, dims=1)
+-        diff_h = (I_img - I_right)**2
+-        
+-        # Vertical: I(i,j) - I(i+1,j)
+-        I_down = torch.roll(I_img, shifts=-1, dims=0)
+-        diff_v = (I_img - I_down)**2
+-        
+-        # Weighted sum
+-        L_r_img = torch.mean(w.unsqueeze(-1) * diff_h + h.unsqueeze(-1) * diff_v)
+-        L_r += L_r_img
+-        
+-    L_r = L_r / I_image.shape[0]
+-    
+-    # 8. Total Loss
+-    # L = L_p + lambda * L_i
+-    # L_p is appearance loss, typically computed separately. 
+-    # In this specific training stage, we focus on L_i and L_r.
+-    # The source says L = L_p + lambda * L_i, but L_r is added to encourage smoothness.
+-    # The source equation (12) does not explicitly show L_r in the final sum, 
+-    # but the text says "add an instance regularization loss Lr".
+-    # We assume L_r is added to the loss function.
+-    total_loss = lambda_inst * L_i + L_r
+-    
+-    return total_loss
++    K = 128  # Not given in the sources.
++    batch_size = len(rays)
++    L_i_sum = 0.0
++    L_r_sum = 0.0
++    dw_sum = 0.0
++    dh_sum = 0.0
++
++    # 1. Sample points and query networks
++    ray_data = []
++    for r in rays:
++        t_k = sample_quadrature_points(r, K)
++        sigma_vals = [sigma_net(r['origin'], r['direction'], t) for t in t_k]
++        i_vals = [instance_net(r['origin'], r['direction'], t) for t in t_k]
++
++        # 2. Compute delta_k, alpha, T_hat
++        delta_k = [t_k[k+1] - t_k[k] for k in range(K-1)] + [t_k[-1] - t_k[-2]]
++        alpha = [1.0 - math.exp(-s * d) for s, d in zip(sigma_vals, delta_k)]
++        T_hat = []
++        cum = 0.0
++        for k in range(K):
++            T_hat.append(math.exp(-cum))
++            cum += sigma_vals[k] * delta_k[k]
++
++        # 3. Accumulate I and D
++        I_acc = [0.0] * num_classes
++        D_acc = 0.0
++        for k in range(K):
++            w = T_hat[k] * alpha[k]
++            for l in range(num_classes):
++                I_acc[l] += w * i_vals[k][l]
++            D_acc += w * t_k[k]
++
++        ray_data.append({'I': I_acc, 'D': D_acc, 'i': i_vals, 't_k': t_k,
++                         'i_px': r['i'], 'j_px': r['j'], 'img_idx': r['img_idx']})
++
++    # 4. Compute L_i
++    for rd in ray_data:
++        p_hat = softmax(rd['I'])
++        gt = gt_probs[(rd['img_idx'], rd['i_px'], rd['j_px'])]
++        for l in range(num_classes):
++            L_i_sum += gt[l] * math.log(p_hat[l] + 1e-8)
++    L_i = -L_i_sum / (batch_size * num_classes)
++
++    # 5. Compute L_r weights and loss
++    # Build grid for fast neighbor lookup
++    grid = {}
++    for rd in ray_data:
++        grid[(rd['img_idx'], rd['i_px'], rd['j_px'])] = rd
++
++    for rd in ray_data:
++        i, j, idx = rd['i_px'], rd['j_px'], rd['img_idx']
++        # Horizontal neighbor (i, j+1)
++        if j + 1 < W:
++            rd_right = grid.get((idx, i, j + 1))
++            if rd_right:
++                dw = math.exp(-(rd['D'] - rd_right['D'])**2)
++                dw_sum += dw
++        # Vertical neighbor (i+1, j)
++        if i + 1 < H:
++            rd_down = grid.get((idx, i + 1, j))
++            if rd_down:
++                dh = math.exp(-(rd['D'] - rd_down['D'])**2)
++                dh_sum += dh
++
++    # Accumulate L_r with normalized weights
++    for rd in ray_data:
++        i, j, idx = rd['i_px'], rd['j_px'], rd['img_idx']
++        if j + 1 < W:
++            rd_right = grid.get((idx, i, j + 1))
++            if rd_right:
++                w = math.exp(-(rd['D'] - rd_right['D'])**2) / dw_sum
++                for l in range(num_classes):
++                    diff = rd['I'][l] - rd_right['I'][l]
++                    L_r_sum += (diff**2) * w
++        if i + 1 < H:
++            rd_down = grid.get((idx, i + 1, j))
++            if rd_down:
++                h = math.exp(-(rd['D'] - rd_down['D'])**2) / dh_sum
++                for l in range(num_classes):
++                    diff = rd['I'][l] - rd_down['I'][l]
++                    L_r_sum += (diff**2) * h
++
++    L_r = L_r_sum / (batch_size * num_classes)
++    return L_i, L_r
++
++def sample_quadrature_points(ray, K):
++    """Returns K uniformly spaced points along the ray within the traceable volume."""
++    near, far = ray.get('near', 0.0), ray.get('far', 10.0)
++    return [near + (far - near) * k / (K - 1) for k in range(K)]
++
++def softmax(logits):
++    """Computes softmax over the last dimension."""
++    max_l = max(logits)
++    exps = [math.exp(l - max_l) for l in logits]
++    sum_exps = sum(exps)
++    return [e / sum_exps for e in exps]
+ ```
+ 
+@@ -198,5 +185,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by the volume rendering step for each ray, which is $O(K)$ per ray, where $K$ is the number of quadrature points [S1]. The regularization loss adds a constant factor overhead for depth comparison between adjacent pixels.
++*   **Time Complexity:** Dominated by the volume rendering step for each ray, which is $O(K)$ per ray, where $K$ is the number of quadrature points [S1]. The regularization loss adds a constant factor overhead for depth comparison between adjacent pixels [S1].
+ *   **Memory Complexity:** Requires storing instance logits for all sample points along all rays in the batch, $O(|R| \cdot K \cdot L)$ [S1].
+ *   **Strengths:** Enables 3D instance segmentation without explicit 3D ground truth by leveraging multi-view consistency [S1]. The regularization term helps mitigate the noise from 2D segmentation models [S1].

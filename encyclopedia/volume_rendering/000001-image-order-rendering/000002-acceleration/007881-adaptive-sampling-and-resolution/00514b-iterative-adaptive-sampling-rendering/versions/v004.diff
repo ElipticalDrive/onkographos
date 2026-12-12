@@ -1,0 +1,115 @@
+--- v003.md
++++ v004.md
+@@ -1,12 +1,10 @@
+ # Iterative Adaptive Sampling Rendering
+-
+-
+ ## Overview
+-Iterative Adaptive Sampling Rendering is an image-order volume rendering method that accelerates ray marching by processing rays in chunks and dynamically adjusting the number of samples per ray based on remaining opacity budget [S1, unofficial]. Unlike fixed-step marching, it stops sampling a ray early if it becomes sufficiently opaque, and reduces sample counts for rays that have already accumulated significant color, thereby concentrating queries on transparent or complex regions [S1, unofficial]. It builds on [Adaptive Sampling and Resolution](1412-adaptive-sampling-and-resolution.md) by implementing a control loop that modulates step size via sample count limits rather than spatial resolution changes.
++Iterative Adaptive Sampling Rendering is an image-order volume rendering method that accelerates ray marching by processing rays in chunks and dynamically adjusting the number of samples per ray based on remaining opacity budget [S1, unofficial]. Unlike fixed-step marching, it stops sampling a ray early if it becomes sufficiently opaque, and reduces sample counts for rays that have already accumulated significant color, thereby concentrating queries on transparent or complex regions [S1, unofficial]. It builds on [Adaptive Sampling and Resolution](1412-adaptive-sampling-and-resolution.md) by implementing a control loop that modulates step size via sample count limits rather than spatial resolution changes [G].
+ 
+ ## How it works
+ **Inputs:**
+-*   Ray origins and directions (batched).
+-*   Volume representation (implicit function `rgb_sigma_fn` and occupancy grid traversal logic `traverse_grids`).
++*   Ray origins and directions (batched) [G].
++*   Volume representation: implicit function `rgb_sigma_fn` and occupancy grid traversal logic `traverse_grids` [S1, unofficial].
+ *   `max_samples`: Maximum total samples allowed per ray [S1, unofficial].
+ *   `alpha_thre`: Threshold for filtering high-opacity samples [S1, unofficial].
+@@ -15,37 +13,64 @@
+ 
+ **Outputs:**
+-*   Rendered RGB image.
+-*   Accumulated opacity and depth buffers.
++*   Rendered RGB image, accumulated opacity, and depth buffers [S1, unofficial].
+ 
+ **Data Structures:**
+-*   `opacity`, `depth`, `rgb`: Tensors of shape $(N, 3)$ or $(N, 1)$ initialized to zeros, where $N$ is the number of rays [S1, unofficial].
++*   `opacity`, `depth`, `rgb`: Tensors of shape $(N, 1)$ or $(N, 3)$ initialized to zeros, where $N$ is the number of rays [S1, unofficial].
+ *   `ray_mask`: Boolean tensor of shape $(N,)$ initialized to `True`, tracking rays that are not yet fully opaque [S1, unofficial].
+ *   `RayIntervals`: Contains `vals` (edge positions), `is_left`, `is_right`, and optional `packed_info` or `ray_indices` for flattened batched interval data [S1, unofficial].
+ 
+ **Algorithm:**
++```python
++def iterative_adaptive_sampling_rendering(rays, max_samples, cone_angle, alpha_thre, early_stop_eps=1e-4):
++    # Initialization
++    opacity = torch.zeros(N_rays, 1)
++    depth = torch.zeros(N_rays, 1)
++    rgb = torch.zeros(N_rays, 3)
++    ray_mask = torch.ones(N_rays, dtype=bool)
++    iter_samples = 0
++    min_samples = 1 if cone_angle == 0 else 4
+ 
+-1.  **Initialization:**
+-    *   Set `opacity`, `depth`, `rgb` to zero tensors.
+-    *   Set `ray_mask` to all `True`.
+-    *   Set `iter_samples = 0`.
+-    *   Determine `min_samples`: if `cone_angle == 0`, `min_samples = 1`; else `min_samples = 4` [S1, unofficial].
++    while iter_samples < max_samples:
++        n_alive = ray_mask.sum()
++        if n_alive == 0:
++            break
+ 
+-2.  **Iterative Loop:**
+-    While `iter_samples < max_samples`:
+-    *   Identify `n_alive` rays where `ray_mask` is `True`. If `n_alive == 0`, break [S1, unofficial].
+-    *   Calculate `n_samples` for this iteration:
+-        $$ n_{samples} = \max(\min(\lfloor \frac{N_{rays}}{n_{alive}} \rfloor, 64), \text{min\_samples}) $$
+-        where $N_{rays}$ is the total number of rays [S1, unofficial].
+-    *   Call `traverse_grids` to obtain `RayIntervals` for the `n_alive` rays, limiting the number of intervals to `n_samples` per ray [S1, unofficial].
+-    *   Extract `t_starts` and `t_ends` from `intervals.is_left` and `intervals.is_right` respectively [S1, unofficial].
+-    *   Query the volume function `rgb_sigma_fn` at sample points within these intervals to get RGB colors and densities ($\sigma$) [S1, unofficial].
+-    *   Compute transmittance weights and alphas using the standard volume rendering equation with prefix transmittance $T_{prefix} = 1 - \text{opacity}$:
+-        $$ \alpha_i = 1 - \exp(-\sigma_i \cdot \Delta t_i) $$
+-        $$ w_i = T_{prefix} \cdot \alpha_i \cdot \exp\left(-\sum_{j<i} \sigma_j \Delta t_j\right) $$
+-        (Implementation detail: `render_weight_from_density` handles this accumulation) [S1, unofficial].
+-    *   **Filtering:** If `alpha_thre > 0`, discard samples where $\alpha_i \ge \text{alpha\_thre}$ to avoid numerical instability or over-sampling opaque regions [S1, unofficial].
+-    *   **Accumulation:** Update `rgb`, `opacity`, and `depth` buffers using `accumulate_along_rays_` with the computed weights and sample values [S1, unofficial].
+-    *   Update `ray_mask`: Set to `False` for rays where accumulated opacity $\ge 1 - \text{early\_stop\_eps}$ [S1, unofficial].
+-    *   Increment `iter_samples` by `n_samples` [S1, unofficial].
++        n_samples = max(min(N_rays // n_alive, 64), min_samples)
++
++        # Traverse occupancy grid to get intervals for alive rays
++        intervals = traverse_grids(rays[ray_mask], n_samples)
++
++        # Extract interval edges
++        t_starts = intervals.is_left
++        t_ends = intervals.is_right
++
++        # Query volume function
++        rgbs, sigmas = rgb_sigma_fn(t_starts, t_ends)
++
++        # Compute weights and alphas
++        prefix_trans = 1.0 - opacity[ray_mask]
++        weights, _, alphas = render_weight_from_density(sigmas, t_starts, t_ends, prefix_trans)
++
++        # Filter high-opacity samples
++        if alpha_thre > 0:
++            valid_mask = alphas < alpha_thre
++            rgbs = rgbs[valid_mask]
++            sigmas = sigmas[valid_mask]
++            weights = weights[valid_mask]
++            alphas = alphas[valid_mask]
++            # Adjust intervals and ray_mask accordingly [G]
++        else:
++            valid_mask = torch.ones_like(alphas, dtype=bool)
++
++        # Accumulate results along rays
++        accumulate_along_rays_(rgb, opacity, depth, rgbs, weights, t_starts, t_ends)
++
++        # Update ray mask for early stopping based on opacity threshold [G]
++        ray_mask[ray_mask] = opacity[ray_mask] < 1.0 - early_stop_eps
++
++        iter_samples += n_samples
++
++    return rgb, opacity, depth
++```
+ 
+ **Parameters:**
+@@ -71,5 +96,5 @@
+ 
+ ## Background
+-This method is implemented in the `taylor-nerf` repository, specifically in the `render_image_with_occgrid_test` function [S1, unofficial]. It represents a practical implementation of iterative adaptive sampling for neural volume rendering, leveraging occupancy grids for efficient ray traversal [S1, unofficial].
++This method represents a practical implementation of iterative adaptive sampling for neural volume rendering, leveraging occupancy grids for efficient ray traversal [S1, unofficial].
+ 
+ ## Sources

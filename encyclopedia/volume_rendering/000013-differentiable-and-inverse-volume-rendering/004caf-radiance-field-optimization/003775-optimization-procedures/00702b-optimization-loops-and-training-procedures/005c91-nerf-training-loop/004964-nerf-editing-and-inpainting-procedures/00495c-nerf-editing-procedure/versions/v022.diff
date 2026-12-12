@@ -1,0 +1,248 @@
+--- v021.md
++++ v022.md
+@@ -1,30 +1,28 @@
+ # NeRF Editing Procedure
+-
+-
+ ## Overview
+-The NeRF Editing Procedure is a general optimization framework that modifies a pre-trained Neural Radiance Field (NeRF) representation to achieve specific visual changes, such as object removal, colorization, or geometric transformation, by minimizing a composite loss function [S1, S2]. It distinguishes itself from standard NeRF training by incorporating external guidance priors (e.g., 2D inpainted images, diffusion gradients, or semantic features) and region-specific masking to constrain edits to a target area while preserving unedited background consistency [G]. Unlike methods that rely solely on iterative diffusion distillation, this procedure explicitly defines how ray-marching queries are transformed based on selection probabilities derived from auxiliary feature fields or masks [S1].
++The NeRF Editing Procedure modifies a pre-trained Neural Radiance Field (NeRF) to achieve visual changes such as object removal, colorization, or geometric transformation by applying selection-based transforms directly during ray marching [S1]. It distinguishes itself from standard NeRF training by querying an auxiliary selection field (e.g., a Distilled Feature Field) to identify a region of interest, then applying direct density or color modifications before volume rendering [S1]. Unlike methods that rely solely on iterative diffusion distillation, this procedure explicitly defines how ray-marching queries are transformed based on selection probabilities [S1]. It builds on [NeRF Editing and Inpainting Procedures](12494-nerf-editing-and-inpainting-procedures.md) for the underlying optimization loop and loss formulation [G].
+ 
+ ## How it works
+-The method operates on a pre-trained NeRF $f_\theta: (\mathbf{x}, \mathbf{d}) \to (\sigma, \mathbf{c})$ [G]. The core mechanism involves an optimization loop that updates parameters $\theta$ (or a subset) to minimize a loss $L$ [G].
++The method operates on a pre-trained NeRF $f_\theta: (\mathbf{x}, \mathbf{d}) \to (\sigma, \mathbf{c})$ [G]. The core mechanism applies direct geometric or photometric transforms to sampled points based on a selection probability field before rendering [S1].
+ 
+ **Inputs:**
+-*   Pre-trained NeRF model $f_\theta$.
+-*   Scene bounds for ray sampling.
+-*   A selection mask $M$ or probability field $p(\mathbf{x})$ identifying the Region of Interest (ROI) [S1, S2].
+-*   Guidance priors (e.g., target images, text prompts, or semantic features) [S1, S2].
++*   Pre-trained NeRF model $f_\theta$ [G].
++*   Scene bounds for ray sampling [G].
++*   A selection field $p(\mathbf{x}) \in [0, 1]$ identifying the Region of Interest (ROI), typically derived from a Distilled Feature Field (DFF) or 2D masks [S1].
++*   Edit type specification (deletion, colorization, translation/rescaling) [S1].
+ *   Optimization hyperparameters: learning rate, number of epochs, and loss weights $\lambda_{guidance}, \lambda_{reg}$ [G].
+ 
+ **Outputs:**
+-*   Edited NeRF model with updated parameters $\theta'$.
++*   Edited NeRF model with updated parameters $\theta'$ [G].
+ 
+ **Data Structures:**
+ *   **NeRF Model:** A multi-layer perceptron (MLP) or hash grid encoding mapping 3D coordinates $\mathbf{x}$ and viewing directions $\mathbf{d}$ to volume density $\sigma$ and view-dependent color $\mathbf{c}$ [G].
+-*   **Selection Field:** A scalar field $p(\mathbf{x}) \in [0, 1]$ indicating the probability that coordinate $\mathbf{x}$ belongs to the target edit region, typically derived from a Distilled Feature Field (DFF) or 2D segmentation masks [S1].
+-*   **Ray Buffer:** A batch of rays $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$ sampled within scene bounds.
++*   **Selection Field:** A scalar field $p(\mathbf{x}) \in [0, 1]$ indicating the probability that coordinate $\mathbf{x}$ belongs to the target edit region [S1].
++*   **Ray Buffer:** A batch of rays $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$ sampled within scene bounds [G].
+ 
+ **Numbered Steps:**
+ 
+ 1.  **Ray Sampling:** Sample $N$ points $\{t_1, \dots, t_N\}$ along each ray $\mathbf{r}$ within the scene bounds, generating 3D coordinates $\mathbf{x}_i = \mathbf{r}(t_i)$ [S1].
+-2.  **Selection Query:** For each point $\mathbf{x}_i$, query the auxiliary selection field (e.g., DFF) to obtain a probability $p_i \in [0, 1]$ that $\mathbf{x}_i$ matches the edit query [S1].
++2.  **Selection Query:** For each point $\mathbf{x}_i$, query the auxiliary selection field to obtain a probability $p_i \in [0, 1]$ that $\mathbf{x}_i$ matches the edit query [S1].
+     *   Define "selected" if $p_i > \tau$ (user-defined threshold), otherwise "not selected" [S1].
+     *   *Alternative:* Use soft mixing proportional to $p_i$ without a hard threshold [S1].
+@@ -40,4 +38,5 @@
+ 4.  **Volume Rendering:** Perform standard volumetric rendering using the modified tuples $(\sigma'_i, \mathbf{c}'_i)$ to produce the rendered image $\hat{I}$ [S1].
+     $$ \hat{C}(\mathbf{r}) = \sum_{i=1}^N T_i \alpha'_i \mathbf{c}'_i, \quad T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma'_j \delta_j\right) $$
++    where $\delta_i = t_{i+1} - t_i$ and $\alpha'_i = 1 - \exp(-\sigma'_i \delta_i)$ [G].
+ 5.  **Loss Computation:** Calculate the total loss $L$ [G]:
+     $$ L = L_{render}(\hat{I}, I_{target}, M) + \lambda_{guidance} L_{guidance}(\hat{I}, \text{priors}, M) + \lambda_{reg} L_{reg}(\theta) $$
+@@ -50,85 +49,108 @@
+ 
+ ```python
+-def edit_nerf_step(nerf_model, dff_model, rays, edit_type, threshold, inverse_transform=None):
++import math
++
++def sample_depths(origins, directions, scene_bounds, num_samples):
++    """Sample depths uniformly between scene bounds."""
++    t_min, t_max = scene_bounds
++    t_vals = [t_min + (t_max - t_min) * (i + 0.5) / num_samples for i in range(num_samples)]
++    return t_vals
++
++def volume_render(sigma_list, color_list, t_vals):
++    """Pure Python volume rendering matching the formula in Step 4."""
++    N = len(t_vals)
++    rendered_color = [0.0, 0.0, 0.0]
++    T = 1.0
++    for i in range(N):
++        delta = t_vals[i+1] - t_vals[i] if i < N - 1 else 0.01
++        alpha = 1.0 - math.exp(-sigma_list[i] * delta)
++        for k in range(3):
++            rendered_color[k] += T * alpha * color_list[i][k]
++        T *= (1.0 - alpha)
++        if T < 1e-4:
++            break
++    return rendered_color
++
++def colorization_function(c_raw):
++    """Placeholder for 2D colorization transform (e.g., Instruct-Pix2Pix)."""
++    # Standard implementation applies a learned color mapping or diffusion step.
++    # Here we return the raw color as a baseline; in practice, replace with b(c).
++    return c_raw
++
++def edit_nerf_forward(nerf_model, dff_model, rays_origins, rays_directions, t_vals, edit_type, threshold, inverse_transform=None):
+     """
+     Single forward pass for NeRF editing with selection-based transforms.
++    rays_origins: list of [ox, oy, oz]
++    rays_directions: list of [dx, dy, dz]
++    t_vals: list of sampled depths
++    Returns: list of rendered colors [[r, g, b], ...]
+     """
+-    # 1. Sample points on rays
+-    # rays: (B, 3), origins (B, 3), directions (B, 3)
+-    # t_vals: (B, N), sampled depths
+-    t_vals = sample_depths(rays.origins, rays.directions, nerf_model.scene_bounds)
+-    xyz = rays.origins[:, None, :] + t_vals[:, :, None] * rays.directions[:, None, :]  # (B, N, 3)
+-
+-    # 2. Query selection probability
+-    # dff_model: Distilled Feature Field or similar selector
+-    p = dff_model.query(xyz)  # (B, N), probability of selection
+-
+-    # 3. Determine selection mask
+-    selected = p > threshold  # (B, N), boolean
+-
+-    # 4. Compute density and color with transforms
+-    sigma_raw, c_raw = nerf_model(xyz, rays.directions[:, None, :].expand_as(xyz))
+-    
+-    sigma_final = torch.zeros_like(sigma_raw)
+-    c_final = torch.zeros_like(c_raw)
+-
+-    # Handle non-selected points
+-    mask_not_sel = ~selected
+-    sigma_final[mask_not_sel] = sigma_raw[mask_not_sel]
+-    c_final[mask_not_sel] = c_raw[mask_not_sel]
+-
+-    # Handle selected points based on edit type
+-    mask_sel = selected
+-    if edit_type == 'deletion':
+-        sigma_final[mask_sel] = 0.0
+-        c_final[mask_sel] = c_raw[mask_sel] # Color irrelevant if sigma is 0
+-    elif edit_type == 'color_edit':
+-        sigma_final[mask_sel] = sigma_raw[mask_sel]
+-        # b is a colorization function, e.g., from a 2D model
+-        c_final[mask_sel] = colorization_function(c_raw[mask_sel])
+-    elif edit_type == 'translation':
+-        if inverse_transform is None:
+-            raise ValueError("Inverse transform required for translation")
+-        
+-        # Compute transformed coordinates
+-        xyz_0 = inverse_transform(xyz)
+-        
+-        # Query NeRF at transformed coordinates
+-        sigma_0, c_0 = nerf_model(xyz_0, rays.directions[:, None, :].expand_as(xyz_0))
+-        
+-        # Check if transformed point is also selected
+-        p_0 = dff_model.query(xyz_0)
+-        selected_0 = p_0 > threshold
+-        
+-        # Mix logic as per [S1]
+-        # If both x and x0 selected, mix colors by alpha
+-        both_selected = mask_sel & selected_0
+-        if torch.any(both_selected):
+-            # Simple alpha mixing approximation
+-            alpha_0 = 1.0 - torch.exp(-sigma_0[both_selected] * 0.01) # Approx delta
+-            alpha_x = 1.0 - torch.exp(-sigma_raw[both_selected] * 0.01)
+-            total_alpha = alpha_0 + alpha_x
+-            c_final[both_selected] = (alpha_x * c_raw[both_selected] + alpha_0 * c_0[both_selected]) / total_alpha
+-            sigma_final[both_selected] = sigma_raw[both_selected] # Keep original sigma or mix? [S1] implies mixing colors, sigma handling for boundary is complex. Simplified: use original sigma for rendering stability.
+-        else:
+-            # If x0 selected but x not, or vice versa, use x0 values
+-            use_x0 = selected_0 & ~mask_sel
+-            sigma_final[use_x0] = sigma_0[use_x0]
+-            c_final[use_x0] = c_0[use_x0]
+-            # If x selected but x0 not, use x values (already set in sigma_raw/c_raw initialization if we initialized with raw)
+-            # Note: The logic above requires careful initialization. 
+-            # Standard approach: Initialize final with raw, overwrite selected.
+-            # If x0 is used, it overwrites the selected x.
+-            sigma_final[mask_sel] = sigma_raw[mask_sel] # Default
+-            c_final[mask_sel] = c_raw[mask_sel]
+-            
+-            # Overwrite with x0 if x0 is valid and selected
+-            # This part is simplified; precise implementation depends on exact boundary handling in [S1]
+-            sigma_final[mask_sel] = torch.where(selected_0, sigma_0, sigma_raw)[mask_sel]
+-            c_final[mask_sel] = torch.where(selected_0, c_0, c_raw)[mask_sel]
+-
+-    # 5. Volume Rendering
+-    rendered_color = volume_render(sigma_final, c_final, t_vals)
+-    return rendered_color
++    N = len(t_vals)
++    B = len(rays_origins)
++    rendered_colors = []
++
++    for b in range(B):
++        ox, oy, oz = rays_origins[b]
++        dx, dy, dz = rays_directions[b]
++        dir_vec = [dx, dy, dz]
++        T = 1.0
++        color = [0.0, 0.0, 0.0]
++
++        for i in range(N):
++            t = t_vals[i]
++            xyz = [ox + t * dx, oy + t * dy, oz + t * dz]
++
++            # Query selection probability
++            p = dff_model.query(xyz)
++            selected = p > threshold
++
++            # Compute raw density and color
++            sigma_raw, c_raw = nerf_model(xyz, dir_vec)
++
++            # Apply transforms based on selection
++            if selected:
++                if edit_type == 'deletion':
++                    sigma = 0.0
++                    c = c_raw
++                elif edit_type == 'color_edit':
++                    sigma = sigma_raw
++                    c = colorization_function(c_raw)
++                elif edit_type == 'translation':
++                    if inverse_transform is None:
++                        raise ValueError("Inverse transform required for translation")
++                    xyz_0 = inverse_transform(xyz)
++                    p_0 = dff_model.query(xyz_0)
++                    selected_0 = p_0 > threshold
++                    sigma_0, c_0 = nerf_model(xyz_0, dir_vec)
++
++                    if selected_0:
++                        # Mix colors by alpha ratio as per [S1]
++                        delta = t_vals[i+1] - t_vals[i] if i < N - 1 else 0.01
++                        alpha_x = 1.0 - math.exp(-sigma_raw * delta)
++                        alpha_0 = 1.0 - math.exp(-sigma_0 * delta)
++                        total_alpha = alpha_x + alpha_0
++                        c = [(alpha_x * c_raw[k] + alpha_0 * c_0[k]) / total_alpha for k in range(3)]
++                        sigma = sigma_raw
++                    else:
++                        sigma = sigma_0
++                        c = c_0
++                else:
++                    sigma = sigma_raw
++                    c = c_raw
++            else:
++                sigma = sigma_raw
++                c = c_raw
++
++            # Volume rendering accumulation
++            delta = t_vals[i+1] - t_vals[i] if i < N - 1 else 0.01
++            alpha = 1.0 - math.exp(-sigma * delta)
++            for k in range(3):
++                color[k] += T * alpha * c[k]
++            T *= (1.0 - alpha)
++            if T < 1e-4:
++                break
++
++        rendered_colors.append(color)
++    return rendered_colors
+ ```
+ 
+@@ -168,9 +190,9 @@
+ *   **Strengths:** Flexible; supports various edit types (deletion, colorization, transformation) through modular transform functions [S1]. Ensures multi-view consistency via the NeRF's implicit representation [G].
+ *   **Limitations:** Requires a pre-trained NeRF and often an auxiliary model (DFF, diffusion) [S1, S2]. Quality depends heavily on the accuracy of the selection mask/probability field [S1].
+-*   **When to Use:** When precise, localized edits are required in a 3D scene, and multi-view consistency is critical [S1].
++*   **When to Use:** When precise, localized edits are required in a 3D scene, and multi-view consistency is critical [G].
+ *   **When Not to Use:** For global scene stylization where local consistency is less important than global coherence, or when computational resources for auxiliary models are unavailable [G].
+ 
+ ## Background
+-The NeRF Editing Procedure originates from the need to manipulate 3D scenes represented by Neural Radiance Fields beyond simple training. Key developments include the use of Distilled Feature Fields (DFF) for selection-based editing [S1], the integration of 2D inpainting models like Masked Scene Transformers for 3D inpainting [S2], and the application of Region Proposal Networks (RPN) for object-specific editing [S3]. The framework builds on the foundational NeRF training loop [G] but extends it with explicit selection mechanisms and external guidance losses.
++The NeRF Editing Procedure originates from the need to manipulate 3D scenes represented by Neural Radiance Fields beyond simple training. Key developments include the use of Distilled Feature Fields (DFF) for selection-based editing [S1] and the application of Region Proposal Networks (RPN) for object-specific editing [S3]. The framework builds on the foundational NeRF training loop [G] but extends it with explicit selection mechanisms and external guidance losses.
+ 
+ ## Sources

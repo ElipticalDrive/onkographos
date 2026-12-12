@@ -1,0 +1,339 @@
+--- v012.md
++++ v013.md
+@@ -3,91 +3,80 @@
+ 
+ ## Overview
+-Parallel Ray Casting with Segment Lists is a distributed rendering algorithm that accelerates volume visualization by combining spatial empty-space skipping with multi-level parallelism [S1, unofficial]. It solves the performance bottleneck of standard ray casting by precomputing non-empty voxel intervals (segments) for each ray, thereby skipping empty space, and distributing the resulting work across MPI ranks and OpenMP threads [S1, unofficial]. It differs from its siblings by explicitly generating a list of sampling points per ray before the integration loop, rather than traversing a tree or bounding volume hierarchy at runtime [S1, unofficial].
++Parallel Ray Casting with Segment Lists is a multi-threaded volume rendering algorithm that distributes image rows across MPI ranks and OpenMP threads to accelerate ray casting [S1, unofficial]. It solves the performance bottleneck of sequential ray casting by leveraging empty space skipping via segment lists, which allows rays to bypass non-volumetric regions [S1, unofficial]. It differs from [Visibility Culling](6226-visibility-culling.md) by explicitly constructing a list of occupied intervals (segments) per ray rather than testing against bounding volumes or visibility masks, and from [Bounding Volume Empty-Space Culling](17140-bounding-volume-empty-space-culling.md) by using discrete segment lists for precise step alignment rather than hierarchical bounding volume traversal [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:**
+-*   Volume dataset with dimensions $dims = (W, H, D)$ and brick structure [S1, unofficial].
+-*   Camera configuration: position, look direction, up direction, field of view (FOV), and aspect ratio [S1, unofficial].
+-*   Rendering parameters: `sampling_rate` (default 1.0), `thread_nums` (default 4), and multi-threading configuration [S1, unofficial].
+-*   Image dimensions: `width`, `height` [S1, unofficial].
+-
+-**Outputs:**
+-*   Rendered image pixels [S1, unofficial].
++**Inputs:** Image dimensions (`width`, `height`), camera parameters (position, direction, aspect ratio), volume data structure (bricks/blocks with base pointers), configuration (`sampling_rate`, `thread_nums`, `core_count`, `core_thread_count`, `comm_size`).
++**Outputs:** Rendered image pixels.
+ 
+ **Data Structures:**
+-*   **Segment List (`seg_list`):** A list of intervals $(s_{beg}, s_{end})$ representing the entry and exit points of the ray within non-empty blocks of the volume [S1, unofficial].
+-*   **Point List (`point_list`):** A list of scalar distances along the ray where samples must be taken [S1, unofficial].
+-*   **Raytracer Job Struct:** Contains `m_start_x`, `m_end_x` for column range, `m_start_y`, `m_end_y` for row range, `m_width`, `m_height`, `m_depth` for image/volume dimensions, `m_writer` for the output buffer reference, and `m_threadId` for the thread identifier [S2, unofficial].
++*   `raytracer`: Struct containing `m_start_x`, `m_start_y`, `m_end_x`, `m_end_y`, `m_width`, `m_height`, `m_depth`, `m_writer`, `m_threadId` [S2, unofficial].
++*   `seg_list`: List of segments, where each segment is defined by start (`s_beg`) and end (`s_end`) distances along the ray [S1, unofficial].
++*   `point_list`: List of sampling points along the ray [S1, unofficial].
++*   `block`: Volume data block. If null, offset is -1; otherwise offset is `block->data - buf_base` [S1, unofficial].
+ 
+-**Step-by-Step Method:**
++**Parameters:**
++*   `sampling_rate`: Controls step length. Typical value: 1.0 [S1, unofficial].
++*   `thread_nums`: Number of OpenMP threads. Default: 4 [S1, unofficial].
+ 
+-1.  **Calculate Step Length:**
+-    Compute the distance between samples along the ray:
+-    $$ step\_len = \frac{1.0}{sampling\_rate \cdot \|dims\|} $$
+-    where $\|dims\|$ is the Euclidean norm of the volume dimensions [S1, unofficial].
++**Steps:**
++1.  **Calculate Step Length:** Compute the step length for sampling along the ray:
++    $$ \text{step\_len} = \frac{1.0}{\text{sampling\_rate} \times \|\text{dims}\|} $$
++    where $\|\text{dims}\|$ is the norm of the volume dimensions [S1, unofficial].
+ 
+-2.  **Calculate Row Distribution:**
+-    Distribute image rows across MPI ranks and threads:
+-    $$ line\_nums = \left\lceil \frac{height}{comm\_size} \right\rceil $$
+-    $$ t\_line\_nums = \left\lceil \frac{line\_nums}{thread\_nums} \right\rceil $$
+-    Divide the image height into segments, where each job processes rows from $i \cdot \frac{height}{jobs}$ to $(i+1) \cdot \frac{height}{jobs}$ [S2, unofficial].
++2.  **Determine Job Count:** Based on `config::multi_threading`:
++    *   If true: $\text{job\_count} = \text{config::core\_count} \times \text{config::core\_thread\_count}$.
++    *   If false: $\text{job\_count} = 1$ [S1, unofficial].
+ 
+-3.  **Precompute Block Offsets:**
+-    Iterate over brick dimensions $(k, j, i)$ [S1, unofficial]. For each block, if the block is null, set offset to -1 [S1, unofficial]. Else, set offset to `block->data - buf_base` [S1, unofficial]. This prepares for Memory Management Unit (MMU) access [S1, unofficial].
++3.  **Calculate Row Distribution:**
++    *   $\text{line\_nums} = \lceil \text{height} / \text{comm\_size} \rceil$.
++    *   $\text{t\_line\_nums} = \lceil \text{line\_nums} / \text{thread\_nums} \rceil$ [S1, unofficial].
+ 
+-4.  **Parallel Region Initialization:**
+-    Enter parallel region with `thread_nums` [S1, unofficial]. For each thread `t_id`:
+-    *   Iterate `i` from 0 to `t_line_nums` [S1, unofficial].
+-    *   Calculate global row index:
+-        $$ row = my\_rank + (t\_id \cdot t\_line\_nums + i) \cdot comm\_size $$
+-    *   If $row \ge height$, break loop [S1, unofficial].
++4.  **Precompute Block Offsets:** Iterate over brick dimensions $(k, j, i)$. For each block:
++    *   If block is null, set offset to -1.
++    *   Else, set offset to `block->data - buf_base` [S1, unofficial].
+ 
+-5.  **Ray Generation:**
+-    For each column `col` in the assigned row range:
+-    *   Calculate normalized pixel coordinates:
+-        $$ u = \left(-0.5 + \frac{col + 0.5}{width}\right) \cdot aspect $$
+-        $$ v = -0.5 + \frac{row + 0.5}{height} $$
+-    *   Calculate ray direction using camera parameters (FOV, rotation axis, etc.) and normalize `ray_dir` [S1, unofficial].
++5.  **Parallel Region (Thread Loop):** For each thread `t_id`:
++    *   Iterate `i` from 0 to `t_line_nums - 1`.
++    *   Calculate row index: $\text{row} = \text{my\_rank} + (\text{t\_id} \times \text{t\_line\_nums} + i) \times \text{comm\_size}$.
++    *   If $\text{row} \ge \text{height}$, break [S1, unofficial].
+ 
+-6.  **Get Ray Distance to Volume Bounding Box:**
+-    Compute the intersection of the ray with the volume bounding box:
+-    $$ seg = volume \rightarrow getRayDistance(cam\_pos, ray\_dir) $$
+-    This yields the global entry and exit distances of the ray relative to the volume [S1, unofficial].
++6.  **Ray Initialization (Per Row):**
++    *   For each column `col` in the assigned row range:
++        *   Calculate pixel coordinates:
++            $$ u = \left(-0.5 + \frac{\text{col} + 0.5}{\text{width}}\right) \times \text{aspect} $$
++            $$ v = -0.5 + \frac{\text{row} + 0.5}{\text{height}} $$
++        *   Calculate ray direction using camera parameters (e.g., `cal_ray_dir`), then normalize: $\text{ray\_dir} = \text{normalize}(\text{ray\_dir})$ [S1, unofficial].
++        *   Get ray distance to volume bounding box: $\text{seg} = \text{volume} \to \text{getRayDistance}(\text{cam\_pos}, \text{ray\_dir})$ [S1, unofficial].
++        *   Get segment list for this ray: $\text{volume} \to \text{getSegList}(*\text{seg\_list}, \text{cam\_pos}, \text{ray\_dir})$. Clear `point_list` [S1, unofficial].
+ 
+-7.  **Get Segment List:**
+-    Retrieve the list of non-empty intervals for the ray:
+-    $$ volume \rightarrow getSegList(*seg\_list, cam\_pos, ray\_dir) $$
+-    Clear the `point_list` [S1, unofficial].
++7.  **Segment Processing:**
++    *   Iterate over segments in `seg_list`. For each segment $(s\_beg, s\_end)$:
++        *   Align $s\_beg$ to the step grid:
++            $$ s\_beg = \text{seg}.x + \left\lceil \frac{s\_beg - \text{seg}.x}{\text{step\_len}} \right\rceil \times \text{step\_len} $$
++        *   While $s\_beg \le s\_end$:
++            *   Push $s\_beg$ to `point_list`.
++            *   $s\_beg += \text{step\_len}$ [S1, unofficial].
+ 
+-8.  **Generate Sampling Points:**
+-    Iterate over each segment $(s_{beg}, s_{end})$ in `seg_list`:
+-    *   Align $s_{beg}$ to the step grid:
+-        $$ s_{beg} = seg.x + \left\lceil \frac{s_{beg} - seg.x}{step\_len} \right\rceil \cdot step\_len $$
+-    *   While $s_{beg} \le s_{end}$:
+-        *   Push $s_{beg}$ to `point_list`.
+-        *   $s_{beg} += step\_len$ [S1, unofficial].
+-
+-9.  **Integration:**
+-    Iterate through `point_list`, sample the volume at each distance, and accumulate color using front-to-back compositing (see Parent principles) [G].
++8.  **Rendering:** (Not detailed in sources, but implied by "Parallel Ray Casting") Use `point_list` to sample volume data and composite color/transparency for the pixel at `(row, col)` [S1, unofficial].
+ 
+ **Pseudocode:**
+-
+ ```python
+ import math
+ 
+-def parallel_ray_casting_segment_lists(volume, camera, config, image):
+-    # 1. Calculate Step Length
+-    dims_norm = math.sqrt(volume.width**2 + volume.height**2 + volume.depth**2)
+-    step_len = 1.0 / (config.sampling_rate * dims_norm)
+-    
+-    # 2. Row Distribution (Simplified for single MPI rank context for clarity)
+-    # In full MPI, comm_size and my_rank are used.
+-    # Here we assume a single rank processing a subset of rows based on thread_id
+-    thread_nums = config.thread_nums
+-    line_nums = math.ceil(image.height / 1) # comm_size = 1 for single node example
++def parallel_ray_casting_with_segment_lists(width, height, comm_size, thread_nums, sampling_rate, volume, cam_pos, cal_ray_dir_func):
++    # Step 1: Calculate Step Length
++    dims_norm = volume.get_dims_norm() # Assumed method to get volume dimension norm
++    step_len = 1.0 / (sampling_rate * dims_norm)
++
++    # Step 2: Determine Job Count (Simplified for single MPI rank context as per S1 structure)
++    # In full MPI context, comm_size handles rank distribution
++    job_count = 1 # Simplified; actual logic depends on config::multi_threading
++
++    # Step 3: Calculate Row Distribution
++    line_nums = math.ceil(height / comm_size)
+     t_line_nums = math.ceil(line_nums / thread_nums)
+-    
+-    # 3. Precompute Block Offsets (Implementation detail from source)
+-    # Iterate bricks, set offset = block->data - buf_base if not null
++
++    # Step 4: Precompute Block Offsets
++    block_offsets = {}
+     for k in range(volume.depth):
+         for j in range(volume.height):
+@@ -95,110 +84,69 @@
+                 block = volume.get_block(k, j, i)
+                 if block is None:
+-                    volume.offsets[k][j][i] = -1
++                    block_offsets[(k, j, i)] = -1
+                 else:
+-                    volume.offsets[k][j][i] = block.data - volume.buf_base
+-    
+-    # 4. Parallel Region
++                    block_offsets[(k, j, i)] = block.data - volume.buf_base
++
++    # Step 5 & 6: Parallel Region and Ray Initialization
++    # Simulating thread loop for demonstration
+     for t_id in range(thread_nums):
+         for i in range(t_line_nums):
+             # Calculate row index
+-            row = t_id * t_line_nums + i # Assuming my_rank=0, comm_size=1
+-            if row >= image.height:
++            row = 0 + (t_id * t_line_nums + i) * comm_size # Assuming my_rank = 0 for single rank demo
++            if row >= height:
+                 break
+-                
+-            # 5. Ray Generation
+-            for col in range(image.width):
+-                u = (-0.5 + (col + 0.5) / image.width) * camera.aspect
+-                v = -0.5 + (row + 0.5) / image.height
+-                
+-                # Calculate ray direction based on camera model
+-                ray_dir = calculate_ray_direction(camera, u, v)
++
++            # Process columns for this row
++            for col in range(width):
++                # Calculate pixel coordinates
++                u = (-0.5 + (col + 0.5) / width) * volume.aspect
++                v = -0.5 + (row + 0.5) / height
++
++                # Calculate ray direction
++                ray_dir = cal_ray_dir_func(u, v)
+                 ray_dir = normalize(ray_dir)
+-                
+-                # 6. Get Ray Distance to Volume Bounding Box
+-                seg = volume.get_ray_distance(camera.position, ray_dir)
+-                
+-                # 7. Get Segment List
+-                seg_list = volume.get_seg_list(camera.position, ray_dir)
++
++                # Get ray distance to volume bbox
++                seg = volume.get_ray_distance(cam_pos, ray_dir)
++
++                # Get segment list
++                seg_list = volume.get_seg_list(cam_pos, ray_dir)
+                 point_list = []
+-                
+-                # 8. Generate Sampling Points
+-                for s_beg, s_end in seg_list:
++
++                # Step 7: Segment Processing
++                for segment in seg_list:
++                    s_beg = segment.start
++                    s_end = segment.end
++
+                     # Align s_beg to step grid
+-                    # seg.x is the entry point of the ray into the volume bbox
+-                    aligned_beg = seg.x + math.ceil((s_beg - seg.x) / step_len) * step_len
+-                    
+-                    current_pos = aligned_beg
++                    # seg.x is assumed to be the ray origin distance or similar reference point
++                    # Based on S1: s_beg = seg.x + ceil((s_beg - seg.x) / step_len) * step_len
++                    # Note: 'seg.x' in S1 likely refers to the ray origin distance along the ray parameterization
++                    ray_origin_dist = 0.0 # Assumed; typically 0 if ray starts at cam_pos
++                    aligned_s_beg = ray_origin_dist + math.ceil((s_beg - ray_origin_dist) / step_len) * step_len
++
++                    current_pos = aligned_s_beg
+                     while current_pos <= s_end:
+                         point_list.append(current_pos)
+                         current_pos += step_len
+-                
+-                # 9. Integration
+-                color = integrate_ray(camera.position, ray_dir, point_list, volume)
+-                image.set_pixel(row, col, color)
+ 
+-def calculate_ray_direction(camera, u, v):
+-    # Simplified ray generation logic based on source snippet
+-    # Uses up_direction, right_direction, look_direction, fov
+-    dx = u / camera.aspect
+-    dy = v
+-    
+-    theta = math.pi * math.sqrt(dx*dx + dy*dy)
+-    vec = [camera.up_direction[0]*dy + camera.right_direction[0]*dx,
+-           camera.up_direction[1]*dy + camera.right_direction[1]*dx,
+-           camera.up_direction[2]*dy + camera.right_direction[2]*dx]
+-    
+-    neg_look = [-x for x in camera.look_direction]
+-    rotation_axis = cross(vec, neg_look)
+-    if length(rotation_axis) < 1e-6:
+-        return camera.look_direction
+-        
+-    # Rotate look_direction by theta around rotation_axis
+-    ray_dir = rotate_vector(camera.look_direction, camera.focus, rotation_axis, theta)
+-    return normalize(ray_dir)
++                # Step 8: Render Pixel (Placeholder for actual volume integration)
++                render_pixel(row, col, point_list, volume, block_offsets)
+ 
+-def integrate_ray(origin, direction, points, volume):
+-    acc_color = [0.0, 0.0, 0.0]
+-    acc_alpha = 0.0
+-    
+-    for dist in points:
+-        sample_pos = [origin[0] + direction[0]*dist,
+-                      origin[1] + direction[1]*dist,
+-                      origin[2] + direction[2]*dist]
+-        color_sample, alpha_sample = volume.sample(sample_pos)
+-        
+-        # Front-to-back compositing
+-        contribution = [c * alpha_sample * (1.0 - acc_alpha) for c in color_sample]
+-        acc_color = [a + c for a, c in zip(acc_color, contribution)]
+-        acc_alpha += alpha_sample * (1.0 - acc_alpha)
+-        
+-        if acc_alpha > 0.99: # Termination condition
+-            break
+-            
+-    return acc_color
+-
+-# Helper vector operations for valid Python
+-def cross(a, b):
+-    return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+-
+-def length(v):
+-    return math.sqrt(v[0]**2 + v[1]**2 + v[2]**2)
++def render_pixel(row, col, point_list, volume, block_offsets):
++    # Placeholder for volume integration using point_list
++    pass
+ 
+ def normalize(v):
+-    l = length(v)
+-    if l == 0: return [0, 0, 0]
+-    return [x/l for x in v]
++    mag = math.sqrt(v.x**2 + v.y**2 + v.z**2)
++    if mag == 0:
++        return Vector3(0, 0, 0)
++    return Vector3(v.x/mag, v.y/mag, v.z/mag)
+ 
+-def rotate_vector(v, pivot, axis, theta):
+-    # Rodrigues' rotation formula
+-    axis = normalize(axis)
+-    cos_t = math.cos(theta)
+-    sin_t = math.sin(theta)
+-    dot = v[0]*axis[0] + v[1]*axis[1] + v[2]*axis[2]
+-    return [
+-        v[0]*cos_t + cross(axis, v)[0]*sin_t + axis[0]*dot*(1-cos_t),
+-        v[1]*cos_t + cross(axis, v)[1]*sin_t + axis[1]*dot*(1-cos_t),
+-        v[2]*cos_t + cross(axis, v)[2]*sin_t + axis[2]*dot*(1-cos_t)
+-    ]
++class Vector3:
++    def __init__(self, x, y, z):
++        self.x = x
++        self.y = y
++        self.z = z
+ ```
+ 
+@@ -206,17 +154,18 @@
+ 
+ ### Parallel Ray Casting on SIMD
+-A parallel implementation of ray casting on a SIMD architecture where data is aligned in the view direction [S3, unofficial]. It assigns one viewing ray to each processor of a massively parallel SIMD computer [S3, unofficial]. Unlike the segment list approach which skips empty space, this method pre-processes data values so they are aligned in the view direction and decomposes rotation such that communication between neighboring processors is only necessary along the main axes [S3, unofficial]. It performs ray-integration and integration for all pixels in parallel [S3, unofficial]. A key limitation is that it cannot simultaneously scale the dataset [S3, unofficial]. Computing times vary from 5 to 30 seconds for a medium size dataset of $128^3$ nodes, depending on precision and illumination model complexity [S3, unofficial].
++A parallel implementation of ray casting on a SIMD architecture where data is aligned in the view direction [S3, unofficial]. It assigns one viewing ray to each processor of a massively parallel SIMD computer [S3, unofficial]. Pre-processing transforms data values to be aligned in the view direction, and rotation is decomposed so that communication between neighboring processors is only necessary along the main axes [S3, unofficial]. Ray integration is performed in parallel for all pixels [S3, unofficial]. One voxel is assigned to each processor in some variants [S3, unofficial]. This method cannot simultaneously scale the dataset [S3, unofficial]. Computing times vary from 5 to 30 seconds for a medium size dataset of $128^3$ nodes, depending on precision and illumination model complexity [S3, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of non-empty segments per ray and the number of threads [G]. The precomputation of segment lists adds overhead but reduces per-ray traversal cost [S1, unofficial].
+-*   **Memory Complexity:** Requires storage for the volume data, block offsets, and segment lists [G]. The segment list size depends on the sparsity of the volume [S1, unofficial].
+-*   **Performance:** The method is efficient for sparse volumes due to empty space skipping [S1, unofficial]. Performance scales with the number of MPI ranks and OpenMP threads [S1, unofficial].
+-*   **Strengths:** Effective parallelization across distributed memory (MPI) and shared memory (OpenMP) [S1, unofficial]. Reduces unnecessary sampling in empty regions [S1, unofficial].
+-*   **Limitations:** Requires precomputation of segment lists [S1, unofficial]. Load balancing depends on the distribution of non-empty segments across rows [S1, unofficial].
+-*   **When to Use:** Suitable for large, sparse volume datasets on multi-core or cluster systems where empty space skipping provides significant speedup [S1, unofficial].
+-*   **When Not to Use:** For dense volumes where most rays intersect many voxels, the overhead of segment list generation may not be justified [G].
++*   **Time Complexity:** Linear with respect to the number of pixels and the average number of segments per ray. Parallelization reduces wall-clock time by distributing rows across threads and MPI ranks [S1, unofficial].
++*   **Memory Complexity:** Proportional to the number of segments in the volume and the number of active threads [S1, unofficial].
++*   **Measured Performance:** For SIMD variants, 5-30 seconds for $128^3$ datasets [S3, unofficial]. Specific timings for the segment list variant are not given in the sources [S1, unofficial].
++*   **Scaling:** The segment list method scales with the number of threads and MPI ranks [S1, unofficial]. The SIMD variant cannot simultaneously scale the dataset [S3, unofficial].
++*   **Strengths:** Efficient empty space skipping via segment lists; effective parallelization across rows [S1, unofficial].
++*   **Limitations:** Requires pre-computation of segment lists; SIMD variant has scaling limitations [S3, unofficial].
++*   **When to Use:** When rendering large volumes with significant empty space and sufficient parallel hardware (MPI/OpenMP) [S1, unofficial].
++*   **When Not to Use:** When dataset scaling is required in a SIMD environment [S3, unofficial].
+ 
+ ## Background
+-The method originates from implementations using OpenMP and MPI for parallel volume rendering [S1, unofficial]. It builds on the principles of space skipping and empty volume culling [S1, unofficial]. The SIMD variant is discussed in the context of early parallel volume rendering research, specifically by Schröder and Salem [S3, unofficial].
++Parallel Ray Casting with Segment Lists is an implementation detail found in the `hopexn/VolumeRenderingParallel` repository [S1, unofficial]. It builds on the principles of empty space skipping via acceleration structures [S1, unofficial]. The SIMD variant was discussed by Schröder and Salem [S3, unofficial], who proposed aligning data in the view direction for SIMD architectures, and by Schröder and Krüger, who assigned viewing rays to processors [S3, unofficial].
+ 
+ ## Sources

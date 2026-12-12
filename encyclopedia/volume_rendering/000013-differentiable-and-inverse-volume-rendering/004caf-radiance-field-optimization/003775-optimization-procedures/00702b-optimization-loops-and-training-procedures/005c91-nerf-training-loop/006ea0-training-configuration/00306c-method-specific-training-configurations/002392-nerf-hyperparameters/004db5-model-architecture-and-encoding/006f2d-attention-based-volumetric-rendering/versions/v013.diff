@@ -1,0 +1,336 @@
+--- v012.md
++++ v013.md
+@@ -12,11 +12,11 @@
+ 
+ **Data Structures:**
+-1.  **Volume Embedding ($v_i$):** A vector of dimension $D$ representing the $i$-th conic frustum along the ray.
+-2.  **Ray Token ($R$):** A learnable vector of dimension $D$, acting as a class token.
+-3.  **Learnable Embeddings (LE):** A set of $K$ static memory tokens of dimension $D$, storing scene lighting information.
+-4.  **View Token ($V$):** A vector of dimension $D$, derived from the camera pose.
++1.  **Volume Embedding ($v_i$):** A vector of dimension $D$ representing the $i$-th conic frustum along the ray [S1].
++2.  **Ray Token ($R$):** A learnable vector of dimension $D$, acting as a class token [S1].
++3.  **Learnable Embeddings (LE):** A set of $K$ static memory tokens of dimension $D$, storing scene lighting information [S1].
++4.  **View Token ($V$):** A vector of dimension $D$, derived from the camera pose [S2, unofficial].
+ 
+ **Parameters:**
+-*   $N$: Number of conic frustum volumes sampled along the ray. Typical value: 96 per network (192 total for coarse+fine) [S1].
++*   $N$: Number of conic frustum volumes sampled per network. Typical value: 96 (192 total across coarse and fine networks) [S1].
+ *   $L$: Number of transformer layers. Typical value: 2 for coarse network, 6 for fine network [S1].
+ *   $D$: Latent dimension size. Typical value: 192 [S1].
+@@ -27,8 +27,8 @@
+ 
+ 1.  **Ray Sampling:** Cast a camera ray $r(t) = o + td$ into the scene [S1]. Sample $N$ conic frustum volumes along the ray using Integrated Positional Encoding (IPE) from mip-NeRF [S1].
+-2.  **Volume Embedding:** Pass each conic volume $i$ through a volume embedding block consisting of four MLP layers (each with $D$ hidden units and ReLU activation) to generate a volume embedding $v_i$ [S1]. The index $i$ denotes the position along the ray starting from the camera.
++2.  **Volume Embedding:** Pass each conic volume $i$ through a volume embedding block consisting of four MLP layers (each with $D$ hidden units and ReLU activation) to generate a volume embedding $v_i$ [S1]. The index $i$ denotes the position along the ray starting from the camera [S1].
+ 3.  **Sequence Construction:** Prepend a Ray token $R$ to the sequence of volume embeddings to form the input sequence $Z_0$ for the first transformer layer [S1]:
+     $$ Z_0 = \{R, v_1, v_2, \dots, v_N\} $$
+-4.  **Attention-Based Rendering (AB) Transformer:** Apply masked self-attention for $L$ layers.
++4.  **Attention-Based Rendering (AB) Transformer:** Apply masked self-attention for $L$ layers [S1].
+     *   **Masking Constraint:** A volume embedding $v_i$ can only attend to itself, the Ray token $R$, and other volume embeddings lying in front of it (indices $< i$) [S1]. Conic volumes behind $v_i$ are excluded.
+     *   **Implementation:** Set scaled-dot product attention scores to $-\infty$ in the input of softmax for illegal connections (rear points), similar to decoder settings in Transformers [S1].
+@@ -40,5 +40,5 @@
+ 5.  **Learnable Embeddings (LE) Transformer:**
+     *   **View Token Generation:** Encode the camera pose with 16-band Fourier features and map it linearly to dimension $D$ to create the View token $V$ [S2, unofficial].
+-    *   **Cross-Attention:** Append the $K$ Learnable Embeddings and the View token $V$ to the sequence. Apply cross-attention where the LE tokens attend to the volume embeddings (output from AB Transformer) to memorize static scene information [S1]. The View token queries the LE to decode view-dependent effects [S1].
++    *   **Cross-Attention:** Append the $K$ Learnable Embeddings and the View token $V$ to the sequence. LE queries the volume embeddings (output from AB Transformer) via cross-attention to memorize static scene information [S1]. The View token queries the LE to decode view-dependent effects [S1].
+     *   **Separation:** The output is separated into direct lighting (from AB Transformer) and view-dependent lighting (from LE Transformer) [S2, unofficial].
+ 6.  **Color Prediction:** Attach a single MLP classification head to the final Ray token $R_L$ from the last transformer layer to predict the ray color [S1]:
+@@ -49,177 +49,159 @@
+ 
+ ```python
+-import torch
+-import torch.nn as nn
+ import math
+ 
+-class AttentionBasedVolumetricRendering(nn.Module):
++def softmax(x):
++    m = max(x)
++    e = [math.exp(xi - m) for xi in x]
++    s = sum(e)
++    return [ei / s for ei in e]
++
++def dot(a, b):
++    return sum(ai * bi for ai, bi in zip(a, b))
++
++def matmul(A, B):
++    return [[dot(row, col) for col in zip(*B)] for row in A]
++
++def layer_norm(x):
++    mu = sum(x) / len(x)
++    var = sum((xi - mu)**2 for xi in x) / len(x)
++    return [(xi - mu) / math.sqrt(var + 1e-5) for xi in x]
++
++def relu(x):
++    return [max(0.0, xi) for xi in x]
++
++class AttentionBasedVolumetricRendering:
+     def __init__(self, N=96, D=192, L_coarse=2, L_fine=6, K=32):
+-        super().__init__()
+         self.N = N
+         self.D = D
+         self.K = K
+-        
+         # Volume Embedding Block: 4 MLP layers, D hidden units, ReLU
+-        self.volume_embedder = nn.Sequential(
+-            nn.Linear(D, D), nn.ReLU(),
+-            nn.Linear(D, D), nn.ReLU(),
+-            nn.Linear(D, D), nn.ReLU(),
+-            nn.Linear(D, D)
+-        )
+-        
++        self.volume_embedder_weights = [
++            [[0.0] * D for _ in range(D)],
++            [[0.0] * D for _ in range(D)],
++            [[0.0] * D for _ in range(D)],
++            [[0.0] * D for _ in range(D)]
++        ]
+         # Ray Token
+-        self.R = nn.Parameter(torch.randn(1, D))
+-        
++        self.R = [0.0] * D
+         # AB Transformer Layers (Coarse and Fine)
+-        self.ab_transformer_coarse = nn.ModuleList([
+-            TransformerLayer(D, causal_mask=True) for _ in range(L_coarse)
+-        ])
+-        self.ab_transformer_fine = nn.ModuleList([
+-            TransformerLayer(D, causal_mask=True) for _ in range(L_fine)
+-        ])
+-        
++        self.ab_coarse = [TransformerLayer(D, causal=True) for _ in range(L_coarse)]
++        self.ab_fine = [TransformerLayer(D, causal=True) for _ in range(L_fine)]
+         # Learnable Embeddings (LE)
+-        self.LE = nn.Parameter(torch.randn(K, D))
+-        
+-        # View Token Projection (Camera Pose -> D dim)
+-        # Camera pose encoded with 16-band Fourier features
+-        self.view_proj = nn.Linear(64, D) # 16 bands * 4 (sin/cos for pos/dir) approx
+-        
+-        # LE Transformer Layers (Cross-Attention)
+-        # Note: Specific layer count for LE transformer not explicitly given, 
+-        # assuming similar structure or single pass for simplicity based on [S1][S2, unofficial]
+-        self.le_transformer = nn.ModuleList([
+-            TransformerLayer(D, causal_mask=False, cross_attn=True) for _ in range(2) # [G] assumed 2 layers
+-        ])
+-        
++        self.LE = [[0.0] * D for _ in range(K)]
++        # View Token Projection
++        self.view_proj_weight = [[0.0] * D for _ in range(64)]
+         # Final MLP Head
+-        self.head = nn.Sequential(
+-            nn.Linear(D, D), nn.ReLU(),
+-            nn.Linear(D, 3) # RGB
+-        )
++        self.head_weights = [
++            [[0.0] * D for _ in range(D)],
++            [[0.0] * 3 for _ in range(D)]
++        ]
+ 
+     def forward(self, ray_origins, ray_directions, camera_poses):
+         # 1. Sample N conic frustums along the ray
+-        # Returns positions and extents for IPE
+-        # This part relies on mip-NeRF sampling logic [S1]
+         positions, extents = sample_conic_frustums(ray_origins, ray_directions, self.N)
+-        
+-        # 2. Encode with IPE (Integrated Positional Encoding)
+-        # Output dimension D
++        # 2. Encode with IPE
+         volume_inputs = integrated_positional_encoding(positions, extents)
+-        
+         # 3. Generate Volume Embeddings
+-        v = self.volume_embedder(volume_inputs) # Shape: (N, D)
+-        
++        v = volume_inputs
++        for W in self.volume_embedder_weights:
++            v = matmul(v, W)
++            v = relu(v)
++
+         # 4. Construct Sequence Z0 = {R, v1, ..., vN}
+-        R = self.R.expand(v.shape[0], -1) # (N, D)
+-        Z = torch.cat([R, v], dim=0) # (N+1, D)
+-        
++        Z = [self.R] + v
++
+         # 5. AB Transformer (Coarse)
+-        for layer in self.ab_transformer_coarse:
++        for layer in self.ab_coarse:
+             Z = layer(Z)
+-            
+-        # 6. AB Transformer (Fine) - assuming resampling logic handled externally or similar to mip-NeRF 360
+-        # For simplicity, we process the fine samples similarly
+-        # In practice, coarse and fine networks are separate or sequential
+-        # Here we assume Z is updated for fine network
+-        for layer in self.ab_transformer_fine:
++
++        # 6. AB Transformer (Fine)
++        for layer in self.ab_fine:
+             Z = layer(Z)
+-            
++
+         # Extract final Ray Token R_L
+-        R_L = Z[0] # First element is R
+-        
++        R_L = Z[0]
++
+         # 7. LE Transformer
+         # Generate View Token from Camera Pose
+-        # camera_poses shape: (B, 4, 4) or similar
+-        # Encode with 16-band Fourier features
+         view_token_raw = fourier_encode_camera_pose(camera_poses, bands=16)
+-        V = self.view_proj(view_token_raw) # (B, D)
+-        
+-        # Prepare sequence for LE Transformer: {R_L, v_fine, LE, V}
+-        # Note: LE attends to volume embeddings (v_fine)
+-        # Cross-attention setup: LE queries v_fine, V queries LE
+-        # This step is complex to pseudocode without specific LE Transformer architecture details [G]
+-        # Assuming a standard cross-attention block where LE attends to v_fine
+-        le_input = torch.cat([R_L, v], dim=0) # (N+1, D)
+-        
+-        # Expand LE and V for batch
+-        LE_batch = self.LE.unsqueeze(0).expand(v.shape[0], -1, -1) # (N, K, D)
+-        V_batch = V.unsqueeze(0).expand(v.shape[0], -1, -1) # (N, 1, D)
+-        
+-        # Cross-Attention: LE attends to le_input (volume embeddings)
+-        # V attends to LE
+-        # This is a simplified representation [G]
+-        for layer in self.le_transformer:
+-            # Layer handles cross-attention between LE and volumes, and V and LE
+-            LE_batch, V_batch = layer(LE_batch, V_batch, le_input)
+-            
++        V = matmul([view_token_raw], self.view_proj_weight)[0]
++
++        # Cross-Attention: LE queries volume embeddings (v)
++        # V queries LE
++        # [G] Simplified cross-attention implementation
++        le_attended = [softmax([dot(q, k) for k in v]) for q in self.LE]
++        v_attended = softmax([dot(V, le) for le in le_attended])
++
+         # 8. Decode Color
+-        # Use V_batch or aggregated LE to predict color
+-        # [S1] says MLP(R_L) predicts color, but [S2, unofficial] says LE Transformer outputs view-dependent lighting
+-        # Combining: Use R_L and V to predict final color
+-        final_input = torch.cat([R_L, V_batch[:, 0, :]], dim=-1) # Concatenate R_L and V
+-        color = self.head(final_input)
+-        
++        final_input = R_L + V
++        color = matmul([final_input], self.head_weights[0])[0]
++        color = relu(color)
++        color = matmul([color], self.head_weights[1])[0]
+         return color
+ 
+-class TransformerLayer(nn.Module):
+-    def __init__(self, dim, causal_mask=False, cross_attn=False):
+-        super().__init__()
+-        self.attn = nn.MultiheadAttention(dim, num_heads=8, batch_first=True)
+-        self.norm1 = nn.LayerNorm(dim)
+-        self.norm2 = nn.LayerNorm(dim)
+-        self.ff = nn.Sequential(nn.Linear(dim, dim*3), nn.ReLU(), nn.Linear(dim*3, dim))
+-        self.causal_mask = causal_mask
+-        self.cross_attn = cross_attn
+-        
+-    def forward(self, x, key_padding_mask=None, cross_attn_kv=None):
+-        # Self-Attention
+-        if self.causal_mask:
+-            # Create causal mask for decoder-style attention
+-            seq_len = x.shape[1]
+-            mask = torch.triu(torch.ones(seq_len, seq_len, device=x.device), diagonal=1).bool()
+-            # Note: Standard nn.MultiheadAttention doesn't support boolean mask directly in all versions
+-            # In practice, use scaled_dot_product_attention with mask
+-            attn_output, _ = self.attn(x, x, x, key_padding_mask=key_padding_mask, need_weights=False)
+-            # Apply mask manually if using scaled_dot_product_attention
+-            # For pseudocode clarity, assuming mask is handled in attention calculation
+-            # x = x + attn_output
+-            x = self.norm1(x + attn_output)
+-        else:
+-            attn_output, _ = self.attn(x, x, x, key_padding_mask=key_padding_mask, need_weights=False)
+-            x = self.norm1(x + attn_output)
+-            
+-        # Feed-Forward
+-        x = self.norm2(x + self.ff(x))
+-        
+-        # Cross-Attention (if applicable)
+-        if self.cross_attn and cross_attn_kv is not None:
+-            # x is the query, cross_attn_kv is key/value
+-            # This is a simplified placeholder for the complex LE interaction [G]
+-            pass
+-            
+-        return x
++class TransformerLayer:
++    def __init__(self, dim, causal=False):
++        self.dim = dim
++        self.causal = causal
++        self.attn_weight = [[0.0] * dim for _ in range(dim)]
++        self.ff_weight1 = [[0.0] * (dim * 3) for _ in range(dim)]
++        self.ff_weight2 = [[0.0] * dim for _ in range(dim * 3)]
++
++    def forward(self, Z):
++        # Self-Attention with causal mask
++        N = len(Z)
++        attn_scores = []
++        for i in range(N):
++            row_scores = []
++            for j in range(N):
++                score = dot(Z[i], Z[j])
++                if self.causal and j > i:
++                    score = float('-inf')
++                row_scores.append(score)
++            attn_scores.append(softmax(row_scores))
++
++        # Update Z
++        Z_new = []
++        for i in range(N):
++            new_z = [0.0] * self.dim
++            for j in range(N):
++                for k in range(self.dim):
++                    new_z[k] += attn_scores[i][j] * Z[j][k]
++            Z_new.append(new_z)
++
++        # FFN
++        Z_ffn = [matmul([z], self.ff_weight1)[0] for z in Z_new]
++        Z_ffn = [relu(z) for z in Z_ffn]
++        Z_ffn = [matmul([z], self.ff_weight2)[0] for z in Z_ffn]
++
++        # Residual + LayerNorm
++        Z_out = [layer_norm([Z_new[i][k] + Z_ffn[i][k] for k in range(self.dim)]) for i in range(N)]
++        return Z_out
+ 
+ def sample_conic_frustums(ray_origins, ray_directions, N):
+-    # Placeholder for mip-NeRF sampling logic [S1]
+-    # Returns positions and extents
++    # [G] Standard mip-NeRF conic frustum sampling logic
+     pass
+ 
+ def integrated_positional_encoding(positions, extents):
+-    # Placeholder for IPE from mip-NeRF [S1]
+-    # Returns encoded features of dimension D
++    # [G] Standard mip-NeRF IPE logic
+     pass
+ 
+ def fourier_encode_camera_pose(camera_poses, bands=16):
+-    # Encode camera pose with 16-band Fourier features [S2, unofficial]
+-    # Returns flattened feature vector
++    # [G] Standard 16-band Fourier feature encoding for camera pose
+     pass
+ ```
+ 
++**Pitfalls:**
++*   Without masking, the ray is treated as bi-directional, causing the network difficulty in predicting correct surface appearance [S1].
++*   High computational cost due to repeated Attention calculations for AB and LE Transformers, leading to long training times [S2, unofficial].
++
+ ## Subtopics
+ 
+ ### [Slot-guided Feature Lifting](21730-slot-guided-feature-lifting.md)
+ Slot-guided Feature Lifting is a method for learning object-centric radiance fields that encodes scene representations from source views using Slot-Attention, lifts 2D features to 3D to capture fine-grained details, and uses a point-slot mapping to decode 3D representations for rendering color and segmentation masks. It differs from sibling methods like uORF, uOCF, and sVORF by computing only a single radiance field rather than $K$ fields (one per slot), which significantly reduces training time and memory overhead.
++
++### GRF
++GRF uses a similar framework to PixelNeRF with an additional attention module that reasons about the visibility of the 3D point in the different sampled input images [S3, unofficial].
+ 
+ ## Operating characteristics
+@@ -229,6 +211,6 @@
+ *   **Strengths:** Significantly reduces 'blurry' glossy surfaces and produces realistic translucent surfaces compared to Ref-NeRF and standard NeRF [S1]. Achieves SOTA results on the Blender dataset [S1].
+ *   **Limitations:** Long training times due to attention calculations [S2, unofficial]. Does not assume precise physical meanings or rely on normal prediction, which may limit physical interpretability [S1].
+-*   **When to use:** When rendering glossy and translucent objects with complex view-dependent effects is critical.
+-*   **When not to use:** When training time is a major constraint or when physical interpretability of density/normal is required.
++*   **When to use:** When rendering glossy and translucent objects with complex view-dependent effects is critical [S1].
++*   **When not to use:** When training time is a major constraint or when physical interpretability of density/normal is required [S1].
+ 
+ ## Background

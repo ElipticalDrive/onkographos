@@ -1,0 +1,349 @@
+--- v010.md
++++ v011.md
+@@ -4,221 +4,166 @@
+ 
+ ## Overview
+-Two-stage Ray Marching with Empty-Space Skipping is a rendering optimization that accelerates ray traversal in sparse volumetric data by bypassing empty regions using a precomputed occupancy map [S2, unofficial]. It splits ray traversal into two distinct phases: Stage 1 performs cheap lookups in a lower-resolution occupancy grid to locate the entry point into active volume blocks, and Stage 2 performs expensive density sampling only within those active segments [S2, unofficial]. This method sets itself apart from its siblings by decoupling the traversal logic into a coarse "find entry" phase and a fine "integrate" phase, relying on a flat or sparse occupancy grid rather than hierarchical structures like octrees [S2, unofficial]. It builds on the shared principles of [Occupancy Grid and Map-Based Empty Space Skipping](3852-occupancy-grid-and-map-based-empty-space-skipping.md) by utilizing a secondary acceleration structure to define active regions and skip empty space [S1][S2, unofficial].
++Two-stage Ray Marching with Empty-Space Skipping is a rendering optimization that accelerates ray traversal in sparse volumetric data by bypassing empty regions using a precomputed occupancy map [S2, S3, unofficial]. It splits ray traversal into two phases: Stage 1 performs cheap occupancy lookups to find the entry point into a volume, and Stage 2 performs expensive density sampling only after entry [S2, unofficial]. This avoids evaluating complex density functions in empty space, significantly reducing the number of samples that need to be processed [S3, unofficial]. Unlike hierarchical structures like octrees, this method typically relies on a flat or sparse occupancy grid, offering a trade-off between memory overhead and traversal simplicity [S2, unofficial]. It builds on [Occupancy Grid and Map-Based Empty Space Skipping](3852-occupancy-grid-and-map-based-empty-space-skipping.md).
+ 
+ ## How it works
+-The method operates by first constructing an occupancy map that indicates which blocks of the primary volume contain data [S1]. During rendering, rays traverse this map to skip empty space, then switch to high-resolution sampling upon entering an occupied block [S1].
++The method operates in two distinct stages: an acceleration phase (Stage 1) to locate active regions, and a sampling phase (Stage 2) to compute the final color.
+ 
+ ### Inputs and Outputs
+ *   **Inputs:**
+-    *   Primary volume data (density/opacity field) at resolution $N_{vol} \times N_{vol} \times N_{vol}$ [S2, unofficial].
+-    *   Occupancy map at resolution $N_{occ} \times N_{occ} \times N_{occ}$, where $N_{occ} = N_{vol} / B$ and $B$ is the block size factor [S1].
+-    *   Camera parameters: origin, direction, projection matrix, and world-to-camera transform [S2, unofficial].
+-    *   Volume bounds: $\mathbf{B}_{extent}$ (half-extents) and voxel resolution $V_{res}$ [S2, unofficial].
+-    *   Parameters: `_RayMaxLength`, `_DensityMult`, `_Smoothing`, `_SmokeOrigin`, `_SmokeRadius` [S2, unofficial].
++    *   Volume data: A 3D grid of voxels (scalar density or color values).
++    *   Occupancy Map: A lower-resolution 3D grid where each voxel indicates whether the corresponding volume block is empty or occupied.
++    *   Camera parameters: Origin, direction, projection matrix, and world-to-camera matrices.
++    *   Parameters: Block size $B$ (ratio of volume resolution to occupancy map resolution), ray step size, maximum ray length, and density transfer function parameters [S1][S2, unofficial].
+ *   **Outputs:**
+-    *   Final color buffer (image) with accumulated opacity and color [S2, unofficial].
++    *   Final image: A 2D texture where each pixel contains the accumulated color and opacity of the ray.
+ 
+ ### Data Structures
+-1.  **Primary Volume Buffer:** A 3D texture or structured buffer storing density/opacity values [S2, unofficial].
+-2.  **Occupancy Map:** A 3D texture or structured buffer storing binary or scalar occupancy status [S2, unofficial].
+-    *   **Layout:** Flattened 1D buffer index for voxel $(x, y, z)$ in row-major order:
+-        $$ \text{index} = z \cdot (N_{vol,x} \cdot N_{vol,y}) + y \cdot N_{vol,x} + x $$
+-        [S2, unofficial]
+-    *   **Values:** Typically `0` (empty) or `1` (filled/active). Out-of-bounds queries return `-1` [S2, unofficial].
++1.  **Volume Grid:** A 3D array of voxel values. Voxel indexing is typically flattened to 1D using row-major order:
++    $$ \text{index} = z \cdot (X \cdot Y) + y \cdot X + x $$
++    where $X, Y, Z$ are the dimensions of the volume grid [S2, unofficial].
++2.  **Occupancy Map:** A 3D array of binary or categorical values. Each voxel in the occupancy map corresponds to a block of $B \times B \times B$ voxels in the volume grid. A value of `0` (or `false`) indicates an empty block; a value of `1` (or `true`) indicates an occupied block [S1][S2, unofficial].
+ 3.  **Ray State:**
+     *   `origin`: Camera position in world space.
+-    *   `rayVector`: Normalized direction vector.
+-    *   `length`: Current distance along the ray.
+-    *   `smokeValue`: Current sampled occupancy value (`0` for empty, `1` for occupied) [S2, unofficial].
++    *   `direction`: Normalized ray direction.
++    *   `length`: Current distance traveled along the ray.
++    *   `accumulatedDensity`: Accumulated opacity/density for compositing.
+ 
+ ### Numbered Steps
+ 
+-#### 1. Occupancy Map Construction (Pre-render)
+-A compute shader generates the occupancy map [S1]. Each shader invocation evaluates a unique volume block for occupancy and writes the result to the associated occupancy map voxel [S1].
+-*   For each block in the occupancy grid, sample the corresponding region in the primary volume [S1].
+-*   Determine occupancy based on a threshold (e.g., max density > 0 or opacity > $\epsilon$) [G].
+-*   Write the result to the occupancy map voxel [S1].
++#### Stage 1: Occupancy Lookup and Skip
++1.  **Initialize Ray:** Calculate ray origin and direction from camera parameters. Set `length = 0`, `stepSize` (distance per sample in world units), and `smokeValue = -1` (or a value indicating "not yet found") [S2, unofficial].
++2.  **Loop for Entry:** While `smokeValue <= 0` AND `length < _RayMaxLength`:
++    a.  Increment `length` by `stepSize`.
++    b.  Calculate world position: $\mathbf{p}_{\text{world}} = \mathbf{origin} + \text{length} \cdot \mathbf{direction}$.
++    c.  Convert $\mathbf{p}_{\text{world}}$ to occupancy map coordinates $\mathbf{u}_{\text{occ}}$. This is typically done by mapping the world position to volume voxel coordinates and dividing by the block size $B$:
++        $$ \mathbf{u}_{\text{vol}} = \lfloor (\mathbf{p}_{\text{world}} - \mathbf{offset}) / \text{voxelSize} \rfloor $$
++        $$ \mathbf{u}_{\text{occ}} = \lfloor \mathbf{u}_{\text{vol}} / B \rfloor $$
++    d.  Query the occupancy map at $\mathbf{u}_{\text{occ}}$.
++    e.  If the occupancy map value is `0` (empty), continue the loop (skip).
++    f.  If the occupancy map value is `1` (occupied), set `smokeValue = 1` and break the loop [S2, unofficial].
++3.  **Exit Condition:** If `smokeValue` remains `<= 0` after exceeding `_RayMaxLength`, the ray misses the volume entirely. Output black color (or background) [S2, unofficial].
+ 
+-#### 2. Ray Initialization
+-For each pixel $(u, v)$:
+-1.  Compute ray direction in world space:
+-    $$ \mathbf{d}_{clip} = (u \cdot 2 - 1, v \cdot 2 - 1, 0) $$
+-    $$ \mathbf{d}_{cam} = \text{mul}(\mathbf{M}_{invProj}, \mathbf{d}_{clip}) $$
+-    $$ \mathbf{rayVector} = \text{normalize}(\text{mul}(\mathbf{M}_{camToWorld}, \mathbf{d}_{cam})) $$
+-    [S2, unofficial]
+-2.  Set `origin` to camera position.
+-3.  Initialize `length = 0`, `stepSize = \Delta t_{vol}` (volume voxel step), `smokeValue = 0` (indicating Stage 1 active) [S2, unofficial].
++#### Stage 2: Density Sampling
++1.  **Initialize Stage 2:** If `smokeValue == 1` (entry detected), initialize `stage2StepNum = 0`, `accumulatedDensity = 0`, and `stage2StepMax` (maximum number of samples in the volume) [S2, unofficial].
++2.  **Loop for Sampling:** While `stage2StepNum < stage2StepMax`:
++    a.  Calculate sample point: $\mathbf{p}_{\text{sample}} = \mathbf{origin} + \text{length} \cdot \mathbf{direction}$.
++    b.  Check bounds: If $\mathbf{p}_{\text{sample}}$ is outside the volume bounds, break the loop [S2, unofficial].
++    c.  Sample density: Compute density $d$ at $\mathbf{p}_{\text{sample}}$ using the volume data and/or transfer function. For example, using a smoothstep function based on distance from a center:
++        $$ d = 1 - \text{smoothstep}(\text{smoothing}, 1.0, \text{normalizedDistance} + \text{noiseValue}) $$
++        where $\text{normalizedDistance} = \|\mathbf{p}_{\text{sample}} - \mathbf{origin}_{\text{vol}}\| / \text{radius}$ [S2, unofficial].
++    d.  Accumulate density: Update `accumulatedDensity` scaled by `_DensityMult`.
++    e.  Increment `length` by `stepSize`.
++    f.  Increment `stage2StepNum`.
++3.  **Compositing:** Use standard volume rendering compositing (e.g., front-to-back) to compute the final color from `accumulatedDensity` and sample colors [S2, unofficial].
+ 
+-#### 3. Stage 1: Empty Space Skipping (Occupancy Lookup)
+-Loop until an occupied block is found or the ray exits the volume:
+-1.  Calculate current world position:
+-    $$ \mathbf{p} = \mathbf{origin} + \text{length} \cdot \mathbf{rayVector} $$
+-    [S2, unofficial]
+-2.  Check volume bounds. If $\mathbf{p}$ is outside $\mathbf{B}_{extent}$, return black color (miss) [S2, unofficial].
+-3.  Query occupancy map:
+-    *   Convert $\mathbf{p}$ to occupancy grid coordinates:
+-        $$ \mathbf{u}_{occ} = \lfloor \mathbf{p} / (B \cdot V_{res}) \rfloor $$
+-        [G] (Derived from parent principles and S1 Eq. 10)
+-    *   Sample `smokeValue = getSmokeVoxel(p)` [S2, unofficial].
+-4.  **Skip Logic:**
+-    *   If `smokeValue == 0` (empty block):
+-        *   Calculate steps to next occupancy voxel boundary [S1].
+-        *   Using the vectorized step calculation [S1]:
+-            $$ \Delta \mathbf{i} = \lceil (\text{step}(\Delta \mathbf{u}) + \lfloor \mathbf{u} \rfloor - \mathbf{u}) / \Delta \mathbf{u} \rceil $$
+-            where $\Delta \mathbf{u}$ is the ray step in occupancy space:
+-            $$ \Delta \mathbf{u}_{\text{occ}} = \frac{d_{\text{vol}}}{B} \Delta \mathbf{t}_{\text{vol}} $$
+-            [S1]
+-        *   The scalar step to advance is:
+-            $$ \Delta i = \max(\min(\Delta \mathbf{i}), 1) $$
+-            [S1]
+-        *   Update `length += \Delta i \cdot \Delta t_{vol}` [S1].
+-    *   If `smokeValue == 1` (occupied block):
+-        *   **Backward Adjustment:** To account for interpolation halos or boundary isosurfaces, decrement the step count to ensure the ray goes back at least one voxel length:
+-            $$ \Delta i_{\text{backward}} = -\lfloor f \rfloor $$
+-            where $f$ is the sampling factor [S1].
+-            $$ \text{length} += \Delta i_{\text{backward}} \cdot \Delta t_{vol} $$
+-            [S1]
+-        *   Switch to Stage 2.
++### Formulas
++*   **Ray Direction Reconstruction:**
++    $$ \mathbf{rayVector} = \text{normalize}\left( \mathbf{M}_{\text{camToWorld}} \cdot \mathbf{M}_{\text{invProj}} \cdot \begin{bmatrix} 2u - 1 \\ 2v - 1 \\ 0 \\ 1 \end{bmatrix} \right)_{xyz} $$
++    where $u, v$ are normalized screen coordinates [S2, unofficial].
++*   **Voxel Indexing:**
++    $$ \text{index} = z \cdot (X \cdot Y) + y \cdot X + x $$
++    where $X, Y$ are volume dimensions [S2, unofficial].
++*   **Bounds Check:**
++    World position is converted to voxel space by adding `_BoundsExtent` offset, dividing by `_VoxelResolution`, and flooring. Out-of-bounds returns `-1` [S2, unofficial].
+ 
+-#### 4. Stage 2: Density Sampling
+-Perform high-resolution integration within the occupied block [S2, unofficial].
+-1.  Initialize `stage2StepNum = 0`, `accumulatedDensity = 0`, `stage2StepMax = 40` (or until ray exit) [S2, unofficial].
+-2.  Loop while `stage2StepNum < stage2StepMax`:
+-    *   Calculate `samplePoint = origin + length * rayVector` [S2, unofficial].
+-    *   Compute density:
+-        $$ \text{density} = 1 - \text{smoothstep}(\text{_Smoothing}, 1.0, \frac{\|\mathbf{p} - \mathbf{S}_{origin}\|}{\mathbf{S}_{radius}}) $$
+-        [S2, unofficial]
+-        *(Note: Source [S2, unofficial] uses screen UVs for noise, which is a known pitfall; correct implementation uses world position)* [S2, unofficial].
+-    *   Accumulate: `accumulatedDensity += density * _DensityMult`.
+-    *   Update `length += stepSize`.
+-    *   Increment `stage2StepNum`.
+-3.  **Resume Skipping:** After Stage 2, check if the ray is still within an occupied block [S1]. If the occupancy map coordinate $u_{occ}$ changes and the previously sampled voxel had zero opacity, resume Stage 1 skipping [S1].
++### Parameters
++*   **B (Block Size):** The ratio of volume resolution to occupancy map resolution. Larger $B$ skips more empty voxels per sample but reduces precision near occupied regions [S1].
++*   **stepSize:** Distance between samples. Affects performance and visual quality.
++*   **_RayMaxLength:** Maximum distance a ray can travel before being terminated.
++*   **_DensityMult:** Scaling factor for density accumulation.
++*   **_Smoothing:** Parameter for the smoothstep function in density calculation.
++
++### Edge Cases and Pitfalls
++*   **Precision and Boundaries:** An occupancy map voxel indicating an empty block might still contain data near its boundaries due to interpolation or isosurfaces. To account for this, the ray step number may need to be decremented after finding an occupied region to ensure the ray goes back at least one voxel length [S1].
++*   **Fixed Step Limits:** Stage 2 may ignore volume bounds if it runs for a fixed number of steps regardless of whether the ray has exited the voxel grid, causing smoke to bleed past the volume boundary [S2, unofficial].
++*   **Asymmetric Bounds Checks:** Incorrect bounds checking logic (e.g., checking `position.y < -_BoundsExtent.y + _BoundsExtent.y`) can anchor the volume incorrectly or cause misinterpretation of bounds [S2, unofficial].
++*   **Variable Shadowing:** Using variable names like `length` that shadow intrinsic functions (e.g., HLSL `length()`) can cause compilation errors or incorrect behavior [S2, unofficial].
++*   **Screen-Space vs World-Space Noise:** Sampling noise using screen UVs pins the noise pattern to the screen, causing it to "swim" as the camera moves. Correct implementation requires sampling noise using world position to attach detail to the volume [S2, unofficial].
+ 
+ ### Pseudocode
+-
+ ```python
+-def two_stage_ray_march(origin, ray_vector, volume_texture, occupancy_map, params):
++def two_stage_ray_marching(ray_origin, ray_direction, volume_grid, occupancy_map, params):
+     """
+-    params:
+-        B: Block size factor (ratio of vol res to occ res)
+-        voxel_res: Resolution of primary volume voxels (world units per voxel)
+-        bounds_extent: Half-extents of volume bounds (x, y, z)
+-        ray_max_length: Maximum ray length
+-        density_mult: Scaling factor for density
+-        smoothing: Smoothstep parameter
+-        smoke_origin, smoke_radius: Sphere parameters for density
+-        stage2_max: Fixed step limit for Stage 2 (default 40)
++    ray_origin: float3
++    ray_direction: float3
++    volume_grid: 3D array of floats
++    occupancy_map: 3D array of ints (0 or 1)
++    params: dict containing B, stepSize, rayMaxLength, densityMult, smoothing, etc.
+     """
+     length = 0.0
+-    step_size = params.voxel_res
+-    smoke_value = 0  # 0: empty, 1: occupied
+-    stage2_steps = 0
+-    stage2_max = params.stage2_max
++    smoke_value = -1.0
++    
++    # Stage 1: Find entry point
++    while smoke_value <= 0 and length < params['rayMaxLength']:
++        length += params['stepSize']
++        pos_world = ray_origin + length * ray_direction
++        
++        # Convert world pos to occupancy map coords
++        u_vol = floor((pos_world - params['offset']) / params['voxelSize'])
++        u_occ = floor(u_vol / params['B'])
++        
++        # Check bounds for occupancy map
++        if not is_in_bounds(u_occ, occupancy_map.shape):
++            smoke_value = -1 # Out of bounds, treat as empty
++        else:
++            smoke_value = occupancy_map[u_occ]
++            
++    if smoke_value <= 0:
++        return background_color # Ray missed volume
++    
++    # Stage 2: Sample density
++    stage2_step_num = 0
+     accumulated_density = 0.0
+-    in_stage2 = False
++    color = vec3(0.0)
+     
+-    # Precompute occupancy step delta in world units
+-    # From S1 Eq 10: Delta u_occ = (d_vol / B) * Delta t_vol. 
+-    # Here Delta t_vol is the step in volume space (voxel_res).
+-    delta_u_occ = ray_vector * (params.voxel_res / params.B)
+-    
+-    while length < params.ray_max_length:
+-        pos = origin + length * ray_vector
++    while stage2_step_num < params['stage2StepMax']:
++        sample_point = ray_origin + length * ray_direction
+         
+-        # Bounds check (fixed asymmetric bug from S2)
+-        if (abs(pos.x) > params.bounds_extent.x or 
+-            abs(pos.y) > params.bounds_extent.y or 
+-            abs(pos.z) > params.bounds_extent.z):
+-            return 0.0, 0.0, 0.0 # Miss
++        # Check bounds for volume
++        if not is_in_volume(sample_point, params):
++            break
+             
+-        if not in_stage2:
+-            # Stage 1: Empty Space Skipping
+-            occ_coord = [int(floor(pos.x / (params.B * params.voxel_res))),
+-                         int(floor(pos.y / (params.B * params.voxel_res))),
+-                         int(floor(pos.z / (params.B * params.voxel_res)))]
+-            smoke_value = occupancy_map.sample(occ_coord)
+-            
+-            if smoke_value == 0:
+-                # Empty block: Skip to next occupancy voxel boundary
+-                u_occ = [pos.x / (params.B * params.voxel_res),
+-                         pos.y / (params.B * params.voxel_res),
+-                         pos.z / (params.B * params.voxel_res)]
+-                
+-                delta_i_vec = []
+-                for j in range(3):
+-                    if delta_u_occ[j] == 0:
+-                        delta_i_vec.append(float('inf'))
+-                    else:
+-                        step_val = 1.0 if delta_u_occ[j] >= 0 else 0.0
+-                        numerator = step_val + floor(u_occ[j]) - u_occ[j]
+-                        delta_i_vec.append(ceil(numerator / delta_u_occ[j]))
+-                
+-                delta_i = max(min(delta_i_vec), 1.0)
+-                length += delta_i * params.voxel_res
+-            else:
+-                # Occupied block found
+-                # Backward adjustment for interpolation halos (S1 Eq 11)
+-                length -= params.voxel_res 
+-                in_stage2 = True
+-                stage2_steps = 0
+-                accumulated_density = 0.0
+-        else:
+-            # Stage 2: Density Sampling
+-            sample_point = pos
+-            dist_from_origin = sqrt(sum((sample_point[k] - params.smoke_origin[k])**2 for k in range(3)))
+-            normalized_dist = dist_from_origin / params.smoke_radius
+-            density = 1.0 - smoothstep(params.smoothing, 1.0, normalized_dist)
+-            
+-            accumulated_density += density * params.density_mult
+-            length += params.voxel_res
+-            stage2_steps += 1
+-            
+-            # Check if we exited the occupied block to resume skipping (S1)
+-            occ_coord = [int(floor(pos.x / (params.B * params.voxel_res))),
+-                         int(floor(pos.y / (params.B * params.voxel_res))),
+-                         int(floor(pos.z / (params.B * params.voxel_res)))]
+-            current_occ = occupancy_map.sample(occ_coord)
+-            
+-            if current_occ == 0 or stage2_steps >= params.stage2_max:
+-                in_stage2 = False
+-                smoke_value = 0
+-                
+-    return accumulated_density, 0.0, 0.0
+-
+-def smoothstep(edge0, edge1, x):
+-    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+-    return t * t * (3.0 - 2.0 * t)
++        # Sample density
++        dist_from_origin = length(sample_point - params['smokeOrigin'])
++        normalized_dist = dist_from_origin / params['smokeRadius']
++        noise_val = sample_noise(sample_point, params['noiseTexture']) # World-space noise
++        density = 1.0 - smoothstep(params['smoothing'], 1.0, normalized_dist + noise_val)
++        
++        # Accumulate
++        accumulated_density += density * params['densityMult']
++        
++        # Compositing (simplified front-to-back)
++        alpha = 1.0 - exp(-accumulated_density)
++        sample_color = sample_volume_color(sample_point, volume_grid)
++        color = color * (1.0 - alpha) + sample_color * alpha
++        
++        length += params['stepSize']
++        stage2_step_num += 1
++        
++    return color
+ ```
+-
+-### Parameters and Typical Values
+-*   **B (Block Size):** Ratio of volume resolution to occupancy map resolution. Larger $B$ skips more empty voxels per sample but reduces precision near occupied regions [S1]. Typical values depend on sparsity; e.g., $B=4$ or $B=8$ [S1].
+-*   **Step Size:** Usually equal to the primary volume voxel resolution [S2, unofficial].
+-*   **Stage 2 Max Steps:** Fixed limit (e.g., 40) or until ray exit [S2, unofficial].
+-*   **Smoothing:** Smoothstep edge parameter for density falloff [S2, unofficial].
+-
+-### Edge Cases and Pitfalls
+-1.  **Stage 2 Bounds Ignorance:** The accumulation loop may run for a fixed number of steps regardless of whether the ray has exited the voxel grid, causing smoke to bleed past the volume boundary [S2, unofficial].
+-2.  **Asymmetric Bounds Check:** Incorrect bounds checking logic (e.g., `position.y < -_BoundsExtent.y + _BoundsExtent.y`) can anchor the volume incorrectly or cause out-of-bounds access [S2, unofficial].
+-3.  **Variable Shadowing:** Using `length` as a variable name can shadow intrinsic functions like `length()` in HLSL/GLSL [S2, unofficial].
+-4.  **Screen-Space Noise:** Sampling noise using screen UVs (`uv`) pins the noise pattern to the screen, causing it to "swim" as the camera moves. Correct implementation requires sampling noise using world position (`samplePoint`) [S2, unofficial].
+-5.  **Interpolation Halos:** Trilinear interpolation can cause a sampling point near the edge of an empty block to map to a non-zero opacity if a neighboring block is occupied. The backward adjustment step is necessary to prevent missing these boundary details [S1].
+ 
+ ## Subtopics
+ 
+ ### [PDF Light Weight Space Leaping](5848-pdf-light-weight-space-leaping.md)
+-An image-space method that uses detector rays and space leap rays to skip empty space without pre-processing or 3D data structures. Choose when memory is constrained or transfer functions change frequently.
++PDF Light Weight Space Leaping (LWSL) is a space-leaping acceleration technique for volume rendering that exploits ray coherence to skip empty space without requiring pre-processing or 3D data structures. It divides image-plane rays into two groups: detector rays, which perform full ray casting to determine the distance to the first non-empty cell, and space leap rays, which are accelerated by skipping empty space based on information propagated from detector rays. Unlike data-structure-based methods (e.g., DFB) or temporal coherence techniques, LWSL is an image-space method with memory and run-time complexity proportional only to the image size, making it independent of dataset complexity and transfer function changes.
+ 
+ ### [Volume Occupancy Map Skip](5991-volume-occupancy-map-skip.md)
+-Builds on this method by using a preprocessed occupancy map to jump directly from one non-empty voxel to the next. Choose for sparse datasets where a flat occupancy grid offers a better trade-off between memory and traversal simplicity than hierarchical structures.
++Volume Occupancy Map Skip is a rendering optimization that accelerates ray traversal in sparse volumetric data by bypassing empty regions. It builds on [Two-stage Ray Marching with Empty-Space Skipping](2985-two-stage-ray-marching-with-empty-space-skipping.md) by using a preprocessed occupancy map to jump directly from one non-empty voxel to the next, avoiding density evaluations in empty space. Unlike [PDF Light Weight Space Leaping](5848-pdf-light-weight-space-leaping.md), which typically uses hierarchical structures like octrees for space leaping, this method relies on a flat or sparse occupancy grid to identify empty voxels, offering a trade-off between memory overhead and traversal simplicity for specific sparse datasets.
++
++### [Space Leaping with Occupancy Map](23149-space-leaping-with-occupancy-map.md)
++Space Leaping with Occupancy Map is a hardware-efficient acceleration technique for volume ray casting that skips empty or non-contributing sub-cubes using a compact occupancy map stored in on-chip SRAM. Unlike distance volume approaches which require significant memory and latency, this method uses a single bit per sub-cube (or an 8-bit hierarchical entry) to determine if sampling is necessary, allowing for classification-dependent skipping where voxels are marked based on transfer function criteria rather than just zero-value emptiness. It sets itself apart from sibling methods by prioritizing low-latency SRAM lookup and minimal logic overhead (less than 1% of FPGA logic) over the complexity of full distance fields, enabling high clock frequencies (>100 MHz).
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Stage 1 is $O(1)$ per occupancy voxel visited [G]. Stage 2 is $O(N)$ where $N$ is the number of voxels in the active segment [G]. Total time is proportional to the number of active voxels plus the number of empty blocks skipped [G].
+-*   **Memory Complexity:** $O(N_{occ}^3)$ for the occupancy map, where $N_{occ} = N_{vol} / B$. This is significantly smaller than the primary volume if $B > 1$ [S1].
+-*   **Performance:** Performance scales with the sparsity of the volume. Higher $B$ values improve performance on sparse volumes but may reduce accuracy near boundaries [S1].
+-*   **Strengths:** Significantly reduces the number of samples that need to be processed [S3, unofficial].
+-*   **Limitations:** Requires pre-computation of the occupancy map; less effective for dense volumes; fixed step size in Stage 2 may lead to over-sampling or bleeding [S2, unofficial].
++*   **Time Complexity:** Stage 1 is $O(k)$ where $k$ is the number of empty blocks skipped. Stage 2 is $O(m)$ where $m$ is the number of samples in the occupied region. Overall complexity is proportional to the number of occupied voxels traversed, significantly reducing the number of samples compared to uniform ray marching [S3, unofficial].
++*   **Memory Complexity:** Requires storage for the volume grid and the occupancy map. The occupancy map size is $(N/B)^3$ where $N$ is the volume resolution and $B$ is the block size [S1].
++*   **Measured Performance:** Performance gains depend on the sparsity of the volume. For highly sparse volumes, skipping empty space can lead to substantial speedups [S3, unofficial].
++*   **Strengths:** Simple to implement, low memory overhead for the occupancy map, effective for sparse volumes [S2, unofficial].
++*   **Limitations:** Requires precomputation of the occupancy map, which can be costly for dynamic volumes. Precision near boundaries may require additional handling [S1]. Fixed step limits in Stage 2 can cause artifacts if not carefully tuned [S2, unofficial].
++*   **When to Use:** Ideal for sparse volumetric data where large portions of the volume are empty. Suitable for real-time rendering where precomputation is acceptable [S2, unofficial].
++*   **When Not to Use:** Not suitable for dense volumes where most voxels are occupied, as the overhead of checking the occupancy map may outweigh the benefits. Also less effective for dynamic volumes where the occupancy map needs frequent updates [S2, unofficial].
+ 
+ ## Background
+-The method originates from efficient ray casting techniques for volumetric images, specifically utilizing distance maps and occupancy grids for empty space skipping [S1]. It is a foundational technique in GPU-based volume rendering, often implemented using compute shaders to generate the occupancy map and ray marching kernels to perform the traversal [S1][S2, unofficial].
++The concept of empty space skipping in volume rendering has been explored in various forms, including the use of distance maps and occupancy grids. The specific two-stage approach with a flat occupancy map is a practical implementation of these ideas, often used in real-time rendering contexts [S1][S2, unofficial]. The method is particularly relevant in fields like medical imaging and material science, where sparse volumetric data is common [S3, unofficial].
+ 
+ ## Sources

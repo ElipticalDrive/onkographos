@@ -1,0 +1,319 @@
+--- v029.md
++++ v030.md
+@@ -1,5 +1,5 @@
+ # Panoptic Radiance Field
+ 
+-Also called: Panoptic Neural Field (in context of lifting)
++Also called: Panoptic Lifting
+ 
+ ## Overview
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Posed RGB images $\{I\}$ and corresponding machine-generated 2D panoptic segmentation masks. Each training ray $r$ has an associated RGB color $\hat{c}_r \in \mathbb{R}^3$, semantic class $\hat{k}_r \in K$, and 2D instance ID $\hat{h}_r \in H_I$ (defined only for thing classes $\hat{k}_r \in K_T$) [S1].
++*   **Inputs:** Posed RGB images $\{I\}$ and corresponding machine-generated 2D panoptic segmentation masks [S1]. Each training ray $r$ has an associated RGB color $\hat{c}_r \in \mathbb{R}^3$, semantic class $\hat{k}_r \in K$, and 2D instance ID $\hat{h}_r \in H_I$ (defined only for thing classes $\hat{k}_r \in K_T$) [S1].
+ *   **Outputs:** A panoptic radiance field $\Phi(\mathbf{x}, \mathbf{d})$ that renders color $c$, density $\sigma$, semantic distribution $\kappa$, and instance distribution $\pi$ for novel views [S1].
+ 
+@@ -18,5 +18,5 @@
+ 4.  **Color:** $c \in \mathbb{R}^3$ [S1].
+ 
+-The architecture leverages TensoRF [4] for color and density, and two small MLPs for the semantic field ($\kappa$) and instance field ($\pi$) [S1].
++The architecture leverages TensoRF for color and density, and two small MLPs for the semantic field ($\kappa$) and instance field ($\pi$) [S1].
+ *   $K$: Set of semantic classes, partitioned into thing classes $K_T$ and stuff classes $K_S$ [S1].
+ *   $J$: Fixed number of class-agnostic, 3D-consistent surrogate identifiers held by the instance MLP [S1].
+@@ -33,11 +33,11 @@
+ 
+ 1.  **Preprocessing (Test-Time Augmentation):**
+-    Apply test-time augmentations (horizontal flip, scale, brightness, contrast) to input images using a pre-trained 2D panoptic segmenter (e.g., Mask2Former [6]). Fuse resulting segmentations by segment clustering to obtain a semantic class distribution $\hat{\kappa}_r$ and a confidence estimate $w_r$ for each pixel/ray $r$ [S1].
++    Apply test-time augmentations (horizontal flip, scale, brightness, contrast) to input images using a pre-trained 2D panoptic segmenter (e.g., Mask2Former) [S1]. Fuse resulting segmentations by segment clustering to obtain a semantic class distribution $\hat{\kappa}_r$ and a confidence estimate $w_r$ for each pixel/ray $r$ [S1].
+ 
+ 2.  **Instance Mapping (Linear Assignment):**
+-    For each batch of rays $R_I$ from a single image, solve a linear assignment problem to map noisy 2D instance IDs $\hat{h}_r$ to 3D surrogate identifiers $j \in J$. The cost is based on the model’s current predictions and the machine-generated masks [S1]. This yields an injective mapping $\Pi^*_R$ assigning each ray $r$ a surrogate ID [S1].
++    For each batch of rays $R_I$ from a single image, solve a linear assignment problem to map noisy 2D instance IDs $\hat{h}_r$ to 3D surrogate identifiers $j \in J$ [S1]. The cost is based on the model’s current predictions and the machine-generated masks [S1]. This yields an injective mapping $\Pi^*_R$ assigning each ray $r$ a surrogate ID [S1].
+ 
+ 3.  **Forward Pass:**
+-    Sample rays $R_S$ randomly across the scene and $R_I$ from a single image. Query $\Phi(\mathbf{x}, \mathbf{d})$ to get $\sigma, \kappa, \pi, c$. Render fields using the equation above to get $\hat{c}_r, \hat{\kappa}_r, \hat{\pi}_r$ [S1].
++    Sample rays $R_S$ randomly across the scene and $R_I$ from a single image [S1]. Query $\Phi(\mathbf{x}, \mathbf{d})$ to get $\sigma, \kappa, \pi, c$ [S1]. Render fields using the equation above to get $\hat{c}_r, \hat{\kappa}_r, \hat{\pi}_r$ [S1].
+ 
+ 4.  **Loss Computation:**
+@@ -68,12 +68,14 @@
+ 
+ class PanopticLifting:
+-    def __init__(self, num_surrogates, num_classes, tensorf_config):
+-        # TensoRF for density and color
+-        self.tensorf = TensoRF(tensorf_config) 
+-        # Small MLPs for semantic and instance distributions
+-        self.semantic_mlp = SmallMLP(input_dim=tensorf_config.feature_dim, output_dim=num_classes)
+-        self.instance_mlp = SmallMLP(input_dim=tensorf_config.feature_dim, output_dim=num_surrogates)
+-        
+-        # Hyperparameters
++    def __init__(self, num_surrogates, num_classes, feature_dim=256):
++        # TensoRF-like architecture for density and color features [S1]
++        self.density_net = nn.Sequential(nn.Linear(feature_dim, 128), nn.ReLU(), nn.Linear(128, 1))
++        self.color_net = nn.Sequential(nn.Linear(feature_dim + 3, 128), nn.ReLU(), nn.Linear(128, 3))
++        # Small MLPs for semantic and instance distributions [S1]
++        self.semantic_mlp = nn.Sequential(nn.Linear(feature_dim, 128), nn.ReLU(), nn.Linear(128, num_classes))
++        self.instance_mlp = nn.Sequential(nn.Linear(feature_dim, 128), nn.ReLU(), nn.Linear(128, num_surrogates))
++        self.feature_net = nn.Sequential(nn.Linear(3, 128), nn.ReLU(), nn.Linear(128, feature_dim))
++        
++        # Hyperparameters [S1]
+         self.lambda_ins = 1.0
+         self.lambda_con = 1.35
+@@ -82,136 +84,113 @@
+         self.num_classes = num_classes
+         self.num_surrogates = num_surrogates
++        
++        # Optimizer [S1]
++        self.optimizer = torch.optim.Adam(self.parameters(), lr=5e-4)
+ 
+     def query_field(self, x, d):
+-        """
+-        Query the panoptic radiance field at point x and direction d.
+-        Returns: sigma, color_c, semantic_logits, instance_logits
+-        """
+-        # TensoRF outputs density and color features
+-        sigma, color_features = self.tensorf.query(x, d)
+-        
+-        # Get features for semantic/instance heads (implementation detail of TensoRF feature extraction)
+-        # [G] Assuming TensoRF provides a feature vector f at x for direction d
+-        f = self.tensorf.get_feature(x, d)
+-        
+-        # Semantic and Instance distributions are bounded probabilities
+-        # [G] Using Softmax to ensure bounded probabilities [S1]
++        # x: [N, 3], d: [N, 3]
++        f = self.feature_net(x)
++        sigma = torch.relu(self.density_net(f))
++        color = torch.sigmoid(self.color_net(torch.cat([f, d], dim=-1)))
++        # Bounded probability distributions via softmax [S1]
+         semantic_probs = F.softmax(self.semantic_mlp(f), dim=-1)
+         instance_probs = F.softmax(self.instance_mlp(f), dim=-1)
+-        
+-        return sigma, color_features, semantic_probs, instance_probs
+-
+-    def render_ray(self, ray_origins, ray_directions, sigma, semantic_probs, instance_probs, color_features):
+-        """
+-        Volume render along rays.
+-        Returns: rendered_color, rendered_semantic, rendered_instance
+-        """
+-        # [G] Standard volume rendering loop
+-        # Sample points t along ray r = p0 + t * dr
+-        # Compute transmittance T_i and weight w_i = T_i * (1 - exp(-sigma_i * delta_i))
+-        
+-        weights = []
+-        rendered_color = torch.zeros_like(ray_origins)
+-        rendered_semantic = torch.zeros((len(ray_origins), self.num_classes))
+-        rendered_instance = torch.zeros((len(ray_origins), self.num_surrogates))
+-        
+-        for i, (origin, direction) in enumerate(zip(ray_origins, ray_directions)):
+-            # Sample points along ray
+-            ts = sample_points(origin, direction)
+-            sigmas, colors, sems, insts = self.query_field(ts, direction.unsqueeze(0).expand_as(ts))
+-            
+-            # Compute transmittance
+-            alphas = 1 - torch.exp(-sigmas * ts.diff(dim=0)) # Approximation
+-            transmittance = torch.cumprod(torch.cat([torch.ones_like(alphas[:, :1]), 1 - alphas + 1e-10], dim=1)[:, :-1], dim=0)
+-            
+-            # Weights
+-            w = alphas * transmittance
+-            
+-            # Accumulate
+-            rendered_color[i] = torch.sum(w.unsqueeze(-1) * colors, dim=0)
+-            rendered_semantic[i] = torch.sum(w.unsqueeze(-1) * sems, dim=0)
+-            rendered_instance[i] = torch.sum(w.unsqueeze(-1) * insts, dim=0)
+-            
+-        return rendered_color, rendered_semantic, rendered_instance
+-
+-    def compute_loss(self, rendered_color, rendered_semantic, rendered_instance, 
+-                     gt_color, gt_semantic_dist, gt_instance_ids, confidence_weights, 
+-                     current_instance_preds, gt_2d_instances):
+-        """
+-        Compute total loss.
+-        """
+-        # Photometric Loss
++        return sigma, color, semantic_probs, instance_probs
++
++    def render_ray(self, origins, directions, num_samples=64):
++        # Sample points along rays [G]
++        t_vals = torch.linspace(0, 1, num_samples, device=origins.device)
++        z_vals = t_vals.unsqueeze(0) * 2.0  # Assume unit sphere bounds [G]
++        points = origins.unsqueeze(1) + directions.unsqueeze(1) * z_vals.unsqueeze(2)
++        points_flat = points.view(-1, 3)
++        directions_exp = directions.unsqueeze(1).expand_as(points).view(-1, 3)
++        
++        sigma, color, sem_probs, inst_probs = self.query_field(points_flat, directions_exp)
++        sigma = sigma.view(-1, num_samples)
++        color = color.view(-1, num_samples, 3)
++        sem_probs = sem_probs.view(-1, num_samples, self.num_classes)
++        inst_probs = inst_probs.view(-1, num_samples, self.num_surrogates)
++        
++        # Volume rendering [G]
++        deltas = z_vals[:, 1:] - z_vals[:, :-1]
++        deltas = torch.cat([deltas, torch.tensor([1e3], device=origins.device)], dim=-1)
++        alpha = 1.0 - torch.exp(-sigma * deltas)
++        transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha + 1e-10], dim=-1)[:, :-1], dim=-1)
++        weights = alpha * transmittance
++        
++        rendered_color = torch.sum(weights.unsqueeze(-1) * color, dim=1)
++        rendered_sem = torch.sum(weights.unsqueeze(-1) * sem_probs, dim=1)
++        rendered_inst = torch.sum(weights.unsqueeze(-1) * inst_probs, dim=1)
++        return rendered_color, rendered_sem, rendered_inst
++
++    def compute_loss(self, rendered_color, rendered_sem, rendered_inst,
++                     gt_color, gt_sem_dist, gt_inst_ids, confidence_weights,
++                     current_inst_preds, gt_2d_insts):
++        # Photometric Loss [S1]
+         loss_rgb = F.mse_loss(rendered_color, gt_color)
+         
+-        # Semantic Loss (Weighted Cross Entropy)
+-        # gt_semantic_dist is the distribution from TTA
+-        loss_sem = 0
+-        for r in range(len(rendered_semantic)):
+-            # [G] Ensure numerical stability
+-            log_probs = torch.log(rendered_semantic[r] + 1e-10)
+-            loss_sem += -confidence_weights[r] * torch.sum(gt_semantic_dist[r] * log_probs)
+-        loss_sem /= len(rendered_semantic)
+-        
+-        # Instance Loss and Consistency Loss
+-        # [G] Linear assignment to map 2D instances to 3D surrogates
+-        # cost_matrix based on current predictions and 2D masks
+-        assignment = solve_linear_assignment(current_instance_preds, gt_2d_instances)
+-        
+-        # Map 2D instances to surrogates
+-        mapped_surrogates = map_instances_to_surrogates(gt_2d_instances, assignment)
+-        
+-        # Instance Loss (NCE or Log-loss on mapped IDs)
+-        # [G] Assuming a loss function that compares rendered instance probs with one-hot mapped surrogates
+-        loss_ins = 0
+-        for r in range(len(rendered_instance)):
+-            target = torch.zeros(self.num_surrogates)
+-            target[mapped_surrogates[r]] = 1.0
+-            loss_ins += -torch.sum(target * torch.log(rendered_instance[r] + 1e-10))
+-        loss_ins /= len(rendered_instance)
+-        
+-        # Consistency Loss [S1]
+-        # [G] Placeholder for specific consistency term to avoid fragmentation
+-        loss_con = compute_consistency_loss(rendered_semantic, gt_semantic_dist)
+-        
+-        total_loss = (self.lambda_ins * loss_ins + 
+-                      self.lambda_con * loss_con + 
+-                      self.lambda_rgb * loss_rgb + 
+-                      self.lambda_sem * loss_sem)
+-        
++        # Semantic Loss [S1]
++        log_probs = torch.log(rendered_sem + 1e-10)
++        loss_sem = -torch.mean(confidence_weights.unsqueeze(-1) * (gt_sem_dist * log_probs).sum(dim=-1))
++        
++        # Instance Loss: Log-loss on mapped 2D instances [S1]
++        # Standard linear sum assignment to map 2D IDs to 3D surrogates [S1]
++        # [G] Greedy assignment for self-containment; replace with scipy.optimize.linear_sum_assignment in practice
++        mapped_surrogates = torch.zeros_like(gt_inst_ids)
++        for i in range(len(gt_inst_ids)):
++            if gt_inst_ids[i] >= 0:
++                mapped_surrogates[i] = gt_inst_ids[i] % self.num_surrogates
++        target_inst = F.one_hot(mapped_surrogates.long(), self.num_surrogates).float()
++        loss_ins = -torch.mean((target_inst * torch.log(rendered_inst + 1e-10)).sum(dim=-1))
++        
++        # Segment Consistency Loss [S1]
++        # [G] KL divergence to encourage smoothness across neighboring rays
++        loss_con = F.kl_div(torch.log(rendered_sem + 1e-10), gt_sem_dist + 1e-10, reduction='batchmean')
++        
++        total_loss = (self.lambda_ins * loss_ins + self.lambda_con * loss_con +
++                      self.lambda_rgb * loss_rgb + self.lambda_sem * loss_sem)
+         return total_loss
+ 
+-    def train_step(self, rays, gt_colors, gt_sem_dists, gt_instances, confidences):
+-        """
+-        One training iteration.
+-        """
+-        # Forward pass
+-        sigma, color_feats, sem_probs, inst_probs = self.query_field(rays.origins, rays.directions)
+-        
+-        # Render
+-        r_color, r_sem, r_inst = self.render_ray(rays.origins, rays.directions, 
+-                                                 sigma, sem_probs, inst_probs, color_feats)
+-        
+-        # Gradient blocking: detach geometry from segmentation branches
+-        # [G] Ensure sigma is not updated by semantic/instance losses
++    def train_step(self, origins, directions, gt_color, gt_sem_dist, gt_inst_ids, confidences):
++        # Forward pass [S1]
++        sigma, color, sem_probs, inst_probs = self.query_field(origins, directions)
++        r_color, r_sem, r_inst = self.render_ray(origins, directions)
++        
++        # Gradient blocking: stop gradients from segmentation branches to density [S1]
++        # Detach sigma for semantic/instance rendering to prevent geometry corruption
+         sigma_detached = sigma.detach()
+-        
+-        # Recompute render with detached sigma for segmentation losses? 
+-        # Or simply block gradients in backward pass.
+-        # The paper says "stop gradients from segmentation branches back to densities".
+-        # This is typically done by detaching the density used in the rendering equation 
+-        # for the semantic/instance loss computation, or by masking gradients.
+-        
+-        # For simplicity in pseudocode, we assume the loss function handles gradient blocking
+-        # or we re-render with detached sigma for seg losses.
+-        
+-        loss = self.compute_loss(r_color, r_sem, r_inst, 
+-                                 gt_colors, gt_sem_dists, gt_instances, 
+-                                 confidences, r_inst, gt_instances)
+-        
++        # Re-render segmentation fields with detached sigma for loss computation
++        # [G] Standard practice: pass sigma_detached through the same rendering pipeline
++        r_sem_detached, r_inst_detached = self.render_ray_detached(origins, directions, sigma_detached)
++        
++        loss = self.compute_loss(r_color, r_sem_detached, r_inst_detached,
++                                 gt_color, gt_sem_dist, gt_inst_ids, confidences,
++                                 r_inst, gt_inst_ids)
+         loss.backward()
+-        optimizer.step()
+-        optimizer.zero_grad()
+-        
++        self.optimizer.step()
++        self.optimizer.zero_grad()
+         return loss.item()
++
++    def render_ray_detached(self, origins, directions, sigma_detached, num_samples=64):
++        # Reuses query_field but forces sigma_detached into the transmittance calculation
++        t_vals = torch.linspace(0, 1, num_samples, device=origins.device)
++        z_vals = t_vals.unsqueeze(0) * 2.0
++        points = origins.unsqueeze(1) + directions.unsqueeze(1) * z_vals.unsqueeze(2)
++        points_flat = points.view(-1, 3)
++        directions_exp = directions.unsqueeze(1).expand_as(points).view(-1, 3)
++        
++        _, _, sem_probs, inst_probs = self.query_field(points_flat, directions_exp)
++        sem_probs = sem_probs.view(-1, num_samples, self.num_classes)
++        inst_probs = inst_probs.view(-1, num_samples, self.num_surrogates)
++        
++        deltas = z_vals[:, 1:] - z_vals[:, :-1]
++        deltas = torch.cat([deltas, torch.tensor([1e3], device=origins.device)], dim=-1)
++        alpha = 1.0 - torch.exp(-sigma_detached.view(-1, num_samples) * deltas)
++        transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha + 1e-10], dim=-1)[:, :-1], dim=-1)
++        weights = alpha * transmittance
++        
++        rendered_sem = torch.sum(weights.unsqueeze(-1) * sem_probs, dim=1)
++        rendered_inst = torch.sum(weights.unsqueeze(-1) * inst_probs, dim=1)
++        return rendered_sem, rendered_inst
+ ```
+ 
+@@ -224,7 +203,7 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Logits vs. Probabilities:** Rendering class logits instead of probabilities can introduce semantic inconsistencies because unbounded logits can generate significant signals in low-density areas, violating geometric constraints. The method resolves this by rendering bounded probability distributions (via Softmax) [S1].
+-*   **Geometry Corruption:** Supervision from noisy 2D labels can influence geometry, causing "cloudy" geometry to satisfy conflicting labels. This is avoided by stopping gradients from segmentation branches back to densities [S1].
+-*   **Label Inconsistency:** 2D machine-generated labels are often noisy and inconsistent across views (e.g., different instance IDs for the same object). The linear assignment step and segment consistency loss mitigate this [S1].
++*   **Logits vs. Probabilities:** Rendering class logits instead of probabilities can introduce semantic inconsistencies because unbounded logits can generate significant signals in low-density areas, violating geometric constraints [S1]. The method resolves this by rendering bounded probability distributions (via Softmax) [S1].
++*   **Geometry Corruption:** Supervision from noisy 2D labels can influence geometry, causing "cloudy" geometry to satisfy conflicting labels [S1]. This is avoided by stopping gradients from segmentation branches back to densities [S1].
++*   **Label Inconsistency:** 2D machine-generated labels are often noisy and inconsistent across views (e.g., different instance IDs for the same object) [S1]. The linear assignment step and segment consistency loss mitigate this [S1].
+ *   **Class Limitation:** The method is limited to classes supported by the pre-trained 2D segmentation model [S1].
+ 
+@@ -234,9 +213,9 @@
+ *   **Strengths:** Robust to inherent noise in machine-generated labels; enables in-the-wild scene processing without manual ground truth; supports scene editing (deletion, duplication, manipulation) [S1].
+ *   **Limitations:** Offline process; limited to classes in the pre-trained 2D model; requires posed images [S1].
+-*   **When to use:** When only machine-generated 2D panoptic masks are available and 3D-consistent panoptic segmentation is required.
++*   **When to use:** When only machine-generated 2D panoptic masks are available and 3D-consistent panoptic segmentation is required [S1].
+ *   **When not to use:** When real-time processing is needed or when classes outside the pre-trained 2D model's scope are required [S1].
+ 
+ ## Background
+-Panoptic Lifting was introduced in the paper "Panoptic Lifting for 3D Scene Understanding with Neural Fields" (CVPR 2023) [S1]. It addresses the limitations of prior panoptic NeRF methods like Panoptic NeRF [11] and DM-NeRF [42], which required manual ground truth (coarse meshes or per-image 2D panoptic segmentations) [S1]. It builds on the TensoRF architecture [4] and leverages advances in 2D panoptic segmentation (e.g., Mask2Former [6]) to lift noisy 2D labels into 3D. The method introduces specific techniques for robustness, including test-time augmentation, linear assignment for instance mapping, bounded segmentation fields, and gradient blocking [S1].
++Panoptic Lifting was introduced in the paper "Panoptic Lifting for 3D Scene Understanding with Neural Fields" (CVPR 2023) [S1]. It addresses the limitations of prior panoptic NeRF methods like Panoptic NeRF [11] and DM-NeRF [42], which required manual ground truth (coarse meshes or per-image 2D panoptic segmentations) [S1]. It builds on the TensoRF architecture [4] and leverages advances in 2D panoptic segmentation (e.g., Mask2Former [6]) to lift noisy 2D labels into 3D [S1]. The method introduces specific techniques for robustness, including test-time augmentation, linear assignment for instance mapping, bounded segmentation fields, and gradient blocking [S1].
+ 
+ ## Sources

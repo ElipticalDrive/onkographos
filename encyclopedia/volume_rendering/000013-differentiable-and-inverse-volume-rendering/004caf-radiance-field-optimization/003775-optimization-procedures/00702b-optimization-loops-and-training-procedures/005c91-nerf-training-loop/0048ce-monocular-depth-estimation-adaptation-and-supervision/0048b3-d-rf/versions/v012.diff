@@ -1,0 +1,106 @@
+--- v011.md
++++ v012.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-DäRF is a framework for robust few-shot NeRF reconstruction that combines Neural Radiance Fields (NeRF) with Monocular Depth Estimation (MDE) through online complementary training [S1, unofficial]. It solves the problem of poor geometry reconstruction and artifacts in sparse-view scenarios by injecting MDE's geometric prior into the NeRF representation at both seen and unseen viewpoints [S1, unofficial]. Unlike SCADE [50], which applies pretrained MDE only to seen views and uses probabilistic modeling for uncertainty, DäRF fully exploits MDE by jointly optimizing NeRF and MDE at a specific scene, distilling the monocular depth prior to NeRF at both seen and unseen views [S1, unofficial].
++DäRF is a framework for robust few-shot NeRF reconstruction that combines Neural Radiance Fields (NeRF) with Monocular Depth Estimation (MDE) through online complementary training [S1, unofficial]. It solves the problem of poor geometry reconstruction and artifacts in sparse-view scenarios by injecting MDE's geometric prior into the NeRF representation at both seen and unseen viewpoints [S1, unofficial]. Unlike SCADE, which applies pretrained MDE only to seen views and uses probabilistic modeling for uncertainty, DäRF fully exploits MDE by jointly optimizing NeRF and MDE at a specific scene, distilling the monocular depth prior to NeRF at both seen and unseen views [S1, unofficial].
+ 
+ ## How it works
+@@ -20,6 +20,6 @@
+ 3. **MDE Prediction:** Generate relative depth $D^*$ from input images using $G_\phi$ [S1, unofficial].
+ 4. **Patch-wise Scale-Shift Alignment:** Perform local alignment between $D^*$ and $\bar{D}$ to overcome global scale-shift fitting failures due to depth differences between objects [S1, unofficial]. Divide the image into patches. For each patch, compute scale $w$ and shift $q$ via least squares:
+-   $$ \min_{w, q} \sum_{p \in \text{patch}} \| (w \cdot D^*(p) + q) - \bar{D}(p) \|^2 $$
+-   where gradients are stopped from flowing into $G_\phi$ during NeRF updates [G].
++   $$ \min_{w, q} \sum_{p \in \text{patch}} \| (w \cdot \text{sg}(D^*(p)) + q) - \bar{D}(p) \|^2 $$
++   where $\text{sg}(\cdot)$ is the stop-gradient operator to prevent gradients from flowing into $G_\phi$ during NeRF updates [S1, unofficial].
+ 5. **Confidence Modeling:** Verify accurate depth information to handle ambiguity and convexity problems [S1, unofficial].
+ 6. **Joint Optimization:** Update both $\theta$ and $\phi$ to adapt MDE toward multiview-consistent geometry prediction [S1, unofficial].
+@@ -31,13 +31,22 @@
+ def daf_step(neRF, mde_net, images, poses, patch_size=64):
+     """One step of DäRF optimization."""
+-    # 1. Render NeRF depth: sample points along rays from poses,
+-    # query neRF for density and color, compute weighted average depth D_bar
+-    nerf_depth = render_depth(neRF, poses)
++    # 1. Render NeRF depth and color via standard volumetric rendering [G]
++    H, W = images.shape[2], images.shape[3]
++    rays_o, rays_d = build_rays(poses, H, W)
++    t_vals = torch.linspace(0.0, 1.0, 128).to(images.device)
++    z_vals = 0.2 * t_vals + 0.8 * (1.0 - t_vals) * 100.0
++    pts = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * z_vals.unsqueeze(2)
++    pts = pts.reshape(-1, 3)
++    raw = neRF(pts, rays_d[:pts.shape[0]])
++    alphas = 1.0 - torch.exp(-torch.relu(raw[:, :1]))
++    transmittance = torch.cumprod(torch.cat([torch.ones_like(alphas[:, :1]), 1.0 - alphas + 1e-10], dim=1), dim=1)[:, :-1]
++    weights = alphas * transmittance
++    nerf_depth = (z_vals * weights).sum(dim=1).reshape(H, W)
++    rendered_color = (raw[:, 1:4] * weights.unsqueeze(-1)).sum(dim=1).reshape(H, W, 3)
+ 
+-    # 2. Get MDE depth: pass input images through pretrained MDE network
++    # 2. Get MDE depth
+     mde_depth = mde_net(images)
+ 
+     # 3. Patch-wise alignment
+-    H, W = mde_depth.shape
+     aligned_mde_depth = torch.zeros_like(mde_depth)
+     for y in range(0, H, patch_size):
+@@ -45,9 +54,6 @@
+             y_end = min(y + patch_size, H)
+             x_end = min(x + patch_size, W)
+-            # Stop gradient to prevent flowing into MDE during NeRF updates
+             mde_patch = mde_depth[y:y_end, x:x_end].detach()
+             nerf_patch = nerf_depth[y:y_end, x:x_end]
+-
+-            # Least squares for scale w and shift q
+             mu_mde = torch.mean(mde_patch)
+             mu_nerf = torch.mean(nerf_patch)
+@@ -57,10 +63,7 @@
+             w = cov / (var_mde + epsilon)
+             q = mu_nerf - w * mu_mde
+-
+             aligned_mde_depth[y:y_end, x:x_end] = w * mde_patch + q
+ 
+-    # 4. Compute losses: depth consistency between aligned MDE and NeRF depth,
+-    # plus standard RGB rendering loss against input images
+-    # Note: Specific confidence modeling formulas are not given in sources
++    # 4. Compute losses
+     depth_loss = torch.mean(torch.abs(aligned_mde_depth - nerf_depth))
+     color_loss = torch.mean(torch.abs(rendered_color - images))
+@@ -71,18 +74,17 @@
+     return loss
+ 
+-def render_depth(neRF, poses):
+-    # Standard volumetric rendering: for each ray, sample points,
+-    # query neRF for density and color, compute expected depth
+-    # from transmittance and sampled depths.
+-    pass # Implementation details omitted as not specified in sources
+-
+-def compute_color_loss(rendered_color, images):
+-    # Standard L1 or L2 loss between rendered and input RGB images
+-    pass # Implementation details omitted as not specified in sources
++def build_rays(poses, H, W):
++    """Construct origin and direction tensors for all pixels [G]."""
++    i, j = torch.meshgrid(torch.linspace(0, W - 1, W), torch.linspace(0, H - 1, H))
++    dirs = torch.stack([(i - W * 0.5) / 1.0, -(j - H * 0.5) / 1.0, -torch.ones_like(i)], dim=-1)
++    dirs = dirs.reshape(-1, 3)
++    rays_d = torch.sum(dirs.unsqueeze(-2) * poses[:, :3, :3], dim=-1)
++    rays_o = poses[:, :3, 3].expand_as(rays_d)
++    return rays_o, rays_d
+ ```
+ 
+ **Parameters:**
+-- Patch size: Not given in the sources.
+-- Learning rates: Not given in the sources.
++- Patch size: Not given in the sources. [S1, unofficial]
++- Learning rates: Not given in the sources. [S1, unofficial]
+ 
+ **Edge Cases:**
+@@ -91,6 +93,6 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
++- **Time Complexity:** Not given in the sources. [S1, unofficial]
++- **Memory Complexity:** Not given in the sources. [S1, unofficial]
+ - **Strengths:** Robust few-shot NeRF reconstruction, artifact removal, multiview consistency [S1, unofficial].
+ - **Limitations:** Requires joint optimization of NeRF and MDE, which may be computationally intensive [S1, unofficial].

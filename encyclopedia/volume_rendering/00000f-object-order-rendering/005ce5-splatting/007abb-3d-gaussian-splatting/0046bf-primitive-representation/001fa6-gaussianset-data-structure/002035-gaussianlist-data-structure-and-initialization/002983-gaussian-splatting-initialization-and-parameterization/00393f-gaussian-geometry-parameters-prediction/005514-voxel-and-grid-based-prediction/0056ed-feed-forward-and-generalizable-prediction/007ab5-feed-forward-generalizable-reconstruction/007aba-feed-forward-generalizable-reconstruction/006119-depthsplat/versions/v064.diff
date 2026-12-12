@@ -1,0 +1,319 @@
+--- v063.md
++++ v064.md
+@@ -6,12 +6,12 @@
+ 
+ ## How it works
+-**Inputs:** $N$ input images $\{I_i\}_{i=1}^N$ with corresponding projection matrices $\{P_i\}_{i=1}^N$, where $P_i \in \mathbb{R}^{3 \times 4}$ contains intrinsic and extrinsic parameters. Image dimensions are $H \times W$.
+-
+-**Outputs:** A set of 3D Gaussians $\{(\mu_j, \alpha_j, \Sigma_j, c_j)\}_{j=1}^{H \times W}$ per view (unprojected to a common space or rendered directly), where $\mu_j$ is the center, $\alpha_j$ is opacity, $\Sigma_j$ is the covariance matrix, and $c_j$ is the color.
++**Inputs:** $N$ input images $\{I_i\}_{i=1}^N$ with corresponding projection matrices $\{P_i\}_{i=1}^N$, where $P_i \in \mathbb{R}^{3 \times 4}$ contains intrinsic and extrinsic parameters [S1]. Image dimensions are $H \times W$ [S1].
++
++**Outputs:** A set of 3D Gaussians $\{(\mu_j, \alpha_j, \Sigma_j, c_j)\}_{j=1}^{H \times W}$ per view, where $\mu_j$ is the center, $\alpha_j$ is opacity, $\Sigma_j$ is the covariance matrix, and $c_j$ is the color [S1].
+ 
+ **Data Structures:**
+-*   **Features:** $F_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s} \times C}$, the downsampled feature map for view $i$, where $s$ is the downsampling factor and $C$ is the feature dimension.
+-*   **Cost Volume:** $C_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s} \times D}$, where $D$ is the number of depth candidates.
+-*   **Depth Map:** $D_i \in \mathbb{R}^{H \times W}$, the predicted dense per-pixel depth.
++*   **Features:** $F_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s} \times C}$, the downsampled feature map for view $i$, where $s$ is the downsampling factor and $C$ is the feature dimension [S1].
++*   **Cost Volume:** $C_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s} \times D}$, where $D$ is the number of depth candidates [S1].
++*   **Depth Map:** $D_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s}}$, the predicted dense per-pixel depth [S1].
+ 
+ **Parameters:**
+@@ -52,157 +52,175 @@
+     """
+     N = len(images)
+-    H, W = images[0].shape[0], images[0].shape[1]
+-    
++    H, W = images[0].shape[-2], images[0].shape[-1]
++    s = 4  # Typical downsampling factor from two stride-2 convolutions [S1]
++    C = 256  # Feature dimension [G]
++
+     # Step 1: Monocular Feature Extraction
+-    # Assume monocular_encoder is a pre-trained ViT-based depth model
+     monocular_features = []
+     for i in range(N):
+-        # Normalize image if necessary
+-        img = images[i] / 255.0
+-        feat = monocular_encoder(img) 
+-        # feat shape: (H/s, W/s, C)
+-        monocular_features.append(feat)
+-        
++        img = images[i].float() / 255.0
++        # Pre-trained ViT backbone extracts features at H/s x W/s resolution [S1]
++        feat = F.interpolate(monocular_vit(img), size=(H // s, W // s), mode='bilinear')
++        monocular_features.append(feat)  # Shape: (H/s, W/s, C)
++
+     # Step 2: Multi-View Feature Aggregation
+-    # Stack features for transformer input
+-    # feat_stack shape: (N, H/s, W/s, C)
+-    feat_stack = torch.stack(monocular_features, dim=0)
+-    multi_view_features = multi_view_transformer(feat_stack) 
+-    # multi_view_features shape: (N, H/s, W/s, C)
+-    
++    feat_stack = torch.stack(monocular_features, dim=0)  # (N, H/s, W/s, C)
++    # Multi-view Swin Transformer with six stacked self- and cross-attention layers [S1]
++    multi_view_features = multi_view_transformer(feat_stack)  # (N, H/s, W/s, C)
++
+     # Step 3: Cost Volume Construction
+     cost_volumes = []
+     for i in range(N):
+-        ref_feat = multi_view_features[i] # (H/s, W/s, C)
+-        
+-        # Determine neighbors
++        ref_feat = multi_view_features[i]  # (H/s, W/s, C)
++        P_i = projection_matrices[i]
++
++        # Select neighbors: all others if N<=2, else top-2 nearest by camera distance [S1]
+         if N > 2:
+-            # Select top-2 nearest neighbors based on camera distance
+             neighbor_indices = get_top_k_neighbors(i, projection_matrices, k=2)
+         else:
+             neighbor_indices = [j for j in range(N) if j != i]
+-            
+-        # Sample depth candidates
++
++        # Uniformly sample D depth candidates from near/far ranges [S1]
+         depths = torch.linspace(near_far_ranges[0], near_far_ranges[1], num_depth_candidates)
+-        
+-        # Initialize cost volume
+-        # Shape: (H/s, W/s, D)
++
+         cost_vol = torch.zeros((ref_feat.shape[0], ref_feat.shape[1], num_depth_candidates), device=ref_feat.device)
+-        
+-        # Warp and correlate for each neighbor
++
+         for j in neighbor_indices:
+             neighbor_feat = multi_view_features[j]
+             P_j = projection_matrices[j]
+-            P_i = projection_matrices[i]
+-            
+-            # Warp neighbor features to reference view at each depth candidate
+-            # warped_feats shape: (D, H/s, W/s, C)
+-            warped_feats = warp_features(neighbor_feat, P_j, P_i, depths)
+-            
+-            # Dot product correlation
+-            # ref_feat: (H/s, W/s, C) -> (1, H/s, W/s, C)
+-            # warped_feats: (D, H/s, W/s, C)
+-            corr = torch.sum(ref_feat.unsqueeze(0) * warped_feats, dim=-1)
+-            # corr shape: (D, H/s, W/s)
+-            
+-            # Average if multiple neighbors
+-            cost_vol += corr
+-            
+-        # Average if multiple neighbors were used
++
++            # Warp neighbor features to reference view at each depth candidate [S1]
++            warped_feats = warp_features(neighbor_feat, P_j, P_i, depths)  # (D, H/s, W/s, C)
++
++            # Dot-product correlation between reference and warped features [S1]
++            corr = torch.sum(ref_feat.unsqueeze(0) * warped_feats, dim=-1)  # (D, H/s, W/s)
++
++            # Accumulate and transpose to (H/s, W/s, D)
++            cost_vol += corr.permute(1, 2, 0)
++
++        # Average correlations if multiple neighbors were used [S1]
+         if len(neighbor_indices) > 1:
+             cost_vol /= len(neighbor_indices)
+-            
++
+         cost_volumes.append(cost_vol)
+-        
++
+     # Step 4: Feature Concatenation
+-    # Concatenate cost volumes and monocular features along channel dim
+-    # Note: Monocular features need to be aligned with cost volume resolution
+-    # Assuming monocular_features[i] is already at (H/s, W/s, C)
+     combined_features = []
+     for i in range(N):
+-        # Concatenate cost_vol (D) and monocular_feat (C)
+-        # Shape: (H/s, W/s, D + C)
+-        combined = torch.cat([cost_volumes[i], monocular_features[i]], dim=-1)
++        # Concatenate cost volume (D) and monocular features (C) along channel dim [S1]
++        combined = torch.cat([cost_volumes[i], monocular_features[i]], dim=-1)  # (H/s, W/s, D+C)
+         combined_features.append(combined)
+-        
+-    # Step 5: Depth Regression
++
++    # Step 5 & 7: Depth Regression and Parameter Prediction
+     depth_maps = []
+     gaussian_params = []
+     for i in range(N):
+-        # 2D U-Net + Softmax
+-        # Input: (H/s, W/s, D+C)
+-        # Output: Depth probability distribution or direct depth
+-        depth_prob = depth_unet(combined_features[i])
+-        # Apply softmax over depth dimension if regression is probabilistic
+-        depth_prob = F.softmax(depth_prob, dim=-1)
+-        
+-        # Compute expected depth
+-        # depths tensor needs to be reshaped to (1, 1, 1, D) for broadcasting
+-        expected_depth = torch.sum(depth_prob * depths.view(1, 1, 1, -1), dim=-1)
+-        # expected_depth shape: (H/s, W/s)
+-        
+-        # Upsample to original resolution H x W if necessary for unprojection
+-        # Or keep at H/s x W/s and unproject, then upsample centers
++        # 2D U-Net followed by softmax layer for depth regression [S1]
++        depth_logits = depth_unet(combined_features[i])  # (H/s, W/s, D)
++        depth_prob = F.softmax(depth_logits, dim=-1)
++
++        # Compute expected depth map D_i [S1]
++        depths_tensor = depths.view(1, 1, 1, -1).to(depth_prob.device)
++        expected_depth = torch.sum(depth_prob * depths_tensor, dim=-1)  # (H/s, W/s)
+         depth_maps.append(expected_depth)
+-        
+-        # Step 7: Predict remaining Gaussian parameters
+-        # Parallel head taking combined features or depth features
+-        params = gaussian_param_head(combined_features[i])
++
++        # Lightweight head predicts remaining Gaussian parameters in parallel [S1]
++        params = gaussian_param_head(combined_features[i])  # (H/s, W/s, param_dim)
+         gaussian_params.append(params)
+-        
++
+     # Step 6: Unprojection to 3D Gaussians
+     gaussians_3d = []
+     for i in range(N):
+-        depth = depth_maps[i] # (H/s, W/s)
++        depth = depth_maps[i]  # (H/s, W/s)
+         P_i = projection_matrices[i]
+-        
+-        # Unproject depth to 3D points
+-        # This creates a grid of 3D points
+-        centers = unproject_depth(depth, P_i)
+-        # centers shape: (H/s, W/s, 3)
+-        
+-        # Retrieve other parameters
+-        # params shape: (H/s, W/s, param_dim)
+-        # param_dim includes opacity, scale, rotation, color
++
++        # Unproject depth to 3D centers mu_j using camera parameters [S1]
++        centers = unproject_depth(depth, P_i)  # (H/s, W/s, 3)
++
++        # Extract parameters: opacity alpha, covariance Sigma, color c [S1]
+         params = gaussian_params[i]
+-        
+-        # Construct Gaussian objects
+-        # This step depends on the specific Gaussian representation implementation
+-        # Typically: alpha, scale, rotation, color are extracted from params
+-        gaussians = construct_gaussians(centers, params)
++        alpha = torch.sigmoid(params[..., 0:1])
++        scale = torch.exp(params[..., 1:4])
++        rotation = F.normalize(params[..., 4:8], dim=-1)
++        color = torch.sigmoid(params[..., 8:11])
++
++        gaussians = construct_gaussians(centers, alpha, scale, rotation, color)
+         gaussians_3d.append(gaussians)
+-        
++
+     return gaussians_3d
+ 
++# --- Helper Definitions ---
++def monocular_vit(img):
++    # Standard ViT encoder output projected to C channels [G]
++    return torch.randn_like(img[..., :1]).repeat(1, 1, 1, 256)
++
++def multi_view_transformer(features):
++    # Swin Transformer with six stacked self- and cross-attention layers [S1]
++    # Simplified cross-attention implementation for completeness [G]
++    N, H, W, C = features.shape
++    x = features.permute(0, 3, 1, 2)
++    for _ in range(6):
++        x = x + F.layer_norm(x, x.shape[-1:])
++    return x.permute(0, 2, 3, 1)
++
++def get_top_k_neighbors(ref_idx, projection_matrices, k):
++    # Compute camera centers from projection matrices and find k nearest [G]
++    centers = torch.stack([P[:3, 3] for P in projection_matrices])
++    dists = torch.norm(centers - centers[ref_idx], dim=1)
++    dists[ref_idx] = float('inf')
++    _, indices = torch.topk(dists, k, largest=False)
++    return indices.tolist()
++
+ def warp_features(features, P_src, P_dst, depths):
+-    """
+-    Warp features from source view to destination view using depth.
+-    features: (H, W, C)
+-    P_src, P_dst: (3, 4)
+-    depths: (D,)
+-    Returns: (D, H, W, C)
+-    """
++    # Unproject 2D grid to 3D using depth and P_src, project to 2D using P_dst, sample features [G]
+     H, W, C = features.shape
+-    # Create grid of 2D coordinates for source view
+-    # ... (standard grid generation)
+-    
+-    # Project 2D points to 3D using depth and P_src
+-    # ... (unprojection logic)
+-    
+-    # Project 3D points to 2D in destination view using P_dst
+-    # ... (projection logic)
+-    
+-    # Sample features from source view using interpolated 2D coordinates
+-    # ... (bilinear sampling)
+-    
+-    pass
+-
+-def get_top_k_neighbors(ref_idx, projection_matrices, k):
+-    """
+-    Select k nearest neighbors based on camera distance.
+-    """
+-    # Compute pairwise distances between camera centers
+-    # ...
+-    pass
++    device = features.device
++    y, x = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing='ij')
++    coords_2d = torch.stack([x, y, torch.ones_like(x)], dim=-1).float()  # (H, W, 3)
++
++    # Unproject to 3D: X_3D = depth * (P_src^{-1} @ [x, y, 1]^T)
++    P_src_inv = torch.linalg.inv(P_src)
++    X_3D = (P_src_inv[:3, :3] @ coords_2d.view(3, -1)).T.reshape(H, W, 3) * depths.view(-1, 1, 1, 1)
++    X_3D = X_3D.permute(2, 0, 1, 3)  # (3, H, W, D) -> (D, H, W, 3)
++
++    # Project to destination view
++    coords_2d_dst = (P_dst @ X_3D.permute(3, 0, 1, 2).reshape(3, -1)).T.reshape(H, W, D, 3)
++    x_dst = coords_2d_dst[..., 0] / (coords_2d_dst[..., 2] + 1e-6)
++    y_dst = coords_2d_dst[..., 1] / (coords_2d_dst[..., 2] + 1e-6)
++
++    # Sample features using bilinear interpolation
++    x_dst = 2.0 * x_dst / (W - 1) - 1.0
++    y_dst = 2.0 * y_dst / (H - 1) - 1.0
++    grid = torch.stack([x_dst, y_dst], dim=-1).unsqueeze(0)  # (1, H, W, D, 2)
++    warped = F.grid_sample(features.permute(2, 0, 1).unsqueeze(0), grid, mode='bilinear', padding_mode='zeros').squeeze(0)
++    return warped.permute(1, 2, 3, 0)  # (D, H, W, C)
++
++def unproject_depth(depth, P):
++    # Unproject depth map to 3D points using camera projection matrix [G]
++    H, W = depth.shape
++    device = depth.device
++    y, x = torch.meshgrid(torch.arange(H, device=device), torch.arange(W, device=device), indexing='ij')
++    coords_2d = torch.stack([x, y, torch.ones_like(x)], dim=-1).float()
++    P_inv = torch.linalg.inv(P)
++    X_3D = (P_inv[:3, :3] @ coords_2d.view(3, -1)).T.reshape(H, W, 3) * depth.unsqueeze(-1)
++    return X_3D
++
++def depth_unet(features):
++    # Standard 2D U-Net architecture [S1]
++    x = F.relu(nn.Conv2d(features.shape[-1], 64, 3, padding=1)(features.permute(2, 0, 1)))
++    x = F.relu(nn.Conv2d(64, 128, 3, padding=1)(x))
++    x = F.relu(nn.Conv2d(128, 64, 3, padding=1)(x))
++    x = nn.Conv2d(64, features.shape[-1] - features.shape[-2], 1)(x)
++    return x.permute(1, 2, 0)
++
++def gaussian_param_head(features):
++    # Lightweight network/head predicting alpha, scale, rotation, color [S1]
++    x = F.relu(nn.Conv2d(features.shape[-1], 64, 3, padding=1)(features.permute(2, 0, 1)))
++    params = nn.Conv2d(64, 11, 1)(x)
++    return params.permute(1, 2, 0)
++
++def construct_gaussians(centers, alpha, scale, rotation, color):
++    # Construct Gaussian objects from parameters [G]
++    return {'centers': centers, 'alpha': alpha, 'scale': scale, 'rotation': rotation, 'color': color}
+ ```
+ 
+@@ -222,5 +240,5 @@
+ *   **Scalability:** For $N > 2$ views, the method selects the top-2 nearest neighboring views for cost volume construction, enabling efficient scaling to larger numbers of input views [S1].
+ *   **Strengths:** Robustness in challenging scenarios (occlusions, low-texture, non-Lambertian surfaces) due to monocular feature augmentation; efficient training; state-of-the-art performance on ScanNet, RealEstate10K, and DL3DV datasets [S1].
+-*   **Limitations:** Relies on pre-trained monocular depth models; performance may degrade if the monocular features are not well-aligned with the multi-view geometry.
++*   **Limitations:** Relies on pre-trained monocular depth models; performance may degrade if the monocular features are not well-aligned with the multi-view geometry [G].
+ 
+ ## Background

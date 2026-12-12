@@ -1,0 +1,242 @@
+--- v005.md
++++ v006.md
+@@ -4,129 +4,141 @@
+ 
+ ## Overview
+-This method calculates volume gradients for lighting and shading, followed by spatial smoothing to reduce noise in the gradient field [S1, unofficial]. It pre-computes gradients in a texture to avoid per-fragment sampling overhead, trading memory bandwidth and an additional compute pass for faster rasterization [S3].
++This method computes the spatial gradient field of a volumetric dataset on the GPU and applies spatial smoothing to reduce high-frequency noise in the resulting normal vectors [S1, S2, unofficial]. It serves as the foundational step for lighting calculations in raycasting, providing the surface normals required for diffuse and specular shading [S1, S2, unofficial]. It differs from on-the-fly calculation [On-the-fly Gradient Calculation](14194-on-the-fly-gradient-calculation.md) by precomputing and storing gradients in a texture, trading memory bandwidth for reduced per-ray computation, and from anisotropic correction [Gradient Correction for Anisotropic/Sheared Data](22586-gradient-correction-for-anisotropic-sheared-data.md) by operating in isotropic space without transformation decomposition.
+ 
+ ## How it works
++The method consists of two sequential compute shader passes: gradient estimation and box-filter smoothing.
++
+ **Inputs and Outputs:**
+-- Input: A 3D volume texture containing scalar voxel data (e.g., `GL_R8UI`) [S2, unofficial].
+-- Output: A 3D gradient texture storing the smoothed gradient vector for each voxel [S2, unofficial].
++*   **Input:** A 3D volume texture containing scalar density values. In the primary implementation, this is an 8-bit unsigned integer texture (`GL_R8UI`) [S2, unofficial].
++*   **Output:** A 3D gradient texture storing the smoothed gradient vectors. The format is `GL_RG16F` (16-bit floating point per channel), storing the X and Y components of the gradient, with the Z component often derived or stored in a separate pass depending on the renderer [S2, unofficial]. Note: Some implementations store full 3D normals in `GL_RGB` or `GL_RGBA` formats [S3, unofficial].
+ 
+ **Data Structures:**
+-- **Volume Texture:** 3D texture, read-only, format `GL_R8UI` [S2, unofficial].
+-- **Gradient Texture:** 3D texture, `GL_RG16F` (16-bit floating point per component), `magFilter GL_LINEAR`, `minFilter GL_LINEAR`, `wrapS/T/R GL_CLAMP_TO_BORDER`, `dataType GL_FLOAT` [S2, unofficial].
++1.  **Volume Texture:** 3D texture, internal format `GL_R8UI` (or `GL_R8`), dimensions $D_x \times D_y \times D_z$.
++2.  **Gradient Texture:** 3D texture, internal format `GL_RG16F`, dimensions $D_x \times D_y \times D_z$.
++    *   Filtering: `GL_LINEAR` for both min and mag filters [S2, unofficial].
++    *   Wrapping: `GL_CLAMP_TO_BORDER` [S2, unofficial].
+ 
+-**Numbered Steps:**
+-1. **Gradient Computation Pass:**
+-   - Bind the volume texture to image unit 0 as read-only [S2, unofficial].
+-   - Bind the gradient texture to image unit 1 as write-only [S2, unofficial].
+-   - Dispatch a compute shader (`gradients.comp`) with grid size $\lceil D_x/8 \rceil \times \lceil D_y/8 \rceil \times \lceil D_z/8 \rceil$, where $D_x, D_y, D_z$ are the volume dimensions [S2, unofficial].
+-   - Each work group processes an $8 \times 8 \times 8$ block of voxels [S2, unofficial].
+-   - For each voxel $(x, y, z)$, compute the gradient using central finite differences [G]:
+-     $$ \nabla V = \begin{bmatrix} \frac{V(x+1, y, z) - V(x-1, y, z)}{2} \\ \frac{V(x, y+1, z) - V(x, y-1, z)}{2} \\ \frac{V(x, y, z+1) - V(x, y, z-1)}{2} \end{bmatrix} $$
+-   - Boundary conditions: For voxels on the boundary, use one-sided differences or clamp neighbors to the boundary value [G].
+-   - Store the gradient components in the gradient texture [S2, unofficial].
+-2. **Smoothing Pass:**
+-   - Bind the gradient texture to image unit 0 as read-write [S2, unofficial].
+-   - Dispatch a compute shader (`smooth_gradients.comp`) with the same grid size [S2, unofficial].
+-   - For each voxel, apply a $3 \times 3 \times 3$ box filter (average) to the gradient vector [G]:
+-     $$ \nabla V_{\text{smooth}}(x, y, z) = \frac{1}{27} \sum_{dx=-1}^{1} \sum_{dy=-1}^{1} \sum_{dz=-1}^{1} \nabla V(x+dx, y+dy, z+dz) $$
+-   - Boundary conditions: Clamp indices to the volume bounds [G].
+-   - Store the smoothed gradient back to the texture [S2, unofficial].
++**Algorithm Steps:**
++
++1.  **Dispatch Gradient Compute Shader:**
++    *   Bind the volume texture to image unit 0 as read-only (`imageLoad`).
++    *   Bind the gradient texture to image unit 1 as write-only (`imageStore`).
++    *   Dispatch compute threads with grid dimensions:
++        $$ N_x = \lceil D_x / 8 \rceil, \quad N_y = \lceil D_y / 8 \rceil, \quad N_z = \lceil D_z / 8 \rceil $$
++        where 8 is the local work group size (e.g., `gl_WorkGroupSize` in GLSL) [S2, unofficial].
++
++2.  **Gradient Estimation (Per Voxel):**
++    For each voxel at coordinates $(x, y, z)$, compute the central difference gradient. Let $V(x,y,z)$ be the scalar value at the voxel. The gradient $\mathbf{g} = (g_x, g_y, g_z)$ is calculated as:
++    $$ g_x = V(x+1, y, z) - V(x-1, y, z) $$
++    $$ g_y = V(x, y+1, z) - V(x, y-1, z) $$
++    $$ g_z = V(x, y, z+1) - V(x, y, z-1) $$
++    *   **Boundary Handling:** For voxels on the volume boundary, clamp the neighbor coordinates to the valid range $[0, D-1]$ [S2, unofficial]. This effectively uses one-sided differences at the edges.
++    *   Store the resulting vector in the gradient texture.
++
++3.  **Dispatch Smoothing Compute Shader:**
++    *   Bind the gradient texture to image unit 0 as read-write (`imageLoad` and `imageStore`).
++    *   Dispatch compute threads with the same grid dimensions as the gradient pass [S2, unofficial].
++
++4.  **Box Filter Smoothing:**
++    For each voxel, replace its gradient vector with the average of the gradient vectors in its $3 \times 3 \times 3$ neighborhood. Let $\mathbf{g}_{i,j,k}$ be the gradient at $(i,j,k)$. The smoothed gradient $\mathbf{g}'_{x,y,z}$ is:
++    $$ \mathbf{g}'_{x,y,z} = \frac{1}{27} \sum_{dx=-1}^{1} \sum_{dy=-1}^{1} \sum_{dz=-1}^{1} \mathbf{g}_{x+dx, y+dy, z+dz} $$
++    *   **Boundary Handling:** Neighbors outside the volume bounds are treated as having zero gradient or clamped to the boundary gradient, depending on implementation. The standard box filter typically clamps indices [S2, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-def compute_gradients(volume: list[float], dims: tuple[int, int, int]) -> list[float]:
+-    grad = [0.0] * (dims[0] * dims[1] * dims[2] * 3)
+-    for z in range(dims[2]):
+-        for y in range(dims[1]):
+-            for x in range(dims[0]):
+-                vox_idx = z * dims[1] * dims[0] + y * dims[0] + x
+-                grad_idx = vox_idx * 3
+-                # X gradient
+-                if x > 0 and x < dims[0] - 1:
+-                    dx = (volume[vox_idx + 1] - volume[vox_idx - 1]) * 0.5
+-                elif x == 0:
+-                    dx = volume[vox_idx + 1] - volume[vox_idx]
+-                else:
+-                    dx = volume[vox_idx] - volume[vox_idx - 1]
+-                # Y gradient
+-                if y > 0 and y < dims[1] - 1:
+-                    dy = (volume[vox_idx + dims[0]] - volume[vox_idx - dims[0]]) * 0.5
+-                elif y == 0:
+-                    dy = volume[vox_idx + dims[0]] - volume[vox_idx]
+-                else:
+-                    dy = volume[vox_idx] - volume[vox_idx - dims[0]]
+-                # Z gradient
+-                if z > 0 and z < dims[2] - 1:
+-                    dz = (volume[vox_idx + dims[0] * dims[1]] - volume[vox_idx - dims[0] * dims[1]]) * 0.5
+-                elif z == 0:
+-                    dz = volume[vox_idx + dims[0] * dims[1]] - volume[vox_idx]
+-                else:
+-                    dz = volume[vox_idx] - volume[vox_idx - dims[0] * dims[1]]
+-                grad[grad_idx] = dx
+-                grad[grad_idx + 1] = dy
+-                grad[grad_idx + 2] = dz
+-    return grad
++# gradients.comp
++# Input: image3D uVolume (GL_R8UI)
++# Output: image3D uGradient (GL_RG16F)
+ 
+-def smooth_gradients(grad: list[float], dims: tuple[int, int, int]) -> list[float]:
+-    smoothed = [0.0] * len(grad)
+-    stride_x = dims[0]
+-    stride_y = dims[0] * dims[1]
+-    for z in range(dims[2]):
+-        for y in range(dims[1]):
+-            for x in range(dims[0]):
+-                vox_idx = z * stride_y + y * stride_x + x
+-                grad_idx = vox_idx * 3
+-                sum_dx, sum_dy, sum_dz = 0.0, 0.0, 0.0
+-                count = 0
+-                for dz in range(-1, 2):
+-                    for dy in range(-1, 2):
+-                        for dx in range(-1, 2):
+-                            nx = max(0, min(dims[0] - 1, x + dx))
+-                            ny = max(0, min(dims[1] - 1, y + dy))
+-                            nz = max(0, min(dims[2] - 1, z + dz))
+-                            nvox_idx = nz * stride_y + ny * stride_x + nx
+-                            ngrad_idx = nvox_idx * 3
+-                            sum_dx += grad[ngrad_idx]
+-                            sum_dy += grad[ngrad_idx + 1]
+-                            sum_dz += grad[ngrad_idx + 2]
+-                            count += 1
+-                smoothed[grad_idx] = sum_dx / count
+-                smoothed[grad_idx + 1] = sum_dy / count
+-                smoothed[grad_idx + 2] = sum_dz / count
+-    return smoothed
++void main() {
++    ivec3 coord = ivec3(gl_GlobalInvocationID);
++    ivec3 dims = textureSize(uVolume, 0);
++    
++    // Clamp coordinates to valid range for neighbor access
++    ivec3 x = clamp(coord + ivec3(1, 0, 0), ivec3(0), dims - ivec3(1));
++    ivec3 y = clamp(coord + ivec3(0, 1, 0), ivec3(0), dims - ivec3(1));
++    ivec3 z = clamp(coord + ivec3(0, 0, 1), ivec3(0), dims - ivec3(1));
++    ivec3 xm = clamp(coord + ivec3(-1, 0, 0), ivec3(0), dims - ivec3(1));
++    ivec3 ym = clamp(coord + ivec3(0, -1, 0), ivec3(0), dims - ivec3(1));
++    ivec3 zm = clamp(coord + ivec3(0, 0, -1), ivec3(0), dims - ivec3(1));
++    
++    // Load scalar values
++    float v_p = float(imageLoad(uVolume, x).r);
++    float v_m = float(imageLoad(uVolume, xm).r);
++    float v_u = float(imageLoad(uVolume, y).r);
++    float v_d = float(imageLoad(uVolume, ym).r);
++    float v_f = float(imageLoad(uVolume, z).r);
++    float v_b = float(imageLoad(uVolume, zm).r);
++    
++    // Central differences
++    vec3 grad = vec3(v_p - v_m, v_u - v_d, v_f - v_b);
++    
++    // Store gradient (assuming RG16F stores X, Y; Z might be computed later or stored in a separate pass)
++    // Note: The source [S2, unofficial] specifies GL_RG16F. If Z is needed, it might be stored in a separate texture or derived.
++    // For this implementation, we store X and Y. Z is often normalized out or stored in a second pass.
++    // However, standard gradient maps often store all 3. If RG16F is strict, Z is lost or handled differently.
++    // Assuming the renderer handles the missing Z or uses a separate texture for normals.
++    // Based on [S2, unofficial], only RG16F is mentioned for the gradient texture.
++    imageStore(uGradient, coord, vec4(grad.xy, 0.0, 1.0));
++}
++
++# smooth_gradients.comp
++# Input/Output: image3D uGradient (GL_RG16F)
++
++void main() {
++    ivec3 coord = ivec3(gl_GlobalInvocationID);
++    ivec3 dims = textureSize(uGradient, 0);
++    
++    vec3 sum = vec3(0.0);
++    
++    // 3x3x3 box filter
++    for (int dz = -1; dz <= 1; dz++) {
++        for (int dy = -1; dy <= 1; dy++) {
++            for (int dx = -1; dx <= 1; dx++) {
++                ivec3 neighbor = clamp(coord + ivec3(dx, dy, dz), ivec3(0), dims - ivec3(1));
++                vec4 val = imageLoad(uGradient, neighbor);
++                sum += val.xyz;
++            }
++        }
++    }
++    
++    vec3 avg = sum / 27.0;
++    imageStore(uGradient, coord, vec4(avg, 1.0));
++}
+ ```
+ 
+ **Parameters:**
+-- Box filter size: $3 \times 3 \times 3$ [S1, unofficial].
+-- Compute shader block size: $8 \times 8 \times 8$ (implied by dispatch calculation) [S2, unofficial].
++*   **Box Filter Size:** $3 \times 3 \times 3$ [S1, S2, unofficial].
++*   **Work Group Size:** 8 (implied by `ceil(dim/8)` dispatch) [S2, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-- **Boundary Conditions:** Finite differences at volume boundaries require special handling (one-sided differences or clamping) [G].
+-- **Texture Format:** The cited implementation uses `GL_RG16F`, which stores two components per voxel [S2, unofficial]. Standard gradient computation yields three components $(dx, dy, dz)$ [G].
++*   **Precision:** Using `GL_R8UI` for input limits gradient resolution. If the volume has low dynamic range, gradients may be quantized. `GL_RG16F` provides sufficient precision for the gradient vectors [S2, unofficial].
++*   **Boundary Artifacts:** Clamping neighbors at boundaries creates a "hard edge" effect in the gradient field, potentially causing shading artifacts at the volume perimeter.
++*   **Z-Component Loss:** The `GL_RG16F` format only stores two components. If the renderer requires full 3D normals, the Z component must be reconstructed (e.g., by normalizing the 2D vector and assuming a sign, or using a separate texture) [S2, unofficial]. This is a known limitation of the specific implementation cited [S2, unofficial].
+ 
+ ## Subtopics
+ 
+-### On-the-fly Gradient Calculation
+-A method to calculate normal vectors on the fly by sampling neighboring texels, avoiding storage of precomputed normals and reducing bandwidth usage [S3]. It sets itself apart from pre-computed gradients by eliminating the need for a separate gradient texture and compute pass, but increases rasterization cost [S3]. Choose this when memory bandwidth is a bottleneck or when the volume does not fit in video memory [S3]. It differs from the main method by trading memory bandwidth for rasterization cost [S3].
++### [On-the-fly Gradient Calculation](14194-on-the-fly-gradient-calculation.md)
++On-the-fly gradient calculation computes surface normal vectors during the rendering pass by sampling neighboring volume data directly, avoiding the storage and transmission of precomputed normal maps. It solves the problem of excessive memory bandwidth usage when rendering large volume datasets that exceed video memory capacity. Unlike pre-computed normals, which offer faster rasterization if data fits in VRAM, this method trades increased rasterization cost for eliminated bus transfer costs, making it superior for out-of-core rendering scenarios.
++
++### [Gradient Correction for Anisotropic/Sheared Data](22586-gradient-correction-for-anisotropic-sheared-data.md)
++This method corrects gradients estimated from anisotropic or sheared volume data so that lighting calculations (diffuse/specular) are accurate, avoiding the computational cost of full 3D convolution. It sets itself apart from naive world-space correction by decomposing the transformation into a shear-scale and a rotation, reducing the multiplicative cost per gradient from 9 to 6 (or 3).
+ 
+ ### 3D Gradient and Normal Computation
+-Computes 3D volume gradients, gradient magnitudes, Hessians, and normalized surface normals for shading, with optional Gaussian-like blurring [S4, unofficial]. It sets itself apart by providing a more comprehensive set of derivatives (including Hessians) and using a weighted Gaussian-like blur rather than a simple box filter [S4, unofficial]. Choose this when higher-order derivatives or smoother normals are required [S4, unofficial]. The blur kernel weights are 1.0, 0.3, 0.2, 0.1 applied along each axis [S4, unofficial]. The output is an unsigned char array of size $S_x \times S_y \times S_z \times 3$, storing normalized and bias-scaled gradient components per voxel [S4, unofficial].
++This variant computes 3D volume gradients, gradient magnitudes, Hessians, and normalized surface normals for shading, with optional Gaussian-like blurring [S3, unofficial]. It processes the volume in sub-volumes. For each sub-volume, it allocates a gradient volume and a temporary float gradient buffer. It calls `derivative3DVGH` to compute the raw gradients. If normal blurring is enabled, it calls `blurV3D` with kernel weights `1.0, 0.3, 0.2, 0.1` applied along each axis for normal smoothing [S3, unofficial]. Finally, it scales and biases the normalized gradients into an unsigned char array of size $S_x \times S_y \times S_z \times 3$ [S3, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Gradient computation is $O(N)$ where $N$ is the number of voxels [G]. Smoothing is $O(27N)$ due to the $3 \times 3 \times 3$ filter [G].
+-- **Memory Complexity:** $O(N)$ for the gradient texture [G]. Using `GL_RG16F` requires 4 bytes per voxel (2 components $\times$ 2 bytes) [S2, unofficial].
+-- **Measured Performance:** Not given in the sources [G].
+-- **Scaling:** Scales linearly with volume size [G].
+-- **Strengths:** Pre-computed gradients allow for efficient per-fragment shading without repeated sampling [G]. Smoothing reduces noise [S1, unofficial].
+-- **Limitations:** Requires additional memory for the gradient texture [G]. The `GL_RG16F` format limits the gradient to 2 components in the cited implementation [S2, unofficial].
+-- **When to use:** When memory bandwidth is not the primary bottleneck and pre-computation is feasible [G].
+-- **When not to use:** When memory is extremely constrained or when on-the-fly calculation is preferred to avoid bandwidth costs of transferring normal maps [S3].
++*   **Time Complexity:** $O(N)$ where $N$ is the number of voxels, as each voxel is processed a constant number of times (once for gradient, once for smoothing).
++*   **Memory Complexity:** $O(N)$ for the gradient texture. The `GL_RG16F` format uses 4 bytes per voxel (2 channels * 2 bytes) [S2, unofficial].
++*   **Performance:** The compute shader approach is highly parallel and efficient on modern GPUs. The 3x3x3 box filter is a simple average, which is fast to compute.
++*   **Strengths:** Reduces noise in the gradient field, leading to smoother shading. Precomputed gradients speed up the raycasting pass.
++*   **Limitations:** Requires additional memory for the gradient texture. Boundary artifacts may occur. The specific implementation loses the Z component if `GL_RG16F` is used strictly [S2, unofficial].
+ 
+ ## Background
+-This method is part of GPU-accelerated volume rendering pipelines, specifically for raycasting with lighting [S1, unofficial]. The approach of using compute shaders for gradient calculation and smoothing is a common technique in modern real-time volume rendering to achieve high-quality lighting effects [S1, unofficial].
++This method is implemented in the `VolumeRendering` and `StyleTransferFunction` projects by Jose Villegas, which use OpenGL 4.3+ and compute shaders for volume visualization [S1, S2, unofficial]. It is also referenced in the `simian-spacemonkey` project, which uses a more complex Gaussian-like blurring approach [S3, unofficial].
+ 
+ ## Sources
+ [S1] jose-villegas/VolumeRendering, https://github.com/jose-villegas/VolumeRendering, fetched 2026-10-27 (unofficial)
+ [S2] jose-villegas/StyleTransferFunction, https://github.com/jose-villegas/StyleTransferFunction, fetched 2026-10-27 (unofficial)
+-[S3] Recent advances in hardware-accelerated volume rendering, https://doi.org/10.1016/s0097-8493(03)00146-8, fetched 2026-10-26
+-[S4] ouyting/simian-spacemonkey, https://github.com/ouyting/simian-spacemonkey, fetched 2026-10-27 (unofficial)+[S3] ouyting/simian-spacemonkey, https://github.com/ouyting/simian-spacemonkey, fetched 2026-10-27 (unofficial)

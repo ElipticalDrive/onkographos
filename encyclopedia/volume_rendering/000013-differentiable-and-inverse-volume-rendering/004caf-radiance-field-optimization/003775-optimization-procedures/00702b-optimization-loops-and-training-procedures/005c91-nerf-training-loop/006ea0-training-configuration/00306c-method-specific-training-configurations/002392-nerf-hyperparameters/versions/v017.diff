@@ -1,0 +1,487 @@
+--- v016.md
++++ v017.md
+@@ -4,176 +4,236 @@
+ 
+ ## Overview
+-NeRF hyperparameters define the specific configuration of the optimization loop, network architecture, and sampling strategies required to train a Neural Radiance Field (NeRF) from a set of posed images. This method solves the problem of converting the continuous volumetric representation into a concrete, trainable numerical setup, addressing artifacts such as aliasing, dark pixels, and view-dependent flickering through precise tuning of learning rates, sample densities, and regularization weights [S18780-multi-scale-and-mip-aware-representations.md]. It sets itself apart from sibling methods like [DONeRF](4461-donerf.md) or [AR-NeRF Training Configuration](12407-ar-nerf-training-configuration.md) by focusing on the baseline and variant-specific static and dynamic parameters (e.g., MLP depth, batch size, learning rate schedules) rather than novel architectural topologies or advanced sampling pipelines [S1][S8, S9, unofficial].
++NeRF hyperparameters define the specific configuration of the optimization loop, network architecture, and sampling strategies required to minimize the photometric error between rendered images and ground truth inputs [S18780-multi-scale-and-mip-aware-representations.md]. This article aggregates the standard baseline settings and significant method-specific variations used in Neural Radiance Field training. What sets this collection apart from sibling methods like [DONeRF](4461-donerf.md) or [AR-NeRF Training Configuration](12407-ar-nerf-training-configuration.md) is its focus on the static and dynamic numerical values—such as learning rates, sample counts, and loss weights—that govern the gradient descent process rather than the structural architecture or sampling geometry itself.
+ 
+ ## How it works
+-The training process initializes a neural network and an optimizer, then iteratively minimizes the photometric error between rendered and ground-truth images. The configuration varies significantly based on the specific NeRF variant (e.g., standard NeRF, mip-NeRF, FastNeRF) and the dataset characteristics (synthetic vs. real-world) [S1][S8, unofficial].
+-
+-### Inputs and Outputs
+-*   **Inputs:** A dataset of $N$ images with known camera poses (intrinsics and extrinsics), typically stored in a format compatible with NeRF loaders (e.g., COLMAP sparse reconstruction) [S11, unofficial].
+-*   **Outputs:** A trained neural network $F_\Theta$ (mapping $(\mathbf{x}, \mathbf{d}) \rightarrow (\sigma, \mathbf{c})$) and optionally a cached density field or mesh for acceleration [S8, unofficial].
+-
+-### Data Structures
+-*   **NeRF Model:** A Multi-Layer Perceptron (MLP) with specific depth and width. Common configurations include 8 layers with 256 hidden units for position and 4 layers with 128–256 units for direction [S1][S8, unofficial].
+-*   **Optimizer State:** Adam optimizer state storing first and second moment estimates for each parameter in $\Theta$ [S5, S8, unofficial].
+-*   **Ray Bundle:** A tensor of shape $(B, 3)$ for origins and $(B, 3)$ for directions, where $B$ is the batch size in rays [S9, unofficial].
+-*   **Query Points:** A tensor of shape $(B, S, 3)$ representing $S$ sample points along each of the $B$ rays [S9, unofficial].
+-
+-### Numbered Steps
+-
+-1.  **Initialization:**
+-    *   Load the dataset and extract camera parameters (focal length, transforms) [S9, unofficial].
+-    *   Normalize image pixel values to $[0, 1]$ by dividing by 255.0 [S9, unofficial].
+-    *   Initialize the NeRF MLP parameters $\Theta$ and the detector/auxiliary network parameters $\Psi$ if applicable [S2][S9, unofficial].
+-    *   Initialize the Adam optimizer with $\beta_1=0.9$, $\beta_2=0.999$, $\epsilon=10^{-7}$ [S5, S8, unofficial].
+-
+-2.  **Ray Sampling:**
+-    *   For each training step, sample $B$ rays from the training images.
+-    *   Determine the number of coarse samples $N_c$ and fine samples $N_f$ per ray. Typical values are $N_c=64$ and $N_f=128$ for synthetic data, or $N_c=64, N_f=64$ for LLFF data [S8, unofficial].
+-    *   Query the coarse network to obtain density $\sigma_c$ and use it to sample fine points via importance sampling [S8, unofficial].
+-
+-3.  **Forward Pass (Volume Rendering):**
+-    *   Query the network for density $\sigma$ and color $\mathbf{c}$ at the sampled points [S9, unofficial].
+-    *   Apply tone mapping (gamma function) to the predicted radiance if the blur operation is applied to scene irradiance rather than image intensity [S4].
+-    *   Compute the rendered color $C(r)$ for ray $r$ using the standard volume rendering equation:
+-        $$ C(r) = \sum_{i=1}^{N} T_i (1 - \exp(-\sigma_i \delta_i)) \mathbf{c}_i $$
+-        where $T_i = \exp(-\sum_{j=1}^{i-1} \sigma_j \delta_j)$ is the accumulated transmittance, $\delta_i$ is the distance between samples, and $\mathbf{c}_i$ is the color [G].
+-
+-4.  **Loss Computation:**
+-    *   Compute the photometric loss, typically L1 or L2 between rendered color $C(r)$ and ground truth $I(r)$ [S14].
+-    *   Add auxiliary losses if applicable (e.g., LPIPS, semantic consistency, depth regularization) [S3, S14].
+-    *   For variants like Reliability-aware NeRF, filter view pairs and correspondences based on overlap (>30%) and reprojection error (<2 pixels) before computing the cross-view loss [S12].
+-
+-5.  **Backward Pass and Update:**
+-    *   Compute gradients of the total loss with respect to $\Theta$ and $\Psi$ [S2].
+-    *   Update parameters using the Adam optimizer [S8, unofficial].
+-    *   Apply learning rate decay schedules (e.g., exponential decay from $5 \times 10^{-4}$ to $8 \times 10^{-5}$) [S4][S8, unofficial].
+-
+-### Formulas and Parameters
+-
+-**Learning Rate Schedule (Exponential Decay):**
+-$$ \eta(t) = \eta_{start} \times \left( \frac{\eta_{end}}{\eta_{start}} \right)^{\frac{t}{T_{total}}} $$
+-*   $\eta_{start}$: Initial learning rate (e.g., $5 \times 10^{-4}$) [S8, unofficial].
+-*   $\eta_{end}$: Final learning rate (e.g., $8 \times 10^{-5}$) [S4].
+-*   $t$: Current iteration.
+-*   $T_{total}$: Total training iterations (e.g., 200,000 or 300,000) [S4][S8, unofficial].
+-
+-**BARF Gating Scalar (for Pose Optimization):**
++The training process generally follows a standard differentiable volume rendering loop [S18780-multi-scale-and-mip-aware-representations.md], but the specific hyperparameters vary significantly across variants. The following sections detail the inputs, data structures, and steps for the canonical baseline and notable variants.
++
++### Canonical Baseline (Instant-NGP / Standard NeRF)
++**Inputs:**
++- Dataset of images with known camera poses (intrinsics and extrinsics).
++- Neural network parameters $\Theta$ (MLP weights).
++
++**Data Structures:**
++- **Ray Bundle:** A tensor of shape $(B, 3)$ for origins and $(B, 3)$ for directions, where $B$ is the batch size in rays.
++- **Query Points:** A tensor of shape $(B, N, 3)$ containing spatial coordinates sampled along each ray, where $N$ is the number of samples per ray.
++- **Ray Directions:** A tensor of shape $(B, N, 3)$, repeated for each sample point.
++
++**Steps:**
++1. **Data Loading:** Load images and normalize pixel values to $[0, 1]$ by dividing by 255.0 [S9, unofficial]. Reserve one image for validation/testing [S9, unofficial].
++2. **Ray Sampling:** For each training iteration, sample $B$ random rays from the training images.
++3. **Positional Encoding:** Apply hierarchical sinusoidal positional encoding to the 3D coordinates $\mathbf{x}$ and viewing directions $\mathbf{d}$ [S13550-model-architecture-and-encoding.md].
++   - Default frequencies: 10 for position, 4 for direction [S7, unofficial].
++4. **Network Forward Pass:** Query the MLP $F_\Theta(\mathbf{x}, \mathbf{d})$ to obtain volume density $\sigma$ and color $\mathbf{c}$ for all query points [S13550-model-architecture-and-encoding.md].
++   - Default architecture: 8 layers, 256 hidden units [S7, unofficial].
++5. **Volume Rendering:** Compute the rendered color $C(r)$ for each ray $r$ using the differentiable volume rendering equation:
++   $$ C(r) = \sum_{i=1}^{N} T_i \left( 1 - \exp(-\sigma_i \delta_i) \right) \mathbf{c}_i $$
++   where $T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right)$ is the accumulated transmittance, $\delta_i$ is the distance between samples, and $\sigma_i, \mathbf{c}_i$ are the density and color at sample $i$ [S18780-multi-scale-and-mip-aware-representations.md].
++6. **Loss Computation:** Calculate the photometric loss, typically L1 or L2 between the rendered color and the ground truth image pixel [S18780-multi-scale-and-mip-aware-representations.md].
++7. **Optimization:** Update parameters $\Theta$ using the Adam optimizer [S5, unofficial].
++
++**Parameters:**
++- **Batch Size:** 1024 rays [S7, unofficial][S4].
++- **Samples per Ray:** 64 coarse, 128 fine [S7, S8, unofficial].
++- **Learning Rate:** $5 \times 10^{-4}$ [S7, S8, unofficial].
++- **Optimizer:** Adam with $\beta_1=0.9, \beta_2=0.999, \epsilon=10^{-7}$ [S5, unofficial].
++- **Iterations:** 200,000 to 300,000 [S7, S8, unofficial].
++
++### Variant: Mip-NeRF 360
++**Definition:** Uses cone tracing and anti-aliasing to handle unbounded scenes and view-dependent artifacts [S1].
++
++**Parameters:**
++- **Model:** 'nerfacto' from NeRFStudio [S3].
++- **Loss:** L1 and LPIPS (Learned Perceptual Image Patch Similarity) [S3].
++- **Pre-training:** 30,000 iterations following 'nerfacto' config [S3].
++- **Post-refinement:** 35,000 iterations [S3].
++- **Final Result:** 40,000 iterations [S3].
++- **Samples:** 8 for proposal MLP, 32 for NeRF MLP [S1].
++- **Performance:** On Blender dataset with 256 hidden units, PSNR 33.09, SSIM 0.961, LPIPS 0.043, Time 2.89 hrs, Params 0.61M [S1]. With 512 hidden units, PSNR 33.03, SSIM 0.964, LPIPS 0.037, Time 7.03 hrs, Params 2.27M [S1].
++
++### Variant: FastNeRF / Motion Smoothness
++**Definition:** Mitigates direction-dependent flickering artifacts caused by overfitting of the view-dependent MLP [S8, unofficial].
++
++**Steps:**
++1. **Direction Cache:** Choose a direction-dependent cache resolution between $16^3$ and $64^3$, using interpolation at lookup [S8, unofficial].
++2. **Alternative Encoding:** Adjust Fourier feature encoding of view directions by setting $L=1$ (instead of baseline $L=4$) [S8, unofficial].
++
++**Parameters:**
++- **Fourier Encoding ($L$):** 1 for NeRF 360 Synthetic dataset [S8, unofficial].
++- **Samples:** 64 coarse, 128 fine for NeRF 360 Synthetic; 64 coarse, 64 fine for LLFF [S8, unofficial].
++- **Rays per Step:** 1000 [S8, unofficial].
++- **Learning Rate Decay:** Starts at $5 \times 10^{-4}$ [S8, unofficial].
++- **Best Iteration:** 300K [S8, unofficial].
++- **Performance (L=1):** PSNR 29.748dB (8-layer 256 hidden MLP for position, 4-layer 128 MLP for direction) [S8, unofficial].
++
++### Variant: DP-NeRF (Deblurred NeRF)
++**Definition:** Handles motion and defocus blur by applying blur operations to scene irradiance [S4].
++
++**Steps:**
++1. **Tone Mapping:** Apply a tone mapping function (gamma function) to predicted radiance color before blur operation [S4].
++2. **Blur Application:** Apply blur to scene irradiance, not image intensity [S4].
++
++**Parameters:**
++- **Camera Motions ($k$):** 4 [S4].
++- **Batch Size:** 1024 rays [S4].
++- **Samples:** 64 coarse, 64 fine [S4].
++- **Optimizer:** Adam with default parameters [S4].
++- **Learning Rate Schedule:** Exponential weight decay from $5 \times 10^{-4}$ to $8 \times 10^{-5}$ [S4].
++- **Optimization Weights:** $\lambda_s = 0.9$ (coarse), $\lambda_e = 0.1$ (fine) [S4].
++- **Iterations:** 200k per scene [S4].
++
++### Variant: RoGUENeRF
++**Definition:** Robust geometry-consistent universal enhancer for NeRF [S10].
++
++**Steps:**
++1. **Pre-training:** Train on LLFF dataset using NeRF renders for 3000 epochs (~5 days) [S10].
++2. **Fine-tuning:** Fine-tune on new scenes/models for 1 hour per scene [S10].
++
++**Formula:**
++$$ L = |\hat{H}_i - H_i|_1 + 10^{-3}|\omega(\hat{H}_i) - \omega(H_i)|_1 $$
++where $\hat{H}_i$ is predicted enhanced image, $H_i$ is ground truth, and $\omega()$ is pre-trained VGG-19 [S10].
++
++**Parameters:**
++- **Crop Size:** 512x512 [S10].
++- **Batch Size:** 4 [S10].
++- **Learning Rate:** $1 \times 10^{-4}$ [S10].
++- **Optimizer:** Adam [S10].
++- **Hardware:** 4x Nvidia V100 GPUs [S10].
++
++### Variant: Reliability-aware NeRF
++**Definition:** Incorporates scene-reliability information into pose-aligned cross-view supervision to suppress contradictory supervision from occluded, reflective, and unstable background regions [S12].
++
++**Steps:**
++1. **Filter View Pairs:** Retain pairs only when their overlapping valid region exceeds 30% [S12].
++2. **Filter Correspondences:** Accept a correspondence only when its reprojection error is below 2 pixels [S12].
++
++**Formula:**
++$$ L_{vc} = \frac{\sum_i \sum_p w_{ij}(p) [\|C_i(p) - C_j(\pi_{ji}(p))\| + 0.1\|\nabla C_i(p) - \nabla C_j(\pi_{ji}(p))\|]}{\sum_i \sum_p w_{ij}(p) + 10^{-6}} $$
++where $C$ is color, $\nabla C$ is gradient, and $w_{ij}(p) = m_i(p) m_j(\pi_{ji}(p))$ is the reliability weight [S12].
++
++**Parameters:**
++- **Mask ($m_i(p)$):** Binary mask where 1 indicates reliable observation and 0 indicates unreliable (background, moving occluders, saturated highlights, strongly reflective areas) [S12].
++- **Total Loss:** $L_{total} = L_{rgb} + 0.05 L_{vc}$ [S12].
++
++### Variant: BARF (Blending Artificially Realized Frequency)
++**Definition:** Coarse-to-fine positional encoding schedule that stabilizes early pose optimization by gating higher frequency bands with a cosine-annealed scalar [S13].
++
++**Formula:**
++Gating scalar:
+ $$ \alpha(t) = \begin{cases} 0, & t < T_s \\ \frac{1}{2}(1 - \cos(\pi s)), & T_s \le t \le T_e \\ 1, & t > T_e \end{cases} $$
+-where $s = \frac{t - T_s}{T_e - T_s}$ [S13].
+-
+-**Reliability-Aware Cross-View Loss:**
+-$$ L_{vc} = \frac{\sum_{i \in \text{views}} \sum_{p} w_{ij}(p) [\|C_i(p) - C_j(\pi_{ji}(p))\| + 0.1\|\nabla C_i(p) - \nabla C_j(\pi_{ji}(p))\|]}{\sum_{i \in \text{views}} \sum_{p} w_{ij}(p) + 10^{-6}} $$
+-where $w_{ij}(p) = m_i(p) m_j(\pi_{ji}(p))$ is the reliability weight [S12].
+-
+-**Frequency Regularization (FreeNeRF adaptation):**
+-*   Schedule: 90% [S17].
+-*   Occlusion regularization: Disabled to prevent floaters [S17].
+-
+-### Edge Cases and Pitfalls
+-*   **View-Dependent Artifacts:** Overfitting of the view-dependent MLP can cause flickering in motion. Mitigated by reducing the Fourier encoding dimensionality for directions ($L=1$ instead of $L=4$) or using a smaller direction-dependent cache ($16^3$ to $64^3$) [S8, unofficial].
+-*   **Jaggies:** High-resolution inputs projected into low-resolution latent spaces cause jagged edges. Resolved by linearly doubling the rendering resolution from 64 to 128 during a refinement stage [S15, unofficial].
+-*   **Transparent Surfaces/Floaters:** Occlusion regularization can cause artifacts. It should be disabled in certain contexts (e.g., FreeNeRF adaptation) [S17].
+-*   **Pose Ambiguity:** Mirror symmetry ambiguities can occur. Resolved by training multiple models or using strong depth regularization (Total Variation loss weight 10x photometric loss) [S14].
+-
+-### Pseudocode
+-
+-```python
+-def train_nerf(dataset, config):
+-    """
+-    Generic NeRF training loop.
+-    config: dict containing hyperparameters like batch_size, n_samples_coarse, 
+-            n_samples_fine, lr_start, lr_end, total_iters, etc.
+-    """
+-    # 1. Initialization
+-    model = NeRFMLP(depth=config.net_depth, width=config.net_width)
+-    optimizer = Adam(model.parameters(), lr=config.lr_start, betas=(0.9, 0.999), eps=1e-7)
+-    
+-    # Optional: Initialize auxiliary networks (e.g., for BARF or Reliability)
+-    if config.use_barf:
+-        # BARF uses gating scalar alpha(t)
+-        pass
+-    if config.use_reliability:
+-        # Filter view pairs and correspondences
+-        pass
+-
+-    # 2. Training Loop
+-    for step in range(config.total_iters):
+-        # Learning Rate Schedule
+-        lr = config.lr_start * (config.lr_end / config.lr_start) ** (step / config.total_iters)
+-        for param_group in optimizer.param_groups:
+-            param_group['lr'] = lr
+-
+-        # 3. Data Loading
+-        batch = dataset.get_batch(batch_size=config.batch_size)
+-        ray_origins = batch['origins']
+-        ray_directions = batch['directions']
+-        gt_images = batch['images'] / 255.0  # Normalize to [0, 1]
+-
+-        # 4. Ray Sampling
+-        # Sample coarse points
+-        coarse_points, coarse_depths = sample_rays(ray_origins, ray_directions, 
+-                                                   config.n_samples_coarse, 
+-                                                   near=config.near_thresh, 
+-                                                   far=config.far_thresh)
+-        
+-        # Query coarse network for importance sampling
+-        with torch.no_grad():
+-            coarse_sigma = model(coarse_points, ray_directions).sigma
+-        
+-        # Sample fine points based on coarse density
+-        fine_points, fine_depths = importance_sample(coarse_points, coarse_sigma, 
+-                                                     config.n_samples_fine)
+-
+-        # 5. Forward Pass
+-        # Concatenate coarse and fine points for final rendering
+-        all_points = torch.cat([coarse_points, fine_points], dim=1)
+-        all_directions = ray_directions.unsqueeze(1).expand_as(all_points)
+-        
+-        # Chunked evaluation to avoid OOM
+-        rgb_field, sigma_field = evaluate_model_chunked(model, all_points, all_directions, 
+-                                                        chunksize=config.chunksize)
+-        
+-        # Tone mapping if required (e.g., for DP-NeRF)
+-        if config.apply_tone_mapping:
+-            rgb_field = apply_gamma(rgb_field)
+-
+-        # 6. Volume Rendering
+-        rendered_colors = volume_render(all_points, all_directions, rgb_field, sigma_field, 
+-                                        all_depths)
+-
+-        # 7. Loss Computation
+-        # Standard Photometric Loss
+-        loss = torch.mean((rendered_colors - gt_images) ** 2)
+-        
+-        # Add auxiliary losses if configured
+-        if config.use_depth_reg:
+-            # Total Variation on depth
+-            depth_loss = compute_depth_tv(sigma_field, all_points)
+-            loss += config.depth_reg_weight * depth_loss
+-            
+-        if config.use_barf:
+-            # Apply BARF gating to positional encoding inputs before model query
+-            # (Handled inside model forward pass or preprocessing)
+-            pass
+-            
+-        if config.use_reliability:
+-            # Compute cross-view loss with reliability weights
+-            # (Requires access to other views in batch or separate loop)
+-            pass
+-
+-        # 8. Backward Pass
+-        optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
+-
+-        # Logging
+-        if step % config.display_every == 0:
+-            print(f"Step {step}, Loss: {loss.item():.4f}")
+-```
++where $s = \frac{t - T_s}{T_e - T_s}$.
++
++Gated encoding:
++$$ \gamma_{BARF}(x, t) = [x, \sin(2^0 \pi x), \cos(2^0 \pi x), \alpha(t)\sin(2^1 \pi x), \alpha(t)\cos(2^1 \pi x), \dots, \alpha(t)\sin(2^L \pi x), \alpha(t)\cos(2^L \pi x)] $$
++
++**Parameters:**
++- **Start ($T_s$):** 0 iterations [S13].
++- **End ($T_e$):** Specific to each experiment (referenced in Tables 4-7 of source) [S13].
++- **Application:** Applied to both position ($L_x$) and direction ($L_d$) encodings [S13].
++
++### Variant: LU-NeRF-1
++**Definition:** Small NeRF model that jointly optimizes camera poses as extra parameters to estimate relative poses for mini-scenes [S14].
++
++**Steps:**
++1. **Freeze Pose:** Freeze one camera pose at the identity matrix [S14].
++2. **Optimize Poses:** Optimize all other poses in the mini-scene to recover relative poses [S14].
++3. **Stop Condition:** Stop training early when the change of camera poses on mini-scenes falls under a predefined threshold [S14].
++
++**Formula:**
++Total variation loss for depth regularization:
++$$ \frac{1}{|R|} \sum_{r \in R} \sum_{i,j=1}^{K} (d_\theta(r_{i,j}) - d_\theta(r_{i,j+1}))^2 + (d_\theta(r_{i,j}) - d_\theta(r_{i+1,j}))^2 $$
++where $R$ is the set of ray samples, $d_\theta(r)$ is the depth rendering function, $\theta$ are model parameters and camera poses, $K$ is the patch size, and $(i,j)$ is the pixel index [S14].
++
++**Parameters:**
++- **MLP Architecture:** 4-layer MLP, no positional encoding, no view direction conditioning [S14].
++- **Depth Regularization Weight:** 10 times larger than the photometric $\ell_2$ loss [S14].
++
++### Variant: Dimension Refinement
++**Definition:** Post-processing or late-stage refinement step that linearly doubles the NeRF rendering resolution to resolve jagged edges (jaggies) caused by high-resolution input into low-resolution latent space [S15, unofficial].
++
++**Steps:**
++1. **Initialize:** Initialize the rendering dimension at 64 [S15, unofficial].
++2. **Linear Increase:** During the refinement stage, linearly increase the rendering dimension [S15, unofficial].
++3. **Terminate:** Terminate training when the rendering dimension reaches 128 [S15, unofficial].
++
++### Variant: FreeNeRF Frequency Regularization
++**Definition:** Adaptation of FreeNeRF that implements frequency regularization with a specific schedule while disabling occlusion regularization to prevent artifacts [S17].
++
++**Steps:**
++1. **Implement Regularization:** Implement frequency regularization with a 90% schedule [S17].
++2. **Disable Occlusion:** Disable occlusion regularization to prevent transparent surfaces and floaters [S17].
++
++**Parameters:**
++- **Frequency Regularization Schedule:** 90% [S17].
++
++### Variant: Frequency Domain Consistency Regularization
++**Definition:** Strategy to tune the frequency of Positional Encoding (P.E.) by enforcing consistency in the frequency domain of rendered 2D images from slightly different viewpoints [S18, unofficial].
++
++**Steps:**
++1. **Render Pairs:** Render a set of pairs of views with a small baseline [S18, unofficial].
++2. **Calculate Difference:** Calculate the difference in the frequency domain between the rendered images [S18, unofficial].
++3. **Tune Frequency:** Set a threshold on the change in the frequency domain. Tune the frequency of P.E. from high to low until the rendered images satisfy the predefined threshold [S18, unofficial].
++
++**Parameters:**
++- **Threshold:** A single hyperparameter that is well-generalizable across different scenes [S18, unofficial].
++
++**Pitfall:** Assumes that slightly changing the viewpoint should not significantly impact the frequency domain of rendered 2D images if the scene is free of high-frequency floating artifacts [S18, unofficial].
++
++### Variant: Nerflets
++**Definition:** Local radiance fields for efficient structure-aware 3D scene representation [S19].
++
++**Steps:**
++1. **Semantic Loss Weight:** During training, apply a higher semantic loss weight early in training to encourage better nerflet positioning [S19].
++
++**Parameters:**
++- **Nerflets ($N$):** 512 [S19].
++- **Scaling Parameter ($\eta$):** 5 [S19].
++- **Temperature ($\tau$):** Initialized to 1, multiplied by 0.9 each epoch [S19].
++- **Smooth Decay ($\epsilon$):** $10^{-7}$ [S19].
++- **Ray Sampling:** 64 coarse samples and 128 fine samples within the bounding box. For unbounded scenes, 16 coarse and 16 fine samples from background MLP [S19].
++- **Loss Weights:** $L_{rgb}$ weight increases from 0.0 to 1.0 in steps of 0.2 across epochs. $L_{reg}$ weight is 0.1. All other losses have weight 1.0 [S19].
++- **Contrastive Pairs:** Sampled within a $32 \times 32$ pixel window [S19].
++
++### Variant: OmniSDF
++**Definition:** Scene reconstruction using omnidirectional signed distance functions and adaptive binoctrees [S20].
++
++**Formula:**
++Total loss:
++$$ L_{total} = L_{RGB} + \omega_{eik} L_{eik} + \omega_{mask} L_{mask} $$
++where $L_{RGB}$ is L1 photometric loss, $L_{eik}$ is eikonal loss for SDFs, $L_{mask}$ is a loss to manually mask out the tripod and epipoles [S20].
++
++Color rendering:
++$$ C(o,v) = \int_{near}^{far} w(t)c(x(t),n(t),v,\zeta(t))dt $$
++
++**Parameters:**
++- **SDF Network:** 8 layers of 256 neurons [S20].
++- **Color Network:** 4 layers of 256 neurons [S20].
++- **Positional Encoding:** 6 frequency bands for SDF network, 10 for background NeRF [S20].
++- **Sample Counts:** 32 samples for whole-space sphere, coarse voxel, adaptive fine voxel stages, and background. Additionally 32 samples for importance sampling within sphoxels based on PDF [S20].
++
++### Variant: Learned Exposure Scaling
++**Definition:** Mechanism to learn exposure scaling offsets for RawNeRF, parameterized as an offset from 1, constrained to be zero for exposure index 0 [S11, unofficial].
++
++**Steps:**
++1. **Initialize Embedding:** If `learned_exposure_scaling` is True, create embedding `exposure_scaling_offsets = nn.Embed(max_num_exposures, features=3, embedding_init=jax.nn.initializers.zeros, name='exposure_scaling_offsets')` [S11, unofficial].
++2. **Compute Scaling:** During rendering, if `rays.exposure_idx is not None`, compute `mask = exposure_idx > 0`. Compute `scaling = 1 + mask[..., None] * exposure_scaling_offsets(exposure_idx)` [S11, unofficial].
++3. **Apply Scaling:** Multiply RGB by scaling [S11, unofficial].
++
++**Parameters:**
++- **learned_exposure_scaling:** bool = False (Enable learned exposure scaling) [S11, unofficial].
++
++### Variant: Elastic Weight Consolidation (EWC)
++**Definition:** Regularization technique that constrains the current model parameters to remain close to the previous model parameters, weighted by the importance of each parameter [S16].
++
++**Formula:**
++$$ L_{EWC}(\theta_t) = L_{NeRF}(\theta_t) + \sum_i \frac{\lambda}{2} F_i (\theta_{t,i} - \theta_{t-1,i})^2 $$
++where $L_{NeRF}(\cdot)$ is the original NeRF training loss, $F_i$ is the $i$-th element of the diagonal of the Fisher information matrix, $\theta_{t,i}$ is the $i$-th element of $\theta_t$, and $\lambda$ is the hyper-parameter that controls the regularization strength [S16].
++
++**Parameters:**
++- **$\lambda$:** Tuned by grid search from $10^3$ to $10^9$, picking $10^5$ that provides the best performance (making the regularization term roughly 10% of $L_{NeRF}$) [S16].
+ 
+ ## Subtopics
+ 
+ ### [NeRF Initialization Strategies](8674-nerf-initialization-strategies.md)
+-NeRF Initialization Strategies address the problem of slow convergence and instability in standard NeRF training, which often requires tens of thousands of epochs to reach high-quality reconstruction due to poor initial weight distributions. This method sets apart from random initialization by leveraging pre-trained weights from related tasks—specifically, generating NeRF weights from 3D point clouds via a hypernetwork or initializing latent codes using 3D Morphable Models (3DMM) for parametric heads—to provide a geometrically and photometrically informed starting point that significantly reduces the required training time.
++NeRF Initialization Strategies address the problem of slow convergence and instability in standard Neural Radiance Field (NeRF) training, which often requires tens of thousands of epochs to reach high-quality reconstruction due to poor initial weight distributions. This method sets apart from random initialization by leveraging pre-trained weights from related tasks—specifically, generating NeRF weights from 3D point clouds via a hypernetwork or initializing latent codes using 3D Morphable Models (3DMM) for parametric heads—to provide a geometrically and photometrically informed starting point that significantly reduces the required training time.
+ 
+ ### [Mega-NeRF Training Configuration](8766-mega-nerf-training-configuration.md)
+@@ -184,5 +244,4 @@
+ 
+ ### [Batch size scaling for computational parity](10942-batch-size-scaling-for-computational-parity.md)
+-Not given in the sources.
+ 
+ ### [Model Architecture Modifications](11313-model-architecture-modifications.md)
+@@ -202,5 +261,5 @@
+ 
+ ### [Model Architecture and Encoding](13550-model-architecture-and-encoding.md)
+-This article defines the canonical neural radiance field (NeRF) architecture and encoding scheme introduced by Mildenhall et al. (2021). It solves the problem of representing continuous 3D scenes as differentiable functions by mapping 3D spatial coordinates and viewing directions to volume density and RGB color using a Multi-Layer Perceptron (MLP). What sets this baseline apart from its siblings is its specific use of hierarchical sinusoidal positional encoding for both position and direction, combined with a two-branch MLP structure (density and color) that separates view-independent geometry from view-dependent appearance.
++This article defines the canonical neural network architecture and input encoding scheme for Neural Radiance Fields (NeRF), which maps 3D spatial coordinates and viewing directions to volume density and view-dependent color. It solves the problem of spectral bias in standard Multi-Layer Perceptrons (MLPs), enabling the network to approximate high-frequency geometric details and complex lighting effects that would otherwise be smoothed out. What sets this canonical architecture apart from its siblings is the specific dual-branch MLP structure combined with hierarchical sinusoidal positional encoding, which serves as the foundational template for most subsequent NeRF variants.
+ 
+ ### [Sampling and Rendering Pipeline Configuration](15626-sampling-and-rendering-pipeline-configuration.md)
+@@ -223,59 +282,23 @@
+ 
+ ### [NeRF Model Setup and Configuration](20253-nerf-model-setup-and-configuration.md)
+-This method defines the deterministic initialization of the NeRF model's geometric and textural modules, scene bounding volume, occupancy grids, and sampling parameters. It solves the problem of establishing a valid coordinate space and sampling strategy before the first training iteration. It differs from sibling methods by focusing on the static configuration of the scene representation (AABB vs. unbounded sphere) and the derived sampling constants, rather than the dynamic weight updates or architectural modifications.
++This method initializes the NeRF model's geometry and texture modules, scene bounding volume, occupancy grids, and sampling parameters based on whether a learned background is enabled. It establishes the coordinate space and sampling constants required before the first training iteration, distinguishing itself from sibling methods by configuring static scene representations (AABB vs. unbounded sphere) and derived sampling values rather than dynamic weight updates or architectural changes.
+ 
+ ### [Magic123 Coarse Stage](20303-magic123-coarse-stage.md)
+ The Magic123 Coarse Stage is a single-image-to-3D optimization procedure that trains a Neural Radiance Field (NeRF) to reconstruct a foreground object from a single reference image. It distinguishes itself by combining Instant-NGP acceleration with multi-modal regularization priors—specifically depth and normal smoothness—derived from off-the-shelf 2D models to prevent geometric collapse and high-frequency artifacts. Unlike standard NeRF training which relies primarily on photometric loss, this method integrates novel view guidance from diffusion priors to constrain the unobserved geometry.
+ 
+-### DietNeRF
++### [DietNeRF](22404-dietnerf.md)
+ A method proposed by Jain et al. to enhance few-shot quality via an auxiliary semantic consistency loss.
+ 
+-### NeRF Training Configuration for View-Dependent Artifacts
+-Mitigates direction-dependent flickering artifacts on synthetic datasets caused by overfitting of the view-dependent MLP. It sets itself apart by adjusting the Fourier feature encoding of view directions ($L=1$ instead of $L=4$) or using a smaller direction-dependent cache ($16^3$ to $64^3$) [S8, unofficial]. PSNR with $L=1$ is 29.748dB, compared to 29.449dB for $L=3$ [S8, unofficial].
+-
+-### RoGUENeRF Training and Loss
+-Pre-trains on LLFF dataset using NeRF renders for 3000 epochs (~5 days), then fine-tunes on new scenes for 1 hour per scene [S10]. Uses a loss function combining L1 photometric error and VGG-19 feature similarity: $L = |\hat{H}_i - H_i|_1 + 10^{-3}|\omega(\hat{H}_i) - \omega(H_i)|_1$ [S10].
+-
+-### Learned Exposure Scaling
+-A mechanism to learn exposure scaling offsets for RawNeRF, parameterized as an offset from 1, constrained to be zero for exposure index 0 [S11, unofficial]. Enabled via `learned_exposure_scaling` flag [S11, unofficial].
+-
+-### Reliability-aware NeRF
+-Incorporates scene-reliability information into pose-aligned cross-view supervision to suppress contradictory supervision from occluded, reflective, and unstable background regions [S12]. Filters view pairs with <30% overlap and correspondences with >2px reprojection error [S12].
+-
+-### BARF (Blending Artificially Realized Frequency)
+-Coarse-to-fine positional encoding schedule that stabilizes early pose optimization by gating higher frequency bands with a cosine-annealed scalar [S13].
+-
+-### LU-NeRF-1
+-A small NeRF model that jointly optimizes camera poses as extra parameters to estimate relative poses for mini-scenes (typically three to five images) [S14]. Uses a 4-layer MLP without positional encoding and view direction conditioning [S14].
+-
+-### Dimension Refinement
+-A post-processing or late-stage refinement step that linearly doubles the NeRF rendering resolution to resolve jagged edges (jaggies) caused by high-resolution input into low-resolution latent space [S15, unofficial].
+-
+-### Elastic Weight Consolidation (EWC)
+-A regularization technique that constrains the current model parameters to remain close to the previous model parameters, weighted by the importance of each parameter [S16].
+-
+-### FreeNeRF Frequency Regularization
+-Adaptation of FreeNeRF that implements frequency regularization with a specific schedule while disabling occlusion regularization to prevent artifacts [S17].
+-
+-### Frequency Domain Consistency Regularization
+-A strategy to tune the frequency of Positional Encoding (P.E.) by enforcing consistency in the frequency domain of rendered 2D images from slightly different viewpoints, avoiding overfitting without extra data [S18, unofficial].
+-
+-### Nerflets Training Configuration
+-During training, a higher semantic loss weight is applied early in training to encourage better nerflet positioning [S19]. Uses 512 nerflets and specific ray sampling (64 coarse, 128 fine) [S19].
+-
+-### OmniSDF Training and Loss
+-Uses a total loss combining L1 photometric loss, eikonal loss, and a mask loss for manual masking of tripods/epipoles [S20].
+-
+ ## Operating characteristics
+-*   **Time Complexity:** Training time scales with the number of iterations, batch size, and scene complexity. Convergence typically requires 200,000–300,000 iterations [S5, S8, unofficial]. On an NVIDIA RTX 3090, training can take 17–25 hours for standard NeRF [S5, unofficial].
+-*   **Memory Complexity:** Memory usage is dominated by the MLP parameters and the storage of ray bundles and query points during the forward pass. Chunking (e.g., `chunksize=4096`) is used to manage GPU memory [S9, unofficial].
+-*   **Performance:** Standard NeRF achieves PSNR ~31-32 dB on Blender synthetic scenes after 200k iterations [S7, unofficial]. Variants like mip-NeRF achieve higher PSNR (33.09 dB) but at the cost of increased training time (2.89 hrs vs 1.86 hrs for the proposed model in [S1]).
+-*   **Strengths:** High-quality novel view synthesis; flexible hyperparameter tuning allows adaptation to various datasets (synthetic, real-world, large-scale) [S1][S8, unofficial].
+-*   **Limitations:** Slow convergence; sensitive to hyperparameters (e.g., learning rate, sample density); prone to artifacts like floaters and view-dependent flickering if not properly regularized [S1][S8, unofficial].
+-*   **When to use:** When high-fidelity novel view synthesis is required and computational resources are sufficient for long training times [S5, unofficial].
+-*   **When not to use:** For real-time applications or extremely large-scale scenes where standard NeRF training is too slow or memory-intensive; consider [Mega-NeRF Training Configuration](8766-mega-nerf-training-configuration.md) or other acceleration methods [S1].
++- **Time Complexity:** Training time scales with the number of iterations and the number of samples per ray. For example, increasing sampling resolution from 32x32 to 64x64 quadruples the training time [S6].
++- **Memory Complexity:** Memory usage is dominated by the MLP parameters and the storage of intermediate gradients. Larger hidden dimensions (e.g., 512 vs 256) increase parameter count and memory footprint [S1].
++- **Measured Performance:** On the Blender dataset with 256 hidden units, mip-NeRF achieves PSNR 33.09, SSIM 0.961, LPIPS 0.043, Time 2.89 hrs, Params 0.61M [S1]. Our Model (Mip-NeRF 360) achieves PSNR 32.96, SSIM 0.960, LPIPS 0.043, Time 1.86 hrs, Params 0.84M [S1]. With 512 hidden units, mip-NeRF achieves PSNR 33.03, SSIM 0.964, LPIPS 0.037, Time 7.03 hrs, Params 2.27M [S1]. Our Model achieves PSNR 33.25, SSIM 0.962, LPIPS 0.039, Time 3.42 hrs, Params 3.23M [S1].
++- **Scaling:** The relative speedup of optimized models (like Mip-NeRF 360) over baseline mip-NeRF increases as model capacity rises [S1].
++- **Strengths:** The canonical baseline is robust and widely applicable. Variants like BARF stabilize pose optimization, while FastNeRF mitigates flickering artifacts.
++- **Limitations:** Standard NeRF training is slow (200k+ iterations) and requires significant GPU memory. High-frequency positional encodings can lead to overfitting or artifacts if not regularized [S18, unofficial].
++- **When to use:** Use the canonical baseline for general-purpose NeRF reconstruction. Use BARF when camera poses are unknown. Use FastNeRF settings if flickering artifacts are observed. Use Mip-NeRF 360 settings for unbounded, anti-aliased scenes.
+ 
+ ## Background
+-NeRF hyperparameters were introduced alongside the original NeRF paper by Mildenhall et al. (2020) [S1][S7, unofficial]. The initial configuration used 8-layer MLPs with 256 hidden units, 64 coarse and 128 fine samples per ray, and an Adam optimizer with a learning rate of $5 \times 10^{-4}$ decaying exponentially [S1][S8, unofficial]. Subsequent works have refined these hyperparameters to address specific issues: mip-NeRF introduced anti-aliasing and cone tracing [S1]; FastNeRF optimized for speed with smaller caches and direction-dependent encoding [S8, unofficial]; BARF introduced coarse-to-fine positional encoding schedules for pose optimization [S13]; and various regularization techniques (EWC, frequency regularization) have been developed to improve stability and quality [S16, S17].
++NeRF (Neural Radiance Fields) was introduced by Mildenhall et al. in 2020 [S1, 18457, 18459, 18217, 18221]. The canonical training configuration, including the 8-layer MLP, sinusoidal positional encoding, and Adam optimizer, was established in the original paper and subsequent implementations like Instant-NGP [S7, S9, unofficial]. Variants such as Mip-NeRF 360 [S1], FastNeRF [S8, unofficial], and BARF [S13] have since refined these hyperparameters to address specific challenges like anti-aliasing, motion artifacts, and pose estimation.
+ 
+ ## Sources

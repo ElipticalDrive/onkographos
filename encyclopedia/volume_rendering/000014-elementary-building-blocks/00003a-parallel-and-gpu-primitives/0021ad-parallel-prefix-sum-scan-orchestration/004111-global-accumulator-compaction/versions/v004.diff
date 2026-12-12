@@ -1,0 +1,203 @@
+--- v003.md
++++ v004.md
+@@ -4,89 +4,142 @@
+ 
+ ## Overview
+-A two-pass GPU compute system that gathers visible splat counts per proxy and computes prefix sums to generate indirect dispatch and draw arguments for global Phase-3 rendering passes [S1, unofficial]. It aggregates per-proxy visibility data into a global array and prepares execution parameters for subsequent geometry generation and indexing stages [S1, unofficial].
++A two-pass GPU compute system that gathers per-proxy visible splat counts and computes global prefix sums to generate indirect dispatch and draw arguments for subsequent rendering phases [S1, unofficial]. It solves the problem of determining global memory offsets and dispatch parameters for parallel sorting and drawing operations by aggregating local visibility data into a unified global index space [S1, unofficial][S2, unofficial]. Unlike sibling methods that focus on internal block sorting or vertex indexing, this method specifically bridges the gap between per-proxy visibility culling and global phase-3 execution (distance calculation, sorting, and drawing) [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** `PerProxyVisibleCount` (SRV StructuredBuffer<uint>), `ProxyIndex` (uint32), `ProxyCount` (uint32), `MaxRenderBudget` (uint32) [S1, unofficial].
+-*   **Output:** `GlobalVisibleCountArray` (UAV RWStructuredBuffer<uint>), `GlobalBaseOffsets` (UAV RWStructuredBuffer<uint>), `GlobalCalcDistIndirectArgs` (UAV RWStructuredBuffer<uint>), `GlobalSortIndirectArgs` (UAV RWStructuredBuffer<uint>), `GlobalSortParams` (UAV RWStructuredBuffer<uint>), `GlobalDrawIndirectArgs` (UAV RWStructuredBuffer<uint>) [S1, unofficial].
++*   **Input:** Per-proxy visible splat counts stored in a structured buffer (`PerProxyVisibleCount`), the total number of proxies (`ProxyCount`), and a maximum render budget cap (`MaxRenderBudget`) [S1, unofficial].
++*   **Outputs:** Global base offsets (`GlobalBaseOffsets`), indirect argument buffers for distance calculation (`GlobalCalcDistIndirectArgs`), sorting (`GlobalSortIndirectArgs`, `GlobalSortParams`), and drawing (`GlobalDrawIndirectArgs`) [S1, unofficial].
+ 
+ **Data Structures:**
+-1.  `GlobalVisibleCountArray`: RWStructuredBuffer<uint> of size `ProxyCount` [S1, unofficial].
+-2.  `GlobalBaseOffsets`: RWStructuredBuffer<uint> of size `ProxyCount` [S1, unofficial].
+-3.  `GlobalCalcDistIndirectArgs`: RWStructuredBuffer<uint> for distance calculation dispatch arguments [S1, unofficial].
+-4.  `GlobalSortIndirectArgs`: RWStructuredBuffer<uint> for radix sort dispatch arguments [S1, unofficial].
+-5.  `GlobalSortParams`: RWStructuredBuffer<uint> for sort parameters [S1, unofficial].
+-6.  `GlobalDrawIndirectArgs`: RWStructuredBuffer<uint> for draw call arguments [S1, unofficial].
++1.  `PerProxyVisibleCount`: `RWStructuredBuffer<uint>`. Size: `ProxyCount`. Each element stores the number of visible splats for a specific proxy index.
++2.  `GlobalVisibleCountArray`: `RWStructuredBuffer<uint>`. Size: `ProxyCount`. Intermediate storage for the per-proxy counts before prefix sum.
++3.  `GlobalBaseOffsets`: `RWStructuredBuffer<uint>`. Size: `ProxyCount + 1` (or `ProxyCount` with exclusive scan logic). Stores the starting global index for each proxy's splats.
++4.  Indirect Argument Buffers: `RWStructuredBuffer<uint>`. Each contains the necessary parameters (e.g., `Dispatch` or `Draw` arguments) for the subsequent compute or draw calls.
+ 
+ **Steps:**
+-1.  **Gather Visible Counts:** Dispatch `FGatherVisibleCountsCS` with 1 thread per proxy [S1, unofficial]. Each thread copies `GPUResources->VisibleSplatCountBuffer[0]` into `GlobalVisibleCountArray[ProxyIndex]` [S1, unofficial].
+-2.  **Compute Prefix Sums & Indirect Arguments:** Dispatch `FPrefixSumVisibleCountsCS` with 1 thread total [S1, unofficial]. The thread iterates through `GlobalVisibleCountArray` to compute exclusive prefix sums, calculates the total visible splat count, applies the `MaxRenderBudget` clamp, and writes the results to the indirect argument buffers for the CalcDistances, RadixSort, and DrawSplats passes [S1, unofficial].
+ 
+-**Formulas:**
+-Let $C[i]$ be the visible splat count for proxy $i$ [S1, unofficial]. The exclusive prefix sum offset is $O[i] = \sum_{j=0}^{i-1} C[j]$ for $i \in [0, ProxyCount)$, with $O[0] = 0$ [S1, unofficial]. The total visible splat count is $T = \sum_{j=0}^{ProxyCount-1} C[j]$ [S1, unofficial]. The clamped total is $T_{clamped} = \min(T, MaxRenderBudget)$ if $MaxRenderBudget > 0$, otherwise $T_{clamped} = T$ [S1, unofficial].
++1.  **Gather Visible Counts (Pass 1):**
++    *   Launch a compute shader (`FGatherVisibleCountsCS`) with one thread per proxy.
++    *   Each thread at `ProxyIndex` reads the visible splat count from the source buffer (`GPUResources->VisibleSplatCountBuffer[0]` or `PerProxyVisibleCount`) and writes it to `GlobalVisibleCountArray[ProxyIndex]` [S1, unofficial].
++
++2.  **Compute Global Prefix Sum (Pass 2):**
++    *   Launch a compute shader (`FPrefixSumVisibleCountsCS`) with a single thread (or a small fixed number, as the array size is typically small relative to splat counts) [S1, unofficial].
++    *   Perform an exclusive prefix sum (scan) over `GlobalVisibleCountArray` to compute `GlobalBaseOffsets` [S1, unofficial][S2, unofficial].
++    *   *Note on Algorithm:* While general radix sort uses 4-way prefix sums for block-local ordering, global counting uses a one-way prefix sum over the sequentially laid out block sums (per-proxy counts) [S2, unofficial]. The implementation may use an optimized library routine (e.g., CUDPP) for this step [S2, unofficial].
++    *   Clamp the total visible splat count to `MaxRenderBudget` if specified (0 implies no cap) [S1, unofficial].
++
++3.  **Generate Indirect Arguments:**
++    *   Using the computed `GlobalBaseOffsets` and the original counts, calculate the dispatch/draw parameters for the next phases:
++        *   **CalcDistances:** Dispatch arguments based on the number of splats per proxy and the global offset.
++        *   **RadixSort:** Indirect arguments for the sorting kernel, including the global offset and count.
++        *   **DrawSplats:** Indirect arguments for the final rendering pass, mapping the sorted splats to screen space.
++    *   Write these parameters into the respective UAV buffers (`GlobalCalcDistIndirectArgs`, `GlobalSortIndirectArgs`, `GlobalSortParams`, `GlobalDrawIndirectArgs`) [S1, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-# FGatherVisibleCountsCS
+-# Dispatch: 1 thread per proxy
+-def gather_visible_counts(per_proxy_visible_count, global_visible_count_array, proxy_index):
+-    global_visible_count_array[proxy_index] = per_proxy_visible_count[proxy_index]
++# Pass 1: FGatherVisibleCountsCS
++# Thread ID = ProxyIndex
++def FGatherVisibleCountsCS(PerProxyVisibleCount: StructuredBuffer<uint>, 
++                           GlobalVisibleCountArray: RWStructuredBuffer<uint>, 
++                           ProxyIndex: uint):
++    # Read the visible splat count for this proxy
++    count = PerProxyVisibleCount[ProxyIndex]
++    # Write to the global accumulator array
++    GlobalVisibleCountArray[ProxyIndex] = count
+ 
+-# FPrefixSumVisibleCountsCS
+-# Dispatch: 1 thread total
+-def prefix_sum_and_compact(global_visible_count_array, global_base_offsets,
+-                           global_calc_dist_indirect_args, global_sort_indirect_args,
+-                           global_sort_params, global_draw_indirect_args,
+-                           proxy_count, max_render_budget):
+-    current_offset = 0
+-    if proxy_count > 0:
+-        global_base_offsets[0] = 0
+-        for i in range(1, proxy_count):
+-            current_offset += global_visible_count_array[i-1]
+-            global_base_offsets[i] = current_offset
+-        total_splats = current_offset + global_visible_count_array[proxy_count - 1]
++# Pass 2: FPrefixSumVisibleCountsCS
++# Typically launched with 1 thread or a small fixed group, 
++# as the array size (ProxyCount) is small.
++def FPrefixSumVisibleCountsCS(GlobalVisibleCountArray: StructuredBuffer<uint>, 
++                              GlobalBaseOffsets: RWStructuredBuffer<uint>, 
++                              GlobalCalcDistIndirectArgs: RWStructuredBuffer<uint>, 
++                              GlobalSortIndirectArgs: RWStructuredBuffer<uint>, 
++                              GlobalSortParams: RWStructuredBuffer<uint>, 
++                              GlobalDrawIndirectArgs: RWStructuredBuffer<uint>, 
++                              ProxyCount: uint, 
++                              MaxRenderBudget: uint):
++    
++    # 1. Compute Exclusive Prefix Sum
++    # Initialize the first offset to 0
++    GlobalBaseOffsets[0] = 0
++    
++    total_splats = 0
++    
++    for i in range(1, ProxyCount):
++        # Exclusive scan: offset[i] = sum(counts[0...i-1])
++        # This can be done via a simple loop for small ProxyCount, 
++        # or an optimized library call (e.g., CUDPP) [S2, unofficial]
++        prev_count = GlobalVisibleCountArray[i-1]
++        GlobalBaseOffsets[i] = GlobalBaseOffsets[i-1] + prev_count
++        
++    # Calculate total visible splats
++    if ProxyCount > 0:
++        last_count = GlobalVisibleCountArray[ProxyCount-1]
++        total_splats = GlobalBaseOffsets[ProxyCount-1] + last_count
+     else:
+         total_splats = 0
++        
++    # 2. Apply MaxRenderBudget Cap
++    if MaxRenderBudget > 0 and total_splats > MaxRenderBudget:
++        total_splats = MaxRenderBudget
++        # Note: Clamping total splats may require adjusting the last offset 
++        # or handling the overflow in subsequent passes. 
++        # The sources do not specify the exact clamping logic for offsets, 
++        # only that the budget caps the total visible splats [S1, unofficial].
++        
++    # 3. Generate Indirect Arguments
++    # The exact structure of indirect args depends on the API (e.g., DirectX 12, Vulkan)
++    # Assuming a generic structure: [Count, Offset, ...]
++    
++    for i in range(ProxyCount):
++        count = GlobalVisibleCountArray[i]
++        offset = GlobalBaseOffsets[i]
++        
++        # Calculate Distances
++        # Dispatch args: [num_threads_x, num_threads_y, num_threads_z]
++        # Assuming 1D thread group for simplicity
++        GlobalCalcDistIndirectArgs[i*3 + 0] = count # X dimension
++        GlobalCalcDistIndirectArgs[i*3 + 1] = 1     # Y dimension
++        GlobalCalcDistIndirectArgs[i*3 + 2] = 1     # Z dimension
++        
++        # Sort Indirect Args
++        # Assuming structure: [Count, Offset, ...]
++        GlobalSortIndirectArgs[i*2 + 0] = count
++        GlobalSortIndirectArgs[i*2 + 1] = offset
++        
++        # Sort Params (if separate)
++        GlobalSortParams[i] = offset # Example: storing offset in params
++        
++        # Draw Indirect Args
++        # Assuming structure: [Count, StartIndex, ...]
++        GlobalDrawIndirectArgs[i*2 + 0] = count
++        GlobalDrawIndirectArgs[i*2 + 1] = offset
+ 
+-    if max_render_budget > 0 and total_splats > max_render_budget:
+-        total_splats = max_render_budget
+-
+-    # Write indirect arguments for Phase-3 passes
+-    global_sort_params[0] = total_splats
+-    # Indirect argument layouts (count, baseInstance, etc.) are not specified in the sources [G]
+-    global_sort_indirect_args[0] = 0
+-    global_sort_indirect_args[1] = 1
+-    global_sort_indirect_args[2] = 1
+-    global_calc_dist_indirect_args[0] = 1
+-    global_calc_dist_indirect_args[1] = 1
+-    global_calc_dist_indirect_args[2] = 1
+-    global_draw_indirect_args[0] = total_splats
+-    global_draw_indirect_args[1] = 1
+-    global_draw_indirect_args[2] = 0
+-    global_draw_indirect_args[3] = 0
+-    global_draw_indirect_args[4] = 0
+ ```
+ 
+ **Parameters:**
+-*   `MaxRenderBudget`: uint32. Cap on total visible splats. 0 means no cap [S1, unofficial].
++*   `MaxRenderBudget`: `uint`. Cap on the total number of visible splats. `0` means no cap [S1, unofficial].
++*   `ProxyCount`: `uint`. Number of proxies in the scene [S1, unofficial].
+ 
+-**Edge Cases:**
+-*   If `ProxyCount` is 0, the prefix sum loop is skipped and all totals are 0 [G].
+-*   `MaxRenderBudget` clamping may truncate the scene, requiring subsequent logic to handle partial rendering or culling [S1, unofficial].
++**Edge Cases and Pitfalls:**
++*   **Zero Visible Splats:** If a proxy has 0 visible splats, its offset should still be correctly computed in the prefix sum to maintain alignment for subsequent proxies [S1, unofficial].
++*   **Budget Clamping:** If `MaxRenderBudget` is active and the total count exceeds it, the behavior of the prefix sum and subsequent draws must be consistent. The sources do not specify if the last proxy's count is truncated or if the entire buffer is capped [S1, unofficial].
++*   **Precision:** Using `uint` for counts is standard, but ensure no overflow occurs if `ProxyCount * MaxVisibleSplatCount` exceeds $2^{32}$ [G].
+ 
+ ## Subtopics
+ 
+ ### [Indirect Argument Preparation](10426-indirect-argument-preparation.md)
+-A GPU compute shader that prepares indirect dispatch and draw arguments from the visible splat count generated by the preceding Global Accumulator + Compaction pass. It serves as the orchestration layer that translates per-proxy visibility data into the specific argument structures required by the graphics API for subsequent Phase-3 rendering and sorting kernels. Unlike the compaction pass which gathers data, this method configures the execution parameters for the geometry generation and indexing stages. Choose it when explicit control over dispatch dimensions and sort parameters is required for the rendering pipeline.
++A GPU compute shader that prepares indirect dispatch and draw arguments from the visible splat count.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(P)$ for gathering counts and $O(P)$ for the sequential prefix sum pass, where $P$ is the proxy count [S1, unofficial].
+-*   **Memory Complexity:** $O(P)$ for `GlobalVisibleCountArray` and `GlobalBaseOffsets` [S1, unofficial].
+-*   **Strengths:** Centralizes visibility data and directly generates batched rendering arguments for downstream passes [S1, unofficial].
+-*   **Limitations:** The single-threaded prefix sum approach may become a bottleneck if $P$ is extremely large [S1, unofficial].
+-*   **When to use:** When transitioning from per-proxy visibility culling to global batched rendering passes for splat distance calculation, sorting, and drawing [S1, unofficial].
++*   **Time Complexity:** Pass 1 is $O(P)$ where $P$ is the number of proxies. Pass 2 (prefix sum) is $O(P)$ for a simple linear scan or $O(\log P)$ with a parallel scan, but since $P$ is typically small (number of objects/proxies), a single-threaded or small-group scan is efficient [S1, unofficial][S2, unofficial].
++*   **Memory Complexity:** $O(P)$ for the `GlobalVisibleCountArray` and `GlobalBaseOffsets` [S1, unofficial].
++*   **Performance:** The method is lightweight compared to the sorting and drawing phases. The use of optimized prefix sum libraries (like CUDPP) ensures minimal overhead for the global counting step [S2, unofficial].
++*   **Strengths:** Decouples visibility culling from global indexing. Allows for efficient indirect dispatching, reducing CPU-GPU synchronization overhead.
++*   **Limitations:** Requires two additional compute passes. The efficiency depends on the number of proxies; if $P$ is very large, a parallel scan is necessary [S1, unofficial].
+ 
+ ## Background
+-Implemented in the OpenSplat4D project, this method is part of a Gaussian Splatting performance optimization suite [S1, unofficial]. It addresses the need to efficiently transition from per-proxy visibility culling to global batched rendering passes for splat distance calculation, sorting, and drawing [S1, unofficial]. The prefix sum computation leverages the fully optimized one-way prefix sum provided in the CUDPP library [S2, unofficial].
++The method originates from the OpenSplat4D project, a real-time 4D Gaussian Splatting renderer for Unreal Engine [S1, unofficial]. It is designed to handle the dynamic visibility of splats across multiple proxies (e.g., for clipping or LOD). The global counting logic is inspired by parallel radix sorting techniques, specifically the global positioning step described in "Fast 4-way parallel radix sorting on GPUs" [S2, unofficial], where prefix sums are used to determine global offsets for sorted elements.
+ 
+ ## Sources

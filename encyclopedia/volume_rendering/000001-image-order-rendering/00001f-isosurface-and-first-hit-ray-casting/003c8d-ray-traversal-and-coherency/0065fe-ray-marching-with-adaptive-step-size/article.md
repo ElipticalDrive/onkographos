@@ -1,0 +1,40 @@
+# Ray Marching with Adaptive Step Size
+
+Also called: Adaptive Ray Marching, Adaptive Step Ray Casting
+
+## Overview
+Ray Marching with Adaptive Step Size is an image-order rendering technique that traverses a volume along rays to detect isosurface intersections, dynamically adjusting the sampling interval based on local signal frequency or feature complexity [G]. It sets itself apart from fixed-step methods by reducing computational waste in smooth regions while maintaining precision near sharp features [G].
+
+## Shared principles
+All methods in this family share the fundamental mechanism of image-order rendering: for each pixel, a ray is defined in world space, intersected with the volume domain, and sampled along its path to detect the first intersection with the isosurface [G]. The ray is parameterized as $r(t) = \mathbf{o} + t\mathbf{d}$, where $\mathbf{o}$ is the origin and $\mathbf{d}$ is the direction [G]. The traversal order is determined by the pixel's position in the image plane [G]. Adaptive step sizing dynamically adjusts the sampling interval based on local signal frequency or feature complexity [G].
+
+## Subtopics
+
+### [Differential Sampling and Peak Finding](1533-differential-sampling-and-peak-finding.md)
+A technique that combines adaptive ray sampling with explicit root-finding to render sharp, Dirac-like features in transfer functions as semi-transparent isosurfaces. Unlike standard postclassification or preintegration methods, which struggle with high-frequency transfer function features due to undersampling or incorrect integration assumptions, this method solves directly for the roots of the transfer function to locate isosurface intersections. It sets itself apart by using a 2D lookup table to query potential peak isovales within a ray segment and employing a secant method for precise intersection detection, allowing for correct shading and opacity handling of narrow-band features. Choose it when rendering transfer functions with narrow opacity peaks.
+
+### [Front-to-Back Surface Extraction](12182-front-to-back-surface-extraction.md)
+An image-order rendering technique that identifies the first voxel along a ray whose scalar value falls within a user-defined density threshold range, treating this point as the visible surface. It discards all data behind the first hit [G]. It differs from [Differential Sampling and Peak Finding](1533-differential-sampling-and-peak-finding.md) by using a fixed-step march with binary-refinement rather than derivative-based peak detection, and from [Isosurface Ray Marching with Blinn-Phong Shading](18068-isosurface-ray-marching-with-blinn-phong-shading.md) by stopping at the first hit rather than accumulating transmittance. Choose it for simple, fast surface extraction where transmittance accumulation is unnecessary.
+
+### [Isosurface Ray Marching with Blinn-Phong Shading](18068-isosurface-ray-marching-with-blinn-phong-shading.md)
+An image-order rendering technique that casts rays from the camera through each pixel, intersects them with the volume's axis-aligned bounding box (AABB), and marches along the ray to find the first voxel exceeding a specific intensity threshold. It differs from its sibling [Differential Sampling and Peak Finding](1533-differential-sampling-and-peak-finding.md) by using a fixed-step march with binary-refinement rather than derivative-based peak detection, and from [Front-to-Back Surface Extraction](12182-front-to-back-surface-extraction.md) by stopping at the first hit rather than accumulating transmittance. The method computes surface shading using a Blinn-Phong model, providing specular highlights that define the visual appearance of the extracted isosurface. Choose it when specular highlights are desired for the extracted surface.
+
+### [Multiple Scattering via Spatial Spreading and Ray Marching](23629-multiple-scattering-via-spatial-spreading-and-ray-marching.md)
+This method renders multiple scattering effects in volumetric media by approximating the spatial spreading of light using a point spread function (PSF) derived from path integral analysis, rather than simulating individual photon paths. It distinguishes itself from Monte Carlo methods by capturing qualitative features like spatial blurring and shadowing significantly faster, at the cost of higher memory usage and reduced quantitative accuracy regarding phase function shape. Choose it for participating media where multiple scattering is important but full Monte Carlo simulation is too expensive.
+
+### Volumetric Rendering with External Lighting
+Extends ray integration to include the contribution of external light, combining the object’s own color with the color of external light [S1, unofficial]. The color integration is $C(t) = \int_{t_{\text{near}}}^{t_{\text{far}}} T(t) \cdot \sigma(t) \cdot \left[c(t) + L_{\text{ext}}(t)\right] \, dt$, where $L_{\text{ext}}$ is the external light contribution [S1, unofficial]. $L_{\text{ext}}(t)$ is approximated as a Riemann sum over a single direction to reduce cost: $L_{\text{ext}}(t) \approx \Delta s \cdot \sum_{k=0}^{M-1} T(s_k) \cdot \sigma(s_k) \cdot I(\omega_d) \cdot p(\omega_d, s_k)$, where $M$ is the number of samples, $\Delta s$ is the sample interval, $s_k$ is the sampling point, $T(s_k)$ is the transmittance, $\sigma(s_k)$ is the sum of absorption and scattering, $I(\omega_d)$ is the intensity of the light coming from direction $\omega_d$, and $p(\omega_d, s_k)$ is the phase function representing the probability that light scatters toward $\omega_d$ at the sample point $s_k$ [S1, unofficial]. Choose it when physically plausible lighting from external sources is required.
+
+### Early exit Sphere Marching
+A narrow band strategy that combines basic Sphere Marching with the early exit condition based on Affine Arithmetics. It is only tested with tricubic polynomials [S2]. It reuses the intersection polynomial coefficients, already calculated for the early exit test, to evaluate the field faster during Sphere Marching [S2]. Evaluating the intersection polynomial coefficients requires a costly initial operation, but reduces the cost per step [S2]. ESM is 63% faster than basic SM on average for tricubic interpolation [S2]. Choose it when rendering with tricubic interpolation and an octree structure is available.
+
+### Unstructured Grid Ray Casting with Adaptive Step Size
+Initializes the ray origin and direction, and determines the entry and exit points of the ray into the unstructured volume domain [S3, unofficial]. It loops along the ray, calculating the current position, identifying the cell containing the current position, and determining the step size based on cell size and desired accuracy [S3, unofficial]. It updates the accumulated color and opacity using the volume rendering integral equation: $C = \bar{C} + c \tau \bar{A}$, where $\bar{A}$ is the accumulated opacity, $c$ is the emitted color, $\tau$ is the transmittance, and $\bar{C}$ is the accumulated color [S3, unofficial]. It advances the ray position by the calculated step size and terminates if the ray has exited the volume or if the accumulated opacity is 1.0 [S3, unofficial]. Choose it for rendering on unstructured grids where cell sizes vary.
+
+## Background
+The specific integration of external lighting models into ray marching allows for more physically plausible rendering of participating media, moving beyond self-illumination to include environmental interactions [S1, unofficial].
+
+## Sources
+[S1] GLSL Volumetric Rendering (The Rigorous, Harder Version) · Okdalto, https://okdalto.github.io/en/glsl-volumetric-rendering-rigorous/, fetched 2026-10-30 (unofficial)
+[S2] Rendering piecewise approximations of SDFs through analytic intersections, https://doi.org/10.1016/j.cag.2024.103981, fetched 2026-10-27
+[S3] The LLNL High Accuracy Volume Renderer for Unstructured Data: Capabilities, Current Limits, and Potential for ASCI/VIEWS Deployment, https://digital.library.unt.edu/ark:/67531/metadc1418933/?q=volume data compression rendering, fetched 2026-10-28 (unofficial)

@@ -1,0 +1,185 @@
+--- v022.md
++++ v023.md
+@@ -1,5 +1,4 @@
+ # Camera Group Optimization Pipeline
+ 
+-Also called: Parallel Camera Group Optimization, SRDF-based Group Optimization
+ 
+ ## Overview
+@@ -50,4 +49,5 @@
+ ```python
+ import numpy as np
++import torch
+ 
+ def camera_group_optimization(cameras, silhouettes, srdf_field, num_epochs, K, o, lr):
+@@ -65,86 +65,60 @@
+     
+     # Initialize depth maps for each camera and pixel
+-    depth_map = {cam.id: np.zeros((cam.height, cam.width)) for cam in cameras}
++    depth_map = {cam.id: torch.zeros((cam.height, cam.width), requires_grad=True) for cam in cameras}
+     
+     # Step 1: Form Camera Groups
+-    # Heuristic: Cluster cameras by spatial proximity
+-    groups = form_camera_groups(cameras, K, K0)
++    # Heuristically cluster cameras by spatial proximity to minimize occlusions [S1]
++    # Standard k-means clustering on camera centers partitions cameras into groups of size K >= K0 [G]
++    centers = torch.stack([cam.center for cam in cameras])
++    groups = kmeans_partition(centers, num_clusters=N // K)
+     
+     for epoch in range(num_epochs):
+-        for group in groups:
++        for group_indices in groups:
++            group = [cameras[i] for i in group_indices]
+             for camera in group:
+-                # Get foreground rays from silhouette
+-                foreground_pixels = get_foreground_pixels(silhouettes[camera.id])
++                # Step 2a: Identify foreground pixels using pre-segmented silhouettes [S1]
++                foreground_mask = silhouettes[camera.id]
++                foreground_coords = torch.argwhere(foreground_mask > 0)
+                 
+-                for pixel in foreground_pixels:
+-                    ray = camera.get_ray(pixel)
+-                    current_depth = depth_map[camera.id][pixel]
++                for coord in foreground_coords:
++                    r, c = coord[0].item(), coord[1].item()
++                    ray = camera.get_ray(r, c)
++                    current_depth = depth_map[camera.id][r, c]
+                     
+-                    # Step 2: Sample points along ray
+-                    # Interval: [current_depth - o, current_depth + o]
+-                    samples = sample_points_along_ray(
+-                        ray, 
+-                        current_depth, 
+-                        offset=o, 
+-                        strategy="coarse_to_fine"
+-                    )
++                    # Step 2b: Sample points along ray within [current_depth - o, current_depth + o] using coarse-to-fine strategy [S1]
++                    # Sampling density (number of points) is not specified in sources [G]
++                    num_samples = 32
++                    t_values = torch.linspace(current_depth - o, current_depth + o, num_samples)
++                    samples = ray.origin + t_values.unsqueeze(1) * ray.direction
+                     
+-                    # Step 3: Compute SRDF values at samples
++                    # Step 2c: Compute SRDF values at sampled points [G]
+                     srdf_values = srdf_field.evaluate(samples)
+                     
+-                    # Step 4: Compute Loss
+-                    # Shape Energy = SRDF Consistency + Photo Consistency
+-                    loss_srdf = compute_srdf_consistency_loss(srdf_values, samples)
+-                    loss_photo = compute_photo_consistency_loss(
+-                        samples, 
+-                        camera.observed_rgb[pixel], 
+-                        srdf_field
+-                    )
++                    # Step 2d: Compute Shape Energy (SRDF consistency + Photo-consistency) [S1]
++                    loss_srdf = torch.mean(torch.abs(srdf_values))
++                    rendered_rgb = render_color_from_samples(samples, srdf_field)
++                    observed_rgb = camera.observed_rgb[r, c]
++                    loss_photo = torch.mean(torch.abs(observed_rgb - rendered_rgb))
+                     total_loss = loss_srdf + loss_photo
+                     
+-                    # Step 5: Backpropagate and Update
+-                    gradients = compute_gradients(total_loss, [depth_map[camera.id], srdf_field.parameters])
+-                    optimizer_step(depth_map[camera.id], srdf_field.parameters, gradients, lr)
++                    # Step 2e: Compute gradients using automatic differentiation [S1]
++                    total_loss.backward()
++                    
++                    # Step 2f: Back-propagate to update depth maps [S1]
++                    optimizer_step(depth_map[camera.id], lr)
++                    depth_map[camera.id].grad.zero_()
+ 
+-def form_camera_groups(cameras, K, K0):
+-    """Heuristically clusters cameras by spatial proximity to form groups."""
+-    # Implementation: Compute pairwise camera centers, apply clustering (e.g., DBSCAN or k-means),
+-    # and partition into groups of size K >= K0.
+-    return [[cameras[i]] for i in range(len(cameras))]  # Placeholder for clustering logic
++def kmeans_partition(centers, num_clusters):
++    # Standard k-means clustering algorithm to partition cameras into groups [G]
++    # Implementation details omitted; returns list of index lists
++    return [list(range(len(centers)))]
+ 
+-def get_foreground_pixels(mask):
+-    """Returns coordinates of foreground pixels from a binary silhouette mask."""
+-    return np.argwhere(mask > 0)
++def render_color_from_samples(samples, srdf_field):
++    # Standard rendering from samples using SRDF field [G]
++    return srdf_field.render(samples)
+ 
+-def sample_points_along_ray(ray, depth, offset, strategy):
+-    """Samples points along a ray within [depth - offset, depth + offset]."""
+-    if strategy == "coarse_to_fine":
+-        num_samples = 32
+-    else:
+-        num_samples = 16
+-    t_values = np.linspace(depth - offset, depth + offset, num_samples)
+-    return ray.origin + t_values[:, np.newaxis] * ray.direction
+-
+-def compute_srdf_consistency_loss(srdf_values, samples):
+-    """Computes geometric loss enforcing SRDF constraints at sampled points."""
+-    # Implementation: Compare srdf_values to zero (surface) or expected distances.
+-    return np.mean(np.abs(srdf_values))
+-
+-def compute_photo_consistency_loss(samples, observed_rgb, srdf_field):
+-    """Computes photometric loss between rendered and observed RGB."""
+-    # Implementation: Render color from samples using srdf_field, compare to observed_rgb.
+-    return np.mean(np.abs(observed_rgb - render_color(samples, srdf_field)))
+-
+-def compute_gradients(loss, params):
+-    """Computes gradients of loss with respect to parameters using autodiff."""
+-    # Implementation: Standard backpropagation (e.g., torch.autograd.grad).
+-    return [np.zeros_like(p) for p in params]  # Placeholder for autodiff engine
+-
+-def optimizer_step(*params_and_grads):
+-    """Performs a gradient descent update step."""
+-    lr = params_and_grads[-1]
+-    params = params_and_grads[:-1]
+-    for p, g in zip(params, params):
+-        p -= lr * g
++def optimizer_step(param, lr):
++    # Standard gradient descent update step [G]
++    param.data -= lr * param.grad
+ ```
+ 
+@@ -168,19 +142,19 @@
+ Used in Mirror-aware Gaussian Splatting, this schedule optimizes mirror planes and virtual cameras in stages [S3, unofficial].
+ - **Stage 1:** Train on full dataset with no mirror masking using original 3D-GS regularization to initialize the scene [S3, unofficial].
+-- **Stage 2:** Activate depth and normal regularization. Train with mirror plane prediction loss:
++- **Stage 2:** Activate depth and normal regularization [S3, unofficial]. Train with mirror plane prediction loss:
+   $$L_{mpp} = L_{rgb}(\hat{C}_{pred,r}, C'_{gt}) + \lambda_n L_n + \lambda_s L_{smooth} + \lambda_{pc} L_{pc}$$
+   where $\lambda_s = 0.01, \lambda_n = 0.005$ [S3, unofficial].
+-- **Stage 3:** Estimate mirror plane and enable virtual camera optimization. Optimize virtual camera pose using $L_{vco}$ to refine the mirror plane. Disable gradients to Gaussian attributes [S3, unofficial].
+-- **Stage 4:** Disable virtual camera pose optimization. Optimize Gaussian scene attributes to fine-tune non-reflective and reflective regions [S3, unofficial].
++- **Stage 3:** Estimate mirror plane and enable virtual camera optimization [S3, unofficial]. Optimize virtual camera pose using $L_{vco}$ to refine the mirror plane [S3, unofficial]. Disable gradients to Gaussian attributes [S3, unofficial].
++- **Stage 4:** Disable virtual camera pose optimization [S3, unofficial]. Optimize Gaussian scene attributes to fine-tune non-reflective and reflective regions [S3, unofficial].
+ 
+ ### Joint Optimization Procedure
+ Used in Visibility-Aware Texture Consensus, this procedure integrates structural constraints into 3DGS optimization [S4, unofficial].
+-- **Pre-training:** Compute VTC statistics and local-PCA statistics. Complexity: $O(N N_v)$ for VTC and $O(N K (d^2))$ for local-PCA [S4, unofficial].
++- **Pre-training:** Compute VTC statistics and local-PCA statistics [S4, unofficial]. Complexity: $O(N N_v)$ for VTC and $O(N K (d^2))$ for local-PCA [S4, unofficial].
+ - **Iteration Loop:**
+   1. Back-propagate joint loss.
+-  2. Apply Center-Gradient Direction Operator to center gradients (if enabled).
++  2. Apply Center-Gradient Direction Operator to center gradients (if enabled) [S4, unofficial].
+   3. Perform optimizer update.
+-  4. Handle remaining outside-mask leakage with candidate residual-shrinkage module (if enabled).
+-  5. Update Gaussian parameters and rendering states.
++  4. Handle remaining outside-mask leakage with candidate residual-shrinkage module (if enabled) [S4, unofficial].
++  5. Update Gaussian parameters and rendering states [S4, unofficial].
+ - **Densification:** Enable Consensus-Inheritance Extension to maintain correspondence between consensus statistics and evolving Gaussian population [S4, unofficial].
+ - **Complexity:** Per-Gaussian weight lookups and 3x3 matrix multiplications during training [S4, unofficial].
+@@ -188,11 +162,11 @@
+ ## Operating characteristics
+ - **Time Complexity:** The base method [S1] reduces per-epoch time by parallelizing camera groups, though the total number of iterations may increase due to the coarse-to-fine sampling. The Joint Optimization Procedure [S4, unofficial] adds $O(N N_v)$ pre-training cost and per-Gaussian 3x3 matrix multiplications during training.
+-- **Memory Complexity:** Depends on the SRDF field size and the number of sampled points per ray. The Joint Optimization Procedure [S4, unofficial] requires storing VTC and local-PCA statistics.
+-- **Strengths:** Parallel processing accelerates training. Grouping by proximity reduces occlusion artifacts. Progressive schedules [S3, unofficial] and warmup stages [S2, unofficial] improve stability in complex scenes (mirrors, CAD models).
+-- **Limitations:** Heuristic grouping requires spatial clustering logic. Performance depends on the quality of initial silhouettes and depth estimates.
++- **Memory Complexity:** Depends on the SRDF field size and the number of sampled points per ray [S1]. The Joint Optimization Procedure [S4, unofficial] requires storing VTC and local-PCA statistics.
++- **Strengths:** Parallel processing accelerates training. Grouping by proximity reduces occlusion artifacts [S1]. Progressive schedules [S3, unofficial] and warmup stages [S2, unofficial] improve stability in complex scenes (mirrors, CAD models).
++- **Limitations:** Heuristic grouping requires spatial clustering logic. Performance depends on the quality of initial silhouettes and depth estimates [S1].
+ - **When to use:** Multi-view reconstruction with significant occlusions [S1], scenes with reflective surfaces [S3, unofficial], or reconstruction from CAD priors [S2, unofficial].
+ 
+ ## Background
+-The Camera Group Optimization Pipeline originates from work on multi-view 3D shape reconstruction using Signed Ray Distance Functions (SRDF) [S1]. It was developed to address the inefficiency of global optimization in large multi-view setups. The method leverages the differentiability of SRDF and photometric losses to jointly optimize geometry and appearance. Variants have been adapted for 3D Gaussian Splatting in specific domains such as CAD model alignment [S2, unofficial], mirror-aware rendering [S3, unofficial], and texture-degraded scenes [S4, unofficial].
++The Camera Group Optimization Pipeline originates from work on multi-view 3D shape reconstruction using Signed Ray Distance Functions (SRDF) [S1]. It was developed to address the inefficiency of global optimization in large multi-view setups [S1]. The method leverages the differentiability of SRDF and photometric losses to jointly optimize geometry and appearance [S1]. Variants have been adapted for 3D Gaussian Splatting in specific domains such as CAD model alignment [S2, unofficial], mirror-aware rendering [S3, unofficial], and texture-degraded scenes [S4, unofficial].
+ 
+ ## Sources

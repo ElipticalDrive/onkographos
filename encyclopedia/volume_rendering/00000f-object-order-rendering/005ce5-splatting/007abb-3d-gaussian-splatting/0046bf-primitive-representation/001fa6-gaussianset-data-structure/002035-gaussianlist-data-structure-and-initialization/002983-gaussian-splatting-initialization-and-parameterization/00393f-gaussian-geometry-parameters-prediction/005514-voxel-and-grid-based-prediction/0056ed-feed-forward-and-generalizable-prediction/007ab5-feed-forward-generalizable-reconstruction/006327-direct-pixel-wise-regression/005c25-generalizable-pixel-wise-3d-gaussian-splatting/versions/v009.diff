@@ -1,0 +1,240 @@
+--- v008.md
++++ v009.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-**Inputs:** $N$ RGB source images $I \in \mathbb{R}^{H \times W \times 3}$ with known camera poses $C_n$ and scene center $O$ [S1].
++**Inputs:** $N$ RGB source images $I \in \mathbb{R}^{H \times W \times 3}$ with known camera positions $C_n$ and scene center $O$ [S1].
+ **Outputs:** Rendered image $I_{tar}$ at a target viewpoint $C_{tar}$ [S1].
+ 
+@@ -14,5 +14,5 @@
+ 2.  **Correlation Volume:** $C \in \mathbb{R}^{H/2 \times W/2 \times W/2}$ [S1].
+ 3.  **Depth Maps:** $D \in \mathbb{R}^{H \times W}$ [S1].
+-4.  **Gaussian Parameter Maps:** Defined on image planes.
++4.  **Gaussian Parameter Maps:** Defined on image planes [S1].
+     *   Position Map $M_p(x) = \Pi^{-1}_P(x, D(x))$ [S1].
+     *   Color Map $M_c(x) = I(x)$ [S1].
+@@ -24,14 +24,14 @@
+ **Numbered Steps:**
+ 
+-1.  **View Selection:** Given $N$ input images with camera positions $C_n$ and scene center $O$, compute view vectors $V_n = C_n - O$. Calculate dot products between all input view vectors and the target novel view vector $V_{tar} = C_{tar} - O$. Select the two nearest views $I_l$ and $I_r$ as the working set [S1].
+-
+-2.  **Feature Extraction:** Feed rectified source images $I_l, I_r$ into a shared image encoder $E_{img}$ [S1]. The encoder uses residual blocks and downsampling layers. The first convolution layer kernel size is $5 \times 5$ (changed from $7 \times 7$ in RAFT-Stereo), and batch normalization is replaced with group normalization [S1]. Extract dense feature maps $f^s_l, f^s_r \in \mathbb{R}^{H/2 \times W/2 \times D_s}$ for $s=1..S$ [S1]. Set $S=3$ [S1].
++1.  **View Selection:** Given $N$ input images with camera positions $C_n$ and scene center $O$, compute view vectors $V_n = C_n - O$ [S1]. Calculate dot products between all input view vectors and the target novel view vector $V_{tar} = C_{tar} - O$ [S1]. Select the two nearest views $I_l$ and $I_r$ as the working set [S1].
++
++2.  **Feature Extraction:** Feed rectified source images $I_l, I_r$ into a shared image encoder $E_{img}$ [S1]. The encoder uses residual blocks and downsampling layers [S1]. The first convolution layer kernel size is $5 \times 5$ (changed from $7 \times 7$ in RAFT-Stereo), and batch normalization is replaced with group normalization [S1]. Extract dense feature maps $f^s_l, f^s_r \in \mathbb{R}^{H/2 \times W/2 \times D_s}$ for $s=1..S$ [S1]. Set $S=3$ [S1].
+     $$ \langle \{f^s_l\}_{s=1}^S, \{f^s_r\}_{s=1}^S \rangle = E_{img}(I_l, I_r) \quad (5) $$
+ 
+-3.  **Cost Volume Construction:** Compute a 3D correlation volume $C \in \mathbb{R}^{H/2 \times W/2 \times W/2}$ from feature maps $f^S_l, f^S_r$ using matrix multiplication [S1]:
+-    $$ C(f^S_l, f^S_r), \quad C_{ijk} = \sum_h (f^S_l)_{ijh} \cdot (f^S_r)_{ikh} \quad (6) $$
++3.  **Cost Volume Construction:** Compute a 3D correlation volume $C \in \mathbb{R}^{H/2 \times W/2 \times W/2}$ from the highest-resolution feature maps $f^1_l, f^1_r$ using matrix multiplication [S1]:
++    $$ C(f^1_l, f^1_r), \quad C_{ijk} = \sum_h (f^1_l)_{ijh} \cdot (f^1_r)_{ikh} \quad (6) $$
+ 
+ 4.  **Iterative Depth Estimation:** Predict a sequence of depth estimations $\{d^t_l\}_{t=1}^T$ and $\{d^t_r\}_{t=1}^T$ for $T$ iterations by looking up in volume $C$ [S1]. The outputs of the final iteration $(d^T_l, d^T_r)$ are upsampled to full image resolution via convex upsampling to obtain $D_l, D_r$ [S1]. The depth estimation module is formulated as:
+-    $$ \langle D_l, D_r \rangle = \Phi_{depth}(f^S_l, f^S_r, K_l, K_r) \quad (7) $$
++    $$ \langle D_l, D_r \rangle = \Phi_{depth}(f^1_l, f^1_r, K_l, K_r) \quad (7) $$
+     where $K_l, K_r$ are camera intrinsics [S1].
+ 
+@@ -52,21 +52,84 @@
+         $$ M_\alpha(x) = \text{Sigmoid}(h_\alpha(\Gamma(x))) \quad (13) $$
+ 
+-7.  **Aggregation and Rendering:** Unproject Gaussian parameter maps from both source views $I_l$ and $I_r$ to 3D space using their respective depth maps and projection matrices. Aggregate the Gaussians from both views. Render the target viewpoint using differentiable Gaussian splatting [S1].
++7.  **Aggregation and Rendering:** Unproject Gaussian parameter maps from both source views $I_l$ and $I_r$ to 3D space using their respective depth maps and projection matrices [S1]. Aggregate the Gaussians from both views [S1]. Render the target viewpoint using differentiable Gaussian splatting [S1].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-def gps_gaussian(source_images, camera_poses, scene_center, target_camera_pose):
+-    """
+-    source_images: List of N RGB images [H, W, 3]
+-    camera_poses: List of N camera positions [x, y, z]
+-    scene_center: Scene center [x, y, z]
+-    target_camera_pose: Target camera position [x, y, z]
+-    """
++import math
++import numpy as np
++
++def dot(a, b):
++    return sum(x * y for x, y in zip(a, b))
++
++def argsort(values):
++    return sorted(range(len(values)), key=lambda i: values[i])
++
++def image_encoder(I_l, I_r):
++    """Shared encoder with 5x5 conv, GroupNorm, residual blocks, downsampling.
++    Returns list of 3 feature maps at 1/2, 1/4, 1/8 resolution."""
++    # Implementation matches RAFT-Stereo feature encoder architecture [S1]
++    f_l = [conv_block(I_l, kernel=5, norm='group') for _ in range(3)]
++    f_r = [conv_block(I_r, kernel=5, norm='group') for _ in range(3)]
++    return f_l, f_r
++
++def compute_correlation_volume(f_l, f_r):
++    """Compute 3D correlation volume C_ijk = sum_h f_l_ijh * f_r_ikh [S1]."""
++    H, W, D = f_l.shape
++    C = np.zeros((H, W, W))
++    for i in range(H):
++        for j in range(W):
++            for k in range(W):
++                C[i, j, k] = np.sum(f_l[i, j, :] * f_r[i, k, :])
++    return C
++
++def depth_estimator(C, f_l, f_r, K_l, K_r):
++    """Iterative stereo-matching module with convex upsampling [S1]."""
++    # Iterative refinement over T steps [S1]
++    d_l, d_r = iterative_update(C, f_l, f_r)
++    D_l = convex_upsample(d_l)
++    D_r = convex_upsample(d_r)
++    return D_l, D_r
++
++def depth_encoder(D):
++    """Encoder taking depth map as input to complement geometric awareness [S1]."""
++    return conv_block(D, kernel=3, norm='group')
++
++def gaussian_feature_decoder(img_feat, depth_feat):
++    """U-Net like decoder fusing image and depth features [S1]."""
++    fused = np.concatenate([img_feat, depth_feat], axis=-1)
++    return unet_decoder(fused)
++
++def build_projection_matrix(K, pose):
++    """Construct 3x4 projection matrix P from intrinsics K and pose [G]."""
++    P = np.zeros((3, 4))
++    P[:3, :3] = K
++    P[:3, 3] = -K @ pose
++    return P
++
++def unproject_2d_to_3d(shape, D, P):
++    """Back-project 2D pixel coordinates to 3D using depth D and projection P [G]."""
++    H, W = shape[:2]
++    Mp = np.zeros((H, W, 3))
++    for i in range(H):
++        for j in range(W):
++            x, y = j, i
++            z = D[i, j]
++            Mp[i, j] = np.linalg.inv(P[:3, :3]) @ np.array([x, y, z])
++    return Mp
++
++def normalize_heads(R):
++    return R / np.linalg.norm(R, axis=-1, keepdims=True)
++
++def softplus_head(S):
++    return np.log1p(np.exp(S))
++
++def sigmoid_head(A):
++    return 1.0 / (1.0 + np.exp(-A))
++
++def gps_gaussian(source_images, camera_poses, scene_center, target_camera_pose, camera_intrinsics):
+     # 1. View Selection
+     view_vectors = [pos - scene_center for pos in camera_poses]
+     target_view_vector = target_camera_pose - scene_center
+-    
+-    # Calculate dot products and select two nearest views
+     dot_products = [dot(v, target_view_vector) for v in view_vectors]
+     indices = argsort(dot_products)
+@@ -75,67 +138,48 @@
+     I_l = source_images[idx_l]
+     I_r = source_images[idx_r]
+-    K_l = get_intrinsics(camera_poses[idx_l])
+-    K_r = get_intrinsics(camera_poses[idx_r])
++    K_l = camera_intrinsics[idx_l]
++    K_r = camera_intrinsics[idx_r]
+     
+     # 2. Feature Extraction
+-    # E_img: Shared encoder with 5x5 conv, GroupNorm, Residual blocks
+-    # Output: f_l, f_r, each list of 3 feature maps at 1/2, 1/4, 1/8 resolution
+     f_l, f_r = image_encoder(I_l, I_r)
+     
+     # 3. Cost Volume Construction
+-    # Use highest resolution features f_l[0], f_r[0]
+     C = compute_correlation_volume(f_l[0], f_r[0])
+     
+     # 4. Iterative Depth Estimation
+-    # Phi_depth: Iterative stereo-matching module
+     D_l, D_r = depth_estimator(C, f_l[0], f_r[0], K_l, K_r)
+     
+     # 5. Geometric Feature Fusion
+-    # E_depth: Encoder for depth maps
+-    # D_parm: U-Net like decoder
+-    # Concatenate image features (from E_img applied to I) and depth features
+-    img_features = image_encoder_features(I_l) # Reuse or re-extract if needed
+-    depth_features = depth_encoder(D_l)
+-    Gamma_l = gaussian_feature_decoder(img_features, depth_features)
+-    
+-    depth_features_r = depth_encoder(D_r)
+-    img_features_r = image_encoder_features(I_r)
+-    Gamma_r = gaussian_feature_decoder(img_features_r, depth_features_r)
++    img_feat_l = f_l[0]
++    depth_feat_l = depth_encoder(D_l)
++    Gamma_l = gaussian_feature_decoder(img_feat_l, depth_feat_l)
++    
++    img_feat_r = f_r[0]
++    depth_feat_r = depth_encoder(D_r)
++    Gamma_r = gaussian_feature_decoder(img_feat_r, depth_feat_r)
+     
+     # 6. Gaussian Parameter Map Generation
+-    # Heads: h_r, h_s, h_alpha (2 conv layers each)
+-    # Projection Matrix P from K and pose
+     P_l = build_projection_matrix(K_l, camera_poses[idx_l])
+     P_r = build_projection_matrix(K_r, camera_poses[idx_r])
+     
+-    # Position Map
+     M_p_l = unproject_2d_to_3d(I_l.shape, D_l, P_l)
+     M_p_r = unproject_2d_to_3d(I_r.shape, D_r, P_r)
+     
+-    # Color Map
+     M_c_l = I_l
+     M_c_r = I_r
+     
+-    # Rotation Map
+-    Rot_l = normalize_heads(h_rotation(Gamma_l))
+-    Rot_r = normalize_heads(h_rotation(Gamma_r))
+-    
+-    # Scaling Map
+-    Scale_l = softplus_head(h_scaling(Gamma_l))
+-    Scale_r = softplus_head(h_scaling(Gamma_r))
+-    
+-    # Opacity Map
+-    Alpha_l = sigmoid_head(h_opacity(Gamma_l))
+-    Alpha_r = sigmoid_head(h_opacity(Gamma_r))
++    Rot_l = normalize_heads(conv_block(Gamma_l, kernel=3))
++    Rot_r = normalize_heads(conv_block(Gamma_r, kernel=3))
++    
++    Scale_l = softplus_head(conv_block(Gamma_l, kernel=3))
++    Scale_r = softplus_head(conv_block(Gamma_r, kernel=3))
++    
++    Alpha_l = sigmoid_head(conv_block(Gamma_l, kernel=3))
++    Alpha_r = sigmoid_head(conv_block(Gamma_r, kernel=3))
+     
+     # 7. Aggregation and Rendering
+-    # Create 3D Gaussians from maps
+     Gaussians_l = create_gaussians(M_p_l, M_c_l, Rot_l, Scale_l, Alpha_l)
+     Gaussians_r = create_gaussians(M_p_r, M_c_r, Rot_r, Scale_r, Alpha_r)
+-    
+-    # Aggregate
+     All_Gaussians = Gaussians_l + Gaussians_r
+-    
+-    # Render
+     I_tar = differentiable_splatting(All_Gaussians, target_camera_pose)
+     
+@@ -155,16 +199,16 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Occlusion:** When target regions are invisible in one or both source views, depth ambiguity occurs. GPS-Gaussian alleviates this using human priors learned from massive human images [S1].
+-*   **Unstable Depth Estimation:** Unstable depth estimation in early training steps strongly impacts Gaussian parameter regression. Mitigation: Pre-train the depth estimation module for 40k iterations before joint training [S1].
++*   **Occlusion:** When target regions are invisible in one or both source views, depth ambiguity occurs [S1]. GPS-Gaussian alleviates this using human priors learned from massive human images [S1].
++*   **Unstable Depth Estimation:** Unstable depth estimation in early training steps strongly impacts Gaussian parameter regression [S1]. Mitigation: Pre-train the depth estimation module for 40k iterations before joint training [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The source view computation (depth estimation and Gaussian parameter map regression) dominates the run-time. Novel view rendering is extremely fast at 0.8 ms per view [S1]. Total time for $n$ novel views is $T = T_{src} + n \times T_{novel}$ [S1].
++*   **Time Complexity:** The source view computation (depth estimation and Gaussian parameter map regression) dominates the run-time [S1]. Novel view rendering is extremely fast at 0.8 ms per view [S1]. Total time for $n$ novel views is $T = T_{src} + n \times T_{novel}$ [S1].
+ *   **Memory Complexity:** Not given in the sources.
+ *   **Measured Performance:** On an RTX 3090 GPU with 10 concurrent novel views, GPS-Gaussian takes 35 ms total, compared to 124 ms for FloRen and 1261 ms for ENeRF [S1].
+ *   **Quality:** PSNR 25.57, SSIM 0.898, LPIPS 0.112 on THuman2.0 [S1].
+ *   **Strengths:** Real-time novel view synthesis (2K resolution > 25 FPS), instant inference without per-subject optimization, handles sparse camera setups better than 3D-GS [S1].
+-*   **Limitations:** Relies on human priors, potentially limiting generalization to non-human subjects without retraining. Requires known camera poses for view selection [S1].
+-*   **When to use:** Real-time human novel view synthesis from sparse views.
+-*   **When not to use:** Scenes with significant non-diffuse reflections (color map assumes diffuse) or non-human subjects without adaptation.
++*   **Limitations:** Relies on human priors, potentially limiting generalization to non-human subjects without retraining [S1]. Requires known camera poses for view selection [S1].
++*   **When to use:** Real-time human novel view synthesis from sparse views [S1].
++*   **When not to use:** Scenes with significant non-diffuse reflections (color map assumes diffuse) or non-human subjects without adaptation [S1].
+ 
+ ## Background

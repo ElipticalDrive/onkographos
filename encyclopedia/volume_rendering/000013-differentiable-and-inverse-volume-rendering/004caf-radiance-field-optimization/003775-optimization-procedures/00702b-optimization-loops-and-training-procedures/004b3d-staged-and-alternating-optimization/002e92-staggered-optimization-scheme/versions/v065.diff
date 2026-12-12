@@ -1,0 +1,167 @@
+--- v064.md
++++ v065.md
+@@ -26,5 +26,5 @@
+ *   Learning rate $\eta$ [S1, unofficial].
+ *   Laplacian regularization weight $\lambda = 50$ [S1, unofficial].
+-*   Optimizer: Adam (for both shape and PSF) [S1, unofficial].
++*   Optimizer: AdamUniform for shape, Adam for PSF [S1, unofficial].
+ *   Narrow-band threshold: Applied during backward computation for efficiency [S1, unofficial].
+ 
+@@ -41,7 +41,5 @@
+         4.  Update vertex positions $v$ using the regularized update rule:
+             $$ v \leftarrow v - \eta (1 + \lambda L)^{-2} \frac{\partial L}{\partial v} $$
+-            To avoid explicit memory-intensive inversion of $(1 + \lambda L)^{-2}$ for large $n_v$, solve the linear system:
+-            $$ (1 + \lambda L)^{-2} A = \frac{\partial L}{\partial v} $$
+-            for $A$ using GPU-parallelized sparse Cholesky decomposition, then set $v \leftarrow v - \eta A$ [S1, unofficial].
++            To avoid explicit memory-intensive inversion of $(1 + \lambda L)^{-2}$ for large $n_v$, solve the equivalent linear system $(1 + \lambda L)^2 A = \frac{\partial L}{\partial v}$ for $A$ using GPU-parallelized sparse Cholesky decomposition, then set $v \leftarrow v - \eta A$ [S1, unofficial].
+         5.  Keep PSF parameters fixed [S1, unofficial].
+     *   **Step B: PSF Optimization**
+@@ -69,5 +67,5 @@
+         mesh: Nonmanifold multimaterial mesh object with vertices v and Laplacian L.
+         I_GT: Ground truth image.
+-        psf_params: Current PSF parameters (e.g., covariance matrix Sigma).
++        psf_params: Current PSF parameters (e.g., covariance matrix Sigma) and Adam state.
+         num_iterations: Total number of optimization steps.
+         eta: Learning rate.
+@@ -78,76 +76,87 @@
+         psf_params: Optimized PSF parameters.
+     """
++    beta1, beta2, epsilon = 0.9, 0.999, 1e-8
+     for i in range(num_iterations):
+         # --- Step A: Shape Optimization ---
+-        # 1. Compute FT using narrow-band approximation for efficiency
+-        # Note: narrow_band_ft returns the rendered image I and potentially gradients
+-        # depending on the specific differentiable renderer implementation.
+-        # Here we assume a function that computes I and dL/dv given the mesh and PSF.
++        # 1. Compute rendered image I using narrow-band FT approximation
++        I = compute_render_narrow_band(mesh, psf_params)
+         
+-        # Compute rendered image I using narrow-band FT
+-        I = render_narrow_band(mesh, psf_params)
+-        
+-        # Compute Loss L = <I - I_GT, I - I_GT> / <I_GT, I_GT>
+-        # Normalized Frobenius inner product
+-        numerator = frobenius_inner_product(I - I_GT, I - I_GT)
+-        denominator = frobenius_inner_product(I_GT, I_GT)
++        # 2. Compute loss L = <I - I_GT, I - I_GT> / <I_GT, I_GT>
++        def normalized_frobenius_inner_product(A, B):
++            N = A.shape[0] * A.shape[1]
++            return sum(A[r][c] * B[r][c] for r in range(N) for c in range(N)) / N
++        numerator = normalized_frobenius_inner_product(I - I_GT, I - I_GT)
++        denominator = normalized_frobenius_inner_product(I_GT, I_GT)
+         L = numerator / denominator
+         
+-        # Compute gradient of L w.r.t vertex positions v
+-        # This requires the backward pass of the narrow-band FT
++        # 3. Compute gradient dL/dv via backward pass of narrow-band FT
+         dL_dv = compute_gradient_shape(mesh, I, I_GT, psf_params)
+         
+-        # Solve linear system (1 + lambda*L)^-2 * A = dL/dv
+-        # Using sparse Cholesky decomposition
+-        # Construct Laplacian matrix L_mat (1 + lambda * mesh.Laplacian)
+-        L_mat = identity(mesh.num_vertices) + lambda_reg * mesh.Laplacian_matrix()
++        # 4. Solve (1 + lambda*L)^2 A = dL/dv for A using sparse Cholesky
++        L_mat = compute_identity(mesh.num_vertices) + lambda_reg * mesh.Laplacian_matrix()
++        C = compute_cholesky(L_mat)
++        y = solve_triangular(C, dL_dv, lower=True)
++        z = solve_triangular(C.T, y, lower=False)
++        A = solve_triangular(C, z, lower=True)
+         
+-        # We need to solve (L_mat^-2) * A = dL/dv
+-        # This is equivalent to L_mat^-2 * A = dL/dv
+-        # Let B = L_mat^-1. Then B * B * A = dL/dv.
+-        # Solve L_mat * X = dL/dv for X
+-        X = sparse_cholesky_solve(L_mat, dL_dv)
+-        # Solve L_mat * A = X for A
+-        A = sparse_cholesky_solve(L_mat, X)
++        # 5. Update vertices
++        mesh.vertices = mesh.vertices - eta * A
++        # PSF kept fixed
++
++        # --- Step B: PSF Optimization ---
++        # 1. Compute rendered image I_exact using exact FT (all frequencies)
++        I_exact = compute_render_exact(mesh, psf_params)
+         
+-        # Update vertex positions
+-        mesh.vertices = mesh.vertices - eta * A
++        # 2. Compute loss L0 = ||I_exact - I_GT||_2
++        L0 = compute_l2_norm(I_exact - I_GT)
+         
+-        # --- Step B: PSF Optimization ---
+-        # 1. Compute FT using exact method to avoid bias
+-        I_exact = render_exact(mesh, psf_params)
+-        
+-        # Compute Loss L0 = ||I - I_GT||_2
+-        L0 = l2_norm(I_exact - I_GT)
+-        
+-        # Compute gradient of L0 w.r.t PSF parameters (Sigma)
++        # 3. Compute gradient dL0/dSigma
+         dL0_dSigma = compute_gradient_psf(mesh, I_exact, I_GT, psf_params)
+         
+-        # Update PSF parameters using Adam optimizer
+-        psf_params = adam_update(psf_params, dL0_dSigma, psf_params.momentum, psf_params.velocity)
++        # 4. Update Sigma using Adam optimizer
++        psf_params.m = beta1 * psf_params.m + (1 - beta1) * dL0_dSigma
++        psf_params.v = beta2 * psf_params.v + (1 - beta2) * dL0_dSigma ** 2
++        m_hat = psf_params.m / (1 - beta1 ** (i + 1))
++        v_hat = psf_params.v / (1 - beta2 ** (i + 1))
++        psf_params.Sigma = psf_params.Sigma - eta * m_hat / (sqrt(v_hat) + epsilon)
++        # Shape kept fixed
+         
+     return mesh, psf_params
+ 
+-def frobenius_inner_product(A, B):
+-    """Compute normalized Frobenius inner product: (1/N) * tr(A^T B)"""
+-    # Assuming A and B are images (H x W)
+-    N = A.shape[0] * A.shape[1]
+-    return np.trace(A.T @ B) / N
++def compute_render_narrow_band(mesh, psf_params):
++    # Returns rendered image I using narrow-band FT approximation
++    return forward_pass_narrow_band(mesh, psf_params)
+ 
+-def l2_norm(A):
+-    """Compute L2 norm of image A"""
+-    return np.sqrt(np.sum(A**2))
++def compute_gradient_shape(mesh, I, I_GT, psf_params):
++    # Returns gradient of loss w.r.t vertex positions via backward pass
++    return backward_pass_narrow_band(mesh, I, I_GT, psf_params)
+ 
+-def sparse_cholesky_solve(L_mat, b):
+-    """
+-    Solve L_mat * x = b using sparse Cholesky decomposition.
+-    L_mat is assumed to be positive definite.
+-    """
+-    # In practice, this would use a library like scipy.sparse.linalg or a GPU solver
+-    # Here we represent the logic
+-    L = scipy.sparse.linalg.cholesky(L_mat, lower=True)
+-    y = scipy.sparse.linalg.solve_triangular(L, b, lower=True)
+-    x = scipy.sparse.linalg.solve_triangular(L.T, y, lower=False)
++def compute_render_exact(mesh, psf_params):
++    # Returns rendered image I using exact FT across all frequencies
++    return forward_pass_exact(mesh, psf_params)
++
++def compute_gradient_psf(mesh, I, I_GT, psf_params):
++    # Returns gradient of loss w.r.t PSF parameters via backward pass
++    return backward_pass_exact(mesh, I, I_GT, psf_params)
++
++def compute_cholesky(M):
++    # Returns lower triangular matrix C such that M = C @ C.T
++    return cholesky_decomposition(M)
++
++def solve_triangular(L, b, lower):
++    # Solves L @ x = b for x using forward/backward substitution
++    if lower:
++        x = forward_substitution(L, b)
++    else:
++        x = backward_substitution(L, b)
+     return x
++
++def compute_l2_norm(A):
++    # Returns sqrt(sum(A^2))
++    return sqrt(sum(A[r][c]**2 for r in range(A.shape[0]) for c in range(A.shape[1])))
++
++def compute_identity(n):
++    # Returns n x n identity matrix
++    return [[1 if i == j else 0 for j in range(n)] for i in range(n)]
+ ```
+ 

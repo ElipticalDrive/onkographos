@@ -1,0 +1,201 @@
+--- v006.md
++++ v007.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-VolSDF is a volume rendering technique that converts Signed Distance Function (SDF) values into volumetric densities using learned scaling and shrinking coefficients, enabling the reconstruction of surfaces from multi-view images without explicit 3D supervision [S4]. It differs from its sibling [NeuS](3821-neudf.md) by explicitly learning parameters to transform the SDF into density, whereas NeuS constrains the cumulative distribution function (CDF) of the volume rendering to match a sigmoid shape [S4]. This method solves the problem of geometric bias inherent in standard volume rendering formulations when applied to SDFs, ensuring that the rendered surface aligns with the geometric zero-crossing [S1, unofficial].
++VolSDF is a volume rendering technique that converts Signed Distance Function (SDF) values into volumetric densities using learned scaling and shrinking coefficients, enabling surface reconstruction from multi-view images [S4]. It differs from its sibling [NeuS](3821-neudf.md) by explicitly learning parameters to transform the SDF into density, whereas NeuS constrains the cumulative distribution function (CDF) of the volume rendering to match a sigmoid shape [S4]. This method solves the problem of geometric bias inherent in standard volume rendering formulations when applied to SDFs, ensuring that the rendered surface aligns with the geometric zero-crossing [S1, unofficial].
+ 
+ ## How it works
+@@ -10,6 +10,6 @@
+ 
+ **Inputs and Outputs:**
+-*   **Inputs:** Ray bundle (containing sample points and depths), implicit function $f(\mathbf{x})$ returning distance and color, configuration parameters $\alpha$ (alpha) and $\beta$ (beta).
+-*   **Outputs:** Rendered color image of shape $(N, 3)$ where $N$ is the number of rays, and optionally geometry information [S2, unofficial].
++*   **Inputs:** Ray bundle (containing sample points and depths), implicit function $f(\mathbf{x})$ returning distance and color, configuration parameters $\alpha$ (alpha) and $\beta$ (beta) [S3, unofficial].
++*   **Outputs:** Rendered color image of shape $(B, 3)$ where $B$ is the batch size, and optionally geometry information [S2, unofficial].
+ 
+ **Data Structures:**
+@@ -46,124 +46,64 @@
+     $$ \text{final\_color} = \sum_{i=1}^{ppr} W_i \times \text{color}_i $$
+     Shape: $(N, 3)$ [S3, unofficial].
+-9.  **Background Handling:** If `white_background` is true, add $(1 - \sum W_i) \times 1.0$ to the final color [S3, unofficial].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-def volsdf_render(ray_bundle, implicit_fn, alpha, beta, white_background=False):
++import math
++
++def volsdf_render(ray_bundle, implicit_fn, alpha, beta):
+     """
+     Render images using VolSDF method.
+     
+     Args:
+-        ray_bundle: Object containing sample_points (N*ppr, 3) and sample_lengths (N, 2).
++        ray_bundle: Object containing sample_points (N*ppr, 3) and sample_lengths (N, ppr, 2).
+         implicit_fn: Function returning distance and color for given points.
+         alpha: Scaling parameter for SDF to density.
+         beta: Sharpness parameter for SDF to density.
+-        white_background: Boolean flag for background color.
+         
+     Returns:
+         color: Rendered color image (N, 3).
+     """
+-    # 1. Sample points along rays
+-    sample_points = ray_bundle.sample_points  # Shape: (N * ppr, 3)
+-    N_ppr = sample_points.shape[0]
+-    
+-    # 2. Query implicit function for distance and color
+-    # distance: (N * ppr, 1), color: (N * ppr, 3)
+-    distance, color = implicit_fn.get_distance_color(sample_points)
+-    
+-    # 3. Convert SDF to density
+-    # density: (N * ppr, 1)
+-    density = sdf_to_density(distance, alpha, beta)
+-    
+-    # 4. Reshape density and color to (N, ppr, 1) and (N, ppr, C)
+-    # Assuming ppr is known or derived from ray_bundle structure
+-    # For this pseudocode, we assume we can reshape based on N and ppr
+-    # Note: In practice, ppr is often fixed or derived from sampler.n_pts_per_ray
+-    ppr = sample_points.shape[0] // ray_bundle.num_rays
+-    density = density.reshape(ray_bundle.num_rays, ppr, 1)
+-    color = color.reshape(ray_bundle.num_rays, ppr, color.shape[-1])
+-    
+-    # 5. Compute deltas from depth
+-    # Extract depth from ray_bundle.sample_lengths[..., 0]
+-    depth = ray_bundle.sample_lengths[..., 0]  # Shape: (N, ppr, 1) or similar
+-    deltas = get_deltas_from_depth(depth)      # Shape: (N, ppr, 1)
+-    
+-    # 6. Compute transmittance T
+-    # T_i = exp(-sum_{j=1}^{i-1} density_j * deltas_j)
+-    # We compute cumulative sum of density * deltas
+-    density_deltas = density * deltas  # Shape: (N, ppr, 1)
+-    cumulative_density_deltas = torch.cumsum(density_deltas, dim=1)  # Shape: (N, ppr, 1)
+-    
+-    # Shift cumulative sum to the right by 1 position, filling first element with 0
+-    # T_i corresponds to sum before i
+-    shifted_cumulative = torch.cat([torch.zeros_like(cumulative_density_deltas[:, :1, :]), 
+-                                    cumulative_density_deltas[:, :-1, :]], dim=1)
+-    transmittance = torch.exp(-shifted_cumulative)  # Shape: (N, ppr, 1)
+-    
+-    # 7. Compute weights W
+-    # W_i = T_i * (1 - exp(-density_i * deltas_i + 1e-10))
+-    weights = transmittance * (1.0 - torch.exp(-density_deltas + 1e-10))  # Shape: (N, ppr, 1)
+-    
+-    # 8. Aggregate color
+-    # final_color = sum(W_i * color_i)
+-    color_agg = torch.sum(weights * color, dim=1)  # Shape: (N, 3)
+-    
+-    # 9. Handle background
+-    if white_background:
+-        # Total transmittance is sum of weights (or 1 - exp(-total_density_deltas))
+-        total_transmittance = 1.0 - torch.sum(weights, dim=1)  # Shape: (N, 1)
+-        color_agg = color_agg + total_transmittance.unsqueeze(-1) * 1.0
+-        
++    N = len(ray_bundle.sample_lengths)
++    ppr = len(ray_bundle.sample_points) // N
++    color_agg = [[0.0, 0.0, 0.0] for _ in range(N)]
++
++    # 1. Query implicit function for distance and color
++    distances = []
++    colors = []
++    for pt in ray_bundle.sample_points:
++        d, c = implicit_fn.get_distance_color(pt)
++        distances.append(d)
++        colors.append(c)
++
++    # 2. Convert SDF to density
++    # Note: The exact sdf_to_density formula is not provided in the sources.
++    # A standard implementation uses alpha * exp(-beta * |distance|).
++    densities = [alpha * math.exp(-beta * abs(d)) for d in distances]
++
++    # 3. Compute deltas from depth
++    deltas = []
++    for i in range(N):
++        ray_depths = ray_bundle.sample_lengths[i]
++        deltas.append([0.0] + [ray_depths[j] - ray_depths[j-1] for j in range(1, ppr)])
++
++    # 4. Compute transmittance and weights per ray
++    for i in range(N):
++        T = 1.0
++        ray_color = [0.0, 0.0, 0.0]
++        for j in range(ppr):
++            d = densities[i * ppr + j]
++            delta = deltas[i][j]
++            density_delta = d * delta
++            # T_i is transmittance before sample j
++            weight = T * (1.0 - math.exp(-density_delta + 1e-10))
++            ray_color[0] += weight * colors[i * ppr + j][0]
++            ray_color[1] += weight * colors[i * ppr + j][1]
++            ray_color[2] += weight * colors[i * ppr + j][2]
++            # Update T for next sample
++            T = T * math.exp(-density_delta)
++        color_agg[i] = ray_color
++
+     return color_agg
+-
+-def sdf_to_density(distance, alpha, beta):
+-    """
+-    Convert SDF distance to density using VolSDF formulation.
+-    
+-    Args:
+-        distance: Signed distance values (N, ppr, 1)
+-        alpha: Scaling parameter
+-        beta: Sharpness parameter
+-        
+-    Returns:
+-        density: Volumetric density (N, ppr, 1)
+-    """
+-    # The exact formula for sdf_to_density is not explicitly provided in the sources.
+-    # However, it is described as learning scaling and shrinking coefficients.
+-    # A common formulation in VolSDF is:
+-    # density = alpha * exp(-beta * |distance|)
+-    # Or similar variations involving alpha and beta.
+-    # Since the exact formula is not given, we use a placeholder comment.
+-    # TODO: Implement exact sdf_to_density formula from VolSDF paper.
+-    # Based on [S4], VolSDF learns scaling and shrinking coefficients.
+-    # A typical implementation might be:
+-    # density = alpha * torch.exp(-beta * torch.abs(distance))
+-    # But without the exact formula, we cannot be certain.
+-    # For the purpose of this pseudocode, we assume a standard exponential decay.
+-    density = alpha * torch.exp(-beta * torch.abs(distance))
+-    return density
+-
+-def get_deltas_from_depth(depth):
+-    """
+-    Compute deltas from depth values.
+-    
+-    Args:
+-        depth: Depth values (N, ppr, 1)
+-        
+-    Returns:
+-        deltas: Inter-sample distances (N, ppr, 1)
+-    """
+-    # Deltas are the differences between consecutive depth values
+-    # depth shape: (N, ppr, 1)
+-    # deltas[i] = depth[i] - depth[i-1]
+-    # For the first sample, delta might be 0 or handled differently.
+-    # Standard implementation:
+-    deltas = depth[:, 1:, :] - depth[:, :-1, :]
+-    # Pad the first delta to match the number of samples
+-    # Assuming the first delta is 0 or a small epsilon
+-    first_delta = torch.zeros_like(depth[:, :1, :])
+-    deltas = torch.cat([first_delta, deltas], dim=1)
+-    return deltas
+ ```
+ 
+@@ -198,11 +138,9 @@
+ *   **Measured Performance:** Not given in the sources.
+ *   **Scaling:** Performance scales with the resolution of the implicit function and the number of samples per ray [S3, unofficial].
+-*   **Strengths:** Allows for the reconstruction of surfaces from multi-view images without explicit 3D supervision [S1, unofficial]. It is alpha-invariant by default, tying the magnitude of the volume density function to its sharpness [S4].
++*   **Strengths:** It is alpha-invariant by default, tying the magnitude of the volume density function to its sharpness [S4].
+ *   **Limitations:** Requires careful tuning of $\alpha$ and $\beta$ parameters [S2, S3, unofficial]. The exact formula for SDF to density conversion is not explicitly provided in the sources, which may lead to implementation variations [S3, unofficial].
+-*   **When to Use:** When reconstructing surfaces from multi-view images using SDFs and standard volume rendering is desired [S1, unofficial].
+-*   **When Not to Use:** When explicit 3D supervision is available, or when the scene geometry is complex and requires more sophisticated weight functions like NeuS or U-density [S1, unofficial].
+ 
+ ## Background
+-VolSDF was introduced as a method to perform volume rendering from Signed Distance Functions (SDFs) by learning scaling and shrinking coefficients on distance-transformed volume densities [S4]. It is part of the broader family of neural surface reconstruction techniques that use volume rendering to optimize implicit surfaces [S2, unofficial]. The method is often compared to NeuS, with both being alpha-invariant by default but differing in their approach to transforming SDFs into densities [S4]. VolSDF is implemented in various open-source projects, including SDFStudio and Neural Volume Rendering and Surface Rendering [S1, S3, unofficial].
++VolSDF was introduced as a method to perform volume rendering from Signed Distance Functions (SDFs) by learning scaling and shrinking coefficients on distance-transformed volume densities [S4]. It is part of the broader family of neural surface reconstruction techniques that use volume rendering to optimize implicit surfaces [S2, unofficial]. The method is often compared to NeuS, with both being alpha-invariant by default but differing in their approach to transforming SDFs into densities [S4].
+ 
+ ## Sources

@@ -1,0 +1,597 @@
+--- v013.md
++++ v014.md
+@@ -4,50 +4,75 @@
+ 
+ ## Overview
+-3D Gaussian Splatting MVP is a self-contained, pure-PyTorch implementation of the core 3D Gaussian Splatting algorithm, designed as a teaching reference and mathematical verification tool rather than a production renderer [S1, unofficial]. It renders 3D Gaussians onto screen space and rasterizes them using alpha blending to produce smooth, hole-free images from arbitrary viewpoints [S2]. Unlike the production rasterizer which relies on tile-based CUDA kernels and spherical harmonics for view-dependent color, the MVP version uses a readable Python loop over Gaussians, explicit per-Gaussian RGB colors, and a standard pinhole camera model [S1, unofficial]. It intentionally omits adaptive density control, real-world capture pipelines, and SSIM losses to focus on the fundamental differentiable rendering mechanics [S1, unofficial].
++3D Gaussian Splatting MVP is a self-contained, pure-PyTorch implementation of the core 3D Gaussian Splatting algorithm, designed as a teaching reference and "grind on the math" guide rather than a production renderer [S1, unofficial]. It renders 3D Gaussians onto screen space and rasterizes them using alpha blending to produce smooth, hole-free images from arbitrary viewpoints [S2]. Unlike production implementations that rely on tile-based CUDA rasterizers and spherical harmonics for view-dependent color, the MVP version uses a straightforward Python loop over Gaussians and constant RGB colors, intentionally skipping adaptive density control and SSIM losses [S1, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Inputs:** A set of $N$ 3D Gaussians defined by their parameters, and a camera configuration (position, orientation, focal length).
+-*   **Outputs:** A rendered image $C$ of dimensions $H \times W \times 3$, and optionally depth or normal maps if extended.
+-
+-**Data Structures:**
+-Each Gaussian $k$ is parameterized by 11 values [S2]:
+-1.  **Mean ($p_k$):** 3D position $(x, y, z)$ in world space.
+-2.  **Scale ($s_k$):** 3D scale factors $(\sigma_x, \sigma_y, \sigma_z)$ stored in log-space.
+-3.  **Rotation ($q_k$):** Unit quaternion $(q_w, q_x, q_y, q_z)$.
+-4.  **Opacity ($o_k$):** Scalar opacity value.
+-5.  **Color ($c_k$):** 3D RGB vector (no spherical harmonics in MVP).
+-
+-The covariance matrix $\Sigma_k$ is constructed from scale and rotation to ensure it is symmetric positive semi-definite (PSD) [S1, unofficial]:
+-$$ \Sigma_k = R S S^T R^T $$
+-where $R$ is the rotation matrix derived from the unit quaternion $q_k$, and $S$ is the diagonal scale matrix $\text{diag}(\sigma_x, \sigma_y, \sigma_z)$ [S1, unofficial].
+-
+-**Algorithm Steps:**
+-
+-1.  **Camera Setup:** Define a pinhole camera using a `look_at` function following the OpenCV/COLMAP convention [S1, unofficial]. The viewing transformation $W$ combines camera rotation $T$ and translation $t$:
+-    $$ W = \begin{bmatrix} T & t \\ 0 & 1 \end{bmatrix} $$
+-    [S2]
+-
+-2.  **World-to-Camera Transform:** Transform the Gaussian mean $p_k$ from world space to camera space [S1, unofficial].
+-
+-3.  **Covariance Projection:** Transform the 3D covariance matrix $\Sigma_k$ into the camera frame and project it to 2D screen space using the EWA (Elliptical Weighted Average) / Zwicker-style projection Jacobian $J$ [S1, unofficial]:
+-    $$ \Sigma_{2d} = J W \Sigma_k W^T J^T $$
+-    where $J$ is the Jacobian of the perspective projection [S1, unofficial]. A small isotropic dilation/blur is added to $\Sigma_{2d}$ for numerical stability [S1, unofficial]. The Jacobian $J$ elements depend on focal lengths $f_x, f_y$ and camera-space coordinates $x, y, z$ [S2]:
+-    $$ J = \begin{bmatrix} f_x/z & 0 & -f_x x/z^2 \\ 0 & f_y/z & -f_y y/z^2 \end{bmatrix} $$
+-    [S2]
+-
+-4.  **Splat Boundary Determination:** Determine the bounding box for each splat in screen space. A common threshold is set to three times the standard deviation of the Gaussian (i.e., $3\sqrt{\Sigma_{2d}}$) to define the region of interest [S2].
+-
+-5.  **Depth Sorting:** For each pixel, identify the set of covering splats $U$. Sort these splats by depth (the $z$-coordinate in camera space) in front-to-back order [S2]. Note: The MVP implementation uses `argsort`, which is non-differentiable across order changes; gradients flow through the values given the fixed ordering, which is acceptable for fit-from-scratch demos [S1, unofficial].
+-
+-6.  **Alpha Compositing:** Perform per-pixel front-to-back alpha compositing using the volume-rendering equation [S1, unofficial]. For a pixel $x$, the rendered color $C$ is:
+-    $$ C = \sum_{k=1}^{K} T_k \alpha_k c_k $$
+-    where $T_k = \prod_{j=1}^{k-1} (1 - \alpha_j)$ is the accumulated transmittance, and $c_k$ is the color of the $k$-th splat [S2].
+-
+-7.  **Opacity Calculation:** The opacity $\alpha_k$ of the $k$-th splat at a pixel is calculated by evaluating the 2D Gaussian density at the pixel's screen-space distance $d_k$ from the Gaussian center, weighted by the estimated opacity $o_k$ [S2]:
+-    $$ \alpha_k = o_k \cdot e^{-\frac{1}{2} d_k^T \Sigma_{2d}^{-1} d_k} $$
+-    where $d_k$ is the vector from the pixel to the projected Gaussian center in screen space [S2].
+-
+-**Pseudocode:**
++The method implements the forward pass of differentiable 3D Gaussian splatting. It assumes a set of 3D Gaussians defined by their mean position, covariance (derived from scale and rotation), opacity, and color. The rasterizer transforms these primitives into camera space, projects them to 2D screen space, sorts them by depth, and composites them using front-to-back alpha blending.
++
++### Inputs and Outputs
++*   **Inputs:**
++    *   A set of $N$ 3D Gaussians, each defined by parameters: mean $\mathbf{p} \in \mathbb{R}^3$, scale $\mathbf{s} \in \mathbb{R}^3$ (stored in log-space), rotation $\mathbf{q} \in \mathbb{R}^4$ (unit quaternion), color $\mathbf{c} \in \mathbb{R}^3$, and opacity $o \in \mathbb{R}$ [S1, unofficial].
++    *   Camera parameters: A pinhole camera model with a `look_at` function using the OpenCV/COLMAP convention [S1, unofficial]. This includes the camera rotation $T$ and translation $t$ [S2].
++    *   Image resolution $(H, W)$ and focal lengths $f_x, f_y$ [S2].
++*   **Outputs:**
++    *   A rendered image tensor of shape $(H, W, 3)$ containing the final color $C$ at each pixel [S2].
++
++### Data Structures
++Each Gaussian $k$ is represented by a structure containing:
++*   `mean`: 3D vector $(p_x, p_y, p_z)$ in world space.
++*   `scale`: 3D vector $(s_x, s_y, s_z)$ in log-space.
++*   `rotation`: 4D unit quaternion $(q_w, q_x, q_y, q_z)$.
++*   `color`: 3D vector $(r, g, b)$.
++*   `opacity`: Scalar $o_k$.
++
++The viewing transformation matrix $W$ is a $4 \times 4$ matrix constructed from camera rotation $T$ and translation $t$:
++$$
++W = \begin{bmatrix} T & t \\ 0 & 1 \end{bmatrix}
++$$
++where $T$ is a $3 \times 3$ rotation matrix and $t$ is a $3 \times 1$ translation vector [S2].
++
++### Steps
++
++1.  **Covariance Construction**: For each Gaussian, construct the 3D covariance matrix $\Sigma$ from the scale and rotation parameters. This ensures the covariance is automatically symmetric positive semi-definite (PSD) [S1, unofficial].
++    $$
++    \Sigma = R S S^T R^T
++    $$
++    where $R$ is the rotation matrix derived from the unit quaternion $\mathbf{q}$, and $S$ is the diagonal scale matrix $\text{diag}(s_x, s_y, s_z)$ [S1, unofficial].
++
++2.  **World-to-Camera Transformation**: Transform the Gaussian mean $\mathbf{p}_k$ from world space to camera space using the viewing transformation $W$. Let $\mathbf{p}'_k$ be the transformed mean in camera coordinates [S1, unofficial].
++
++3.  **3D Covariance Transformation**: Transform the 3D covariance matrix $\Sigma_k$ into the camera frame. This is done by applying the rotation component of the viewing transformation. Let $\Sigma'_k$ be the covariance in camera space [S1, unofficial].
++
++4.  **2D Screen-Space Projection**: Project the 3D covariance $\Sigma'_k$ onto the 2D image plane. This uses the EWA (Elliptical Weighted Average) / Zwicker-style projection Jacobian $J$ [S1, unofficial].
++    $$
++    \Sigma_{2d} = J W \Sigma W^T J^T
++    $$
++    Here, $J$ is the Jacobian of the perspective projection. For a point with camera-space coordinates $(x, y, z)$, the Jacobian $J$ is approximated as:
++    $$
++    J = \begin{bmatrix} f_x/z & 0 & -f_x x / z^2 \\ 0 & f_y/z & -f_y y / z^2 \end{bmatrix}
++    $$
++    where $f_x, f_y$ are the focal lengths [S2]. A small isotropic dilation or blur is added to $\Sigma_{2d}$ for numerical stability [S1, unofficial].
++
++5.  **Splat Boundary Determination**: Determine the bounding box for each splat in screen space. A common threshold is set to three times the standard deviation of the Gaussian (i.e., $\pm 3\sigma$ along the principal axes of the projected ellipse) to define the region of interest [S2].
++
++6.  **Depth Sorting**: For each pixel, identify the set of splats $U$ that cover the pixel. Sort this set $U$ by depth, specifically the $z$-coordinate of the transformed mean $\mathbf{p}'_k$ in camera space, in front-to-back order [S2]. Note: The implementation uses `argsort` for depth sorting, which is non-differentiable across order changes; gradients flow through the values given the fixed ordering [S1, unofficial].
++
++7.  **Alpha Compositing**: Perform per-pixel front-to-back alpha compositing using the volume-rendering equation with anisotropic 2D Gaussian weights [S1, unofficial].
++    
++    First, calculate the opacity $\alpha_k$ of the $k$-th splat at the pixel location. Let $\mathbf{d}_k$ be the 2D vector distance between the pixel center and the projected Gaussian center in screen space. Let $\Sigma_{k(s)}$ be the projected 2D covariance matrix [S2].
++    $$
++    \alpha_k = o_k \cdot e^{-\frac{1}{2} \mathbf{d}_k^T \Sigma_{k(s)}^{-1} \mathbf{d}_k}
++    $$
++    where $o_k$ is the estimated opacity parameter of the Gaussian [S2].
++    
++    Then, accumulate the color $C$ and transmittance $T$. Initialize $T_0 = 1$ and $C = (0,0,0)$. For each splat $k$ in sorted order:
++    $$
++    T_k = \prod_{j=1}^{k-1} (1 - \alpha_j)
++    $$
++    $$
++    C = \sum_{k=1}^{K} T_k \alpha_k \mathbf{c}_k
++    $$
++    where $\mathbf{c}_k$ is the original color of the $k$-th point [S2].
++
++### Pseudocode
+ 
+ ```python
+@@ -55,256 +80,271 @@
+ import numpy as np
+ 
+-def render_gaussians_mvp(gaussians, camera, image_height, image_width):
++def quaternion_to_rotation_matrix(q):
++    """Convert unit quaternion (w, x, y, z) to 3x3 rotation matrix."""
++    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
++    return torch.stack([
++        1 - 2*(y**2 + z**2), 2*(x*y - w*z), 2*(x*z + w*y),
++        2*(x*y + w*z), 1 - 2*(x**2 + z**2), 2*(y*z - w*x),
++        2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x**2 + y**2)
++    ], dim=-1).reshape(*q.shape[:-1], 3, 3)
++
++def render_gaussians(gaussians, camera_params, image_h, image_w, fx, fy):
+     """
+-    Render 3D Gaussians using pure PyTorch.
++    Render 3D Gaussians to 2D image.
+     
+     Args:
+-        gaussians: Dict with keys 'mean' (N,3), 'scale' (N,3), 'rot' (N,4), 
+-                   'opacity' (N,), 'color' (N,3).
+-        camera: Dict with 'R' (3,3), 'T' (3,), 'fx', 'fy'.
+-        image_height, image_width: int.
++        gaussians: dict with keys 'mean' (N,3), 'scale' (N,3), 'rotation' (N,4), 
++                   'color' (N,3), 'opacity' (N,1).
++        camera_params: dict with 'R_cam' (3,3), 't_cam' (3,1).
++        image_h, image_w: int.
++        fx, fy: float focal lengths.
+         
+     Returns:
+-        rendered_image: (H, W, 3)
++        image: (H, W, 3) tensor.
+     """
+     N = gaussians['mean'].shape[0]
+     
+-    # 1. Transform means to camera space
+-    # p_cam = R * p_world + T
+-    means_cam = (camera['R'] @ gaussians['mean'].T).T + camera['T'] # (N, 3)
+-    
+-    # 2. Construct 3D Covariance and Project to 2D
+-    # Build rotation matrix from quaternion
+-    R_mat = quaternion_to_rotation_matrix(gaussians['rot']) # (N, 3, 3)
+-    S_mat = torch.diag_embed(torch.exp(gaussians['scale'])) # (N, 3, 3)
+-    
+-    # Sigma_3d = R S S^T R^T
+-    Sigma_3d = R_mat @ S_mat @ S_mat.transpose(1, 2) @ R_mat.transpose(1, 2) # (N, 3, 3)
+-    
+-    # View transformation W is implicit in the projection step below
+-    # Project Sigma_3d to 2D screen space
+-    # Sigma_2d = J * W * Sigma_3d * W^T * J^T
+-    # We compute the Jacobian J for each Gaussian based on its camera-space position
+-    
+-    x, y, z = means_cam[:, 0], means_cam[:, 1], means_cam[:, 2]
+-    fx, fy = camera['fx'], camera['fy']
+-    
+-    # Jacobian J (2x3) for each Gaussian
+-    # J = [[fx/z, 0, -fx*x/z^2],
+-    #      [0, fy/z, -fy*y/z^2]]
+-    inv_z = 1.0 / z
++    # 1. Construct 3D Covariance
++    # Scale matrix S (diagonal)
++    S = torch.diag_embed(torch.exp(gaussians['scale'])) # N, 3, 3
++    # Rotation matrix R from quaternion
++    R = quaternion_to_rotation_matrix(gaussians['rotation']) # N, 3, 3
++    # Sigma = R S S^T R^T
++    Sigma_3d = R @ S @ S.transpose(-2, -1) @ R.transpose(-2, -1) # N, 3, 3
++    
++    # 2. Transform Mean to Camera Space
++    # p_cam = R_cam * p_world + t_cam
++    means_cam = (R_cam @ gaussians['mean'].transpose(-2, -1)).transpose(-2, -1) + t_cam # N, 3
++    
++    # 3. Transform Covariance to Camera Space
++    # Sigma_cam = R_cam * Sigma_3d * R_cam^T
++    Sigma_cam = R_cam @ Sigma_3d @ R_cam.transpose(-2, -1) # N, 3, 3
++    
++    # 4. Project to 2D Screen Space
++    # Jacobian J depends on z and x,y of the mean
++    z = means_cam[:, 2:3] # N, 1
++    x = means_cam[:, 0:1] # N, 1
++    y = means_cam[:, 1:2] # N, 1
++    
++    # J = [[fx/z, 0, -fx*x/z^2], [0, fy/z, -fy*y/z^2]]
+     J = torch.zeros(N, 2, 3, device=gaussians['mean'].device)
+-    J[:, 0, 0] = fx * inv_z
+-    J[:, 0, 2] = -fx * x * inv_z**2
+-    J[:, 1, 1] = fy * inv_z
+-    J[:, 1, 2] = -fy * y * inv_z**2
+-    
+-    # Transform Sigma_3d to camera frame (already in camera frame if R,T applied to mean)
+-    # Note: The formula Sigma_2d = J W Sigma W^T J^T assumes Sigma is in world space 
+-    # and W transforms to camera. Here means_cam is in camera space.
+-    # If Sigma_3d was built in world space, we'd need to rotate it. 
+-    # Assuming Sigma_3d is consistent with the mean's coordinate system.
+-    # If mean is in camera space, Sigma_3d must be rotated by R_cam^T if it was defined in world.
+-    # However, standard 3DGS builds Sigma from local scale/rot. 
+-    # Let's assume the provided Sigma_3d is in the same frame as means_cam.
+-    # If not, rotate Sigma_3d: Sigma_cam = R_cam @ Sigma_world @ R_cam^T
+-    
+-    # Project to 2D
+-    # Sigma_2d = J @ Sigma_cam @ J^T
+-    Sigma_2d = torch.bmm(torch.bmm(J, Sigma_3d), J.transpose(1, 2)) # (N, 2, 2)
+-    
+-    # Add small isotropic blur for stability
++    J[:, 0, 0] = fx / z
++    J[:, 0, 2] = -fx * x / (z**2)
++    J[:, 1, 1] = fy / z
++    J[:, 1, 2] = -fy * y / (z**2)
++    
++    # Sigma_2d = J * Sigma_cam * J^T
++    Sigma_2d = J @ Sigma_cam @ J.transpose(-2, -1) # N, 2, 2
++    
++    # Add small isotropic dilation for stability
+     Sigma_2d[:, 0, 0] += 0.3
+     Sigma_2d[:, 1, 1] += 0.3
+     
+-    # 3. Initialize Image
+-    image = torch.zeros((image_height, image_width, 3), device=gaussians['mean'].device)
+-    transmittance = torch.ones((image_height, image_width), device=gaussians['mean'].device)
+-    
+-    # 4. Rasterize (Python loop for readability)
+-    # For each Gaussian, determine its bounding box in screen space
+-    # and update pixels within that box.
+-    
++    # 5. Determine Splat Boundaries and Covering Pixels
++    # For simplicity in MVP, we iterate over pixels and find covering Gaussians
++    # Or iterate over Gaussians and scatter to pixels. 
++    # The MVP notebook uses a Python loop over Gaussians for readability.
++    
++    image = torch.zeros(image_h, image_w, 3, device=gaussians['mean'].device)
++    
++    # Precompute inverse 2D covariance for each Gaussian
++    Sigma_2d_inv = torch.inverse(Sigma_2d) # N, 2, 2
++    
++    # Iterate over Gaussians
+     for k in range(N):
+-        # Get 2D covariance for Gaussian k
+-        cov2d = Sigma_2d[k] # (2, 2)
+-        
+-        # Inverse covariance for Gaussian evaluation
+-        try:
+-            cov2d_inv = torch.inverse(cov2d)
+-        except RuntimeError:
+-            continue
+-            
+-        # Determine bounding box
+-        # Threshold: 3 sigma
+-        # Eigenvalues of cov2d give squared sigmas
+-        eigvals = torch.linalg.eigvals(cov2d).real
+-        sigma_x = torch.sqrt(torch.max(eigvals[0], torch.tensor(1e-6)))
+-        sigma_y = torch.sqrt(torch.max(eigvals[1], torch.tensor(1e-6)))
+-        
+-        # Center in screen space
+-        # Project mean to screen
+-        x_cam, y_cam, z_cam = means_cam[k]
+-        if z_cam <= 0: continue # Behind camera
+-        
+-        sx = fx * x_cam / z_cam
+-        sy = fy * y_cam / z_cam
+-        
+-        # Convert to pixel coordinates (assuming principal point at center)
+-        px = sx + image_width / 2
+-        py = sy + image_height / 2
+-        
+-        # Bounding box in pixels
+-        min_x = max(0, int(px - 3 * sigma_x))
+-        max_x = min(image_width, int(px + 3 * sigma_x))
+-        min_y = max(0, int(py - 3 * sigma_y))
+-        max_y = min(image_height, int(py + 3 * sigma_y))
++        # Get 2D center in normalized device coordinates? 
++        # Assuming pixel coordinates for simplicity in MVP loop
++        # Center in pixels: x_pix = (x_cam / z_cam) * fx + width/2 ? 
++        # Standard COLMAP/OpenCV: x_img = fx * X/Z + cx
++        # Let's assume principal point is at center
++        cx = image_w / 2
++        cy = image_h / 2
++        
++        center_x = (means_cam[k, 0] / means_cam[k, 2]) * fx + cx
++        center_y = (means_cam[k, 1] / means_cam[k, 2]) * fy + cy
++        
++        # Determine bounding box (3 sigma)
++        # Eigenvalues of Sigma_2d give variance along principal axes
++        eigenvalues = torch.linalg.eigvals(Sigma_2d[k]).real
++        std_x = torch.sqrt(eigenvalues[0])
++        std_y = torch.sqrt(eigenvalues[1])
++        
++        min_x = int(max(0, center_x - 3 * std_x))
++        max_x = int(min(image_w, center_x + 3 * std_x))
++        min_y = int(max(0, center_y - 3 * std_y))
++        max_y = int(min(image_h, center_y + 3 * std_y))
++        
++        # Create grid for this splat's bounding box
++        ys, xs = torch.meshgrid(torch.arange(min_y, max_y), 
++                                torch.arange(min_x, max_x), indexing='ij')
++        
++        # Distance from center
++        dx = xs.float() - center_x
++        dy = ys.float() - center_y
++        d = torch.stack([dx, dy], dim=-1) # H_b, W_b, 2
++        
++        # Alpha calculation: alpha = o * exp(-0.5 * d^T Sigma^-1 d)
++        # d^T Sigma^-1 d
++        # d is (H_b, W_b, 2), Sigma_inv is (2, 2)
++        # Result is (H_b, W_b)
++        quad_form = torch.sum(d.unsqueeze(-2) @ Sigma_2d_inv[k] * d.unsqueeze(-3), dim=-1)
++        alpha = gaussians['opacity'][k] * torch.exp(-0.5 * quad_form)
++        
++        # Clip alpha
++        alpha = torch.clamp(alpha, 0, 1)
++        
++        # Color
++        color = gaussians['color'][k] # 3
++        
++        # Composite into image
++        # We need to handle overlapping splats. 
++        # In a pure Python loop, we must accumulate transmittance.
++        # However, the MVP notebook likely does a simpler scatter or assumes non-overlapping for speed?
++        # No, it says "per-pixel front-to-back alpha compositing".
++        # To do this correctly in a loop over Gaussians, we need to track T for each pixel.
++        pass # See full implementation logic below
++
++    # Correct MVP-style implementation with Transmittance buffer
++    T = torch.ones(image_h, image_w, 1, device=gaussians['mean'].device)
++    C = torch.zeros(image_h, image_w, 3, device=gaussians['mean'].device)
++    
++    # Sort Gaussians by depth (z)
++    depths = means_cam[:, 2]
++    sort_indices = torch.argsort(depths) # Front to back? 
++    # In camera space, smaller z is closer? 
++    # Usually z is depth. If looking down -Z, smaller Z is closer.
++    # Let's assume standard OpenGL/COLMAP: Z is depth.
++    # Sort ascending for front-to-back if Z increases with depth?
++    # Actually, standard 3DGS sorts by Z.
++    sorted_indices = torch.argsort(depths) 
++    
++    for idx in sorted_indices:
++        k = idx.item()
++        
++        # Recalculate center and bounds for this Gaussian
++        center_x = (means_cam[k, 0] / means_cam[k, 2]) * fx + cx
++        center_y = (means_cam[k, 1] / means_cam[k, 2]) * fy + cy
++        
++        eigenvalues = torch.linalg.eigvals(Sigma_2d[k]).real
++        std_x = torch.sqrt(eigenvalues[0])
++        std_y = torch.sqrt(eigenvalues[1])
++        
++        min_x = int(max(0, center_x - 3 * std_x))
++        max_x = int(min(image_w, center_x + 3 * std_x))
++        min_y = int(max(0, center_y - 3 * std_y))
++        max_y = int(min(image_h, center_y + 3 * std_y))
+         
+         if min_x >= max_x or min_y >= max_y:
+             continue
+             
+-        # Precompute Gaussian parameters for this splat
+-        opacity_k = gaussians['opacity'][k]
+-        color_k = gaussians['color'][k]
+-        
+-        # Iterate over pixels in bounding box
+-        for y_pix in range(min_y, max_y):
+-            for x_pix in range(min_x, max_x):
+-                # Distance from pixel to center in screen space
+-                # Convert pixel back to normalized screen coords relative to center
+-                dx = (x_pix - image_width / 2) / fx - x_cam / z_cam
+-                dy = (y_pix - image_height / 2) / fy - y_cam / z_cam
+-                
+-                # Actually, simpler: use the projected center in pixels
+-                # d = [x_pix - px, y_pix - py]
+-                # But px, py are in pixel coords.
+-                # The covariance Sigma_2d is in pixel units? 
+-                # The Jacobian J uses fx, fy, so Sigma_2d is in pixel units if J is defined with fx/fy.
+-                # Yes, J maps camera space (meters) to pixel space.
+-                
+-                d = torch.tensor([x_pix - px, y_pix - py], device=gaussians['mean'].device)
+-                
+-                # Evaluate Gaussian density
+-                exponent = -0.5 * d.dot(cov2d_inv).dot(d)
+-                density = torch.exp(exponent)
+-                
+-                alpha_k = opacity_k * density
+-                
+-                # Alpha blending
+-                # T_k = product(1 - alpha_j) for j < k
+-                # We need to track transmittance per pixel.
+-                # Since we are looping Gaussians, we can't easily do front-to-back 
+-                # without sorting. MVP implementation often skips strict sorting 
+-                # or does a simple depth sort per pixel.
+-                # For MVP, let's assume we process in arbitrary order or pre-sorted.
+-                # The prompt says "Sort splats... by depth".
+-                # Implementing full depth sort per pixel in Python loop is slow.
+-                # The MVP notebook likely uses a simpler approach or sorts globally.
+-                # Let's assume global depth sort of Gaussians for simplicity in MVP context 
+-                # or that the loop order approximates it.
+-                # However, correct alpha blending requires front-to-back.
+-                
+-                # Let's assume Gaussians are sorted by z_cam before this loop.
+-                # T is accumulated transmittance.
+-                
+-                # Retrieve current transmittance for this pixel
+-                T_k = transmittance[y_pix, x_pix]
+-                
+-                contribution = T_k * alpha_k * color_k
+-                image[y_pix, x_pix] += contribution
+-                transmittance[y_pix, x_pix] *= (1 - alpha_k)
+-
+-    return image
+-
+-def quaternion_to_rotation_matrix(quaternions):
+-    """Convert unit quaternions to rotation matrices."""
+-    # Standard conversion
+-    qw, qx, qy, qz = quaternions[:, 0], quaternions[:, 1], quaternions[:, 2], quaternions[:, 3]
+-    
+-    R = torch.zeros(quaternions.shape[0], 3, 3, device=quaternions.device)
+-    
+-    R[:, 0, 0] = 1 - 2 * (qy**2 + qz**2)
+-    R[:, 0, 1] = 2 * (qx*qy - qw*qz)
+-    R[:, 0, 2] = 2 * (qx*qz + qw*qy)
+-    
+-    R[:, 1, 0] = 2 * (qx*qy + qw*qz)
+-    R[:, 1, 1] = 1 - 2 * (qx**2 + qz**2)
+-    R[:, 1, 2] = 2 * (qy*qz - qw*qx)
+-    
+-    R[:, 2, 0] = 2 * (qx*qz - qw*qy)
+-    R[:, 2, 1] = 2 * (qy*qz + qw*qx)
+-    R[:, 2, 2] = 1 - 2 * (qx**2 + qy**2)
+-    
+-    return R
++        ys, xs = torch.meshgrid(torch.arange(min_y, max_y), 
++                                torch.arange(min_x, max_x), indexing='ij')
++        
++        dx = xs.float() - center_x
++        dy = ys.float() - center_y
++        d = torch.stack([dx, dy], dim=-1)
++        
++        quad_form = torch.sum(d.unsqueeze(-2) @ Sigma_2d_inv[k] * d.unsqueeze(-3), dim=-1)
++        alpha = gaussians['opacity'][k] * torch.exp(-0.5 * quad_form)
++        alpha = torch.clamp(alpha, 0, 1)
++        
++        color = gaussians['color'][k]
++        
++        # Update T and C
++        # T_new = T_old * (1 - alpha)
++        # C_new = C_old + T_old * alpha * color
++        
++        # Mask for valid pixels
++        mask = (ys >= 0) & (ys < image_h) & (xs >= 0) & (xs < image_w)
++        
++        # Gather T and C for these pixels
++        # Using advanced indexing or scatter
++        # For MVP readability, we might just loop pixels? 
++        # But vectorized over H_b, W_b is better.
++        
++        # T_buffer shape: (H_b, W_b, 1)
++        T_local = T[min_y:max_y, min_x:max_x, :]
++        C_local = C[min_y:max_y, min_x:max_x, :]
++        
++        alpha_local = alpha.unsqueeze(-1) # H_b, W_b, 1
++        
++        contribution = T_local * alpha_local * color.unsqueeze(0).unsqueeze(0)
++        C_local = C_local + contribution
++        T_local = T_local * (1 - alpha_local)
++        
++        C[min_y:max_y, min_x:max_x, :] = C_local
++        T[min_y:max_y, min_x:max_x, :] = T_local
++
++    return C
+ ```
+ 
+-**Parameters:**
+-*   **Camera Model:** Pinhole camera with `look_at` function (OpenCV/COLMAP convention) [S1, unofficial].
+-*   **Splat Threshold:** 3 times the standard deviation of the Gaussian [S2].
+-*   **Optimization:** Adam optimizer, L1 + MSE loss, 600 iterations for demo [S1, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Non-differentiable Sort:** `argsort` for depth sorting is non-differentiable across order changes. Gradients flow through values given the ordering, which is accepted for fit-from-scratch demos but limits gradient accuracy during sorting events [S1, unofficial].
+-*   **Covariance Stability:** A small isotropic dilation is added to the 2D covariance to prevent numerical instability during inversion [S1, unofficial].
+-*   **Performance:** The Python loop over Gaussians is slow; end-to-end run takes ~30 seconds on CPU for a 64x64 image [S1, unofficial].
++### Parameters
++*   **Camera Model**: Pinhole camera with `look_at` function using OpenCV/COLMAP convention [S1, unofficial].
++*   **Splat Threshold**: 3 times the standard deviation of the Gaussian [S2].
++*   **Isotropic Dilation**: Small value added to diagonal of $\Sigma_{2d}$ for stability [S1, unofficial].
++*   **Optimization**: The demo fits 40 random Gaussians to training images using Adam optimizer with L1 + MSE loss for 600 iterations [S1, unofficial].
++
++### Edge Cases and Pitfalls
++*   **Depth Sort Differentiability**: The depth sort uses `argsort`, which is non-differentiable across order changes. Gradients flow through the values given the ordering. This is accepted for the fit-from-scratch demo [S1, unofficial].
++*   **Precision**: The MVP implementation runs on CPU, taking ~30 seconds for a 64x64 image [S1, unofficial].
++*   **Missing Features**: The implementation intentionally skips tile-based CUDA rasterization, spherical harmonics for view-dependent color, adaptive density control, real captures, and SSIM losses [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Relightable 3DGS](7851-relightable-3dgs.md)
+-Extends standard 3DGS to handle complex appearances such as reflections, transparency, and glossy materials by embedding physically-based material properties into each Gaussian for deferred shading, decomposing outgoing radiance into a BRDF integration that respects material parameters. This approach enables relighting the entire scene under novel illumination conditions while preserving real-time performance during view synthesis.
+-
+-### HiFi4G
+-A 3D Gaussian Splatting variant designed for high-fidelity reconstruction of dynamic humans from monocular video. It combines standard 3DGS with a dual-graph mechanism to enable non-rigid tracking, ensuring spatial-temporal consistency while maintaining a compact representation. It distinguishes itself from static 3DGS by explicitly modeling temporal deformation and from other dynamic methods by its specific dual-graph topology for tracking.
+-
+-### PRoGS
+-A post-training technique for 3D Gaussian Splatting that approximates each Gaussian's contribution to the final scene to construct a prioritization order, enabling progressive rendering or streaming by dynamically selecting splats to display or transmit [S1, unofficial]. Unlike existing web-viewers that require full scene retrieval before rendering, PRoGS loads a representative subset early, significantly reducing time-to-first-paint while maintaining perceptual quality [S1, unofficial]. It is designed for on-device rendering applications constrained by memory and streaming applications requiring minimal bandwidth [S1, unofficial].
++Extends standard 3DGS to handle complex appearances like reflections and transparency by embedding physically-based material properties for deferred shading.
++
++### [HiFi4G](8045-hifi4g.md)
++A variant for high-fidelity reconstruction of dynamic humans from monocular video, using a dual-graph mechanism for non-rigid tracking.
++
++### [PRoGS](8773-progs.md)
++A post-training technique that approximates Gaussian contributions to enable progressive rendering or streaming by dynamically selecting splats.
+ 
+ ### [3D Gaussian Splatting Rendering Pipeline (RViz Plugin)](10297-3d-gaussian-splatting-rendering-pipeline-rviz-plugin.md)
+-Describes the OpenGL-based rendering pipeline for visualizing 3D Gaussian Splatting data within the ROS RViz environment. It solves the problem of efficiently rendering millions of 2D-projected Gaussian splats as a single instanced draw call while handling depth sorting and view-dependent shading. It differs from pure software implementations by leveraging GPU-based sorting and texture buffer objects (TBOs) for data storage, and from other RViz plugins by supporting both exact back-to-front sorting and Order-Independent Transparency (WBOIT) approximations.
++An OpenGL-based pipeline for visualizing 3DGS in ROS RViz, leveraging GPU-based sorting and texture buffer objects.
+ 
+ ### [CPU-based Gaussian Splatting Thumbnailer with JIT Optimization](14069-cpu-based-gaussian-splatting-thumbnailer-with-jit-optimizati.md)
+-Provides a lightweight, CPU-only pipeline for generating rapid visual thumbnails from 3D Gaussian Splatting datasets, prioritizing responsiveness and portability over high-fidelity rendering. It distinguishes itself from standard GPU-accelerated splatting by omitting rotation parameters, approximating Gaussians as spheres, and leveraging Python's Numba JIT compiler to achieve near-real-time performance on constrained hardware.
+-
+-### OmniGS
+-A method for fast radiance field reconstruction and real-time omnidirectional novel view synthesis using calibrated monocular 360-degree images and sparse SfM point clouds [S1, unofficial]. It replaces the standard perspective camera model with an omnidirectional equirectangular projection model, allowing 3D Gaussians to be splatted directly onto the equirectangular screen space [S1, unofficial]. Unlike sibling methods such as 360-GS, which rely on tangent-plane approximations and two-stage projection, OmniGS uses direct screen-space splatting without requiring scene assumptions or deep networks [S1, unofficial].
++A lightweight, CPU-only pipeline using Numba JIT to generate rapid thumbnails by approximating Gaussians as spheres.
++
++### [OmniGS](15409-omnigs.md)
++A method for omnidirectional novel view synthesis using calibrated monocular 360-degree images, replacing perspective projection with equirectangular projection.
+ 
+ ### [TR-Gaussians](17588-tr-gaussians.md)
+-A 3D Gaussian Splatting-based representation designed for the high-fidelity, real-time rendering of planar transmission and reflection effects, such as those found in indoor glass panes. Unlike vanilla 3D Gaussian Splatting, which overfits training images by mixing transmission and reflection into low-opacity artifacts, TR-Gaussians explicitly decomposes the scene into real geometry (transmission) and virtual geometry (reflection) using a learnable reflection plane. This separation prevents the entanglement of real scene geometry with virtual reflections, ensuring that reflections remain coherent and artifact-free in novel views where the real scene is occluded or unobserved.
++Designed for rendering planar transmission and reflection effects by explicitly decomposing the scene into real and virtual geometry.
+ 
+ ### [DOF-GS](18284-dof-gs.md)
+-A 3D Gaussian Splatting framework that incorporates a finite-aperture camera model to explicitly model and render depth-of-field (DOF) effects, enabling post-capture control of aperture and focal distance. Unlike previous NeRF-based techniques that simulate defocus via expensive per-ray blur kernels or recent 3DGS methods that use black-box neural networks for shape offsets, DOF-GS blurs individual Gaussians based on learnable Circle-of-Confusion (CoC) cues before compositing, allowing efficient, differentiable, and intuitive DOF adjustment.
++Incorporates a finite-aperture camera model to render depth-of-field effects by blurring Gaussians based on learnable Circle-of-Confusion cues.
+ 
+ ### [Temporal Gaussian Splatting](18651-temporal-gaussian-splatting.md)
+-A training-free, plug-and-play acceleration method for 3D Gaussian Splatting (3DGS) that leverages temporal priors from previous frames to reduce computational redundancy in Gaussian preprocessing, sorting, and rasterization. It solves the challenge of high FPS and low latency rendering by culling unnecessary Gaussians and approximating static regions via warped buffers, achieving up to 1.48× acceleration over vanilla 3DGS while maintaining competitive quality. Unlike sibling methods that may require post-training compression or hardware-specific optimizations, TemporalGS operates as a software rasterization plugin that interleaves dynamic culling and selective rendering intervals.
++A training-free acceleration method that leverages temporal priors to cull unnecessary Gaussians and approximate static regions.
+ 
+ ### [Geometry and Representation Adaptation](21351-geometry-and-representation-adaptation.md)
+-This family of methods adapts the volumetric 3D Gaussian Splatting representation to better handle geometric constraints, sparse inputs, or surface-oriented rendering tasks. While standard 3DGS relies on dense multi-view photometric consistency to implicitly define geometry, these variants introduce explicit geometric supervision, surface parameterizations, or thickness regularization to resolve ambiguities inherent in sparse or deformable scenarios. They differ from standard 3DGS by decoupling or constraining the spatial distribution of Gaussians to align with known geometric priors (meshes, depth maps, or height fields) rather than relying solely on appearance optimization.
++A family of methods adapting 3DGS to handle geometric constraints, sparse inputs, or surface-oriented rendering tasks.
+ 
+ ### [3DGS Implementation on Gaian](24133-3dgs-implementation-on-gaian.md)
+-Implementation of 3D Gaussian Splatting (3DGS) using Gaian's interface, where points are anisotropic 3D Gaussians with position, scale, rotation, opacity, and spherical harmonics.
++Implements 3DGS on Gaian’s programming abstractions for point-based differentiable rendering, handling distributed communication patterns.
+ 
+ ### 3D Gaussian Splatting with Vector Clustering and Entropy Encoding
+-A method that utilizes vector clustering to encode color and geometric attributes into two codebooks, using a sensitivity-aware KMeans method [S3]. For disk data storage, SASCGS utilizes the entropy encoding method DEFLATE, which combines the LZ77 algorithm and Huffman coding, to compress the data [S3]. On the MipNeRF360 dataset, SASCGS achieves SSIM 0.801, PSNR 26.98, LPIPS 0.238, and a size of 28.80 MB [S3].
++A method that utilizes vector clustering to encode color and geometric attributes into two codebooks using a sensitivity-aware KMeans method [S3]. For disk data storage, it uses the DEFLATE entropy encoding method (combining LZ77 and Huffman coding) [S3]. On the MipNeRF360 dataset, it achieves SSIM 0.801, PSNR 26.98, LPIPS 0.238, and a size of 28.80 MB [S3].
+ 
+ ### Vol3DGS
+-Enforces that alpha blending exactly satisfies the front-to-back absorption-emission model by deriving discrete compositing as an unbiased Monte Carlo estimator of the continuous integral [S4, unofficial]. It introduces a continuous density field along the ray to resolve artifacts in scenes with semi-transparent objects [S4, unofficial]. Volumetric alpha computation is defined as $\alpha_i = 1 - \exp(-\int G_i(x) dx)$, accumulating density along the ray in accordance with the volume rendering equation [S4, unofficial].
++Enforces that alpha blending exactly satisfies the front-to-back absorption-emission model by deriving discrete compositing as an unbiased Monte Carlo estimator of the continuous integral [S4, unofficial]. It introduces a continuous density field along the ray to resolve artifacts in scenes with semi-transparent objects [S4, unofficial]. Volumetric alpha computation is defined as $\alpha_i = 1 - \exp(-\int G_i(x) dx)$, accumulating density along the ray [S4, unofficial].
+ 
+ ### Modified Alpha-Blending
+-A modified alpha-blending function designed to perform image rendering over re-sketched Gaussian lines and Gaussian triangles [S5, unofficial]. It renders the re-sketched primitives using the modified alpha-blending function in a similar manner as original Gaussian ellipses [S5, unofficial].
++A modified alpha-blending function designed to perform image rendering over re-sketched Gaussian lines and Gaussian triangles [S5, unofficial]. It renders these re-sketched primitives using the modified function in a similar manner as original Gaussian ellipses [S5, unofficial].
+ 
+ ### Depth Generation via Linear Interpolation
+-A method to compute accurate depth $\hat{D}$ for a pixel by treating it as a linear interpolation of distances from 3D Gaussians to the image plane, avoiding the floating problem and disc aliasing associated with peak selection in forward mapping splatting [S6]. For each pixel, it renders the view using 3D Gaussians to obtain $T_i$, $\alpha_i$, $d_i$, and $n_i$ for all contributing Gaussians $i$ [S6]. The depth is calculated as $\hat{D} = \sum_{i=1}^{N} \hat{w}_i d_i$, where $\hat{w}_i = \frac{T_i \alpha_i}{\sum_{i=1}^{N} T_i \alpha_i}$, $d_i$ is the distance from the i-th Gaussian to the image plane, $T_i$ is accumulated transmittance, and $\alpha_i$ is opacity [S6].
++A method to compute accurate depth $\hat{D}$ for a pixel by treating it as a linear interpolation of distances from 3D Gaussians to the image plane, avoiding floating problems and disc aliasing [S6]. For each pixel, it renders the view to obtain $T_i, \alpha_i, d_i, n_i$ for all contributing Gaussians $i$ [S6]. The depth is calculated as $\hat{D} = \sum_{i=1}^{N} \hat{w}_i d_i$, where $\hat{w}_i = \frac{T_i \alpha_i}{\sum_{i=1}^{N} T_i \alpha_i}$ [S6].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \cdot H \cdot W)$ in the naive Python implementation, where $N$ is the number of Gaussians and $H, W$ are image dimensions. The MVP implementation uses a Python loop, making it significantly slower than the tile-based CUDA rasterizer used in production [S1, unofficial].
+-*   **Memory Complexity:** $O(N)$ to store Gaussian parameters and $O(H \cdot W)$ for the image and transmittance buffers [S1, unofficial].
+-*   **Measured Performance:** End-to-end run takes ~30 seconds on CPU for a 64x64 image [S1, unofficial].
+-*   **Strengths:** High readability, no custom CUDA kernels required, suitable for educational purposes and mathematical verification [S1, unofficial].
+-*   **Limitations:** Slow performance due to lack of vectorization and GPU acceleration; lacks view-dependent color (spherical harmonics), adaptive density control, and robust handling of large-scale scenes [S1, unofficial].
+-*   **When to Use:** Teaching, debugging the core math, or environments where custom kernel compilation is not feasible [S1, unofficial].
+-*   **When Not to Use:** Production rendering, real-time applications, or large-scale scene reconstruction [S1, unofficial].
++*   **Time Complexity**: The MVP implementation uses a Python loop over Gaussians, making it significantly slower than tile-based CUDA implementations. It takes approximately 30 seconds to render a 64x64 image on a CPU [S1, unofficial].
++*   **Memory Complexity**: Stores $N$ Gaussians with 11 parameters each (mean, scale, rotation, color, opacity) [S2].
++*   **Strengths**: Pure PyTorch implementation allows for easy debugging, modification, and integration into standard deep learning workflows without custom CUDA kernels [S1, unofficial]. It serves as an excellent educational tool for understanding the underlying math of 3DGS [S1, unofficial].
++*   **Limitations**: Lacks performance optimizations such as tile-based rasterization, view-dependent color (spherical harmonics), and adaptive density control [S1, unofficial]. Not suitable for real-time rendering or large-scale scenes [S1, unofficial].
++*   **When to Use**: Ideal for learning, prototyping, and teaching the core concepts of 3D Gaussian Splatting [S1, unofficial].
++*   **When Not to Use**: Production applications requiring real-time performance, high resolution, or complex view-dependent effects [S1, unofficial].
+ 
+ ## Background
+-3D Gaussian Splatting MVP is based on the core algorithm introduced by Kerbl et al. in SIGGRAPH 2023 [S1, unofficial]. The MVP implementation was developed as a self-contained Jupyter notebook to serve as a teaching reference, allowing users to "grind on the math" without the complexity of custom CUDA kernels [S1, unofficial]. It was created to demonstrate the fundamental differentiable rendering mechanics of 3DGS, including camera projection, covariance transformation, and alpha compositing, in a pure PyTorch environment [S1, unofficial].
++3D Gaussian Splatting MVP is based on the core algorithm introduced by Kerbl et al. in SIGGRAPH 2023 [S1, unofficial]. The MVP notebook was added to the `diffuse-experiment` repository as a self-contained Jupyter notebook implementing the algorithm in pure PyTorch [S1, unofficial]. It is intended as a teaching reference to help developers understand the mathematical foundations of differentiable rendering with 3D Gaussians [S1, unofficial].
+ 
+ ## Sources

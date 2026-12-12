@@ -1,0 +1,155 @@
+--- v002.md
++++ v003.md
+@@ -3,105 +3,84 @@
+ 
+ ## Overview
+-Depth Alignment for Monocular Cues solves the scale and shift ambiguity inherent in monocular depth estimation (MDE) by linearly aligning relative MDE outputs with rendered depth values during NeRF training [S1]. It differs from sibling methods like [NerfingMVS](9518-nerfingmvs.md) which use multi-view stereo consistency, by optimizing alignment parameters per mini-batch to enforce geometric consistency against a single-view depth prior [S1].
++Depth Alignment for Monocular Cues solves the scale and shift ambiguity inherent in monocular depth estimates (MDE) by linearly aligning them with rendered NeRF depth values. It sets itself apart from sibling methods by using a per-mini-batch least-squares optimization to compute alignment parameters, which are then used to backproject depth for consistency losses, rather than relying on global scene statistics or iterative pose refinement [S1].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Rendered depth map $\bar{D}$ from the NeRF, monocular depth estimate $D^*$ from a frozen pre-trained network (e.g., Omnidata), and a set of sampled pixel indices $P$ for the current mini-batch [S1].
+-*   **Outputs:** Alignment parameters (scale $w$, shift $q$) and the aligned depth loss contribution to the total objective [S1].
++- Input: Monocular depth estimate $D^*$ (normalized to $[0, 1]$) and rendered NeRF depth $\bar{D}$ for a mini-batch of views.
++- Output: Scale parameter $w$ and shift parameter $q$.
+ 
+ **Data Structures:**
+-*   $D^*$: 2D tensor of shape $(H, W)$, values in $[0, 1]$ (normalized MDE output) [S1].
+-*   $\bar{D}$: 2D tensor of shape $(H, W)$, rendered depth values [S1].
+-*   $P$: List of $(u, v)$ pixel coordinates sampled from the image [S1].
++- $D^*$: Tensor of shape $(H, W)$, values in $[0, 1]$.
++- $\bar{D}$: Tensor of shape $(H, W)$, values in metric units (or consistent with $D^*$ scaling).
+ 
+ **Steps:**
+-1.  **Sample Pixels:** Select $N$ pixels from the image to compute alignment statistics [S1]. Let the sampled values be $D^*_p$ and $\bar{D}_p$ for $p \in P$ [S1].
+-2.  **Stop-Gradient:** Apply stop-gradient to $D^*$ to prevent gradients from flowing into the frozen MDE network: $D^*_{sg} = \text{sg}(D^*)$ [S1].
+-3.  **Least-Squares Optimization:** Solve for scale $w$ and shift $q$ that minimize the squared error between the aligned MDE depth and rendered depth:
+-    $$ \min_{w, q} \sum_{p \in P} \| (w \cdot D^*_{sg}(p) + q) - \bar{D}(p) \|^2 $$
+-    The closed-form solution minimizes this objective [S1].
+-4.  **Apply Alignment:** Compute the aligned MDE depth: $\tilde{D}(p) = w \cdot D^*(p) + q$ [S1].
+-5.  **Compute Loss:** Calculate the depth consistency loss $L_{depth}$ using the aligned depth $\tilde{D}$ and rendered depth $\bar{D}$ [S1].
+-
+-**Formulas:**
+-Let $\mu_{MDE} = \frac{1}{N} \sum_{p \in P} D^*_{sg}(p)$ and $\mu_{R} = \frac{1}{N} \sum_{p \in P} \bar{D}(p)$ [G].
+-Let $\sigma_{MDE, R} = \frac{1}{N} \sum_{p \in P} (D^*_{sg}(p) - \mu_{MDE})(\bar{D}(p) - \mu_{R})$ [G].
+-Let $\sigma^2_{MDE} = \frac{1}{N} \sum_{p \in P} (D^*_{sg}(p) - \mu_{MDE})^2$ [G].
+-
+-$$ w = \frac{\sigma_{MDE, R}}{\sigma^2_{MDE} + \epsilon} $$
+-$$ q = \mu_{R} - w \cdot \mu_{MDE} $$
+-
+-Where $\epsilon$ is a small constant (e.g., $10^{-8}$) to prevent division by zero [G].
+-
+-**Parameters:**
+-*   $N$: Number of sampled pixels. Typical value: Not given in the sources.
+-*   $\epsilon$: Regularization constant. Typical value: $10^{-8}$ [G].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Zero Variance:** If $\sigma^2_{MDE} \approx 0$ (e.g., flat regions), $w$ becomes unstable [G]. Add $\epsilon$ to the denominator to stabilize computation [G].
+-*   **Scale Ambiguity:** Without alignment, the NeRF may converge to an arbitrary scale [G]. This method ensures the scale matches the MDE prior relative to the rendered depth [S1].
++1. **Stop-Gradient:** Apply stop-gradient to $D^*$ to prevent gradients from flowing into the frozen MDE network during NeRF updates [S1].
++   $$ D^*_{sg} = \text{sg}(D^*) $$
++2. **Compute Means:** Calculate the mean of the stop-gradient MDE depth and the rendered depth over the valid pixels in the mini-batch.
++   $$ \mu_{mde} = \frac{1}{N} \sum_{p=1}^{N} D^*_{sg}(p) $$
++   $$ \mu_{nerf} = \frac{1}{N} \sum_{p=1}^{N} \bar{D}(p) $$
++3. **Compute Covariance and Variance:** Calculate the covariance between $D^*_{sg}$ and $\bar{D}$, and the variance of $D^*_{sg}$.
++   $$ \text{cov} = \frac{1}{N} \sum_{p=1}^{N} (D^*_{sg}(p) - \mu_{mde}) (\bar{D}(p) - \mu_{nerf}) $$
++   $$ \text{var}_{mde} = \frac{1}{N} \sum_{p=1}^{N} (D^*_{sg}(p) - \mu_{mde})^2 $$
++4. **Solve for Scale and Shift:** Compute $w$ and $q$ using least-squares optimization.
++   $$ w = \frac{\text{cov}}{\text{var}_{mde} + \epsilon} $$
++   $$ q = \mu_{nerf} - w \cdot \mu_{mde} $$
++   where $\epsilon$ is a small constant (e.g., $10^{-8}$) to prevent division by zero [S1, G].
++5. **Alignment Application:** The aligned depth is used to backproject depth and calculate the Depth Consistency Loss ($L_{DC}$) [S1].
+ 
+ **Pseudocode:**
+ ```python
+-def depth_alignment(D_mde, D_rendered, num_samples=1024):
++import torch
++
++def compute_scale_shift_alignment(mde_depth, nerf_depth, epsilon=1e-8):
+     """
+-    Align monocular depth with rendered depth using least-squares.
+-    
++    Computes scale w and shift q via least squares between MDE and NeRF depth.
+     Args:
+-        D_mde: 2D array (H, W), monocular depth estimate [0, 1].
+-        D_rendered: 2D array (H, W), rendered depth from NeRF.
+-        num_samples: Number of pixels to sample for alignment.
+-        
++        mde_depth: Tensor (H, W), monocular depth estimate [0, 1].
++        nerf_depth: Tensor (H, W), rendered depth from NeRF.
++        epsilon: Float, small constant for numerical stability.
+     Returns:
+         w: Scale parameter.
+         q: Shift parameter.
+     """
+-    import random
+-    H, W = len(D_mde), len(D_mde[0])
+-    # Sample random pixel indices
+-    indices = list(range(H * W))
+-    sampled_indices = random.sample(indices, min(num_samples, H * W))
+-    
+-    d_mde_vals = []
+-    d_rendered_vals = []
+-    for idx in sampled_indices:
+-        u, v = divmod(idx, W)
+-        d_mde_vals.append(float(D_mde[u][v]))
+-        d_rendered_vals.append(float(D_rendered[u][v]))
+-    
+-    # Stop gradient on MDE depth (detach values)
+-    d_mde_vals = [float(x) for x in d_mde_vals]
++    # Stop-gradient to prevent backprop into MDE network
++    mde_sg = mde_depth.detach()
+     
+     # Compute means
+-    mu_mde = sum(d_mde_vals) / len(d_mde_vals)
+-    mu_rendered = sum(d_rendered_vals) / len(d_rendered_vals)
++    mu_mde = torch.mean(mde_sg)
++    mu_nerf = torch.mean(nerf_depth)
+     
+     # Compute covariance and variance
+-    cov = sum((dm - mu_mde) * (dr - mu_rendered) for dm, dr in zip(d_mde_vals, d_rendered_vals)) / len(d_mde_vals)
+-    var_mde = sum((dm - mu_mde) ** 2 for dm in d_mde_vals) / len(d_mde_vals)
++    cov = torch.mean((mde_sg - mu_mde) * (nerf_depth - mu_nerf))
++    var_mde = torch.mean((mde_sg - mu_mde) ** 2)
+     
+-    # Compute scale and shift
+-    epsilon = 1e-8
++    # Solve for w and q
+     w = cov / (var_mde + epsilon)
+-    q = mu_rendered - w * mu_mde
++    q = mu_nerf - w * mu_mde
+     
+     return w, q
+ ```
+ 
++**Parameters:**
++- $\epsilon$: Numerical stability constant. Typical value: $10^{-8}$ [G].
++
++**Edge Cases and Pitfalls:**
++- **Zero Variance:** If $\text{var}_{mde}$ is zero (e.g., constant depth), $w$ becomes undefined. The $\epsilon$ term handles this [G].
++- **Invalid Pixels:** Ensure only valid pixels (non-zero, non-NaN) are included in the mean/covariance calculations [G].
++
+ ## Subtopics
+ 
+ ### Depth Normalization for Scale/Shift Invariance
+-A preprocessing step that normalizes monocular depth estimates to remove scale and shift ambiguities before alignment [S2]. It sets itself apart from direct least-squares alignment by explicitly standardizing depth statistics using mean and mean absolute deviation rather than solving for linear parameters [S2]. Choose this variant when the MDE prior exhibits large dynamic range variations or when comparing depth maps across different scenes requires statistical standardization [S2]. See [Incremental Joint Learning of Depth, Pose, and Implicit Scene Representation on Monocular Camera in Large-Scale Scenes](https://doi.org/10.1109/tase.2025.3617654).
++A preprocessing step to normalize monocular depth estimates because monocular depth is not scale- and shift-invariant, allowing for meaningful comparison with rendered depth [S2]. It computes the mean depth $t(D)$ and mean absolute deviation $s(D)$ over $N$ sampled pixels, then normalizes the depth $D^*$ as $D^* = \frac{D - t(D)}{s(D)}$ [S2].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The method requires $O(N)$ time per mini-batch for sampling and computing statistics, where $N$ is the number of sampled pixels [G]. This overhead is negligible compared to the NeRF forward pass [G].
+-*   **Memory Complexity:** The method requires $O(N)$ memory to store sampled depth values [G].
+-*   **Strengths:** The method is simple to implement, effectively resolves scale ambiguity, and works with any pre-trained MDE model [G].
+-*   **Limitations:** The method relies heavily on the quality of the MDE prior and assumes a linear relationship between MDE and rendered depth [S1].
+-*   **When to Use:** Use this method when training NeRFs from monocular images with a reliable MDE prior (e.g., Omnidata) and no sparse point cloud or multi-view stereo data is available [S1].
+-*   **When Not to Use:** Avoid this method when high-precision absolute scale is required and MDE is known to be inaccurate, or when multi-view consistency is available and preferred [G].
++- **Time Complexity:** $O(N)$ per mini-batch, where $N$ is the number of pixels. The least-squares solution is closed-form and efficient.
++- **Memory Complexity:** $O(N)$ to store intermediate tensors for mean, covariance, and variance calculations.
++- **Strengths:** Simple to implement, differentiable, and effective at aligning relative depth scales per batch.
++- **Limitations:** Relies on the quality of the MDE network. May fail if the MDE estimate is significantly misaligned with the NeRF geometry (e.g., large scale errors) [S1].
++- **When to Use:** When using pre-trained MDE networks (like Omnidata) that output relative depth without absolute scale [S1].
+ 
+ ## Background
+-The method originated in approaches like MonoSDF and Neuralangelo for inferring signed distance functions from monocular images [S1]. It addresses the challenge of using monocular depth priors in volume rendering by aligning them with the rendered depth to enforce geometric consistency [S1, S2]. The method is widely used in recent monocular NeRF and SDF reconstruction pipelines [S1].
++Originated in the context of inferring Signed Distance Functions (SDFs) from volume rendering using monocular cues [S1]. It builds on the principle that monocular depth estimates, while lacking absolute scale, provide valuable geometric priors that can be aligned with learned radiance fields to improve surface reconstruction [S1].
+ 
+ ## Sources

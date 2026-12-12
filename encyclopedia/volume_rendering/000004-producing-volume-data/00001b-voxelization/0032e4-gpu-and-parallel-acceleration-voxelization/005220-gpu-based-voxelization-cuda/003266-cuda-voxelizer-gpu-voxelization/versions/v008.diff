@@ -1,0 +1,297 @@
+--- v007.md
++++ v008.md
+@@ -4,99 +4,179 @@
+ 
+ ## Overview
+-CUDA Voxelizer is a GPU-accelerated method for converting polygon meshes into discrete voxel grids, supporting both surface (faces) and solid (filled volume) voxelization [S3, S5, unofficial]. It is an optimized implementation of the algorithm described by Schwarz and Seidel [S1, S4]. Unlike CPU-based voxelizers, it leverages CUDA parallelism to achieve real-time performance, making it suitable for per-frame voxelization in interactive applications [S3, S5, unofficial]. It distinguishes itself by using a bit-packed storage format and conservative rasterization techniques adapted for GPU atomics [S2, unofficial][S4].
++CUDA Voxelizer is a GPU-accelerated method for converting polygon meshes into voxel grids, supporting both surface (faces) and solid (filled volume) voxelization [S3, S5, unofficial]. It implements the parallel rasterization techniques described by Schwarz and Seidel [S1, S4], optimized for real-time performance [S3, S5, unofficial]. Unlike CPU-based approaches, it leverages CUDA parallelism to process triangles concurrently, using atomic operations to resolve overlaps in a bit-packed voxel grid [S1, S4]. It is distinct from sparse construction methods like [Sparse Voxel Octree Construction (Bottom-Up)](21329-sparse-voxel-octree-construction-bottom-up.md) by producing a dense or semi-dense grid directly, and from [Hash-Table Voxelization (SYCL)](19773-hash-table-voxelization-sycl.md) by relying on fixed-function atomic updates rather than hash-based collision resolution [S1, S4].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** An indexed triangle mesh (vertex buffer and index buffer) [S1, S4].
+-*   **Output:** A voxel grid. The default output format is `.binvox` or a morton-ordered grid [S5, unofficial]. The internal representation is a bit-packed 3D array [S2, unofficial].
++*   **Input:** An indexed triangle set (vertex buffer and index buffer) [S1, S4].
++*   **Output:** A voxel grid. Default output is `.binvox` format or a morton-ordered grid [S5, unofficial]. The internal representation is a bit-packed 3D array [S2, unofficial].
+ 
+ **Data Structures:**
+-*   **Voxel Grid:** Stored as a 1D array of integers [S2, unofficial]. The coordinate mapping for a voxel $(x, y, z)$ in a grid of size $N$ is:
+-    $$ \text{index} = (x + y \cdot N) \cdot \lceil N / 32 \rceil + \lfloor z / 32 \rfloor $$
+-    The specific bit within the integer is $z \pmod{32}$ [S2, unofficial]. This packs 32 voxels along the Z-axis into one 32-bit integer [S2, unofficial].
+-*   **Voxel Table (vtable):** A bit-packed array where each voxel is 1 bit [S3, unofficial]. The size is $\lceil N_x N_y N_z / 32 \rceil \times 4$ bytes [S3, unofficial].
+-*   **Device Triangles:** A flat array of floats on the GPU [S3, unofficial]. Layout is 9 floats per triangle (3 vertices $\times$ 3 coordinates) [S3, unofficial]. Total size is $9 \times N_{faces} \times \text{sizeof(float)}$ [S3, unofficial].
+-*   **Voxinfo Struct:** Passed to kernel functions [S3, unofficial]. Contains `bbox_mesh_cubed` (the cubical bounding box of the mesh) [S3, unofficial], `gridsize` (the dimensions of the voxel grid, typically cubic) [S3, unofficial], and `num_faces` (the number of triangles) [S3, unofficial].
++*   **Voxel Grid:** A 3D grid of size $N \times N \times N$ (where $N$ is `gridsize`). Voxels are stored in a bit-packed format where each 32-bit integer stores 32 voxels along the Z-axis [S2, unofficial].
++    *   **Layout:** The coordinate mapping is $(x, y, z) \rightarrow (x + y \cdot n) \cdot (n / 32) + z / 32$, where $z \% 32$ is the bit index within the integer [S2, unofficial].
++    *   **Size:** $\lceil N^3 / 32 \rceil \times 4$ bytes [S3, unofficial].
++*   **Triangle Data:** A flat array of floats on the GPU. Layout is 9 floats per triangle (3 vertices $\times$ 3 coordinates) [S3, unofficial]. Total size: $9 \cdot N_{triangles} \cdot 4$ bytes.
++*   **Bounding Boxes:**
++    *   **Mesh Bounding Box:** A cubical bounding box (`AABox<float3>`) enclosing the mesh, padded to be a cube [S3, unofficial].
++    *   **Triangle Bounding Boxes:** Pre-computed bounding boxes for each triangle in voxel space [S2, unofficial].
++*   **Voxinfo Struct:** Passed to kernels. Contains:
++    *   `bbox_mesh_cubed`: The cubical bounding box of the mesh.
++    *   `gridsize`: The dimension of the voxel grid ($N$).
++    *   `num_faces`: The number of triangles.
++    *   `delta`: The size of one voxel.
++    *   `inv_delta`: The inverse of the voxel size.
++
++**Algorithm Steps:**
++
++1.  **Initialization:**
++    *   Compute the bounding box of the input mesh [S3, unofficial].
++    *   Pad the bounding box to form a cube (`bbox_mesh_cubed`) [S3, unofficial].
++    *   Calculate voxel grid dimensions (`gridsize`) based on the bounding box size and desired resolution [S3, unofficial].
++    *   Allocate the voxel table (`vtable`) in unified memory and initialize it to zero [S3, unofficial].
++    *   Transform vertices to voxel space [S1].
++
++2.  **Kernel Launch Configuration:**
++    *   Block size: 128 threads [S2, unofficial].
++    *   Block number: $\lceil N_{triangles} / 128 \rceil$ [S2, unofficial].
++    *   Launch `voxelize_kernel` with these parameters [S2, unofficial].
++
++3.  **Voxelization Kernel (Per Triangle):**
++    *   Each thread processes one triangle [S2, unofficial].
++    *   **Bounding Box Culling:** Determine the integer bounding box of the triangle in voxel space. Clamp to grid bounds [S3, unofficial].
++    *   **Plane Test (Depth):**
++        *   Compute the triangle normal $\mathbf{n}$ and edge vectors $\mathbf{e}_0, \mathbf{e}_1, \mathbf{e}_2$ [S3, unofficial].
++        *   Compute plane constants $d_1$ and $d_2$ for the depth range [S3, unofficial].
++        *   Iterate through Z coordinates within the triangle's bounding box [S2, unofficial].
++        *   For each Z, evaluate $(\mathbf{n} \cdot \mathbf{p} + d_1)(\mathbf{n} \cdot \mathbf{p} + d_2) > 0$ to skip voxels outside the triangle's depth range [S2, unofficial].
++    *   **Projection Tests:**
++        *   For voxels passing the depth test, perform projection tests on the YZ and ZX planes [S2, unofficial].
++        *   Compute edge normals for the projection plane (e.g., for XY projection, $\mathbf{n}_{xy\_e0} = (-e_{0y}, e_{0x})$) [S3, unofficial].
++        *   Adjust edge normals based on the sign of the triangle normal's perpendicular component to ensure consistent winding [S3, unofficial].
++        *   Compute edge constants $d_{xy\_e0}, d_{xy\_e1}, d_{xy\_e2}$ using the max function to handle positive/negative directions [S3, unofficial].
++        *   Check if the voxel center (or appropriate point) satisfies the half-plane tests for all three edges [S2, unofficial].
++    *   **Bit Setting:**
++        *   If the voxel is inside the triangle, set the corresponding bit in the `vtable` [S2, unofficial].
++        *   **Bit Manipulation:** To set a range of bits from `bit_begin` to `bit_end` in an integer:
++            *   If `bit_end == 31`: `val |= (-1 << bit_begin)` [S2, unofficial].
++            *   Otherwise: `val |= ((1 << (bit_end + 1)) - (1 << bit_begin))` [S2, unofficial].
++        *   Use atomic operations to update the voxel grid, as multiple triangles may overlap the same voxel [S1, S4].
++
++4.  **Post-Processing (Optional):**
++    *   If solid voxelization is requested, the mesh must be watertight [S3, unofficial].
++    *   The output can be sorted using radix sort (e.g., CUDPP) if a morton-ordered grid is required [S1, S4].
++    *   Scan and compaction can be performed using `chag::pp` [S1, S4].
+ 
+ **Parameters:**
+-*   **gridsize:** The length of the cubical voxel grid. Default is 256 [S3, unofficial]. The grid is constructed to be the tightest possible cubical bounding box around the input model [S3, unofficial].
+-*   **solidVoxelization:** Boolean flag. If true, performs solid voxelization (requires a watertight mesh) [S3, unofficial].
+-*   **epsilon:** Floating-point constant for error checking, value is $0.00001$ [S2, unofficial].
+-*   **Hardware:** Requires CUDA-compatible video card with Compute Capability 2.0 or higher (Nvidia Fermi or better) [S5, unofficial].
+-
+-**Algorithm Steps:**
+-1.  **Preprocessing (Host):** Compute the bounding box of the mesh [S3, unofficial]. Pad the bounding box to form a cube ($AABox<float3> \ bbox\_mesh\_cubed$) [S3, unofficial]. Allocate CUDA-managed unified memory for the triangle data and voxel table [S3, unofficial]. Copy vertex data into a flat float array [S3, unofficial].
+-2.  **Kernel Launch (Host):** Calculate block size as 128 [S2, unofficial]. Calculate block number as $\lceil (N_{faces} + \text{block\_size} - 1) / \text{block\_size} \rceil$ [S2, unofficial]. Launch `device::voxelize_kernel` with the calculated blocks and threads, passing vertices, triangles, bounding boxes, delta, inverse delta, stride, and voxel data pointers [S2, unofficial].
+-3.  **Voxelization Kernel (Device):** Each thread processes one or more triangles [S1, S4]. To mitigate atomic contention, warps access triangles with a certain stride, increasing the chance that concurrent atomics refer to different memory locations [S1, S4]. For each triangle, determine the bounding box in voxel space [S2, unofficial]. Iterate through the voxels in this bounding box [S2, unofficial]. For each voxel, perform projection tests to determine if the triangle overlaps the voxel [S2, unofficial]. Compute the triangle normal $\mathbf{n} = \text{normalize}((\mathbf{v}_1 - \mathbf{v}_0) \times (\mathbf{v}_2 - \mathbf{v}_1))$ [S3, unofficial]. Compute plane constants $d_1$ and $d_2$ based on the voxel grid unit vector $\mathbf{c}$ and triangle vertices [S3, unofficial]. Evaluate the depth range condition: $(\mathbf{n} \cdot \mathbf{p} + d_1) \cdot (\mathbf{n} \cdot \mathbf{p} + d_2) > 0$ to skip voxels outside the triangle's depth range [S2, unofficial]. Perform 2D projection tests on the YZ, ZX, and XY planes using edge normals and dot products to verify 2D overlap [S3, unofficial]. If the voxel is inside the triangle, set the corresponding bit in the voxel table using atomic operations [S2, unofficial]. Special care is taken for bit manipulation: if setting a range of bits, handle the last integer carefully (e.g., if `bit_end` is 31, use `-1 << bit_begin`; otherwise use `(1 << (bit_end+1)) - (1 << bit_begin)`) [S2, unofficial]. If solid voxelization is enabled, fill the volume inside the mesh [S3, unofficial].
+-4.  **Post-processing (Host):** Copy the voxel data back to host memory [S2, unofficial]. Write to the output format (e.g., `.binvox`) [S5, unofficial].
++*   `gridsize`: Length of the cubical voxel grid. Default: 256 [S3, unofficial].
++*   `epsilon`: Floating-point constant for error checking. Value: 0.00001 [S2, unofficial].
++*   `solidVoxelization`: Boolean flag. If true, performs solid voxelization [S3, unofficial].
++*   `stride`: Used to mitigate atomic contention by making warps access triangles with a stride [S1, S4].
++
++**Edge Cases and Pitfalls:**
++*   **Atomic Contention:** Atomic operations are expensive on older hardware (GT200) and can dominate runtime if multiple threads update the same memory location [S1, S4]. Mitigation: Use persistent threads and stride-based triangle access [S1, S4]. Newer GPUs (GF100+) offer improved atomic performance [S1, S4].
++*   **Degenerate Triangles:** Handle cases where start and end coordinates match on one or more axes by setting bits along the remaining axis [S2, unofficial].
++*   **Conservative Voxelization:** Requires setting a voxel if *any* part of the triangle overlaps it, not just the center. This leads to more atomic writes than conventional rasterization [S1, S4].
++*   **Hardware Requirements:** CUDA-compatible video card with Compute Capability 2.0 or higher (Nvidia Fermi or better) [S5, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-# Pseudocode for the device-side voxelization kernel
+-# Simplified for clarity; assumes bit-packed storage and conservative rasterization
+-
+-def voxelize_kernel(triangles, voxel_grid, grid_size, bbox, delta, inv_delta):
+-    # Each thread handles one triangle
+-    tri_idx = blockIdx.x * blockDim.x + threadIdx.x
+-    if tri_idx >= num_triangles:
+-        return
+-
+-    # Load triangle vertices
+-    v0 = triangles[tri_idx * 9 + 0:3]
+-    v1 = triangles[tri_idx * 9 + 3:6]
+-    v2 = triangles[tri_idx * 9 + 6:9]
+-
+-    # Compute triangle normal
+-    e0 = v1 - v0
+-    e1 = v2 - v1
+-    e2 = v0 - v2
+-    n = normalize(cross(e0, e1))
+-
+-    # Compute bounding box in voxel space
+-    # Clamp to grid boundaries
+-    min_v = clamp(floor(min(v0, v1, v2) * inv_delta), 0, grid_size - 1)
+-    max_v = clamp(ceil(max(v0, v1, v2) * inv_delta), 0, grid_size - 1)
+-
+-    # Precompute plane constants for depth test
+-    c = delta
+-    d1 = dot(n, c - v0)
+-    d2 = dot(n, (c + delta - v0))
+-
+-    # Iterate over voxels in bounding box
+-    for z in range(min_v.z, max_v.z + 1):
+-        for y in range(min_v.y, max_v.y + 1):
+-            for x in range(min_v.x, max_v.x + 1):
+-                # Voxel center in world space
+-                p = float3(x, y, z) * delta + delta / 2.0
+-
+-                # Depth test
+-                n_dot_p = dot(n, p)
+-                if (n_dot_p + d1) * (n_dot_p + d2) <= 0:
+-                    continue
+-
+-                # 2D Projection tests
+-                if is_inside_triangle_2d(p, v0, v1, v2, n):
+-                    # Set bit in voxel grid
+-                    # Index calculation: (x + y * N) * (N / 32) + z / 32
+-                    idx = (x + y * grid_size) * (grid_size // 32) + z // 32
+-                    bit = z % 32
+-                    atomic_or(&voxel_grid[idx], 1 << bit)
+-
+-def is_inside_triangle_2d(p, v0, v1, v2, n):
+-    # Perform projection tests on the two dominant axes using barycentric coordinates [G]
+-    # Project points onto the plane perpendicular to n
+-    # Compute barycentric coordinates
+-    v0v1 = v1 - v0
+-    v0v2 = v2 - v0
+-    v0p = p - v0
+-    dot00 = dot(v0v2, v0v2)
+-    dot01 = dot(v0v2, v0v1)
+-    dot02 = dot(v0v2, v0p)
+-    dot11 = dot(v0v1, v0v1)
+-    dot12 = dot(v0v1, v0p)
+-    inv_denom = 1.0 / (dot00 * dot11 - dot01 * dot01)
+-    u = (dot11 * dot02 - dot01 * dot12) * inv_denom
+-    v = (dot00 * dot12 - dot01 * dot02) * inv_denom
+-    return (u >= 0.0) and (v >= 0.0) and (u + v <= 1.0)
++# Helper to compute plane D component
++def compute_plane_d(axis, normal, vertex, delta):
++    # Adjusts for delta values based on axis
++    # Simplified logic from source: handles axis-specific plane constants
++    pass
++
++# Helper to check if point is inside triangle projection
++def is_inside_projection(point, triangle, axis):
++    # Performs projection test on the plane defined by the axis
++    # Uses edge normals and constants computed from triangle vertices
++    pass
++
++# Main Voxelization Kernel
++__global__ void voxelize_kernel(float* vertices, int* triangles, int num_triangles,
++                                float* tri_bbox0, float* tri_bbox1,
++                                VoxelGrid* grid, float delta, float inv_delta,
++                                int grid_size, int stride):
++    int tri_idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if (tri_idx >= num_triangles) return;
++
++    // Stride access to mitigate atomic contention
++    tri_idx = (tri_idx * stride) % num_triangles;
++
++    // Load triangle data
++    int v0_idx = triangles[tri_idx * 3];
++    int v1_idx = triangles[tri_idx * 3 + 1];
++    int v2_idx = triangles[tri_idx * 3 + 2];
++
++    float3 v0 = make_float3(vertices[v0_idx * 3], vertices[v0_idx * 3 + 1], vertices[v0_idx * 3 + 2]);
++    float3 v1 = make_float3(vertices[v1_idx * 3], vertices[v1_idx * 3 + 1], vertices[v1_idx * 3 + 2]);
++    float3 v2 = make_float3(vertices[v2_idx * 3], vertices[v2_idx * 3 + 1], vertices[v2_idx * 3 + 2]);
++
++    // Compute triangle normal and edges
++    float3 e0 = v1 - v0;
++    float3 e1 = v2 - v1;
++    float3 e2 = v0 - v2;
++    float3 n = normalize(cross(e0, e1));
++
++    // Compute bounding box in voxel space
++    float3 min_v = make_float3(min(v0.x, min(v1.x, v2.x)), 
++                               min(v0.y, min(v1.y, v2.y)), 
++                               min(v0.z, min(v1.z, v2.z)));
++    float3 max_v = make_float3(max(v0.x, max(v1.x, v2.x)), 
++                               max(v0.y, max(v1.y, v2.y)), 
++                               max(v0.z, max(v1.z, v2.z)));
++
++    int3 grid_min = make_int3(0, 0, 0);
++    int3 grid_max = make_int3(grid_size - 1, grid_size - 1, grid_size - 1);
++
++    int3 bbox_min = clamp(floor(min_v * inv_delta), grid_min, grid_max);
++    int3 bbox_max = clamp(ceil(max_v * inv_delta), grid_min, grid_max);
++
++    // Plane test constants
++    float3 c = make_float3(0.0f, 0.0f, 0.0f);
++    if (n.x > 0.0f) c.x = delta.x;
++    if (n.y > 0.0f) c.y = delta.y;
++    if (n.z > 0.0f) c.z = delta.z;
++    
++    float d1 = dot(n, c - v0);
++    float d2 = dot(n, (make_float3(delta.x, delta.y, delta.z) - c) - v0);
++
++    // Iterate over Z
++    for (int z = bbox_min.z; z <= bbox_max.z; ++z) {
++        float z_pos = (z + 0.5f) * delta.z;
++        float n_dot_p_z = n.z * z_pos;
++        
++        // Depth test: (n . p + d1) * (n . p + d2) > 0
++        float val1 = n_dot_p_z + d1;
++        float val2 = n_dot_p_z + d2;
++        
++        if (val1 * val2 <= 0.0f) continue;
++
++        // Iterate over Y
++        for (int y = bbox_min.y; y <= bbox_max.y; ++y) {
++            float y_pos = (y + 0.5f) * delta.y;
++            
++            // Projection test on YZ plane (if n.x != 0)
++            // Simplified: Check if point is inside triangle projection
++            // This involves computing edge constants for the YZ plane
++            // ... (see source for detailed edge constant computation)
++            
++            // Iterate over X
++            for (int x = bbox_min.x; x <= bbox_max.x; ++x) {
++                float x_pos = (x + 0.5f) * delta.x;
++                float3 p = make_float3(x_pos, y_pos, z_pos);
++
++                // Full projection test
++                if (is_inside_projection(p, make_float3(v0, v1, v2), n)) {
++                    // Set voxel bit
++                    int voxel_idx = (x + y * grid_size) * (grid_size / 32) + z / 32;
++                    int bit_idx = z % 32;
++                    
++                    // Atomic OR to set the bit
++                    atomicOr(&grid->data[voxel_idx], 1 << bit_idx);
++                }
++            }
++        }
++    }
+ ```
+ 
+@@ -104,15 +184,22 @@
+ 
+ ### [Parallel CPU/GPU Voxelization](7027-parallel-cpu-gpu-voxelization.md)
+-This method accelerates the voxelization of tetrahedral meshes by distributing the computational workload between CPU cores (using OpenMP) and GPU streams (using CUDA). It addresses the performance bottleneck of iterating over large numbers of tetrahedra and voxel points, which is the core operation in robust voxelization algorithms like Philipp B’s. Unlike pure CPU or pure GPU approaches, this hybrid strategy aims to maximize throughput for high-density meshes while acknowledging the memory transfer overhead that penalizes smaller datasets.
++Accelerates tetrahedral mesh voxelization by distributing work between CPU (OpenMP) and GPU (CUDA). Chosen for high-density meshes where hybrid throughput outweighs memory transfer overhead.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of triangles and the volume of the bounding box in voxels [S1, S4]. The kernel launch overhead is constant.
+-*   **Memory Complexity:** Proportional to the number of voxels ($N_x N_y N_z / 32$ integers) and the number of triangles ($9 N_{faces}$ floats) [S3, unofficial].
+-*   **Performance:** On a GTX 1060, for the Stanford Bunny Model (70k triangles), voxelization times including GPU memory transfers are: $128^3$: 4.2 ms, $256^3$: 6.2 ms, $512^3$: 13.4 ms, $1024^3$: 38.6 ms [S5, unofficial]. On a GTX 1050 Ti, times are faster: $64^3$: 0.2 ms, $128^3$: 0.3 ms, $256^3$: 0.6 ms, $512^3$: 1.8 ms [S3, unofficial].
+-*   **Strengths:** High performance for real-time applications; supports both surface and solid voxelization; bit-packed storage reduces memory usage [S3, S5, unofficial].
+-*   **Limitations:** Atomic operations can be expensive on older hardware (GT200), leading to contention if many triangles overlap the same voxel [S1, S4]. Solid voxelization requires a watertight mesh [S3, unofficial].
++*   **Time Complexity:** Linear with respect to the number of triangles and the volume of the bounding box in voxels. The kernel launch overhead is constant [S3, unofficial].
++*   **Memory Complexity:** $O(N^3)$ for the voxel grid, where $N$ is `gridsize`. Triangle data is $O(T)$ where $T$ is the number of triangles [S3, unofficial].
++*   **Performance:** On a GTX 1060 for the Stanford Bunny Model (70k triangles), including GPU memory transfers:
++    *   $128^3$: 4.2 ms [S5, unofficial]
++    *   $256^3$: 6.2 ms [S5, unofficial]
++    *   $512^3$: 13.4 ms [S5, unofficial]
++    *   $1024^3$: 38.6 ms [S5, unofficial]
++    *   Note: Other benchmarks on GTX 1050 Ti show faster times (e.g., 0.6 ms for $256^3$ without I/O) [S3, unofficial].
++*   **Strengths:** High performance for real-time applications; supports both surface and solid voxelization; bit-packed storage is memory efficient [S3, S5, unofficial].
++*   **Limitations:** Atomic contention can degrade performance on older GPUs; requires watertight mesh for solid voxelization; dense grid storage may be inefficient for sparse scenes compared to octree methods [S1, S4][S5, unofficial].
++*   **When to use:** Real-time voxelization of polygon meshes; when dense grid output is required.
++*   **When not to use:** Sparse scenes where memory efficiency is critical (use [Sparse Voxel Octree Construction (Bottom-Up)](21329-sparse-voxel-octree-construction-bottom-up.md)); non-watertight meshes for solid voxelization.
+ 
+ ## Background
+-The method is based on the paper "Fast Parallel Surface and Solid Voxelization on GPUs" by M. Schwarz and H.P. Seidel (2010) [S1, S4]. The implementation by Jeroen Baert (cuda_voxelizer) also incorporates morton-encoded tables from his 2013 HPG paper "Out-Of-Core construction of Sparse Voxel Octrees" and the libmorton library [S3, S5, unofficial]. It is designed for use as a per-frame voxelization step for real-time applications [S3, S5, unofficial].
++The method is an implementation of the algorithm described in "Fast Parallel Surface and Solid Voxelization on GPU's" by M. Schwarz and H.P. Seidel (2010) [S1, S4]. The specific CUDA implementation, known as CUDA Voxelizer, was developed by Jeroen Baert and released in 2016 [S3, S5, unofficial]. It builds on the parallel rasterization techniques from the 2010 paper and incorporates morton ordering from Baert's 2013 HPG paper on sparse voxel octrees [S3, S5, unofficial]. It is designed for use as a per-frame voxelization step in real-time applications [S3, S5, unofficial].
+ 
+ ## Sources

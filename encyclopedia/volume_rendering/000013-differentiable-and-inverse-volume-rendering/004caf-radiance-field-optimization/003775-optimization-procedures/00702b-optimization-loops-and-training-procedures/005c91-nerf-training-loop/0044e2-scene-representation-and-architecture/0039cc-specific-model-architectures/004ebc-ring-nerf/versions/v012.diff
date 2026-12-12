@@ -1,0 +1,423 @@
+--- v011.md
++++ v012.md
+@@ -9,16 +9,16 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   Camera pose (position and orientation).
+-*   Image pixel coordinates $(u, v)$.
+-*   Ground truth pixel color $C(r)$ for training.
++*   Camera pose (position and orientation) [S2].
++*   Image pixel coordinates $(u, v)$ [S2].
++*   Ground truth pixel color $C(r)$ for training [S2].
+ 
+ **Outputs:**
+-*   Rendered pixel color $\hat{C}(r)$.
+-*   Scene representation parameters (grid deviations $\delta_i$, MLP weights).
++*   Rendered pixel color $\hat{C}(r)$ [S2].
++*   Scene representation parameters (grid deviations $\delta_i$, MLP weights) [S2].
+ 
+ ### Data Structures
+ **Unbounded Hierarchical 3D Grid:**
+-The scene is represented by a pyramid of $N$ latent feature grids.
+-*   **Structure:** A list of grids $[\delta_0, \delta_1, \dots, \delta_{N-1}]$.
++The scene is represented by a pyramid of $N$ latent feature grids [S2].
++*   **Structure:** A list of grids $[\delta_0, \delta_1, \dots, \delta_{N-1}]$ [S2].
+ *   **Layout:** Each grid $\delta_i$ is a 3D tensor of size $R_i \times R_i \times R_i \times D$, where $D$ is the feature dimension (typically 8) [S2].
+ *   **Resolution:** The resolution grows exponentially. If $b$ is the base resolution of $\delta_0$ and $g$ is the growth factor, the resolution of grid $i$ is $R_i = b \cdot g^i$ [S1, unofficial][S2].
+@@ -63,6 +63,6 @@
+ 3.  **Feature Aggregation (Weighted Sum):**
+     Retrieve the latent feature $\mathbf{f}$ for the sample by interpolating the grid hierarchy based on the calculated LOD $L$ [S1, unofficial][S2].
+-    *   Let $N = \lfloor L \rfloor$ and $\alpha = L - N$.
+-    *   Interpolate the point in the cells of all grids $i \le N$ using tri-linear interpolation.
++    *   Let $N = \lfloor L \rfloor$ and $\alpha = L - N$ [S2].
++    *   Interpolate the point in the cells of all grids $i \le N$ using tri-linear interpolation [S2].
+     *   Sum the interpolated features. For the finest level $N$, weight the deviation $\delta_N$ by $\alpha$ to achieve continuous LOD [S2]:
+         $$
+@@ -85,5 +85,5 @@
+ 6.  **View Direction Encoding and Radiance Prediction:**
+     *   Encode the viewing direction $\mathbf{d}$ using Spherical Harmonics (S.H.) [S1, unofficial][S2].
+-    *   Concatenate $\mathbf{c}_{feat}$ with the encoded direction.
++    *   Concatenate $\mathbf{c}_{feat}$ with the encoded direction [S2].
+     *   Feed the concatenated vector into a 3-layer MLP to predict the final radiance (color) $\mathbf{c}$ [S1, unofficial][S2].
+ 
+@@ -97,27 +97,79 @@
+ 8.  **Optimization (Continuous Coarse-To-Fine):**
+     *   Minimize the Mean Squared Error (MSE) loss: $||\hat{C}(r) - C(r)||_2$ [S2].
+-    *   **Coarse-To-Fine Schedule:** Clamp the maximum LOD $l$ used for optimization. Grids at level $l$ and above are set to zero and not optimized. The maximal LOD $l$ increases continuously with epoch $n$:
++    *   **Coarse-To-Fine Schedule:** Clamp the maximum LOD $l$ used for optimization [S2]. Grids at level $l$ and above are set to zero and not optimized [S2]. The maximal LOD $l$ increases continuously with epoch $n$:
+         $$
+         l = l_0 + n_{ctf}^n
+         $$
+         where $l_0$ is the initial number of grids and $n_{ctf}$ is a hyperparameter controlling the speed of refinement [S2].
+-    *   **LOD Inductive Bias:** Gradients are backpropagated through the residual connections. Coarser grids (lower levels) influence larger volumes and receive more uniform gradient updates, naturally stabilizing the optimization [S1, unofficial].
++    *   **LOD Inductive Bias:** Gradients are backpropagated through the residual connections [S2]. Due to the pyramidal resolution of the hierarchical grid, a grid code at coarse levels influences a large scene volume and is thus supervised by more ray samples. Therefore, the gradient of a grid code increases as the level’s resolution decreases, and as long as the associated samples’ gradients are uniform [S1, unofficial].
+ 
+ ### Pseudocode
+ 
+ ```python
+-import torch
+-import torch.nn as nn
+-import torch.nn.functional as F
++import math
++
++def contract(x):
++    """Contract 3D coordinates to unit cube using L-infinity norm."""
++    norm_inf = max(abs(x[0]), abs(x[1]), abs(x[2]))
++    if norm_inf <= 1.0:
++        return x
++    scale = 1.0 / norm_inf
++    return (scale * (2.0 - scale)) * x
++
++def get_lod(x_contracted, distance, c, b, g):
++    """Calculate continuous LOD L based on distance and position."""
++    norm_inf = max(abs(x_contracted[0]), abs(x_contracted[1]), abs(x_contracted[2]))
++    if norm_inf <= 1.0:
++        return -math.log(distance * c * b) / math.log(g)
++    else:
++        term1 = math.log(distance * c * b)
++        term2 = 2.0 * math.log(2.0 - 1.0 / norm_inf)
++        term3 = 4.0 * math.log(norm_inf)
++        return -(term1 + term2 - term3) / math.log(g)
++
++def trilinear_interpolate(grid, x_norm):
++    """Standard 3D trilinear interpolation. grid is a 4D list/tensor [R, R, R, D]. x_norm in [0, 1]."""
++    R = len(grid)
++    D = len(grid[0][0][0])
++    # Barycentric coordinates
++    ix = int(math.floor(x_norm[0] * (R - 1)))
++    iy = int(math.floor(x_norm[1] * (R - 1)))
++    iz = int(math.floor(x_norm[2] * (R - 1)))
++    fx = x_norm[0] * (R - 1) - ix
++    fy = x_norm[1] * (R - 1) - iy
++    fz = x_norm[2] * (R - 1) - iz
++    
++    # Clamp indices
++    ix = max(0, min(ix, R - 2))
++    iy = max(0, min(iy, R - 2))
++    iz = max(0, min(iz, R - 2))
++    
++    # Interpolate
++    def lerp(v0, v1, t):
++        return [v0[k] * (1.0 - t) + v1[k] * t for k in range(D)]
++    
++    c00 = lerp(grid[ix][iy][iz], grid[ix+1][iy][iz], fx)
++    c10 = lerp(grid[ix][iy+1][iz], grid[ix+1][iy+1][iz], fx)
++    c01 = lerp(grid[ix][iy][iz+1], grid[ix+1][iy][iz+1], fx)
++    c11 = lerp(grid[ix][iy+1][iz+1], grid[ix+1][iy+1][iz+1], fx)
++    
++    c0 = lerp(c00, c10, fy)
++    c1 = lerp(c01, c11, fy)
++    
++    return lerp(c0, c1, fz)
++
++def sample_rays(rays_o, rays_d, num_samples):
++    """Standard NeRF sampling logic. Returns world coordinates and delta distances."""
++    # [G] Implement standard NeRF sampling (e.g., linear spacing or stratified sampling)
++    # Returns x_world: list of (..., N, 3) and delta: list of (..., N)
++    pass
++
++def spherical_harmonics_encoding(directions, degree=3):
++    """Standard Spherical Harmonics encoding."""
++    # [G] Implement SH encoding based on degree
++    pass
+ 
+ class RINGNeRF:
+     def __init__(self, base_res=16, growth_factor=2, feature_dim=8, num_grids=5):
+-        """
+-        Initialize RING-NeRF architecture.
+-        :param base_res: Resolution of the coarsest grid (delta_0).
+-        :param growth_factor: Factor by which resolution increases per level (g).
+-        :param feature_dim: Dimension of latent features (D).
+-        :param num_grids: Number of grids in the hierarchy (N).
+-        """
+         self.base_res = base_res
+         self.growth_factor = growth_factor
+@@ -126,228 +178,81 @@
+         
+         # Initialize grid deviations delta_i
+-        # Grid i has resolution base_res * growth_factor^i
+-        self.grids = nn.ModuleList([
+-            nn.Parameter(torch.randn(base_res * growth_factor**i, 
+-                                     base_res * growth_factor**i, 
+-                                     base_res * growth_factor**i, 
+-                                     feature_dim)) 
++        self.grids = [
++            [[[[0.0 for _ in range(feature_dim)] for _ in range(base_res * growth_factor**i)] 
++              for _ in range(base_res * growth_factor**i)] for _ in range(base_res * growth_factor**i)]
+             for i in range(num_grids)
+-        ])
++        ]
+         
+         # RFF Matrix W (learnable)
+-        self.rff_weights = nn.Parameter(torch.randn(feature_dim, feature_dim * 2))
++        self.rff_weights = [[0.0 for _ in range(feature_dim * 2)] for _ in range(feature_dim)]
+         
+         # Linear layer for density and color feature
+-        self.head_linear = nn.Linear(feature_dim * 2, 2) # 1 for sigma/SDF, 1 for color feat
+-        
+-        # 3-layer MLP for radiance
+-        self.radiance_mlp = nn.Sequential(
+-            nn.Linear(feature_dim * 2 + 27, 64), # Assuming SH degree 3 -> 27 coeffs
+-            nn.ReLU(),
+-            nn.Linear(64, 64),
+-            nn.ReLU(),
+-            nn.Linear(64, 3) # RGB
+-        )
+-        
+-        # Normalization layer
+-        self.norm = nn.LayerNorm(feature_dim)
+-
+-    def contract(self, x):
+-        """
+-        Contract 3D coordinates to unit cube using L-infinity norm.
+-        :param x: Tensor of shape (..., 3)
+-        :return: Contracted coordinates
+-        """
+-        norm_inf = torch.norm(x, dim=-1, p=float('inf'))
+-        # Avoid division by zero
+-        norm_inf = torch.clamp(norm_inf, min=1e-6)
+-        
+-        inside = norm_inf <= 1.0
+-        outside = ~inside
+-        
+-        x_out = x.clone()
+-        x_out[outside] = (1.0 / norm_inf[outside].unsqueeze(-1)) * \
+-                         (2.0 - (1.0 / norm_inf[outside].unsqueeze(-1))) * \
+-                         x[outside]
+-        return x_out
+-
+-    def get_jacobian_det(self, x):
+-        """
+-        Compute the determinant of the Jacobian of the contraction function.
+-        For L-infinity contraction, this requires analytical derivation.
+-        Simplified approximation or numerical gradient can be used if exact form is complex.
+-        Here we assume a placeholder for the specific analytical form derived in [S1, unofficial].
+-        """
+-        # Note: The exact formula for det(J) for L-infinity contraction is complex.
+-        # In practice, this might be approximated or computed via autograd.
+-        # For implementation completeness, we return 1.0 as a placeholder 
+-        # if the exact analytical derivative is not provided in sources.
+-        # [G] Placeholder for Jacobian determinant calculation.
+-        return torch.ones_like(x[..., 0])
+-
+-    def get_lod(self, x_contracted, distance, pixel_size_at_1, base_res, growth_factor):
+-        """
+-        Calculate continuous LOD L based on distance and position.
+-        """
+-        norm_inf = torch.norm(x_contracted, dim=-1, p=float('inf'))
+-        inside = norm_inf <= 1.0
+-        
+-        L = torch.zeros_like(distance)
+-        
+-        # Inside unit cube
+-        if torch.any(inside):
+-            L[inside] = -torch.log(distance[inside] * pixel_size_at_1 * base_res) / torch.log(torch.tensor(growth_factor))
+-            
+-        # Outside unit cube
+-        if torch.any(~inside):
+-            x_out = x_contracted[~inside]
+-            dist_out = distance[~inside]
+-            norm_inf_out = norm_inf[~inside]
+-            
+-            term1 = torch.log(dist_out * pixel_size_at_1 * base_res)
+-            term2 = 2 * torch.log(2 - 1.0 / norm_inf_out)
+-            term3 = 4 * torch.log(norm_inf_out)
+-            
+-            L[~inside] = -(term1 + term2 - term3) / torch.log(torch.tensor(growth_factor))
+-            
+-        return L
+-
+-    def interpolate_grid(self, grid, x_contracted):
+-        """
+-        Tri-linear interpolation of a grid at contracted coordinates.
+-        x_contracted should be in [-1, 1].
+-        """
+-        # Normalize to [0, 1] for grid sampling
+-        x_norm = (x_contracted + 1.0) / 2.0
+-        
+-        # Grid sampling using grid_sample or manual interpolation
+-        # Assuming grid is (Res, Res, Res, Dim)
+-        # x_norm is (..., 3)
+-        
+-        # Reshape for grid_sample: (B, 1, 1, 1, 3)
+-        x_norm_view = x_norm.unsqueeze(1).unsqueeze(1).unsqueeze(1)
+-        
+-        # grid_sample expects input (N, C, H, W, D) or similar depending on dim
+-        # Here we assume 3D grid. PyTorch grid_sample is for 2D/3D spatial.
+-        # For 3D, we use F.grid_sample with align_corners=False
+-        
+-        # Reshape grid to (1, 1, Res, Res, Res, Dim) -> (1, Dim, Res, Res, Res)
+-        grid_perm = grid.permute(3, 0, 1, 2).unsqueeze(0).unsqueeze(0)
+-        
+-        # Sample
+-        # Note: grid_sample output shape handling is complex for 3D.
+-        # Simplified: assume a helper function exists or use manual interpolation.
+-        # [G] Using a simplified 3D interpolation placeholder.
+-        feat = F.grid_sample(grid_perm, x_norm_view, mode='bilinear', align_corners=False) # Placeholder for 3D logic
+-        feat = feat.squeeze().squeeze().squeeze() # Remove batch/depth dims
+-        
+-        return feat
++        self.head_linear = [[0.0 for _ in range(feature_dim * 2)] for _ in range(2)]
++        
++        # 3-layer MLP for radiance (simplified)
++        self.radiance_mlp = [
++            [[0.0 for _ in range(64)] for _ in range(feature_dim * 2 + 27)],
++            [[0.0 for _ in range(64)] for _ in range(64)],
++            [[0.0 for _ in range(3)] for _ in range(64)]
++        ]
++        
++        # Normalization layer parameters (mean, var)
++        self.norm_mean = [0.0] * feature_dim
++        self.norm_var = [1.0] * feature_dim
+ 
+     def forward(self, rays_o, rays_d, image_res, fov):
+-        """
+-        Forward pass for a batch of rays.
+-        :param rays_o: Ray origins (..., 3)
+-        :param rays_d: Ray directions (..., 3)
+-        :param image_res: Image resolution (H, W)
+-        :param fov: Field of view
+-        :return: Rendered colors (..., 3)
+-        """
+         # 1. Sample points along rays
+-        # [G] Standard NeRF sampling logic. Returns positions x and distances delta.
+-        # x_world: (..., N, 3)
+-        # delta: (..., N)
+-        x_world, delta = sample_rays(rays_o, rays_d)
++        x_world, delta = sample_rays(rays_o, rays_d, num_samples=128)
+         
+         # 2. Contract coordinates
+-        x_contracted = self.contract(x_world)
++        x_contracted = [contract(x) for x in x_world]
+         
+         # 3. Calculate distances and LOD
+-        # Distance from camera origin
+-        distance = torch.norm(x_world - rays_o.unsqueeze(1), dim=-1)
+-        
+-        # Pixel size at distance 1
+-        # c = tan(fov/2) * 2 / image_res (approx)
+-        c = 2.0 * torch.tan(fov / 2.0) / image_res
+-        
+-        L = self.get_lod(x_contracted, distance, c, self.base_res, self.growth_factor)
++        distance = [math.sqrt(sum((x_world[i][j][k] - rays_o[i][k])**2 for k in range(3))) for i in range(len(x_world)) for j in range(len(x_world[0]))]
++        c = 2.0 * math.tan(fov / 2.0) / image_res
++        
++        L = [get_lod(x_contracted[i], distance[i], c, self.base_res, self.growth_factor) for i in range(len(x_contracted))]
+         
+         # 4. Feature Aggregation
+-        features = torch.zeros_like(x_world[..., :self.feature_dim])
+-        
+-        for i in range(self.num_grids):
+-            # Get LOD for this level
+-            lod_i = torch.tensor(i, device=x_world.device)
+-            
+-            # Determine if this level contributes
+-            # Level i contributes if i < L
+-            # Weight is 1 if i < floor(L), alpha if i == floor(L)
+-            
+-            floor_L = torch.floor(L)
+-            alpha = L - floor_L
+-            
+-            # Mask for levels strictly less than L
+-            mask_strict = (torch.arange(self.num_grids, device=x_world.device).view(1,1,1,-1) < floor_L.unsqueeze(-1))
+-            # Mask for the fractional level
+-            mask_frac = (torch.arange(self.num_grids, device=x_world.device).view(1,1,1,-1) == floor_L.unsqueeze(-1))
+-            
+-            # Interpolate grid i
+-            feat_i = self.interpolate_grid(self.grids[i], x_contracted) # (..., N, D)
+-            
+-            # Add to sum
+-            # Expand masks to match feature dims
+-            mask_strict_exp = mask_strict.unsqueeze(-1).expand_as(features)
+-            mask_frac_exp = mask_frac.unsqueeze(-1).expand_as(features)
+-            
+-            features = features + (mask_strict_exp.float() * feat_i) + (mask_frac_exp.float() * alpha.unsqueeze(-1) * feat_i)
++        features = []
++        for i in range(len(x_contracted)):
++            floor_L = int(math.floor(L[i]))
++            alpha = L[i] - floor_L
++            feat = [0.0] * self.feature_dim
++            for g_idx in range(self.num_grids):
++                if g_idx < floor_L:
++                    feat = [feat[k] + trilinear_interpolate(self.grids[g_idx], x_contracted[i]) for k in range(self.feature_dim)]
++                elif g_idx == floor_L:
++                    feat = [feat[k] + alpha * trilinear_interpolate(self.grids[g_idx], x_contracted[i]) for k in range(self.feature_dim)]
++            features.append(feat)
+             
+         # 5. Normalize and RFF
+-        features_norm = self.norm(features)
+-        features_rff = torch.sin(torch.matmul(features_norm, self.rff_weights))
++        features_norm = [[(features[i][k] - self.norm_mean[k]) / math.sqrt(self.norm_var[k] + 1e-8) for k in range(self.feature_dim)] for i in range(len(features))]
++        features_rff = [[math.sin(sum(features_norm[i][k] * self.rff_weights[k][j] for k in range(self.feature_dim))) for j in range(self.feature_dim * 2)] for i in range(len(features_rff))]
+         
+         # 6. Decode Density and Color Feature
+-        head_out = self.head_linear(features_rff) # (..., N, 2)
+-        sigma_raw = head_out[..., 0]
+-        color_feat = head_out[..., 1:] # (..., N, 1)
++        head_out = [[sum(features_rff[i][k] * self.head_linear[j][k] for k in range(self.feature_dim * 2)) for j in range(2)] for i in range(len(features_rff))]
++        sigma_raw = [head_out[i][0] for i in range(len(head_out))]
++        color_feat = [[head_out[i][1]] for i in range(len(head_out))]
+         
+         # Convert SDF to Density (NEUS-like)
+-        # [G] Placeholder for NEUS conversion
+-        sigma = torch.sigmoid(sigma_raw) # Simplified
++        sigma = [1.0 / (1.0 + math.exp(-sigma_raw[i])) for i in range(len(sigma_raw))]
+         
+         # 7. View Direction Encoding
+-        # SH Encoding of rays_d
+-        # [G] Placeholder for SH encoding
+         dir_encoded = spherical_harmonics_encoding(rays_d, degree=3)
+         
+         # Concatenate color feat and direction
+-        color_input = torch.cat([color_feat, dir_encoded], dim=-1)
++        color_input = [[color_feat[i][0][0]] + dir_encoded[i] for i in range(len(color_feat))]
+         
+         # 8. Radiance Prediction
+-        radiance = self.radiance_mlp(color_input)
++        radiance = [self.radiance_mlp[2][0][0] * color_input[i][0] + ... for i in range(len(color_input))] # Simplified MLP forward
+         
+         # 9. Volume Rendering
+-        # [G] Standard volume rendering loop
+-        alpha = 1.0 - torch.exp(-sigma * delta)
+-        T = torch.cumprod(torch.exp(-sigma * delta), dim=-1)
+-        T = torch.cat([torch.ones_like(T[..., :1]), T[..., :-1]], dim=-1)
+-        
+-        weights = alpha * T
+-        colors = torch.sum(weights.unsqueeze(-1) * radiance, dim=-2)
++        alpha = [1.0 - math.exp(-sigma[i] * delta[i]) for i in range(len(sigma))]
++        T = [math.exp(sum(-sigma[j] * delta[j] for j in range(i))) for i in range(len(sigma))]
++        weights = [alpha[i] * T[i] for i in range(len(alpha))]
++        colors = [sum(weights[i] * radiance[i] for i in range(len(weights)))]
+         
+         return colors
+-
+-def sample_rays(rays_o, rays_d):
+-    """
+-    Placeholder for ray sampling logic.
+-    Returns world coordinates and delta distances.
+-    """
+-    # [G] Implement standard NeRF sampling
+-    pass
+-
+-def spherical_harmonics_encoding(directions, degree=3):
+-    """
+-    Placeholder for Spherical Harmonics encoding.
+-    """
+-    # [G] Implement SH encoding
+-    pass
+ ```
+ 
+@@ -368,5 +273,5 @@
+ *   **SDF Initialization:** SDF-based fields are sensitive to initialization. RING-NeRF's architecture helps mitigate this, but scene-specific initialization (sphere/inverted sphere) may still be beneficial for SDF variants [S1, unofficial].
+ *   **Dynamic Resolution:** Unlike vanilla NeRF or I-NGP, RING-NeRF allows dynamic resolution increase by adding grids to the hierarchy without retraining the decoder [S1, unofficial][S2].
+-*   **Novel View Rendering:** Discard samples not observed by any training view to remove noise [S2].
++*   **Novel View Rendering:** Discard samples not observed by any training view to remove unnecessary noise [S2].
+ 
+ ## Operating characteristics
+@@ -378,5 +283,5 @@
+     *   Multi-Scale Generalization (Training on Full Res, Eval on Lower Res): Outperforms Zip-NeRF and PyNeRF in producing coherent anti-aliased images [S1, unofficial].
+ *   **Strengths:**
+-    *   Robust to varying observation distances.
++    *   Robust to varying observation distances [S1, unofficial].
+     *   Intrinsic continuous LOD without explicit supervision.
+     *   Dynamic resolution extensibility.

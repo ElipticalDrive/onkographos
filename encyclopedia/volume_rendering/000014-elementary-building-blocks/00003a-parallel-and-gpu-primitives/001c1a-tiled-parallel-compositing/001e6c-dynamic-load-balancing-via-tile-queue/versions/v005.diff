@@ -1,0 +1,220 @@
+--- v004.md
++++ v005.md
+@@ -4,78 +4,95 @@
+ 
+ ## Overview
+-Dynamic Load Balancing via Tile Queue is a parallel processing scheme that splits screen space into tiles and assigns them to processors via a shared queue to ensure high processor utilization over a wide range of views [S2, book]. It addresses the unpredictability of isosurface extraction complexity per pixel, which static partitioning cannot handle efficiently [S1, unofficial]. It sets itself apart from static partitioning by dynamically adjusting task granularity to balance load and reduce contention [S2, book].
++Dynamic Load Balancing via Tile Queue addresses the unpredictability of computational load in volume rendering, where isosurface complexity varies significantly across different screen pixels and views [S2, book]. It partitions screen space into disjoint tiles and assigns them to processing nodes via a shared queue, ensuring high processor utilization by dynamically distributing work as processors become idle [S2, book]. Unlike static partitioning methods that assume uniform workload distribution, this method adapts to the actual rendering complexity of each frame, distinguishing it from [Scanline Interleaving](2757-scanline-interleaving.md) which uses static cyclic assignment, and from [Farm on Demand (FD)](7455-farm-on-demand-fd.md) which applies similar dynamic queuing principles to isosurface extraction tasks rather than compositing tiles [G].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** A volumetric dataset, a camera view, and a set of $P$ processors.
+-*   **Output:** A rendered image (framebuffer).
++**Inputs:**
++*   Image dimensions (width $W$, height $H$).
++*   Number of processing nodes $N$.
++*   Rendering parameters (camera, volume data, transfer functions).
++
++**Outputs:**
++*   Final composited image frame.
+ 
+ **Data Structures:**
+-*   **Tile:** A rectangular region of the image. In the reference implementation, tiles are 32 pixels wide by 4 pixels high [S2, book]. The width ensures tiles do not share a cache line with neighboring tiles [S2, book].
+-*   **Queue:** A shared data structure containing tile assignments. The queue supports atomic "pull" operations [G].
++*   **Tile:** A rectangular region of the image defined by $(x_{start}, y_{start}, width, height)$.
++*   **Task Queue:** A shared data structure containing pending tile assignments. The queue is ordered by decreasing task size (complexity/area) to ensure finer concurrency granularity as the frame nears completion [S1, unofficial].
++
++**Parameters:**
++*   **Tile Dimensions:** In the reference implementation, tiles are 32 pixels wide by 4 pixels high [S2, book]. This specific width ensures that tiles do not share a cache line with neighboring tiles, optimizing memory access patterns [S2, book].
++*   **Time-out Stamp:** A threshold duration used to detect if a node is struggling with a specific task [S1, unofficial].
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** Split the screen space into tiles in image space [S1, unofficial]. At the beginning of a frame, each tile becomes an assignment in the shared queue [S2, book].
+-2.  **Work Pulling:** Each processor pulls a range of assignments from the queue [S2, book].
+-3.  **Processing:** The processor performs the assigned work (ray-tracing/isosurface extraction) for the tiles in the pulled range [S1, unofficial].
+-4.  **Iteration & Granularity Adjustment:** After completing the work, the processor returns to the queue to pull more assignments [S2, book]. Assignments are initially doled out in large chunks, getting smaller as the frame nears completion to reduce contention early and balance load efficiently late [S2, book].
+-5.  **Task Redistribution:** If a node cannot finish its task before a time-out stamp, it takes the remnant, re-partitions it, and re-distributes it [S1, unofficial]. Nodes may also steal smaller tasks from other nodes once they have completed their own tasks [S1, unofficial].
++1.  **Initialization:** At the beginning of a frame, the screen space is split into tiles. Each tile becomes an assignment in the task queue [S2, book]. The queue is sorted such that larger tiles (or those estimated to be more complex) are at the front [S1, unofficial].
++2.  **Work Distribution:** Each processor pulls a range of assignments from the queue [S2, book]. Assignments are initially doled out in large chunks to reduce contention for the queue early in the frame [S2, book].
++3.  **Processing:** The processor performs the assigned work (raycasting/compositing) for the tiles in the range [S2, book].
++4.  **Dynamic Adjustment:**
++    *   **Queue Refill:** After completing its initial range, the processor returns to the queue for more work [S2, book]. As the frame nears completion, smaller granularity assignments are distributed to balance the load efficiently [S2, book].
++    *   **Task Stealing:** Nodes that have completed their own tasks can steal smaller tasks from other nodes if the queue allows or if tasks are distributed among nodes [S1, unofficial].
++    *   **Time-out Handling:** If a node cannot finish its current task before a predefined time-out stamp, it takes the remnant of the task, re-partitions it into smaller sub-tiles, and re-distributes these sub-tiles back into the queue or to other nodes [S1, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-import time
+-import threading
++def dynamic_tile_queue_rendering(image_width, image_height, num_nodes, timeout_threshold):
++    # 1. Initialize Tiles
++    tile_width = 32
++    tile_height = 4
++    tiles = []
++    y = 0
++    while y < image_height:
++        x = 0
++        while x < image_width:
++            tw = min(tile_width, image_width - x)
++            th = min(tile_height, image_height - y)
++            tiles.append(Tile(x, y, tw, th))
++            x += tw
++        y += th
++    
++    # 2. Sort Queue by decreasing size/complexity
++    # Note: Exact complexity metric is not specified; area is used as proxy [S1, unofficial]
++    tiles.sort(key=lambda t: t.width * t.height, reverse=True)
++    
++    task_queue = Queue(tiles)
++    
++    # 3. Worker Loop for each Node
++    def worker(node_id):
++        while not task_queue.is_empty():
++            # Pull a range of assignments
++            assigned_tiles = task_queue.pull_range()
++            
++            if not assigned_tiles:
++                break
++                
++            for tile in assigned_tiles:
++                start_time = current_time()
++                
++                # Perform rendering for the tile
++                render_tile(tile)
++                
++                # Check for time-out
++                if current_time() - start_time > timeout_threshold:
++                    # Re-partition the remaining work of this tile
++                    sub_tiles = partition_tile(tile)
++                    task_queue.push_many(sub_tiles)
++                    break # Exit current tile processing to re-queue
+ 
+-tile_queue = []
+-queue_lock = threading.Lock()
+-TIMEOUT = 1.0  # seconds
+-
+-def initialize_frame(tiles):
+-    # Order tasks in decreasing size for better load balancing [S1, unofficial]
+-    tiles.sort(key=lambda t: t.complexity, reverse=True)
+-    tile_queue.extend(tiles)
+-
+-def pull_work(max_count):
+-    with queue_lock:
+-        chunk = tile_queue[:max_count]
+-        del tile_queue[:max_count]
+-    return chunk
+-
+-def render_tile(tile):
+-    # Perform ray-marching/compositing for the tile
+-    pass
+-
+-def processor_loop():
+-    while True:
+-        # Granularity: large chunks early, small chunks late [S2, book]
+-        chunk_size = max(1, len(tile_queue) // 2)
+-        tiles = pull_work(chunk_size)
+-        if not tiles:
+-            break
+-
+-        start = time.time()
+-        for i, tile in enumerate(tiles):
+-            render_tile(tile)
+-            # Time-out: re-partition and redistribute remnant [S1, unofficial]
+-            if time.time() - start > TIMEOUT:
+-                with queue_lock:
+-                    tile_queue.extend(tiles[i:])
+-                break
++    # 4. Launch Workers
++    threads = [Thread(target=worker, args=(i,)) for i in range(num_nodes)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
+ ```
+ 
+-**Parameters:**
+-*   **Tile Dimensions:** 32 pixels wide by 4 pixels high [S2, book].
+-*   **Queue Ordering:** Tasks ordered in decreasing size/complexity to achieve better load balancing [S1, unofficial].
+-*   **Granularity Strategy:** Starts large, decreases as the frame completes [S2, book]. Exact formula for size reduction is not given in the sources [G].
+-
+ **Edge Cases and Pitfalls:**
+-*   **Contention:** High contention for the queue can occur if chunk sizes are too small early in the frame. The large initial chunk size mitigates this [S2, book].
+-*   **Load Imbalance:** If the workload is extremely uneven, processors may finish early and idle. The decreasing chunk size helps balance this late in the frame [S2, book].
+-*   **Synchronization Overhead:** Synchronizing processors at the required frame rate can reduce efficiency, especially with large numbers of processors (> 64) [S2, book].
++*   **Cache Line Sharing:** Tile dimensions must be chosen carefully to avoid sharing cache lines between adjacent tiles if memory locality is critical [S2, book].
++*   **Queue Contention:** Large initial chunks reduce contention, but if the workload is highly uneven, early completion of some nodes may lead to idle time if the queue is not managed dynamically [S2, book].
++*   **Time-out Tuning:** The time-out threshold must be calibrated; too low causes excessive re-partitioning overhead, too high leads to poor load balancing [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Scanline Interleaving](2757-scanline-interleaving.md)
+-Scanline Interleaving is an image-space partitioning strategy that distributes pixels across processors in a striped, round-robin pattern to balance the computational load of ray-merging operations. It addresses variations in depth complexity caused by local variations in cell sizes by dispersing ray-merging computations evenly across the screen.
++Scanline Interleaving is an image-space partitioning strategy that distributes pixels across processors in a striped, round-robin pattern to balance the computational load of ray-merging operations. It addresses the problem of uneven depth complexity caused by local variations in cell sizes within unstructured meshes. It operates on the image plane rather than the volume data space, distinguishing it from [Load-Balanced Cell Assignment](4194-load-balanced-cell-assignment.md), and uses static cyclic assignment rather than dynamic task queuing, distinguishing it from [Farm on Demand (FD)](7455-farm-on-demand-fd.md) [G]. The volumetric rendering integral for each sub-part is calculated independently on different processors, and the final image is reconstructed by placing these sub-images side-by-side according to their positions.
+ 
+ ### [Load-Balanced Cell Assignment](4194-load-balanced-cell-assignment.md)
+@@ -86,32 +103,43 @@
+ 
+ ### [Hybrid Image Partitioning](7675-hybrid-image-partitioning.md)
+-Hybrid Image Partitioning is a dynamic load balancing scheme for parallel volume rendering that combines static block assignment with dynamic tile grabbing to balance load distribution and minimize overlapping voxel accesses. It sets itself apart from static contiguous partitioning by avoiding poor load distribution caused by varying image complexity, and from static interleaved partitioning by minimizing excessive overlapping voxel accesses through spatial locality. It builds on [Dynamic Load Balancing via Tile Queue](1763-dynamic-load-balancing-via-tile-queue.md) by distributing the queue management across processors to avoid the bottleneck of a centralized point of control.
++Hybrid Image Partitioning is a parallel volume rendering scheme that combines static block assignment with dynamic tile grabbing to balance computational load while minimizing redundant voxel accesses. It addresses the trade-off between the poor load distribution of static contiguous partitioning and the excessive overlapping voxel accesses of static interleaved partitioning. By distributing queue management across processors, it avoids the bottleneck of centralized dynamic partitioning as processor counts increase.
+ 
+ ### Central Queue Load Balancing
+-Central Queue Load Balancing introduces a central queue of work where processors grab pending loads as soon as they become available [S3, unofficial]. Processors use a shared queue containing a front-to-back sorted list of bricks, rendering corresponding bricks to a shared frame buffer [S3, unofficial]. Race conditions are solved by having each processor render each brick to a private buffer, then moving to a complete work queue, blending from the private buffer onto the shared buffer only once all dependent bricks are in the completed work queue [S3, unofficial]. However, choosing a central dispatching mechanism serializes the program, creating a single point of control that becomes a bottleneck as the number of processors increases [S3, unofficial].
++Central Queue Load Balancing introduces a central queue of work where processors grab pending loads as soon as they become available [S3, unofficial]. Processors use a shared queue containing a front-to-back sorted list of bricks, taking work and rendering corresponding bricks to a shared frame buffer [S3, unofficial]. Race conditions are solved by having each processor render each brick to a private buffer, then moving to a complete work queue, blending from the private buffer onto the shared buffer only once all dependent bricks are in the completed work queue [S3, unofficial]. A major pitfall is that central dispatching serializes the program, creating a single point of control that becomes a bottleneck as processor count increases [S3, unofficial].
+ 
+ ### Dynamic Mapping Problem
+-The Dynamic Mapping Problem is the problem of mapping image sources to display tiles through an ordered sequence of image compositing operations [S4]. It is formulated as embedding an interdependency graph (logical pipelines) into a fixed host graph (network topology) without exhausting bandwidth [S4]. The general problem is NP-complete, and solving it dynamically per frame requires assumptions allowing efficient polynomial time solution [S4].
++The Dynamic Mapping Problem is defined as the problem of mapping image sources to display tiles through an ordered sequence of image compositing operations [S4]. It is formulated as embedding an interdependency graph (logical pipelines) into a fixed host graph (network topology) without exhausting bandwidth [S4]. The general problem is NP-complete [S4]. Solving it dynamically (per frame) requires assumptions allowing efficient polynomial time solution [S4].
++
++### Image-Space Partitioning with Interleaved Tiles
++Image-Space Partitioning with Interleaved Tiles is a shared-memory parallelization strategy where each thread is responsible for raycasting a portion of the image, divided into small interleaved tiles [S5]. The image is divided into many small tiles, which are distributed amongst threads using dynamic work assignment to minimize load imbalance [S5]. In one implementation, a tile size of 32x32 pixels produced consistently better performance [S5].
++
++### Screen Subdivision for Load Balancing
++Screen Subdivision for Load Balancing uses an n by n cartesian grid forming sub-regions (screen cells) assigned to processors [S6, unofficial]. This is more flexible than quad-trees or recursive bisection [S6, unofficial]. Pitfalls include: setting granularity to one pixel per screen cell increases view-dependent preprocessing overhead, making it infeasible; keeping the number of screen cells too low reduces the solution space of the load balancing problem, preventing satisfactory load balance values [S6, unofficial].
+ 
+ ## Operating characteristics
+ **Time and Memory Complexity:**
+-*   **Time:** The algorithm is dynamic, so time complexity depends on the workload distribution and queue contention.
+-*   **Memory:** Memory usage is proportional to the number of tiles in the queue and any private buffers used in variants.
++*   **Time:** The overhead of queue management is dynamic. Initial large chunks reduce contention, but fine-grained distribution near the end increases synchronization overhead [S2, book].
++*   **Memory:** Requires storage for the task queue and per-node buffers if private buffers are used for race condition avoidance [S3, unofficial].
+ 
+ **Measured Performance:**
+-*   **Hardware:** 128 CPUs [S2, book].
+-*   **Scene:** Bone isosurface in the Visible Human dataset [S2, book].
+-*   **Resolution:** 512x512 image [S2, book].
+-*   **Results:**
+-    *   **View 1 (nearly 100% pixel coverage):** 20.49 FPS, 91% efficiency [S2, book].
+-    *   **View 2 (approx 75% pixel coverage):** 39.98 FPS, 80% efficiency [S2, book].
+-*   **Scalability:** Efficiency drops with larger numbers of processors (> 64) due to load imbalances and synchronization time [S2, book].
++*   Tested on the Visible Human dataset with a bone isosurface [S2, book].
++*   On 128 processors, efficiency was 91% for View 1 (nearly 100% pixel coverage) and 80% for View 2 (approx 75% pixel coverage) [S2, book].
++*   Frame rates: 20.49 FPS (View 1) and 39.98 FPS (View 2) on 128 CPUs [S2, book].
++*   Scalability showed near-linear speedup up to 16 processors, with diminishing returns and reduced efficiency (>64 processors) due to load imbalances and synchronization time [S2, book].
+ 
+ **Strengths and Limitations:**
+-*   **Strengths:** High processor utilization over a wide range of views; adapts to unpredictable isosurface complexity; reduces contention with large initial chunks [S2, book].
+-*   **Limitations:** Synchronization overhead at high processor counts; requires a shared queue mechanism which can become a bottleneck if not distributed [S2, book][S3, unofficial].
++*   **Strengths:** High processor utilization over a wide range of views; handles unpredictable isosurface complexity effectively [S2, book].
++*   **Limitations:** Centralized queue management can become a bottleneck as processor count increases [S3, unofficial]. View-dependent preprocessing overhead can be significant if granularity is too fine [S6, unofficial].
++
++**When to Use:**
++*   Use when the computational load per pixel is highly variable and unpredictable [S2, book].
++*   Use when static partitioning leads to poor load balance [S6, unofficial].
++
++**When Not to Use:**
++*   Avoid if the overhead of queue management exceeds the benefit of load balancing (e.g., very simple scenes) [S3, unofficial].
++*   Avoid if the number of processors is very large and a centralized queue becomes a bottleneck [S3, unofficial].
+ 
+ ## Background
+-Dynamic Load Balancing via Tile Queue was introduced in the context of large-scale isosurface extraction methods for large image data sets [S2, book]. It was developed to address the challenges of real-time ray-tracing on large datasets, specifically the Visible Human dataset [S2, book]. The method was part of a broader effort to optimize parallel volume rendering on CPU clusters, leveraging cache locality through bricking and spatial hierarchies [S2, book].
++Originating from research into large-scale isosurface extraction and volume rendering, this method was developed to handle the unpredictability of pixel complexity in isosurface extraction [S2, book]. It builds on the concept of screen-space partitioning [S1, unofficial] and dynamic task queuing [S3, unofficial]. The specific implementation details (32x4 tiles) and scalability results were reported in studies involving the Visible Human dataset [S2, book]. The approach is part of a broader family of image-space parallelization techniques [S5][S6, unofficial].
+ 
+ ## Sources
+@@ -119,3 +147,5 @@
+ [S2] Fast Isosurface Extraction Methods for Large Image Data sets, https://publications.sci.utah.edu/publications/livnat08/Large-scale-isosurface08.pdf, fetched 2026-10-28 (book)
+ [S3] Volume Visualization and Compositing on Large-Scale Displays Using Handheld Touchscreen Interaction, https://doi.org/10.25781/kaust-d5m7l, fetched 2026-10-26 (unofficial)
+-[S4] ``Scalable interactive volume rendering using off-the-shelf components,'', http://www.cacr.caltech.edu/~slombey/viz/pvr/pvr-paper.pdf, fetched 2026-10-28+[S4] ``Scalable interactive volume rendering using off-the-shelf components,'', http://www.cacr.caltech.edu/~slombey/viz/pvr/pvr-paper.pdf, fetched 2026-10-28
++[S5] Hybrid Parallelism for Volume Rendering on Large, Multi-core Systems, https://digital.library.unt.edu/ark:/67531/metadc1014428/?q=scientific volume visualization, fetched 2026-10-28
++[S6] A hypergraph-partitioning based remapping model for image-space parallel volume rendering, http://hdl.handle.net/11693/18191, fetched 2026-10-26 (unofficial)

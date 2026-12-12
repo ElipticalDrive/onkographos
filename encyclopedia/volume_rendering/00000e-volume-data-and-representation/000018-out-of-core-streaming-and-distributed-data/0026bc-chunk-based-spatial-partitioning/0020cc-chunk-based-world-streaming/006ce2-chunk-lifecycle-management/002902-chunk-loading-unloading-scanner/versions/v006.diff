@@ -1,0 +1,354 @@
+--- v005.md
++++ v006.md
+@@ -1,194 +1,188 @@
+ # Chunk Loading/Unloading Scanner
+ 
+-Also called: Chunk Load/Unload Distance Culling, Render Distance Chunk Management, Scanner, ScannerPlugin, Spatial Chunk Culling
++Also called: Chunk Load/Unload Distance Culling, Chunk Load/Unload Logic, Render Distance Chunk Management, ScannerPlugin, Spatial Chunk Culling
+ 
+ ## Overview
+-The Chunk Loading/Unloading Scanner is a spatial management technique that determines which chunks of a volume dataset need to be loaded into memory or unloaded based on the camera's current and previous positions [S1, unofficial][S2, unofficial]. It solves the problem of efficiently streaming large voxel worlds by identifying a load area and an unload area using offset grids, then computing the symmetric difference between these areas to generate precise queue updates [S1, unofficial]. It differs from [Chunk Visibility Culling](5031-chunk-visibility-culling.md) by operating on loaded chunks and using distance thresholds rather than frustum intersection tests [S1, unofficial][S2, unofficial].
++The Chunk Loading/Unloading Scanner determines which chunks must be loaded into memory and which must be unloaded based on the camera's current and previous positions [S1, S2, unofficial]. It solves the problem of managing out-of-core volume data by identifying the delta between the active render volume and the currently resident data, ensuring that only chunks within a defined render distance are kept active while maintaining a safety buffer to prevent popping [S1, S2, unofficial]. It differs from [Chunk Visibility Culling](5031-chunk-visibility-culling.md) by operating on spatial proximity and lifecycle queues rather than geometric frustum intersection, and from [Dynamic Chunk Generation with Radius](4002-dynamic-chunk-generation-with-radius.md) by focusing on data residency management rather than procedural generation triggers [S1, S2, unofficial].
+ 
+ ## How it works
+-**Inputs:** Camera world position, camera transform, previous camera chunk position, chunk grid dimensions, render distance radius, and data/mesh sampling offsets [S1, unofficial][S2, unofficial].
+-**Outputs:** Four queues of chunk coordinates: `unresolved_data_load`, `unresolved_mesh_load`, `unresolved_data_unload`, `unresolved_mesh_unload` [S1, unofficial].
++### Inputs and Outputs
++**Inputs:**
++*   Camera world position ($P_{cam}$).
++*   Camera transform matrix (for chunk coordinate conversion).
++*   Previous frame's camera chunk position ($C_{prev}$).
++*   Render distance in chunks ($R$).
++*   Chunk size in world units ($S$).
++*   Unload threshold multiplier ($M_{unload}$).
++*   Buffer rows for deletion safety ($B_{safe}$).
++*   Current set of loaded chunk indices.
+ 
+-**Data Structures:**
+-The core state is held in a `Scanner` struct containing:
+-- `prev_chunk_pos`: `IVec3`, storing the chunk coordinates of the camera in the previous frame [S1, unofficial].
+-- `checks_per_frame`: `usize`, the number of chunks visited per frame. Default: $32 \times 32 \times 32$ [S1, unofficial].
+-- `data_offset`: `usize`, radius for data loading offsets. Calculated as `distance + 1` [S1, unofficial].
+-- `mesh_offset`: `usize`, radius for mesh loading offsets. Calculated as `distance` [S1, unofficial].
+-- `data_sampling_offsets`: `Vec<IVec3>`, precomputed list of relative chunk offsets within the data loading radius [S1, unofficial].
+-- `mesh_sampling_offsets`: `Vec<IVec3>`, precomputed list of relative chunk offsets within the mesh loading radius [S1, unofficial].
+-- `unresolved_data_load`: `Vec<IVec3>`, chunks to load data for [S1, unofficial].
+-- `unresolved_mesh_load`: `Vec<IVec3>`, chunks to load mesh geometry for [S1, unofficial].
+-- `unresolved_data_unload`: `VecDeque<IVec3>`, chunks to unload data from [S1, unofficial].
+-- `unresolved_mesh_unload`: `VecDeque<IVec3>`, chunks to unload mesh from [S1, unofficial].
++**Outputs:**
++*   List of chunk indices to load.
++*   List of chunk indices to unload.
++*   Updated current chunk position ($C_{curr}$).
+ 
+-**Parameters:**
+-- `CHUNK_RENDER_DISTANCE` (or `distance`): The number of chunks to load around the player. Used as base for loading radius and unload threshold multiplier [S2, unofficial].
+-- Unloading Threshold Multiplier: A scalar of 8. Chunks are unloaded when their axis-aligned distance exceeds `CHUNK_RENDER_DISTANCE * 8` [S2, unofficial].
++### Data Structures
++The scanner maintains state to track progress and pending operations. The core structure includes:
+ 
+-**Algorithm Steps:**
++*   `prev_chunk_pos`: `IVec3` (32-bit signed integer vector). Stores the chunk coordinates from the previous frame.
++*   `checks_per_frame`: `usize`. Limit on the number of chunks processed per frame to bound CPU time. Default: $32 \times 32 \times 32$ [S1, unofficial].
++*   `data_offset`: `usize`. Radius for data loading offsets, calculated as $R + 1$ [S1, unofficial].
++*   `mesh_offset`: `usize`. Radius for mesh loading offsets, calculated as $R$ [S1, unofficial].
++*   `unresolved_data_load`: `Vec<IVec3>`. Queue of chunk positions requiring data loading.
++*   `unresolved_mesh_load`: `Vec<IVec3>`. Queue of chunk positions requiring mesh generation/loading.
++*   `unresolved_data_unload`: `VecDeque<IVec3>`. Queue of chunk positions requiring data unloading.
++*   `unresolved_mesh_unload`: `VecDeque<IVec3>`. Queue of chunk positions requiring mesh unloading.
++*   `data_sampling_offsets`: `Vec<IVec3>`. Precomputed offsets for the data loading area.
++*   `mesh_sampling_offsets`: `Vec<IVec3>`. Precomputed offsets for the mesh loading area.
+ 
+-1. **Calculate Current Chunk Position:** Determine the chunk index containing the camera. Method A scales and translates the camera transform: $\text{chunk\_pos} = \lfloor (\text{camera\_transform.translation} - \text{Vec3}(16.0)) \times \frac{1}{32.0} \rfloor$ [S1, unofficial]. Method B uses floor division: $\text{current\_chunk\_index} = \left( \lfloor \frac{\text{camera\_position}.x}{\text{Chunk::CHUNK\_LENGTH}} \rfloor, \lfloor \frac{\text{camera\_position}.y}{\text{Chunk::CHUNK\_LENGTH}} \rfloor, \lfloor \frac{\text{camera\_position}.z}{\text{Chunk::CHUNK\_LENGTH}} \rfloor \right)$ [S2, unofficial].
+-2. **Check for Movement:** Compare `current_chunk_pos` with `prev_chunk_pos`. If unchanged, skip processing [S1, unofficial].
+-3. **Generate Sampling Offsets:** Precompute relative offsets for load/unload areas. Iterate $x, y, z$ from $-\text{offset}$ to $+\text{offset}$. Collect offsets where at least one coordinate is at the boundary of the offset radius [S2, unofficial].
+-4. **Define Load and Unload Areas:** Create sets of chunk coordinates: `load_data_area` = `current_chunk_pos` + `data_sampling_offsets`, `unload_data_area` = `previous_chunk_pos` + `data_sampling_offsets` [S1, unofficial].
+-5. **Compute Differences:** Calculate the set difference between the current load area and the previous unload area to find chunks that need state changes: $\text{data\_load} = \text{load\_data\_area} \setminus \text{unload\_data\_area}$, $\text{data\_unload} = \text{unload\_data\_area} \setminus \text{load\_data\_area}$. Repeat for mesh areas using `mesh_sampling_offsets` [S1, unofficial].
+-6. **Update Queues:** Add chunks in `data_load` to `unresolved_data_load`. Add chunks in `mesh_load` to `unresolved_mesh_load`. Add chunks in `data_unload` to `unresolved_data_unload`. Add chunks in `mesh_unload` to `unresolved_mesh_unload`. Remove unloaded chunks from load queues. Remove loaded chunks from unload queues [S1, unofficial].
+-7. **Sort Load Queues:** Sort `unresolved_data_load` and `unresolved_mesh_load` by squared Euclidean distance from the `current_chunk_pos` to prioritize loading nearby chunks first [S1, unofficial].
+-8. **Limit Processing:** If `checks_per_frame` is set, only process the first $N$ chunks from the sorted load queues and the first $N$ chunks from the unload queues [S1, unofficial].
++### Steps
+ 
+-**Pseudocode:**
++1.  **Calculate Current Chunk Position**:
++    Convert the camera's world position to chunk coordinates. The formula depends on the coordinate system origin. A common implementation uses a centering offset and chunk size scaling [S1, unofficial]:
++    $$ C_{curr} = \lfloor (P_{cam} - O) \cdot S^{-1} \rfloor $$
++    Where $O$ is an origin offset (e.g., $16.0$ in some implementations to center the chunk grid) and $S$ is the chunk size (e.g., $32.0$) [S1, unofficial]. Alternatively, if the world origin aligns with chunk boundaries:
++    $$ C_{curr} = \lfloor P_{cam} / S \rfloor $$
++    [S2, unofficial].
++
++2.  **Check for Position Change**:
++    Compare $C_{curr}$ with $C_{prev}$. If $C_{curr} == C_{prev}$, the scanner skips processing for this frame to save CPU cycles [S1, unofficial].
++
++3.  **Generate Sampling Offsets**:
++    Create lists of relative chunk offsets to cover the required areas.
++    *   **Data Area**: Iterate $x, y, z$ from $-D_{data}$ to $D_{data}$, where $D_{data} = R + 1$ [S1, unofficial].
++    *   **Mesh Area**: Iterate $x, y, z$ from $-R$ to $R$ [S1, unofficial].
++    *   **Optimization**: For loading, it is efficient to generate offsets where at least one coordinate is at the boundary of the render distance, then sort them by squared Euclidean distance to prioritize nearby chunks [S2, unofficial].
++    $$ dist^2 = x^2 + y^2 + z^2 $$
++
++4.  **Define Load and Unload Areas**:
++    Construct the spatial regions for loading and unloading by adding the sampling offsets to the current and previous chunk positions [S1, unofficial]:
++    $$ A_{load} = C_{curr} + \text{DataSamplingOffsets} $$
++    $$ A_{unload\_prev} = C_{prev} + \text{DataSamplingOffsets} $$
++
++5.  **Compute Differences**:
++    Determine the specific chunks to add or remove by finding the set difference between the new area and the old area [S1, unofficial]:
++    $$ \text{ChunksToLoad} = A_{load} \setminus A_{unload\_prev} $$
++    $$ \text{ChunksToUnload} = A_{unload\_prev} \setminus A_{load} $$
++    Separate these into data and mesh queues as needed [S1, unofficial].
++
++6.  **Apply Safety Buffer for Unloading**:
++    Before finalizing unloads, apply a deletion threshold to prevent premature removal. A chunk is marked for deletion only if its distance from the current chunk position exceeds the render distance plus a safety buffer $B_{safe}$ in any axis [S3, unofficial]:
++    $$ \text{If } |C_{curr}.axis - C_{chunk}.axis| > R + B_{safe} \implies \text{Mark for Deletion} $$
++    Some implementations use a fixed multiplier for the unload threshold, unloading chunks if the axis-aligned distance exceeds $R \times M_{unload}$ (where $M_{unload} = 8$) [S2, unofficial].
++
++7.  **Update Queues**:
++    *   Add chunks in $\text{ChunksToLoad}$ to the unresolved load queues.
++    *   Remove chunks already present in the load queues from the unload queues (and vice versa) to avoid conflicting operations [S1, unofficial].
++    *   Sort the unresolved load queues by squared distance to $C_{curr}$ to ensure near chunks are loaded first [S1, unofficial].
++
++8.  **Execute Unloads (Deferred)**:
++    Due to high overhead in freeing GPU resources (e.g., ID3D12 resources), actual unloading is often deferred. Indices are pushed to an unload queue for later processing rather than freeing resources immediately every frame [S2, unofficial].
++
++### Pseudocode
+ 
+ ```python
+-import math
+-from collections import deque
+-from typing import List, Set
+-
+-class IVec3:
+-    def __init__(self, x: int, y: int, z: int):
+-        self.x = x
+-        self.y = y
+-        self.z = z
+-
+-    def __add__(self, other):
+-        return IVec3(self.x + other.x, self.y + other.y, self.z + other.z)
+-
+-    def __sub__(self, other):
+-        return IVec3(self.x - other.x, self.y - other.y, self.z - other.z)
+-
+-    def __eq__(self, other):
+-        return self.x == other.x and self.y == other.y and self.z == other.z
+-
+-    def __hash__(self):
+-        return hash((self.x, self.y, self.z))
+-
+-    def squared_dist(self, other: 'IVec3') -> int:
+-        dx = self.x - other.x
+-        dy = self.y - other.y
+-        dz = self.z - other.z
+-        return dx*dx + dy*dy + dz*dz
+-
+-    def axis_dist(self, other: 'IVec3') -> int:
+-        return max(abs(self.x - other.x), abs(self.y - other.y), abs(self.z - other.z))
+-
+-def generate_offsets(radius: int) -> List[IVec3]:
++def process_chunk_scanner(camera_pos, prev_chunk_pos, chunk_size, render_dist, buffer_safe, loaded_chunks):
+     """
+-    Generates offsets within a radius.
+-    From [S2, unofficial]: iterate x,y,z from -radius to radius, collect where at least one coord is at boundary.
++    Determines chunks to load and unload based on camera movement.
++    
++    Args:
++        camera_pos: Vec3, world position of the camera.
++        prev_chunk_pos: IVec3, chunk coordinates from the previous frame.
++        chunk_size: float, size of one chunk in world units.
++        render_dist: int, number of chunks to load around the player.
++        buffer_safe: int, additional buffer rows before deletion.
++        loaded_chunks: Set[IVec3], set of currently loaded chunk coordinates.
++        
++    Returns:
++        load_queue: List[IVec3], chunks to load.
++        unload_queue: List[IVec3], chunks to unload.
++        new_prev_chunk_pos: IVec3, updated previous chunk position.
+     """
+-    offsets = []
+-    for x in range(-radius, radius + 1):
+-        for y in range(-radius, radius + 1):
+-            for z in range(-radius, radius + 1):
+-                if abs(x) == radius or abs(y) == radius or abs(z) == radius:
+-                    offsets.append(IVec3(x, y, z))
+-    return offsets
+-
+-def chunk_position_from_camera(camera_pos: IVec3, chunk_length: int) -> IVec3:
+-    """
+-    From [S2, unofficial]: floor division.
+-    """
+-    return IVec3(
+-        int(math.floor(camera_pos.x / chunk_length)),
+-        int(math.floor(camera_pos.y / chunk_length)),
+-        int(math.floor(camera_pos.z / chunk_length))
+-    )
+-
+-class ChunkScanner:
+-    def __init__(self, chunk_length: int, render_distance: int):
+-        self.chunk_length = chunk_length
+-        self.render_distance = render_distance
+-        self.prev_chunk_pos = None
++    
++    # Step 1: Calculate current chunk position
++    # Using the formula from [S1, unofficial]: ((pos - 16.0) / 32.0).as_ivec3()
++    # Note: Constants 16.0 and 32.0 are specific to the source implementation [S1, unofficial].
++    # Generic formula: floor((pos - origin) / chunk_size)
++    origin = Vec3(16.0, 16.0, 16.0) 
++    current_chunk_pos = ((camera_pos - origin) / chunk_size).floor().as_ivec3()
++    
++    # Step 2: Check for position change
++    if current_chunk_pos == prev_chunk_pos:
++        return [], [], prev_chunk_pos
++    
++    # Step 3: Define areas
++    # Data offset is render_dist + 1 [S1, unofficial]
++    data_offset = render_dist + 1
++    
++    # Generate load area: current chunk + offsets
++    load_area = set()
++    for x in range(-data_offset, data_offset + 1):
++        for y in range(-data_offset, data_offset + 1):
++            for z in range(-data_offset, data_offset + 1):
++                load_area.add(current_chunk_pos + IVec3(x, y, z))
++                
++    # Generate previous area: previous chunk + offsets
++    unload_prev_area = set()
++    for x in range(-data_offset, data_offset + 1):
++        for y in range(-data_offset, data_offset + 1):
++            for z in range(-data_offset, data_offset + 1):
++                unload_prev_area.add(prev_chunk_pos + IVec3(x, y, z))
++                
++    # Step 4: Compute differences
++    chunks_to_load = load_area - unload_prev_area
++    chunks_to_unload = unload_prev_area - load_area
++    
++    # Step 5: Apply safety buffer for unloading
++    # A chunk is only unloaded if it is far beyond the render distance + buffer [S3, unofficial]
++    final_unload_queue = []
++    for chunk in chunks_to_unload:
++        dist_x = abs(current_chunk_pos.x - chunk.x)
++        dist_y = abs(current_chunk_pos.y - chunk.y)
++        dist_z = abs(current_chunk_pos.z - chunk.z)
+         
+-        # Parameters from [S1, unofficial]
+-        self.data_offset = render_distance + 1
+-        self.mesh_offset = render_distance
+-        
+-        # Precompute offsets
+-        self.data_sampling_offsets = generate_offsets(self.data_offset)
+-        self.mesh_sampling_offsets = generate_offsets(self.mesh_offset)
+-        
+-        # Unload threshold multiplier from [S2, unofficial]
+-        self.unload_threshold_multiplier = 8
+-        
+-        # Queues
+-        self.unresolved_data_load: List[IVec3] = []
+-        self.unresolved_mesh_load: List[IVec3] = []
+-        self.unresolved_data_unload: deque = deque()
+-        self.unresolved_mesh_unload: deque = deque()
+-        
+-        # Limit from [S1, unofficial]
+-        self.checks_per_frame = 32 * 32 * 32
+-
+-    def update(self, camera_pos: IVec3) -> None:
+-        current_chunk_pos = chunk_position_from_camera(camera_pos, self.chunk_length)
+-        
+-        # Step 2: Check for movement
+-        if self.prev_chunk_pos is not None and current_chunk_pos == self.prev_chunk_pos:
+-            return
++        # Check if chunk is outside the safe deletion zone
++        if (dist_x > render_dist + buffer_safe or 
++            dist_y > render_dist + buffer_safe or 
++            dist_z > render_dist + buffer_safe):
++            final_unload_queue.append(chunk)
+             
+-        # Step 4: Define Areas
+-        load_data_area = {current_chunk_pos + off for off in self.data_sampling_offsets}
+-        load_mesh_area = {current_chunk_pos + off for off in self.mesh_sampling_offsets}
+-        prev_pos = self.prev_chunk_pos if self.prev_chunk_pos else current_chunk_pos
+-        unload_data_area = {prev_pos + off for off in self.data_sampling_offsets}
+-        unload_mesh_area = {prev_pos + off for off in self.mesh_sampling_offsets}
+-
+-        # Step 5: Compute Differences
+-        data_load = load_data_area - unload_data_area
+-        data_unload = unload_data_area - load_data_area
+-        mesh_load = load_mesh_area - unload_mesh_area
+-        mesh_unload = unload_mesh_area - load_mesh_area
+-
+-        # Step 6: Update Queues
+-        for chunk in data_load:
+-            self.unresolved_data_load.append(chunk)
+-        for chunk in mesh_load:
+-            self.unresolved_mesh_load.append(chunk)
+-        for chunk in data_unload:
+-            if chunk.axis_dist(current_chunk_pos) > self.render_distance * self.unload_threshold_multiplier:
+-                self.unresolved_data_unload.append(chunk)
+-        for chunk in mesh_unload:
+-            if chunk.axis_dist(current_chunk_pos) > self.render_distance * self.unload_threshold_multiplier:
+-                self.unresolved_mesh_unload.append(chunk)
+-                
+-        # Remove unloaded chunks from load queues. Remove loaded chunks from unload queues.
+-        self.unresolved_data_load = [c for c in self.unresolved_data_load if c not in data_unload]
+-        self.unresolved_mesh_load = [c for c in self.unresolved_mesh_load if c not in mesh_unload]
+-        self.unresolved_data_unload = deque([c for c in self.unresolved_data_unload if c not in data_load])
+-        self.unresolved_mesh_unload = deque([c for c in self.unresolved_mesh_unload if c not in mesh_load])
+-        
+-        # Step 7: Sort Load Queues
+-        self.unresolved_data_load.sort(key=lambda c: c.squared_dist(current_chunk_pos))
+-        self.unresolved_mesh_load.sort(key=lambda c: c.squared_dist(current_chunk_pos))
+-        
+-        # Step 8: Limit Processing
+-        self.unresolved_data_load = self.unresolved_data_load[:self.checks_per_frame]
+-        self.unresolved_mesh_load = self.unresolved_mesh_load[:self.checks_per_frame]
+-        
+-        self.prev_chunk_pos = current_chunk_pos
++    # Step 6: Sort load queue by distance squared [S1, unofficial]
++    chunks_to_load_list = list(chunks_to_load)
++    chunks_to_load_list.sort(key=lambda c: (c.x - current_chunk_pos.x)**2 + 
++                                     (c.y - current_chunk_pos.y)**2 + 
++                                     (c.z - current_chunk_pos.z)**2)
++                                     
++    return chunks_to_load_list, final_unload_queue, current_chunk_pos
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-- **Unloading Overhead:** Unloading freed resources (e.g., `ID3D12Resource`) has high overhead. The implementation may queue indices for later processing rather than unloading immediately every frame [S2, unofficial].
+-- **Precision:** Chunk position calculation must handle negative coordinates correctly using floor division rather than truncation [S2, unofficial].
+-- **Degenerate Input:** If the camera does not move, the scanner skips processing, which is correct but requires careful handling of the initial frame where `prev_chunk_pos` is null [S1, unofficial].
++### Parameters
++*   `checks_per_frame`: Limits the number of chunks visited per frame. Default value: $32 \times 32 \times 32$ [S1, unofficial].
++*   `render_dist` ($R$): The base radius for loading chunks [S2, unofficial].
++*   `buffer_safe` ($B_{safe}$): Additional buffer rows around the render distance before deletion. Typical value: Not specified in code [S3, unofficial].
++*   `unload_threshold_multiplier` ($M_{unload}$): Multiplier for the unload threshold. Chunks are unloaded if axis-aligned distance exceeds $R \times M_{unload}$. Value: 8 [S2, unofficial].
++
++### Edge Cases and Pitfalls
++*   **Resource Unloading Overhead**: Directly freeing GPU resources (e.g., ID3D12) during the unload loop causes significant performance overhead. The solution is to queue indices for later processing rather than freeing immediately [S2, unofficial].
++*   **Precision**: Chunk position calculation must handle negative coordinates correctly. Using integer division or floor functions ensures consistent grid alignment [S1, S2, unofficial].
++*   **Stuttering**: If the camera moves faster than the scanner can process chunks (exceeding `checks_per_frame`), chunks may load out of order or late. Sorting by distance mitigates this [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Chunk Visibility Culling](5031-chunk-visibility-culling.md)
+-Determines visibility via frustum tests on a flat list of chunks. Choose this when you need to exclude chunks outside the view volume before distance-based loading. It is a binary filter, unlike the distance-based loading of the Scanner.
++Determines visibility via frustum testing. Use when draw call reduction is the primary bottleneck, rather than memory bandwidth. Operates on loaded chunks.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
+-- **Performance:** Not given in the sources.
+-- **Strengths:** Simple logic, low overhead for small camera movements, easy to implement [G].
+-- **Limitations:** Does not account for occlusion [G]. Unloading freed resources has high overhead, so the code comments out the actual unloading loop and only queues indices for later processing [S2, unofficial].
++*   **Time Complexity**: $O(R^3)$ per frame to generate the offset lists, where $R$ is the render distance. Sorting adds $O(K \log K)$ where $K$ is the number of chunks in the delta area. With `checks_per_frame` limit, it is bounded by $O(C_{max})$ [S1, unofficial].
++*   **Memory Complexity**: $O(R^3)$ to store the sampling offsets and queues.
++*   **Performance**: The method is CPU-bound due to the set operations and sorting. It is efficient for large worlds where only a small fraction of chunks are active.
++*   **Strengths**: Simple to implement; decouples data loading from rendering logic; prevents memory leaks by tracking unload conditions [S1, S2, unofficial].
++*   **Limitations**: Does not account for occlusion (loads chunks that may not be visible); suffers from "popping" if the buffer is too small [S3, unofficial].
+ 
+ ## Background
+-The Chunk Loading/Unloading Scanner is a technique used in voxel engines and out-of-core volume rendering systems to manage memory for large spatial datasets [G]. It is implemented in projects such as the Binary Greedy Voxel Meshing Algorithm demo [S1, unofficial] and the rtarun9 voxel engine [S2, unofficial]. The method relies on the principle that only chunks near the camera boundary need to be updated when the camera moves, reducing the need to scan the entire world grid every frame [G].
++The Chunk Loading/Unloading Scanner is a standard technique in voxel engine development for managing out-of-core data. It originated from the need to stream large voxel worlds in real-time applications where memory is limited. Implementations are found in various open-source voxel engines, often as part of a larger chunk lifecycle management system [S1, S2, S3, unofficial].
+ 
+ ## Sources
+ [S1] Binary Greedy Voxel Meshing Algorithm, https://github.com/TanTanDev/binary_greedy_mesher_demo, fetched 2026-10-26 (unofficial)
+-[S2] rtarun9/voxel-engine, https://github.com/rtarun9/voxel-engine, fetched 2026-10-27 (unofficial)+[S2] rtarun9/voxel-engine, https://github.com/rtarun9/voxel-engine, fetched 2026-10-27 (unofficial)
++[S3] zer0nim/ft_vox, https://github.com/zer0nim/ft_vox, fetched 2026-10-27 (unofficial)

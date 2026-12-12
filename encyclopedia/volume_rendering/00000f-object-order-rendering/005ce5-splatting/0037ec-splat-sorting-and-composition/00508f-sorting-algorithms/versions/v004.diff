@@ -1,0 +1,175 @@
+--- v003.md
++++ v004.md
+@@ -1,38 +1,160 @@
+ # Sorting Algorithms
+ 
++Also called: Sort-first, Sort-middle, Sort-last, Index Sorting, Record Sorting, Unique Sorted Merge
+ 
+ ## Overview
+-Sorting Algorithms in volume rendering splatting reorder volumetric primitives (typically 3D Gaussian splats) by depth to ensure correct front-to-back alpha blending [G]. This solves the order-dependent transparency problem inherent in splatting, where incorrect draw order leads to visual artifacts [G]. Unlike siblings that may use partial ordering or hardware-specific tricks, this family focuses on generating a strict depth-sorted index buffer for the rasterizer [G].
++Sorting Algorithms in volume rendering and splatting reorder volumetric primitives (splats) by depth to ensure correct alpha compositing, which is non-commutative [S2, unofficial]. Unlike ray-casting which samples along rays, splatting projects primitives to screen space and requires a specific draw order (typically back-to-front) to blend transparency correctly [S1][S2, unofficial]. Sorting algorithms solve the problem of determining this order efficiently, either by reordering data values (Record Sorting) or by producing a permutation of indices (Index Sorting) to preserve associated metadata [S3, unofficial].
+ 
+-## Shared principles
+-Builds on the splatting family's shared mechanism of treating volumetric data as transformed primitives rasterized onto the image plane [Parent](8126-splat-sorting-and-composition.md).
++## How it works
++### Inputs and Outputs
++*   **Input:** A set of $N$ splats, each defined by position $\mathbf{p}_k$, density $\rho_k$, and a projection kernel. For Index Sorting, the input is an array of keys (e.g., depth $z_k$) and an associated index array $I$. For Record Sorting, the input includes full data records.
++*   **Output:** A sorted sequence of splats or a permutation array $P$ such that $z_{P[0]} \ge z_{P[1]} \ge \dots \ge z_{P[N-1]}$ (back-to-front).
++
++### Data Structures
++*   **Index Sorting:** Two parallel arrays of size $N$: `keys` (floats, depth values) and `indices` (integers, original positions). [S3, unofficial]
++*   **Record Sorting:** A Structure of Arrays (SoA) where each field (e.g., position, color, density) is an array of size $N$. Record sizes tested are 32, 64, and 128 bits. [S3, unofficial]
++*   **Unique Sorted Merge:** Concatenated array of pre-sorted key arrays. [S4, unofficial]
++
++### Algorithm Steps
++The choice of algorithm depends on the hardware and the required precision.
++
++1.  **Depth Calculation:** For each splat $k$, compute the screen-space depth $z_k$ from the camera position $\mathbf{c}$ and splat center $\mathbf{p}_k$. [S2, unofficial]
++2.  **Sorting Execution:**
++    *   **Index Sorting:** Perform a stable sort on the `keys` array. Apply the resulting permutation to the `indices` array. This preserves the mapping between sorted keys and original data. [S3, unofficial]
++    *   **Record Sorting:**
++        1.  Generate a spatial index for each input value. [S3, unofficial]
++        2.  Perform index sorting on the key-index pair array. [S3, unofficial]
++        3.  Shuffle the full records according to the sorted indices. This step accesses data in arbitrary order from the original array, leading to non-coalesced reads on GPU. [S3, unofficial]
++    *   **Unique Sorted Merge:**
++        1.  Concatenate input sorted key arrays into one array. [S4, unofficial]
++        2.  If multiple arrays, sort using a stable sort to merge pre-sorted runs. [S4, unofficial]
++        3.  If array length < 2, return as is. [S4, unofficial]
++        4.  Deduplicate by keeping elements where `out[1:] != out[:-1]` (prepended with True). [S4, unofficial]
++3.  **Rendering:** Use the sorted order (or indices) to rasterize splats back-to-front. [S2, unofficial]
++
++### Parameters
++*   **Camera Position Provider:** An optional function returning the camera's world position. If null, the scene camera is used for sorting. [S2, unofficial]
++*   **Record Size:** 32, 64, or 128 bits. [S3, unofficial]
++
++### Edge Cases and Pitfalls
++*   **Camera Movement:** Without sorting (or a `cameraPositionProvider`), compositing order remains as loaded, causing visual popping artifacts when orbiting the camera. [S2, unofficial]
++*   **Non-Coalesced Reads:** In Record Sorting, the final shuffle step involves accessing data in arbitrary-like order, leading to non-coalesced reading which is a major bottleneck. [S3, unofficial]
++*   **Pre-sorted Assumption:** Unique Sorted Merge is only correct if every input array is already sorted. [S4, unofficial]
++*   **Precision:** Index sorting preserves full precision and index range (up to 4 billion pairs on 32-bit hardware) by keeping key counting independent from index values. [S3, unofficial]
++
++### Pseudocode
++
++```python
++def index_sort(keys, indices):
++    """
++    Sorts keys and permutes indices accordingly.
++    keys: List[float], N elements
++    indices: List[int], N elements
++    Returns: sorted_keys, sorted_indices
++    """
++    # Create pairs of (key, original_index)
++    pairs = [(keys[i], i) for i in range(len(keys))]
++    
++    # Stable sort by key (descending for back-to-front)
++    pairs.sort(key=lambda x: x[0], reverse=True)
++    
++    sorted_keys = [p[0] for p in pairs]
++    sorted_indices = [p[1] for p in pairs]
++    
++    return sorted_keys, sorted_indices
++
++def record_sort(records, keys):
++    """
++    Sorts full records based on keys using index sorting + shuffle.
++    records: List of arrays (SoA), each of size N
++    keys: List[float], N elements
++    Returns: sorted_records
++    """
++    N = len(keys)
++    indices = list(range(N))
++    
++    # Step 1 & 2: Index sorting
++    _, sorted_indices = index_sort(keys, indices)
++    
++    # Step 3: Shuffle records
++    # Access data in arbitrary order from original array
++    sorted_records = []
++    for record_array in records:
++        sorted_array = [record_array[sorted_indices[i]] for i in range(N)]
++        sorted_records.append(sorted_array)
++        
++    return sorted_records
++
++def unique_sorted_merge(*sorted_arrays):
++    """
++    Merges pre-sorted arrays and deduplicates.
++    sorted_arrays: Variable number of sorted lists of keys
++    Returns: Unique sorted list of keys
++    """
++    if not sorted_arrays:
++        return []
++    
++    # Concatenate
++    combined = []
++    for arr in sorted_arrays:
++        combined.extend(arr)
++        
++    # If single array, just deduplicate
++    if len(sorted_arrays) == 1:
++        if len(combined) < 2:
++            return combined
++        # Deduplicate: keep elements where out[1:] != out[:-1]
++        # Prepended with True for the first element
++        unique = [True] + [combined[i] != combined[i-1] for i in range(1, len(combined))]
++        return [combined[i] for i, keep in enumerate(unique) if keep]
++    
++    # If multiple arrays, stable sort to merge runs
++    combined.sort() # Assuming stable sort available
++    # Deduplicate
++    if len(combined) < 2:
++        return combined
++    unique = [True] + [combined[i] != combined[i-1] for i in range(1, len(combined))]
++    return [combined[i] for i, keep in enumerate(unique) if keep]
++```
+ 
+ ## Subtopics
+ 
+ ### [CPU-Based Splat Sorting](2097-cpu-based-splat-sorting.md)
+-Reorders 3D Gaussian splats by depth on the CPU to enable correct front-to-back alpha blending. Offloads sorting from the GPU to avoid compute stalls, making it suitable when GPU compute shaders are unavailable or underutilized.
++Executes sorting on the CPU to avoid GPU sorting overhead, using asynchronous workers to keep the GPU focused on rasterization. Chosen for cross-platform compatibility, especially in web environments.
+ 
+ ### [Cascaded 2-way Merge for Global Splat Sorting](7689-cascaded-2-way-merge-for-global-splat-sorting.md)
+-Merges pre-sorted splat lists from multiple independent renderers into a single globally depth-sorted order buffer using a cascaded binary merge tree. Chosen for unified multi-scene rendering to prevent incorrect depth ordering and excessive overdraw.
++Merges pre-sorted splat lists from multiple independent renderers into a single globally depth-sorted order buffer using a cascaded binary merge tree. Chosen when multiple Gaussian Splat renderers operate in the same scene.
+ 
+ ### [Half-Angle Slicing with Odd-Even Merge Sort](14210-half-angle-slicing-with-odd-even-merge-sort.md)
+-Sorts particles along a view-dependent half-angle axis using an odd-even merge sort, then renders them in slices. Sets itself apart by decoupling the sorting axis from the view direction to allow efficient accumulation of opacity from the light's perspective for volumetric shadows.
++Sorts particles along a view-dependent axis (half-angle between light and view) using odd-even merge sort. Chosen for efficient accumulation of opacity from the light's perspective to compute volumetric shadows in a single pass.
+ 
+ ### [Bitonic Sort](14217-bitonic-sort.md)
+-A data-independent network sorting algorithm used on the GPU to achieve exact depth ordering of splatted voxels per frame. Chosen over partial-ordering methods because volume rendering requires strict front-to-back or back-to-front ordering for correct transparency compositing.
++A network sorting algorithm implemented on the GPU. Chosen when strict per-frame ordering is required for correct alpha blending or occlusion culling, as it provides exact ordering unlike partial ordering methods.
+ 
+ ### [Index Sorting](15067-index-sorting.md)
+-Produces a permutation of indices rather than reordering data values, maintaining data association during sorting. Chosen when voxel attributes (density, color) must remain linked to their spatial keys without packing keys and indices into a single register.
++Produces a permutation of indices rather than reordering data values. Chosen when related information must be traced back to the original array, preserving full precision and index range.
+ 
+ ### Back-to-front Splat Sorting
+-A compositing technique for splats (oriented ellipses) that sorts them back-to-front relative to a camera viewpoint to ensure correct translucent blending [S1, unofficial]. When `cameraPositionProvider` is null, the `SplatNode` automatically sorts its splats for the scene camera's current position [S1, unofficial]. If `cameraPositionProvider` is provided, the node sorts splats for the viewpoint returned by that provider instead of the scene camera [S1, unofficial]. The sorting is performed on a background thread whenever the camera moves [S1, unofficial]. Without a `cameraPositionProvider` (and thus without sorting), the compositing order remains as loaded, causing visual popping artifacts when orbiting the camera [S1, unofficial].
++A compositing technique for splats (oriented ellipses) that sorts them back-to-front relative to a camera viewpoint to ensure correct translucent blending [S2, unofficial]. It automatically sorts splats for the scene camera's current position if no `cameraPositionProvider` is given, or for a custom viewpoint if provided [S2, unofficial]. The sorting is performed on a background thread whenever the camera moves [S2, unofficial]. Without this sorting, compositing order remains as loaded, causing visual popping artifacts when orbiting the camera [S2, unofficial].
+ 
+ ### Record Sorting
+-A sorting method that shuffles full records (data) rather than just indices, used to increase cache coherency with frequently-accessed sorted data [S2, unofficial]. It generates a simple spatial index for each input value, performs index sorting on the key-index pair array, and then performs the full shuffling step for record sorting if needed [S2, unofficial]. Record sizes tested are 32, 64, and 128 bits, breaking a regular array of records into a structure of arrays with typical length types [S2, unofficial]. The final shuffle step involves accessing data in arbitrary-like order from the original array while outputting sorted data sequentially, leading to non-coalesced reading which is a major bottleneck [S2, unofficial]. Using texture fetching provides a factor of three improvement in shuffling performance over typical mapping using global memory for uniformly distributed inputs [S2, unofficial].
++A sorting method that shuffles full records (data) rather than just indices, used to increase cache coherency with frequently-accessed sorted data [S3, unofficial]. It involves generating a spatial index, performing index sorting, and then shuffling the full records. Record sizes tested are 32, 64, and 128 bits [S3, unofficial]. Using texture fetching provides a factor of three improvement in shuffling performance over typical mapping using global memory for uniformly distributed inputs [S3, unofficial]. The final shuffle step involves accessing data in arbitrary-like order, leading to non-coalesced reading which is a major bottleneck [S3, unofficial].
++
++### Unique Sorted Merge
++A method to merge pre-sorted key arrays by concatenating them and applying a stable sort, followed by deduplication [S4, unofficial]. It is 12x faster than `unique` for two 4M-key arrays and 150x for a single one, because it merges existing runs instead of re-sorting [S4, unofficial]. It is only correct if every input array is already sorted [S4, unofficial].
++
++## Operating characteristics
++*   **Time Complexity:** Depends on the sorting algorithm. Bitonic Sort is $O(N \log^2 N)$ [S1]. Radix Sort (used in Index/Record Sorting) is $O(N)$ for fixed-width keys [S3, unofficial]. Unique Sorted Merge is $O(M \log M)$ where $M$ is the total number of elements after concatenation, but benefits from pre-sorted runs [S4, unofficial].
++*   **Memory Complexity:** Index Sorting requires $O(N)$ for keys and indices. Record Sorting requires $O(N \times R)$ where $R$ is record size, plus temporary storage for shuffling [S3, unofficial].
++*   **Performance:** Record Sorting with texture fetching offers a 3x improvement in shuffling performance over global memory mapping [S3, unofficial]. Unique Sorted Merge is significantly faster than standard unique operations for merging pre-sorted data [S4, unofficial].
++*   **Strengths:** Index Sorting preserves data integrity and precision. Record Sorting improves cache coherency. Unique Sorted Merge is highly efficient for merging existing runs.
++*   **Limitations:** Record Sorting suffers from non-coalesced reads during the shuffle step. Unique Sorted Merge requires pre-sorted inputs. CPU-based sorting introduces latency and reduces GPU utilization.
+ 
+ ## Background
+-Originating from the need to resolve order-dependent transparency in splat-based volume rendering, these algorithms evolved alongside 3D Gaussian Splatting [G]. Early implementations relied on CPU sorting due to GPU limitations, while modern approaches leverage GPU subgroups and merge networks for real-time global sorting [G].
++Sorting is a fundamental step in parallel volume rendering and splatting to handle transparency correctly. The concepts of sort-first, sort-middle, and sort-last approaches were introduced to optimize parallel volume rendering across clusters of machines [S1]. Sort-first places sorting early in the graphics flow, sort-middle between rasterizing and transforming, and sort-last after both [S1]. GPU-based sorting algorithms like Bitonic Sort and Radix Sort were developed to avoid CPU-GPU data exchange bottlenecks [S1][S3, unofficial]. Index and Record Sorting techniques were refined to handle large datasets on GPUs, leveraging texture memory for improved performance [S3, unofficial].
+ 
+ ## Sources
+-[S1] feat(sceneview): sort splats for the scene camera by default and add …, https://github.com/sceneview/sceneview/commit/5f2a4dd1f683ddb444669be54b78ce7913b55b70, fetched 2026-10-30 (unofficial)
+-[S2] Fast 4-way parallel radix sorting on GPUs, https://www.sci.utah.edu/~csilva/papers/cgf.pdf, fetched 2026-10-29 (unofficial)+[S1] More on Volume Rendering, https://www.heavy.ai/technical-glossary/volume-rendering, fetched 2026-10-28
++[S2] feat(sceneview): sort splats for the scene camera by default and add …, https://github.com/sceneview/sceneview/commit/5f2a4dd1f683ddb444669be54b78ce7913b55b70, fetched 2026-10-30 (unofficial)
++[S3] Fast 4-way parallel radix sorting on GPUs, https://www.sci.utah.edu/~csilva/papers/cgf.pdf, fetched 2026-10-29 (unofficial)
++[S4] navis-org/sparse-cubes, https://github.com/navis-org/sparse-cubes, fetched 2026-10-26 (unofficial)

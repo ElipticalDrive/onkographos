@@ -1,0 +1,430 @@
+--- v009.md
++++ v010.md
+@@ -4,196 +4,149 @@
+ 
+ ## Overview
+-This method renders volumetric clouds by evaluating density and lighting on-the-fly within a GPU fragment shader, eliminating the need for pre-computed 3D texture lookups or CPU-side ray marching [S1, unofficial]. It solves the performance bottleneck of traditional volume rendering by using procedural noise (specifically Fractal Brownian Motion) to generate cloud structure and a simplified Henyey-Greenstein phase function for scattering [S1, unofficial]. Unlike sibling methods that rely on fixed volumetric textures or CPU execution, this approach allows for dynamic, infinite-resolution cloud features and real-time animation via wind parameters, making it suitable for real-time engines like Unity [S1, unofficial].
++Procedural Volumetric Cloud Rendering is a GPU-based direct volume ray casting technique that computes cloud density and lighting on-the-fly using mathematical noise functions, rather than sampling a pre-baked 3D texture [S1, unofficial]. It solves the problem of rendering dynamic, high-resolution clouds with low memory footprint by evaluating Fractal Brownian Motion (fBm) at each ray sample point [S1, unofficial]. It sets itself apart from texture-based volume rendering by eliminating the need for large 3D texture allocations and allowing infinite resolution scaling via procedural evaluation, while differing from CPU-side marching by leveraging parallel GPU execution for real-time performance [S1, S2, unofficial].
+ 
+ ## How it works
+-The method operates as a post-process or camera-attached component that intercepts the scene color and overlays procedurally generated clouds [S1, unofficial]. It builds on the ray casting loop structure defined in [Direct volume ray casting](19-direct-volume-ray-casting.md) but replaces texture sampling with procedural noise evaluation and uses a simplified lighting model [G].
+-
+-### Inputs and Outputs
+-*   **Inputs**:
+-    *   `originalColour`: The background scene color sampled from the main render texture at the current pixel UV [S1, unofficial].
+-    *   `rayDirection`: The direction vector from the camera to the pixel, derived from screen space [S1, unofficial].
+-    *   `_CameraWorldPosition`: The world-space position of the camera [S1, unofficial].
+-    *   `_CloudVolumeMinBound`, `_CloudVolumeMaxBound`: Axis-aligned bounding box (AABB) defining the cloud volume in world space [S1, unofficial].
+-    *   `_SunDirection`: Normalized direction vector to the sun [S1, unofficial].
+-    *   `_SunColour`: RGB color of the sun [S1, unofficial].
+-    *   Parameters: `_AbsorptionCoefficient`, `_ScatterFactor`, `Density Threshold`, `Cloud Scale`, `Octave Count`, `Wind Speed` [S1, unofficial].
+-*   **Outputs**:
+-    *   `finalColour`: The composited color of the cloud and background [S1, unofficial].
+-
+-### Data Structures
+-The implementation passes all state via shader constants or uniforms [S1, unofficial].
+-
+-### Algorithm Steps
+-
+-1.  **Retrieve Background**: Sample the original scene color at the current pixel coordinates:
+-    $$ C_{bg} = \text{tex2D}(\text{_MainTex}, uv) $$
+-    [S1, unofficial]
+-
+-2.  **Initialize Ray**:
+-    *   Set ray origin $\mathbf{o}$ to `_CameraWorldPosition` [S1, unofficial].
+-    *   Normalize the ray direction $\mathbf{d}$ to prevent stepping errors due to large unnormalized values:
+-        $$ \mathbf{d} = \text{normalize}(\text{input.rayDirection}) $$
+-        [S1, unofficial]
+-
+-3.  **Ray-Box Intersection**: Compute the entry and exit distances of the ray with the cloud volume AABB using the slab method [S1, unofficial]:
+-    *   Calculate intersection distances for each axis $i \in \{x, y, z\}$:
+-        $$ t_{i,entry} = \frac{\text{MinBound}_i - o_i}{d_i}, \quad t_{i,exit} = \frac{\text{MaxBound}_i - o_i}{d_i} $$
++**Inputs and Outputs:**
++*   **Inputs:** Camera world position, normalized ray direction (derived from screen coordinates), cloud volume bounding box (`_CloudVolumeMinBound`, `_CloudVolumeMaxBound`), sun direction (`_SunDirection`), and procedural parameters: `_AbsorptionCoefficient`, `_ScatterFactor`, `Density Threshold`, `Cloud Scale`, `Octave Count`, and `Wind Speed` [S1, unofficial].
++*   **Outputs:** A final pixel color (`float4`) representing the cloud with alpha transparency, composited over the original scene background [S1, unofficial].
++
++**Data Structures:**
++*   **Ray:** Defined by origin $\mathbf{o}$ and direction $\mathbf{d}$, where $\mathbf{d}$ is normalized [S1, unofficial].
++*   **Bounding Box:** Axis-aligned box defined by minimum $\mathbf{b}_{min}$ and maximum $\mathbf{b}_{max}$ vectors [S1, unofficial].
++*   **Noise Texture:** A 3D texture (`_NoiseTex`) storing base noise values (e.g., Worley noise) [S1, unofficial]. *Note: While the method is "procedural," the source implementation samples a 3D texture for the base noise layer, effectively treating the noise generation as a texture lookup or a hybrid approach [S1, unofficial].*
++
++**Numbered Steps:**
++
++1.  **Ray Initialization:**
++    *   Retrieve the original background color from the screen buffer: $C_{bg} = \text{tex2D}(\text{_MainTex}, \text{uv})$ [S1, unofficial].
++    *   Set ray origin $\mathbf{o}$ to the camera world position [S1, unofficial].
++    *   Compute ray direction $\mathbf{d}$ from screen coordinates and **normalize** it. Failure to normalize causes the ray to step past the volume instantly due to large unnormalized values relative to the far clip plane [S1, unofficial].
++
++2.  **Ray-Box Intersection:**
++    *   Use the slab method to find entry ($t_{entry}$) and exit ($t_{exit}$) distances along the ray [S1, unofficial].
++    *   Calculate entry/exit for each axis:
++        $$ \mathbf{t}_{min} = \min \left( \frac{\mathbf{b}_{min} - \mathbf{o}}{\mathbf{d}} \right), \quad \mathbf{t}_{max} = \max \left( \frac{\mathbf{b}_{max} - \mathbf{o}}{\mathbf{d}} \right) $$
++        *(Note: Division by zero in $\mathbf{d}$ is handled by standard slab logic where parallel rays are treated as entering/exiting at infinity or handled via min/max logic)* [S1, unofficial].
+     *   Determine global entry and exit:
+-        $$ t_{entry} = \max(t_{x,entry}, t_{y,entry}, t_{z,entry}) $$
+-        $$ t_{exit} = \min(t_{x,exit}, t_{y,exit}, t_{z,exit}) $$
+-    *   If $t_{entry} > t_{exit}$, the ray misses the volume; return $C_{bg}$ [S1, unofficial].
+-
+-4.  **March Density and Accumulate Brightness**:
+-    *   Initialize `brightness` = 0, `densityTotal` = 0, `distanceTravelled` = 0 [S1, unofficial].
+-    *   Set step size (e.g., 20.0 units) and step limit (e.g., 64 iterations) [S1, unofficial].
+-    *   Start ray position $\mathbf{p} = \mathbf{o} + \mathbf{d} \times t_{entry}$ [S1, unofficial].
+-    *   Loop for `i` from 0 to `stepLimit`:
+-        *   If `distanceTravelled` > $t_{exit}$, break [S1, unofficial].
+-        *   Advance position: $\mathbf{p} = \mathbf{p} + \mathbf{d} \times \text{stepSize}$ [S1, unofficial].
+-        *   Calculate world-scaled coordinates for noise sampling:
+-            $$ \mathbf{p}_{scaled} = \mathbf{p} \times \text{_CloudScale} $$
+-            [S1, unofficial]
+-        *   **Procedural Density (FBM)**:
+-            *   Initialize `worleyDensity` = 0, `amplitude` = 1.0, `frequency` = 1.0, `amplitudeTotal` = 0 [S1, unofficial].
+-            *   Loop for `octave` from 0 to `_OctaveCount` - 1:
+-                *   Sample noise (e.g., Worley) at $\mathbf{p}_{scaled} \times \text{frequency}$ [S1, unofficial].
+-                *   Add to density: `worleyDensity` += `noiseValue` $\times$ `amplitude` [S1, unofficial].
+-                *   Accumulate amplitude: `amplitudeTotal` += `amplitude` [S1, unofficial].
+-                *   Scale amplitude: `amplitude` $\times= 0.5$ [S1, unofficial].
+-                *   Scale frequency: `frequency` $\times= 2.0$ [S1, unofficial].
+-            *   Normalize density:
+-                $$ \text{density} = \begin{cases} \frac{\text{worleyDensity}}{\text{amplitudeTotal}} & \text{if } \text{amplitudeTotal} > 0 \\ 0 & \text{otherwise} \end{cases} $$
+-                [S1, unofficial]
+-        *   **Lighting Calculation**:
+-            *   Calculate sun transmittance by marching towards the sun from $\mathbf{p}$ (see `MarchLight` below) [S1, unofficial].
+-            *   Calculate camera transmittance for the current ray segment [S1, unofficial].
+-            *   Calculate scattering factor using Henyey-Greenstein:
+-                $$ \text{scatter} = \frac{1 - g^2}{4\pi (1 + g^2 - 2g \cos \theta)^{3/2}} $$
+-                where $g = \text{_ScatterFactor}$ and $\cos \theta = \text{dot}(\mathbf{d}, \text{_SunDirection})$ [S1, unofficial].
++        $$ t_{entry} = \max(t_{min,x}, t_{min,y}, t_{min,z}) $$
++        $$ t_{exit} = \min(t_{max,x}, t_{max,y}, t_{max,z}) $$
++    *   If $t_{entry} \ge t_{exit}$, the ray misses the volume; return $C_{bg}$ [S1, unofficial].
++
++3.  **Density Marching Loop:**
++    *   Initialize accumulated brightness $B = 0$, total density $D_{total} = 0$, and current position $\mathbf{p} = \mathbf{o} + \mathbf{d} \cdot t_{entry}$ [S1, unofficial].
++    *   Define step size $s$ (e.g., 20.0 units) and max iterations $N$ (e.g., 64) [S1, unofficial].
++    *   For $i = 0$ to $N-1$:
++        *   If distance traveled $> t_{exit}$, break loop [S1, unofficial].
++        *   Advance position: $\mathbf{p} \leftarrow \mathbf{p} + \mathbf{d} \cdot s$ [S1, unofficial].
++        *   Compute world-scaled coordinates: $\mathbf{p}_{scaled} = \mathbf{p} \cdot \text{Cloud Scale}$ [S1, unofficial].
++        *   **Procedural Density Evaluation:**
++            *   Initialize $D_{worley} = 0$, $A_{total} = 0$, amplitude $A = 1.0$, frequency $F = 1.0$ [S1, unofficial].
++            *   For $k = 0$ to $\text{Octave Count} - 1$:
++                *   Sample noise: $n = \text{tex3D}(\text{_NoiseTex}, \mathbf{p}_{scaled} \cdot F)$ [S1, unofficial].
++                *   Accumulate: $D_{worley} \leftarrow D_{worley} + n \cdot A$ [S1, unofficial].
++                *   Update amplitude: $A \leftarrow A \cdot 0.5$ [S1, unofficial].
++                *   Update frequency: $F \leftarrow F \cdot 2.0$ [S1, unofficial].
++                *   $A_{total} \leftarrow A_{total} + A$ (before update) [S1, unofficial].
++            *   Normalize density: $D_{worley} = D_{worley} / A_{total}$ if $A_{total} > 0$ else $0$ [S1, unofficial].
++            *   Apply density threshold: If $D_{worley} < \text{Density Threshold}$, set $D_{worley} = 0$ [S1, unofficial].
++        *   Update total density: $D_{total} \leftarrow D_{total} + D_{worley} \cdot s$ [S1, unofficial].
++        *   **Lighting Calculation:**
++            *   Calculate Henyey-Greenstein scattering factor $S$ using ray direction $\mathbf{d}$ and sun direction $\mathbf{s}$:
++                $$ S = \frac{1 - g^2}{4\pi (1 + g^2 - 2g \cos \theta)^{1.5}} $$
++                where $g = \text{ScatterFactor}$, $\cos \theta = \mathbf{d} \cdot \mathbf{s}$ [S1, unofficial].
++            *   Calculate sun transmittance $T_{sun}$ by marching from $\mathbf{p}$ towards the sun (simplified Beer-Lambert) [S1, unofficial]. *Note: The source implementation calculates this separately in `MarchLight` by stepping towards the sun and summing noise density* [S1, unofficial].
++            *   Calculate camera transmittance $T_{cam} = e^{-D_{total} \cdot \text{AbsorptionCoefficient}}$ [S1, unofficial].
+             *   Accumulate brightness:
+-                $$ \text{brightness} = \text{brightness} + \text{density} \times \text{sunTransmittance} \times \text{cameraTransmittance} \times \text{scatter} \times \text{stepSize} \times 0.5 $$
+-                [S1, unofficial]
+-        *   Update `densityTotal` += `density` $\times$ `stepSize` [S1, unofficial].
+-        *   Update `distanceTravelled` += `stepSize` [S1, unofficial].
+-
+-5.  **Calculate Transmittance and Final Color**:
+-    *   Compute cloud transmittance using Beer-Lambert law:
+-        $$ T_{cloud} = e^{-\text{densityTotal} \times \text{_AbsorptionCoefficient}} $$
+-        [S1, unofficial]
+-    *   Compute cloud color:
+-        $$ C_{cloud} = \text{brightness} \times \text{_SunColour.rgb} $$
+-        [S1, unofficial]
+-    *   Return final color with alpha:
+-        $$ \text{return } \text{lerp}(C_{bg}, C_{cloud}, 1 - T_{cloud}) $$
+-        Note: The source code uses `lerp(originalColour, cloudColour, cloudColour.a)` where `cloudColour.a` is `1 - cloudTransmittance` [S1, unofficial].
+-
+-### Helper: MarchLight (Sun Transmittance)
+-To calculate how much sunlight reaches the current sample point $\mathbf{p}$, a secondary ray march is performed towards the sun [S1, unofficial]:
+-1.  Initialize `lightDensity` = 0, `stepSize` = 20.0, `stepLimit` = 200 [S1, unofficial].
+-2.  Loop `i` from 0 to `stepLimit`:
+-    *   Advance position: $\mathbf{p}_{sun} = \mathbf{p} + \text{_SunDirection} \times \text{stepSize}$ [S1, unofficial].
+-    *   Check if $\mathbf{p}_{sun}$ is inside the cloud volume AABB [S1, unofficial].
+-    *   If inside, sample noise at scaled coordinates and add to `lightDensity` [S1, unofficial].
+-3.  Return transmittance:
+-    $$ T_{sun} = e^{-\text{lightDensity} \times \text{_AbsorptionCoefficient}} $$
+-    [S1, unofficial]
+-
+-### Parameters
+-*   `_AbsorptionCoefficient`: Controls light absorption. Higher values darken clouds [S1, unofficial].
+-*   `_ScatterFactor` ($g$): Controls forward scattering strength. Higher values create stronger silver linings [S1, unofficial].
+-*   `Density Threshold`: Minimum noise value to contribute to density. Higher values create gaps [S1, unofficial].
+-*   `Cloud Scale`: World-space frequency of cloud features. Higher values result in smaller clouds [S1, unofficial].
+-*   `Octave Count`: Number of FBM layers. Higher values increase edge detail [S1, unofficial].
+-*   `Wind Speed`: Offsets noise coordinates over time to animate clouds [S1, unofficial].
+-
+-### Edge Cases and Pitfalls
+-*   **Unnormalized Ray Directions**: If the ray direction is not normalized, the step size relative to the far clip plane becomes incorrect, causing the ray to step past the entire volume instantly [S1, unofficial]. This prevents density gradients from being rendered [S1, unofficial]. The direction must be normalized before intersection tests [S1, unofficial].
+-*   **Shader Loop Limits**: While loops with dynamic exit conditions can cause shader compilation errors in some environments (e.g., Unity) [S1, unofficial]. The implementation uses a `for` loop with a fixed `stepLimit` and an internal `break` condition to ensure stable compilation [S1, unofficial].
+-
+-### Pseudocode
++                $$ B \leftarrow B + D_{worley} \cdot T_{sun} \cdot T_{cam} \cdot S \cdot s \cdot 0.5 $$
++                *(The factor 0.5 is a constant multiplier from the source)* [S1, unofficial].
++
++4.  **Final Composition:**
++    *   Calculate cloud transmittance: $T_{cloud} = e^{-D_{total} \cdot \text{AbsorptionCoefficient}}$ [S1, unofficial].
++    *   Calculate cloud color: $C_{cloud} = B \cdot \text{Sun Colour}$ [S1, unofficial].
++    *   Return final color: $C_{final} = \text{lerp}(C_{bg}, C_{cloud}, 1 - T_{cloud})$ [S1, unofficial].
++
++**Pseudocode:**
+ 
+ ```python
+-# Constants
+-STEP_SIZE = 20.0
+-STEP_LIMIT = 64
+-LIGHT_STEP_LIMIT = 200
+-LIGHT_STEP_SIZE = 20.0
+-
+-def render_clouds(original_colour, uv, ray_direction, camera_world_pos, 
+-                  cloud_min, cloud_max, sun_direction, sun_colour,
+-                  absorption_coeff, scatter_factor, density_threshold, 
+-                  cloud_scale, octave_count, wind_offset):
+-    
+-    # 1. Retrieve Background
+-    bg_color = sample_texture(main_tex, uv)
+-    
+-    # 2. Initialize Ray
+-    origin = camera_world_pos
+-    direction = normalize(ray_direction)
+-    
+-    # 3. Ray-Box Intersection
+-    entry, exit = ray_box_intersection(origin, direction, cloud_min, cloud_max)
+-    
+-    if entry > exit:
++def render_cloud(uv, camera_pos, sun_dir, box_min, box_max, noise_tex, params):
++    # 1. Ray Initialization
++    bg_color = sample_screen(uv)
++    origin = camera_pos
++    direction = normalize(compute_ray_direction(uv, camera_pos))
++    
++    # 2. Ray-Box Intersection
++    entry, exit = ray_box_intersection(origin, direction, box_min, box_max)
++    if entry >= exit:
+         return bg_color
+-    
+-    # 4. March Density
++
++    # 3. Density Marching
++    pos = origin + direction * entry
++    dist_traveled = entry
++    total_density = 0.0
+     brightness = 0.0
+-    density_total = 0.0
+-    distance_travelled = 0.0
+-    ray_pos = origin + direction * entry
+-    
+-    for i in range(STEP_LIMIT):
+-        if distance_travelled > exit:
++    
++    step_size = 20.0
++    max_steps = 64
++    
++    for i in range(max_steps):
++        if dist_traveled > exit:
+             break
+             
+-        ray_pos = ray_pos + direction * STEP_SIZE
+-        distance_travelled += STEP_SIZE
+-        
+-        # Procedural Density
+-        world_scaled_ray = ray_pos * cloud_scale
+-        # Apply wind offset to world_scaled_ray here if needed
+-        
++        pos = pos + direction * step_size
++        dist_traveled += step_size
++        
++        # Procedural Density (Hybrid Texture/Procedural)
++        world_scaled = pos * params.cloud_scale
+         worley_density = 0.0
+-        amplitude = 1.0
+-        frequency = 1.0
+-        amplitude_total = 0.0
+-        
+-        for octave in range(octave_count):
+-            noise_val = sample_noise(world_scaled_ray * frequency)
+-            worley_density += noise_val * amplitude
+-            amplitude_total += amplitude
+-            amplitude *= 0.5
+-            frequency *= 2.0
+-            
+-        if amplitude_total > 0:
+-            density = worley_density / amplitude_total
++        amp_total = 0.0
++        amp = 1.0
++        freq = 1.0
++        
++        for k in range(params.octave_count):
++            # Sample 3D noise texture
++            n = sample_3d_texture(noise_tex, world_scaled * freq)
++            worley_density += n * amp
++            amp_total += amp
++            amp *= 0.5
++            freq *= 2.0
++            
++        if amp_total > 0:
++            worley_density /= amp_total
+         else:
+-            density = 0.0
+-            
++            worley_density = 0.0
++            
++        # Apply threshold
++        if worley_density < params.density_threshold:
++            worley_density = 0.0
++            
++        total_density += worley_density * step_size
++        
+         # Lighting
+-        sun_transmittance = march_light(ray_pos, cloud_min, cloud_max, sun_direction, absorption_coeff)
+-        camera_transmittance = exp(-density_total * absorption_coeff)
+-        
+-        scatter = henyey_greenstein(direction, sun_direction, scatter_factor)
+-        
+-        brightness += density * sun_transmittance * camera_transmittance * scatter * STEP_SIZE * 0.5
+-        
+-        density_total += density * STEP_SIZE
+-        
+-    # 5. Final Color
+-    cloud_transmittance = exp(-density_total * absorption_coeff)
+-    cloud_colour = brightness * sun_colour.rgb
+-    
+-    alpha = 1.0 - cloud_transmittance
+-    final_colour = lerp(bg_color, cloud_colour, alpha)
+-    
+-    return final_colour
+-
+-def ray_box_intersection(origin, direction, min_bound, max_bound):
+-    # Slab method with safe division for zero direction components
+-    inv_dir = [1.0/d if abs(d) > 1e-9 else 1e9 for d in direction]
+-    t_min = (min_bound - origin) * inv_dir
+-    t_max = (max_bound - origin) * inv_dir
++        # Sun Transmittance (Simplified March towards sun)
++        sun_transmittance = calculate_sun_transmittance(pos, box_min, box_max, noise_tex, params)
++        
++        # Camera Transmittance
++        cam_transmittance = exp(-total_density * params.absorption_coefficient)
++        
++        # Henyey-Greenstein Scattering
++        cos_theta = dot(normalize(direction), normalize(sun_dir))
++        g = params.scatter_factor
++        g2 = g * g
++        numerator = 1.0 - g2
++        denominator = pow(1.0 + g2 - 2.0 * g * cos_theta, 1.5)
++        scatter = numerator / (4.0 * 3.14159 * denominator)
++        
++        brightness += worley_density * sun_transmittance * cam_transmittance * scatter * step_size * 0.5
++
++    # 4. Final Composition
++    cloud_transmittance = exp(-total_density * params.absorption_coefficient)
++    cloud_color = brightness * params.sun_colour
++    final_color = lerp(bg_color, cloud_color, 1.0 - cloud_transmittance)
++    return final_color
++
++def ray_box_intersection(origin, direction, box_min, box_max):
++    inv_dir = 1.0 / direction
++    t_min = (box_min - origin) * inv_dir
++    t_max = (box_max - origin) * inv_dir
+     
+     entry = max(max(t_min.x, t_min.y), t_min.z)
+@@ -202,61 +155,52 @@
+     return entry, exit
+ 
+-def henyey_greenstein(ray_dir, sun_dir, scatter_factor):
+-    cos_angle = dot(normalize(ray_dir), normalize(sun_dir))
+-    g = scatter_factor
+-    g_sq = g * g
+-    numerator = 1.0 - g_sq
+-    denominator = pow(1.0 + g_sq - 2.0 * g * cos_angle, 1.5)
+-    return numerator / (4.0 * 3.14159 * denominator)
+-
+-def march_light(ray_pos, cloud_min, cloud_max, sun_dir, absorption_coeff):
++def calculate_sun_transmittance(pos, box_min, box_max, noise_tex, params):
++    # Simplified march towards sun to estimate light attenuation
+     light_density = 0.0
+-    current_pos = ray_pos
+-    
+-    for i in range(LIGHT_STEP_LIMIT):
+-        current_pos = current_pos + sun_dir * LIGHT_STEP_SIZE
++    step_size = 20.0
++    steps = 200
++    
++    current_pos = pos
++    for _ in range(steps):
++        current_pos = current_pos + normalize(params.sun_dir) * step_size
+         
+         # Check if inside box
+-        uvw = (current_pos - cloud_min) / (cloud_max - cloud_min)
+-        if all(0 <= uvw[i] <= 1 for i in range(3)):
+-            world_scaled = current_pos * cloud_scale
+-            light_density += sample_noise(world_scaled) * LIGHT_STEP_SIZE
+-            
+-    return exp(-light_density * absorption_coeff)
+-
+-# Standard helper definitions
+-def sample_texture(tex, uv):
+-    return tex[uv] # Standard texture sampling [G]
+-
+-def sample_noise(p):
+-    return worley_noise(p) # Standard Worley noise evaluation [G]
+-
+-def worley_noise(p):
+-    # Placeholder for standard Worley noise implementation [G]
+-    return 0.5
+-
+-def normalize(v):
+-    return v / length(v)
+-
+-def dot(a, b):
+-    return a.x*b.x + a.y*b.y + a.z*b.z
+-
+-def length(v):
+-    return (v.x**2 + v.y**2 + v.z**2)**0.5
+-
+-def lerp(a, b, t):
+-    return a + (b - a) * t
++        uvw = (current_pos - box_min) / (box_max - box_min)
++        if all(0 <= c <= 1 for c in uvw):
++            world_scaled = current_pos * params.cloud_scale
++            light_density += sample_3d_texture(noise_tex, world_scaled).r * step_size
++            
++    return exp(-light_density * params.absorption_coefficient)
+ ```
+ 
++**Parameters:**
++*   `_AbsorptionCoefficient`: Controls light absorption. Higher values darken clouds [S1, unofficial].
++*   `_ScatterFactor` ($g$): Controls forward scattering strength (Henyey-Greenstein). Higher values increase silver linings [S1, unofficial].
++*   `Density Threshold`: Minimum noise value to contribute to density. Higher values create gaps [S1, unofficial].
++*   `Cloud Scale`: World space scaling for noise features. Higher values create smaller clouds [S1, unofficial].
++*   `Octave Count`: Number of fBm layers. Higher values increase edge detail [S1, unofficial].
++*   `Wind Speed`: Offsets noise coordinates for animation [S1, unofficial].
++
++**Edge Cases and Pitfalls:**
++*   **Unnormalized Rays:** If ray direction is not normalized, the step size becomes inconsistent with world units, causing the ray to skip the volume entirely [S1, unofficial].
++*   **Precision:** Using `float` for density accumulation may lead to precision loss in very large volumes; `double` or higher precision may be required for extreme scales [G].
++*   **Box Bounds:** The noise sampling assumes the volume is axis-aligned. Non-axis-aligned volumes require transformation of the ray or noise coordinates [G].
++
+ ## Subtopics
+ 
+-### CPU-side Ray Marching for Volumetric Clouds
+-This variant performs the ray marching loop on the CPU rather than the GPU [S2, unofficial]. It renders volumetric clouds by iterating through a defined 3D box, using noise for density and opacity parameters [S2, unofficial]. It is called via `renderer.RenderVolumetricClouds(box_min, box_max, density, noise_scale, octaves, opacity)` each frame [S2, unofficial]. Key parameters include `cloud_box_min` (default -100), `cloud_box_max` (default 100), `cloud_density`, `cloud_noise_scale`, `cloud_octaves`, and `cloud_opacity` [S2, unofficial]. The primary pitfall is a severe performance bottleneck due to CPU execution, which is mitigated by using 4x4 pixel striding, though this significantly reduces rendering quality [S2, unofficial].
++### [Smooth Domain Warp for Volumetric Clouds](18658-smooth-domain-warp-for-volumetric-clouds.md)
++Smooth Domain Warp eliminates repetitive tiling artifacts in volumetric cloud fields by applying a smooth, periodic domain warp to every noise read. It sets itself apart from sibling techniques by using a fixed, large-period sine-based warp carried by wind, rather than procedural noise-driven warping, which can introduce unwanted shear.
+ 
+ ## Operating characteristics
+-The method executes per-pixel on the GPU fragment shader [S1, unofficial]. The secondary light march (`MarchLight`) adds a constant overhead per sample, which impacts performance at high resolutions or with high `stepLimit` values [S1, unofficial]. The approach is optimal when viewer location changes faster than the light source or cloud geometry [S3].
++*   **Time Complexity:** $O(N \cdot M)$, where $N$ is the number of pixels and $M$ is the number of ray steps (marches) per pixel. Each step involves noise sampling and fBm evaluation [S1, unofficial].
++*   **Memory Complexity:** $O(1)$ per pixel for the shader state, plus $O(V)$ for the noise texture if used as the base layer, where $V$ is the texture size [S1, unofficial].
++*   **Performance:** Real-time on modern GPUs. Performance is limited by the number of octaves and the cost of the 3D texture sampling [S1, unofficial].
++*   **Strengths:** No need for large 3D textures; infinite resolution; dynamic lighting integration [S1, unofficial].
++*   **Limitations:** High computational cost per pixel due to multiple noise evaluations; potential for banding if precision is low; requires careful tuning of step size to avoid artifacts [S1, unofficial].
++*   **When to use:** Real-time rendering where memory is constrained but GPU compute is available [S1, unofficial].
++*   **When not to use:** When pre-baked, static clouds are sufficient, or when CPU-side processing is preferred for simpler scenes [S2, unofficial].
+ 
+ ## Background
+-This method is implemented in Unity as the `CloudRendererProcedural` component, attached to the main camera [S1, unofficial]. The lighting model references "Physically Based Sky, Atmosphere and Cloud Rendering in frostbite" by Sebastien Hillaire (EA Frostbite) for the Henyey-Greenstein scattering function [S1, unofficial]. The FBM implementation is adapted from standard techniques described by Inigo Quilez [S1, unofficial].
++This method is implemented in Unity as the `CloudRendererProcedural` component, attached to the main camera [S1, unofficial]. It builds on the principles of direct volume ray casting [19-direct-volume-ray-casting.md] and procedural noise evaluation [G]. The specific implementation details, including the Henyey-Greenstein scattering and slab intersection logic, are derived from the open-source project `volumetric-cloud-renderer` [S1, unofficial].
+ 
+ ## Sources

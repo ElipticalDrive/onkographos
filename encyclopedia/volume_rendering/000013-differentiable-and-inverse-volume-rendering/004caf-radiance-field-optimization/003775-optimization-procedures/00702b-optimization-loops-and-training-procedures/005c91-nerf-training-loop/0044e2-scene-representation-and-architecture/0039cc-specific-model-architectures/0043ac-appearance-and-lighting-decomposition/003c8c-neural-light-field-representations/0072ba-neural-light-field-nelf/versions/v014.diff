@@ -1,0 +1,173 @@
+--- v013.md
++++ v014.md
+@@ -11,8 +11,8 @@
+ ### Inputs and Outputs
+ *   **Input:** A representation of a camera ray. Common representations include:
+-    *   **Concatenated Coordinates:** The spatial coordinates of $K$ sampled points along the ray, forming a $3K$-dimensional vector [S5].
++    *   **Concatenated Coordinates:** The R2L variant concatenates the spatial coordinates of $K$ sampled points along the ray, forming a $3K$-dimensional vector [S5].
+     *   **Plücker Coordinates:** A 6D representation $(\mathbf{d}, \mathbf{o} \times \mathbf{d})$ ensuring unique ray encoding [S1, S2].
+     *   **Local Ray Conditioning:** A specific encoding $r_{u,v}$ that ensures uniqueness when the origin moves along the direction [S1].
+-*   **Output:** The predicted RGB color $\mathbf{c}$ for the ray [S5]. Some variants also output intermediate features for upsampling [S1].
++*   **Output:** The predicted RGB color $\mathbf{c}$ for the ray [S5]. Some variants also output intermediate features for learned upsampling [S1].
+ 
+ ### Data Structures and Network Topology
+@@ -38,5 +38,5 @@
+     *   **Training:** Use stratified random sampling along the ray to prevent overfitting to specific point locations [S5].
+     *   **Testing:** Use evenly spaced points [S5].
+-    *   Concatenate the spatial coordinates of these $K$ points to form the input vector [S5].
++    *   Concatenate the spatial coordinates of these $K$ points to form the input vector for the R2L variant [S5].
+ 
+ 3.  **Loss Function:**
+@@ -64,21 +64,28 @@
+ import numpy as np
+ 
++class ResidualBlock(nn.Module):
++    def __init__(self, width):
++        super(ResidualBlock, self).__init__()
++        self.net = nn.Sequential(
++            nn.Linear(width, width),
++            nn.ReLU(),
++            nn.Linear(width, width)
++        )
++    def forward(self, x):
++        return x + self.net(x)
++
+ class NeLF(nn.Module):
+     def __init__(self, width=256, depth=88):
+         super(NeLF, self).__init__()
+-        # Deep residual MLP architecture
+-        # Note: Implementation details of residual blocks are omitted for brevity
+-        # but must follow extensive residual block design [S5]
+-        self.network = build_deep_residual_mlp(width, depth)
++        layers = [nn.Linear(width, width), nn.ReLU()]
++        for _ in range(depth - 1):
++            layers.append(ResidualBlock(width))
++        layers.append(nn.Linear(width, 3))
++        self.network = nn.Sequential(*layers)
+         
+     def forward(self, ray_input):
+-        # ray_input: (B, 3*K) concatenated coordinates of K points
+-        # Returns: (B, 3) RGB colors
+         return self.network(ray_input)
+ 
+ def positional_encoding(x, L=10):
+-    """Standard NeRF positional encoding [S5]"""
+-    # x: (..., 3)
+-    # Returns: (..., 3 * (2*L + 1))
+     freq_bands = 2.0 ** torch.linspace(0, L-1, L).to(x.device)
+     x = x.unsqueeze(-1) * freq_bands
+@@ -86,37 +93,25 @@
+     return x.view(x.shape[0], -1)
+ 
++def sample_points_along_rays(origins, directions, K, near=1.0, far=10.0):
++    t_vals = torch.linspace(near, far, K).to(origins.device)
++    points = origins.unsqueeze(1) + directions.unsqueeze(1) * t_vals.unsqueeze(0).unsqueeze(-1)
++    return points.view(origins.shape[0], -1)
++
+ def generate_pseudo_data(nerf_teacher, num_samples=10000, bbox_min=None, bbox_max=None):
+-    """
+-    Generate pseudo data by querying NeRF teacher [S5]
+-    """
+-    # Sample origins and directions uniformly within bounding box
+     origins = torch.rand(num_samples, 3) * (bbox_max - bbox_min) + bbox_min
+     directions = torch.rand(num_samples, 3)
+     directions = directions / torch.norm(directions, dim=1, keepdim=True)
+-    
+-    # Query teacher
+-    # NeRF teacher expects 6D input: (x, y, z, dx, dy, dz)
+     teacher_input = torch.cat([origins, directions], dim=1)
+     with torch.no_grad():
+-        # NeRF teacher outputs density and color; we take color
+-        # Assuming teacher returns (sigma, color)
+         sigma, colors = nerf_teacher(teacher_input)
+-        
+     return origins, directions, colors
+ 
+-def train_nelf(nerf_teacher, train_images, train_poses, num_epochs=1000000, batch_size=98304, hard_ratio=0.2):
+-    """
+-    Training loop for NeLF via distillation [S5]
+-    """
++def train_nelf(nerf_teacher, num_epochs=1000000, batch_size=98304, hard_ratio=0.2):
+     model = NeLF(width=256, depth=88)
+     optimizer = optim.Adam(model.parameters(), lr=5e-4)
+-    
+-    # Generate pseudo data
+     pseudo_origins, pseudo_dirs, pseudo_colors = generate_pseudo_data(nerf_teacher)
+-    
+     hard_pool = []
+     
+     for epoch in range(num_epochs):
+-        # Sample batch
+         indices = torch.randperm(len(pseudo_origins))[:batch_size]
+         origins = pseudo_origins[indices]
+@@ -124,42 +119,23 @@
+         targets = pseudo_colors[indices]
+         
+-        # Sample K points along each ray for input representation [S5]
+         K = 16
+-        # Stratified sampling for training
+-        # For each ray, sample K points between near and far bounds
+-        # This step depends on scene bounds; simplified here:
+-        # Assume we have near/far planes for each ray or global bounds
+-        # In practice, this involves ray marching logic to get point coordinates
+-        ray_points = sample_points_along_rays(origins, dirs, K, near=1.0, far=10.0) # [G]
+-        
+-        # Flatten to (B, 3*K)
++        ray_points = sample_points_along_rays(origins, dirs, K, near=1.0, far=10.0)
+         ray_input = ray_points.view(batch_size, -1)
+         
+-        # Forward pass
+         predictions = model(ray_input)
+-        
+-        # Loss
+         loss = torch.mean((predictions - targets) ** 2)
+         
+-        # Hard Example Mining [S5]
+-        # Sort losses, pick top r%
+         _, sorted_indices = torch.sort(loss.detach(), descending=True)
+         hard_indices = sorted_indices[:int(batch_size * hard_ratio)]
+         
+-        # Augment batch with hard examples
+         if len(hard_pool) > 0:
+-            # Pick random hard examples from pool
+             pool_indices = torch.randint(0, len(hard_pool), (int(batch_size * hard_ratio),))
+-            hard_batch_origins = pseudo_origins[hard_pool[pool_indices]]
+-            hard_batch_dirs = pseudo_dirs[hard_pool[pool_indices]]
+-            hard_batch_targets = pseudo_colors[hard_pool[pool_indices]]
+-            
+-            # Re-sample points for hard batch
+-            hard_ray_points = sample_points_along_rays(hard_batch_origins, hard_batch_dirs, K, near=1.0, far=10.0)
++            hard_origins = pseudo_origins[hard_pool[pool_indices]]
++            hard_dirs = pseudo_dirs[hard_pool[pool_indices]]
++            hard_targets = pseudo_colors[hard_pool[pool_indices]]
++            hard_ray_points = sample_points_along_rays(hard_origins, hard_dirs, K, near=1.0, far=10.0)
+             hard_ray_input = hard_ray_points.view(int(batch_size * hard_ratio), -1)
+-            
+             hard_predictions = model(hard_ray_input)
+-            hard_loss = torch.mean((hard_predictions - hard_batch_targets) ** 2)
+-            
++            hard_loss = torch.mean((hard_predictions - hard_targets) ** 2)
+             total_loss = loss + hard_loss
+         else:
+@@ -170,17 +146,12 @@
+         optimizer.step()
+         
+-        # Update hard pool
+-        # Add current hard indices to pool (simplified)
+-        # In practice, pool is maintained across iterations
+-        pass
++        for idx in hard_indices:
++            hard_pool.append(idx.item())
++            if len(hard_pool) > batch_size:
++                hard_pool.pop(0)
+ 
+ def render_nelf(model, ray_origins, ray_directions, K=16):
+-    """
+-    Single forward pass rendering [S5]
+-    """
+-    # Sample evenly spaced points for testing
+     ray_points = sample_points_along_rays(ray_origins, ray_directions, K, near=1.0, far=10.0)
+     ray_input = ray_points.view(-1, 3*K)
+-    
+     with torch.no_grad():
+         colors = model(ray_input)

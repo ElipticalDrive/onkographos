@@ -1,0 +1,169 @@
+--- v003.md
++++ v004.md
+@@ -4,13 +4,13 @@
+ 
+ ## Overview
+-RealFusion reconstructs a full 360° photographic 3D model of an arbitrary object from a single input image without requiring 3D supervision or object category assumptions [S3]. It solves the severe ill-posedness of single-view reconstruction by fitting a neural radiance field (NeRF) to the input view while simultaneously using a pre-trained 2D diffusion model as a prior to "dream up" plausible novel views [S3]. Unlike DreamFusion, which relies on generic text prompts and high classifier-free guidance weights that limit diversity, RealFusion uses single-image textual inversion to generate a specific prompt embedding that conditions the diffusion model to respect the input image's details across all viewpoints [S3].
++RealFusion reconstructs a full 360° photographic 3D model of an arbitrary object from a single input image without requiring 3D supervision or object category assumptions [S3]. It solves the severe ill-posedness of single-view reconstruction by fitting a neural radiance field to the input view while simultaneously using a pre-trained 2D diffusion model as a prior to "dream up" plausible novel views [S3]. Unlike DreamFusion, which relies on generic text prompts and high classifier-free guidance weights that limit diversity, RealFusion uses single-image textual inversion to generate a specific prompt embedding that conditions the diffusion model to respect the input image's details across all viewpoints [S3].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+ *   **Input:** A single image $I_0$ of an object, an automatic object mask $M$ obtained from an off-the-shelf matting model, and a fixed camera pose $\pi_0$ [S3].
+-*   **Output:** A trained neural radiance field $\Phi(\cdot; \sigma, c)$ representing the 3D geometry and appearance of the object [S3].
++*   **Output:** A trained neural radiance field parameterized by $\sigma, c$ representing the 3D geometry and appearance of the object [S3].
+ 
+ **Data Structures:**
+-The method uses InstantNGP [29] as the underlying radiance field representation [S3].
++The method uses an InstantNGP grid-based radiance field representation [S3].
+ *   **Feature Grids:** A set of feature grids $\{G_i\}_{i=1}^L$ at multiple resolutions [S3].
+ *   **Resolution:** Resolutions are chosen as a geometric progression between the coarsest and finest levels [S3].
+@@ -27,5 +27,5 @@
+ 
+ 2.  **Radiance Field Optimization:**
+-    *   Initialize the InstantNGP radiance field parameters $\sigma, c$ [S3].
++    *   Initialize the radiance field parameters $\sigma, c$ [S3].
+     *   For each optimization step, perform the following:
+         *   **Reconstruction Loss:** Render from the fixed reference viewpoint $\pi_0$ to obtain RGB image and opacity $O$ [S3]. Compute the L2 reconstruction error against the input image $I_0$ and the mask $M$ [S3].
+@@ -76,92 +76,81 @@
+ 
+ ```python
+-def realfusion_training(I0, M, diffusion_model, num_steps, coarse_steps):
++def realfusion_training(I0, M, diffusion_model, num_steps, coarse_steps, num_augmentations=10):
+     # 1. Single-Image Textual Inversion
+-    # Generate augmentations of the input image
+-    augmentations = [augment(I0) for _ in range(num_augmentations)]
+-    
+-    # Optimize the token embedding 'hei' to match augmentations via diffusion loss
+-    # Freeze all other text embeddings and model parameters
+-    hei_embedding = optimize_textual_inversion(augmentations, diffusion_model)
++    augmentations = [augment_image(I0) for _ in range(num_augmentations)]
++    hei_embedding = optimize_textual_inversion_embedding(augmentations, diffusion_model)
+     prompt = f"An image of a {hei_embedding}"
+-    
+-    # 2. Initialize Radiance Field (InstantNGP)
+-    # L=16 levels, feature dim=2, max res=2048
+-    radiance_field = InstantNGP(levels=16, feature_dim=2, max_res=2048)
+-    
+-    # Camera setup
+-    ref_camera = Camera(
+-        position=sphere_point(radius=1.8, angle_deg=15),
+-        look_at=Origin
+-    )
+-    
++
++    # 2. Initialize Radiance Field (InstantNGP structure)
++    radiance_field = instantiate_instantngp(levels=16, feature_dim=2, max_res=2048)
++    ref_camera = Camera(position=sphere_point(radius=1.8, angle_deg=15), look_at=(0, 0, 0))
++
+     # 3. Optimization Loop
+     for step in range(num_steps):
+         # Coarse-to-fine: only optimize lower half of grids in first half of training
+         if step < coarse_steps:
+-            active_grids = radiance_field.grids[:len(radiance_field.grids)//2]
++            radiance_field.set_active_grids(slice(0, radiance_field.num_grids // 2))
+         else:
+-            active_grids = radiance_field.grids
+-            
++            radiance_field.set_active_grids(slice(0, radiance_field.num_grids))
++
+         # --- Reconstruction Loss (Fixed Viewpoint) ---
+-        # Render from reference camera
+-        ref_render = radiance_field.render(ref_camera)
++        ref_render = render_radiance_field(radiance_field, ref_camera)
+         ref_rgb = ref_render.rgb
+         ref_opacity = ref_render.opacity
+-        
+-        # L_image: L2 error against input image I0
+-        loss_image = L2(ref_rgb, I0)
+-        
+-        # L_mask: L2 error against object mask M
+-        loss_mask = L2(ref_opacity, M)
+-        
++        loss_image = l2_loss(ref_rgb, I0)
++        loss_mask = l2_loss(ref_opacity, M)
++
+         # --- Novel View Loss (Random Camera) ---
+-        # Sample random camera pose
+         novel_camera = sample_random_camera()
+-        
+-        # Render novel view
+-        novel_render = radiance_field.render(novel_camera)
++        novel_render = render_radiance_field(radiance_field, novel_camera)
+         novel_rgb = novel_render.rgb
+-        
+-        # Apply stochastic shading (diffuse/textureless) after warmup
++
+         if step > warmup_steps:
+-            novel_rgb = apply_shading(novel_rgb, novel_camera, stochastic=True)
++            novel_rgb = apply_stochastic_shading(novel_rgb, novel_camera)
+         else:
+             novel_rgb = apply_albedo_shading(novel_rgb)
+-            
++
+         # SDS Loss
+-        # Add noise to rendered image based on diffusion schedule
+         t = sample_diffusion_time_step()
+         epsilon = sample_noise(novel_rgb.shape)
+         noisy_rgb = alpha_t * novel_rgb + sigma_t * epsilon
+-        
+-        # Get predicted noise from frozen diffusion model
+         predicted_noise = diffusion_model(noisy_rgb, t, prompt)
+-        
+-        # Compute SDS gradient
++
++        # Compute SDS gradient: w(t) * (predicted_noise - epsilon) * dI/d(sigma,c)
+         # Note: Jacobian of diffusion model is omitted
+-        sds_grad = compute_sds_gradient(
+-            predicted_noise, epsilon, novel_rgb, radiance_field, novel_camera
+-        )
++        sds_grad = compute_sds_gradient(predicted_noise, epsilon, novel_rgb, radiance_field, novel_camera)
+         loss_sds = sds_grad
+-        
++
+         # Normal Regularization (2D)
+-        # Compute normals for novel view (using finite differences or density gradient)
+-        normals = compute_normals(novel_render)
+-        
+-        # Blur normals and compute L2 difference with stop-gradient
++        normals = compute_normals_2d(novel_render)
+         blurred_normals = gaussian_blur(normals, k=9)
+-        loss_normals = L2(normals, stop_gradient(blurred_normals))
+-        
++        loss_normals = l2_loss(normals, stop_gradient(blurred_normals))
++
+         # --- Total Loss and Update ---
+-        total_loss = (
+-            loss_sds +
+-            0.5 * loss_normals +
+-            5.0 * loss_image +
+-            0.5 * loss_mask
+-        )
+-        
+-        # Update radiance field parameters
++        total_loss = loss_sds + 0.5 * loss_normals + 5.0 * loss_image + 0.5 * loss_mask
+         radiance_field.update(total_loss)
++
++# Helper definitions
++def augment_image(I): return random_transforms(I)
++def optimize_textual_inversion_embedding(augmentations, diffusion_model):
++    # Optimize token embedding 'hei' to minimize diffusion loss on augmentations
++    # Freeze all other text embeddings and diffusion model parameters
++    return optimize_diffusion_loss(augmentations, diffusion_model, target='hei')
++def instantiate_instantngp(levels, feature_dim, max_res): return GridNeRF(levels, feature_dim, max_res)
++def sphere_point(radius, angle_deg): return (radius * cos(angle_deg), radius * sin(angle_deg), 0)
++def render_radiance_field(field, camera): return raymarch(field, camera)
++def l2_loss(A, B): return torch.sum((A - B) ** 2)
++def sample_random_camera(): return random_pose_on_sphere()
++def apply_stochastic_shading(rgb, camera): return apply_diffuse_textureless_shading(rgb, camera)
++def apply_albedo_shading(rgb): return rgb
++def sample_diffusion_time_step(): return uniform(0, 1000)
++def sample_noise(shape): return torch.randn(shape)
++def compute_sds_gradient(predicted_noise, epsilon, rgb, field, camera):
++    # w(t) * (predicted_noise - epsilon) * dI/d(sigma,c)
++    # Jacobian of diffusion model is omitted
++    return (predicted_noise - epsilon) * compute_gradient_wrt_radiance_field(rgb, field, camera)
++def compute_normals_2d(render): return raymarch_normals(render)
++def gaussian_blur(N, k): return conv2d(N, gaussian_kernel(k))
++def stop_gradient(x): return x.detach()
+ ```
+ 

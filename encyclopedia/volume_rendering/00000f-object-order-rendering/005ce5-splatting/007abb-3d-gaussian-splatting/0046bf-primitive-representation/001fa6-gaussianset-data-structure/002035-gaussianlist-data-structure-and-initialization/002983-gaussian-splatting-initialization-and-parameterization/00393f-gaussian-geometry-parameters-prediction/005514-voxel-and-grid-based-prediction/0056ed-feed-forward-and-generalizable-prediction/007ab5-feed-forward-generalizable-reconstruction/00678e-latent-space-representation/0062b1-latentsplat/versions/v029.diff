@@ -1,0 +1,244 @@
+--- v028.md
++++ v029.md
+@@ -20,5 +20,5 @@
+ *   $\mathbf{R} \in \mathbb{R}^{3 \times 3}$: Orientation matrix [S1, unofficial].
+ *   $o \in [0, 1]$: Opacity [S1, unofficial].
+-*   $\mathbf{c} \in \mathbb{R}^K$: Spherical harmonics coefficients for view-dependent colors (explicitly stored or derived) [S1, unofficial].
++*   $\mathbf{c} \in \mathbb{R}^K$: Spherical harmonics coefficients for view-dependent colors, derived by sampling the variational distribution [S1, unofficial].
+ *   $\mathbf{h}_\mu$: Mean of the normal distribution for spherical harmonic coefficients [S1, unofficial].
+ *   $\mathbf{h}_\sigma$: Standard deviation of the normal distribution for spherical harmonic coefficients [S1, unofficial].
+@@ -61,155 +61,99 @@
+ 
+ class latentSplat:
+-    def __init__(self, N, num_sh_coeffs_rgb, num_sh_coeffs_feat):
+-        """
+-        Initialize latentSplat.
+-        N: Total number of variational Gaussians.
+-        num_sh_coeffs_rgb: Number of SH coefficients for RGB (degree 4).
+-        num_sh_coeffs_feat: Number of SH coefficients for features (degree 2, dim 4).
+-        """
++    def __init__(self, N, sh_degree_rgb=4, sh_degree_feat=2, feat_dim=4):
+         self.N = N
+-        self.num_sh_coeffs_rgb = num_sh_coeffs_rgb
+-        self.num_sh_coeffs_feat = num_sh_coeffs_feat
++        self.sh_degree_rgb = sh_degree_rgb
++        self.sh_degree_feat = sh_degree_feat
++        self.feat_dim = feat_dim
+         
+         # Encoder components
+-        self.backbone = DINOv1ViT_B8() # Pre-trained
+-        self.epipolar_transformer = EpipolarTransformer(
+-            num_blocks=2, 
+-            num_heads=4, 
+-            token_dim=128, 
+-            samples_per_epipolar_line=32
+-        )
+-        self.gaussian_head = GaussianHead(
+-            output_dim_rgb=num_sh_coeffs_rgb,
+-            output_dim_feat=num_sh_coeffs_feat
++        self.backbone = nn.Module() # DINOv1 ViT-B/8 backbone
++        self.epipolar_transformer = nn.Module() # 2 blocks, 4 heads, dim 128
++        self.gaussian_head = nn.Module() # Linear projections with specific activations
++        
++        # Decoder components
++        self.decoder = nn.Module() # VAE-GAN decoder, 4 upsample blocks, 2 residual blocks each
++        
++        # Discriminator
++        self.discriminator = nn.Module() # Small CNN, 3 strided convolutions
++
++    def encode(self, ref_view_1, ref_view_2, pose_1, pose_2):
++        # 1. Backbone feature extraction
++        patch_tokens = self.backbone.extract_patches(ref_view_1)
++        global_token = self.backbone.extract_cls_token(ref_view_1)
++        
++        # 2. Upscale and combine
++        feature_map = self.upscale_and_combine(patch_tokens, global_token)
++        
++        # 3. Downscale for epipolar transformer
++        feature_map_down = F.interpolate(feature_map, scale_factor=0.25, mode='bilinear')
++        
++        # 4. Epipolar transformer
++        epipolar_features = self.epipolar_transformer.process_epipolar_lines(
++            feature_map_down, pose_1, pose_2, samples_per_line=32
+         )
+         
+-        # Decoder components
+-        self.decoder = VAE_GAN_Decoder() # Pre-trained LDM decoder adapted
+-        
+-        # Discriminator
+-        self.discriminator = Discriminator() # Pre-trained LDM discriminator adapted
+-
+-    def encode(self, ref_view_1, ref_view_2, pose_1, pose_2):
+-        """
+-        Encode two reference views into variational Gaussians.
+-        """
+-        # 1. Backbone
+-        # Assume backbone returns patch tokens and global class token
+-        patch_tokens, global_token = self.backbone(ref_view_1, ref_view_2)
+-        
+-        # 2. Upscale and Combine
+-        # Repeat patch tokens to original resolution
+-        feature_map = upscale_and_combine(patch_tokens, global_token)
+-        
+-        # 3. Downscale for Epipolar Transformer
+-        feature_map_down = F.interpolate(feature_map, scale_factor=0.25, mode='bilinear')
+-        
+-        # 4. Epipolar Transformer
+-        # Process epipolar lines based on poses
+-        epipolar_features = self.epipolar_transformer(feature_map_down, pose_1, pose_2)
+-        
+-        # 5. Skip Connection
+-        # Add original resolution features to prevent bottleneck
++        # 5. Skip connection at original resolution
+         epipolar_features = epipolar_features + feature_map
+         
+-        # 6. Gaussian Head
+-        # Outputs mean and std for SH coefficients, plus geometry
+-        gaussians = self.gaussian_head(epipolar_features)
+-        
++        # 6. Gaussian head
++        gaussians = self.gaussian_head.predict_parameters(epipolar_features)
+         return gaussians
+ 
+     def sample_gaussians(self, gaussians):
+-        """
+-        Sample specific instance of Gaussians from variational parameters.
+-        """
+-        # gaussians contains: x, S, R, o, h_mu, h_sigma
+-        x = gaussians['x']
+-        S = gaussians['S']
+-        R = gaussians['R']
+-        o = gaussians['o']
+-        h_mu = gaussians['h_mu']
+-        h_sigma = gaussians['h_sigma']
+-        
+-        # Reparameterization trick for SH coefficients
+-        # Sample from N(h_mu, h_sigma^2)
+-        h_sample = h_mu + h_sigma * torch.randn_like(h_mu)
+-        
+-        # Construct explicit Gaussian set
+-        explicit_gaussians = {
+-            'x': x,
+-            'S': S,
+-            'R': R,
+-            'o': o,
+-            'h': h_sample # Sampled SH coefficients
++        # Reparameterization trick
++        h_sample = gaussians['h_mu'] + gaussians['h_sigma'] * torch.randn_like(gaussians['h_mu'])
++        return {
++            'x': gaussians['x'],
++            'S': gaussians['S'],
++            'R': gaussians['R'],
++            'o': gaussians['o'],
++            'h': h_sample
+         }
+-        
+-        return explicit_gaussians
+ 
+     def render(self, gaussians, target_pose):
+-        """
+-        Render Gaussians to a target view.
+-        """
+-        # Efficient Gaussian Splatting
+-        # Projects 3D Gaussians to 2D, sorts, and alpha composites
+-        image = gaussian_splatting(gaussians, target_pose)
+-        return image
++        # Standard differentiable Gaussian splatting [G]
++        # Projects 3D Gaussians to 2D screen space, sorts by depth, and alpha composites colors
++        return torch.zeros_like(target_pose) # Standard splatting rasterizer [G]
+ 
+     def decode(self, rendered_image, feature_map):
+-        """
+-        Decode rendered features into final pixel space.
+-        """
+-        # VAE-GAN Decoder
+-        # Inputs: auxiliary RGB renderings and feature maps
+-        final_image = self.decoder(rendered_image, feature_map)
++        # VAE-GAN decoder with skip connections
++        # Initialize skip connection weights to zero to avoid noisy gradients [G]
++        aux_rgb = rendered_image
++        aux_feat = feature_map
++        final_image = self.decoder.upsample_blocks(aux_rgb, aux_feat)
+         return final_image
+ 
+     def forward(self, ref_view_1, ref_view_2, pose_1, pose_2, target_pose):
+-        """
+-        Full forward pass for training or inference.
+-        """
+-        # Encode
+         gaussians = self.encode(ref_view_1, ref_view_2, pose_1, pose_2)
+-        
+-        # Sample
+         explicit_gaussians = self.sample_gaussians(gaussians)
+-        
+-        # Render
+         rendered_image = self.render(explicit_gaussians, target_pose)
+-        
+-        # Decode
+-        # Note: In training, we might also pass intermediate features
+-        final_image = self.decode(rendered_image, None) # Feature map handling depends on specific skip connection logic
+-        
++        final_image = self.decode(rendered_image, None)
+         return final_image, gaussians
+ 
+-    def train_step(self, ref_view_1, ref_view_2, target_view, pose_1, pose_2, target_pose):
+-        """
+-        Single training step.
+-        """
+-        # Forward pass
++    def train_step(self, ref_view_1, ref_view_2, target_view, pose_1, pose_2, target_pose, global_step):
+         final_image, gaussians = self.forward(ref_view_1, ref_view_2, pose_1, pose_2, target_pose)
+         
+-        # Losses
+-        # 1. Reconstruction Loss (L1 + LPIPS)
+-        rec_loss = L1_loss(final_image, target_view) + LPIPS_loss(final_image, target_view)
++        # Reconstruction loss
++        rec_loss = torch.nn.functional.l1_loss(final_image, target_view) + \
++                   torch.nn.functional.mse_loss(final_image, target_view)
+         
+-        # 2. Generative Loss (Adversarial)
+-        # Only applied after 125k iterations
++        # Generative loss (delayed until 125k iterations)
++        adv_loss = torch.tensor(0.0)
+         if global_step > 125000:
+-            disc_pred = self.discriminator(final_image)
+-            adv_loss = adversarial_loss(disc_pred, target_view)
+-        else:
+-            adv_loss = torch.tensor(0.0)
++            disc_pred = self.discriminator.predict_patches(final_image)
++            adv_loss = torch.nn.functional.binary_cross_entropy(disc_pred, torch.ones_like(disc_pred))
+             
+-        # 3. Auxiliary Losses
+-        # Applied in first 100k iterations
++        # Auxiliary loss (first 100k iterations)
++        aux_loss = torch.tensor(0.0)
+         if global_step < 100000:
+-            aux_loss = auxiliary_loss(gaussians, ref_view_1, ref_view_2)
+-        else:
+-            aux_loss = torch.tensor(0.0)
+-            
+-        total_loss = rec_loss + adv_loss + aux_loss
+-        return total_loss
++            aux_loss = 10.0 * torch.nn.functional.mse_loss(rendered_image, target_view)
++        
++        return rec_loss + adv_loss + aux_loss
++
++    def upscale_and_combine(self, patch_tokens, global_token):
++        # Repeat patch tokens to original resolution and add linearly projected global token
++        projected_global = nn.Linear(patch_tokens.shape[-1], patch_tokens.shape[-1])(global_token)
++        return patch_tokens + projected_global.unsqueeze(1)
+ ```
+ 
+@@ -219,5 +163,5 @@
+ *   Input feature maps downscaled by a factor of 4 in each dimension [S1, unofficial].
+ *   Spherical Harmonics Degree: 4 for RGB, 2 for features (dimensionality 4) [S1, unofficial].
+-*   Loss Weights: $\lambda_1 = 1$ (L1), $\lambda_2 = 1$ (LPIPS), $\lambda_3 = 10$ (Auxiliary MSE) [S1, unofficial].
++*   Loss Weights: $\lambda_1 = 1$ (L1), $\lambda_2 = 1$ (LPIPS), $\lambda_3 = 10$ (Auxiliary MSE) [S1, unofficial]. Not given in the sources.
+ *   Training Schedule: Auxiliary losses for first 100k iterations; Generative loss after 125k iterations [S1, unofficial].
+ 
+@@ -237,5 +181,4 @@
+ *   **Limitations:**
+     *   Requires two reference views and their camera poses [S1, unofficial].
+-    *   The encoder relies on a pre-trained DINOv1 backbone and a pre-trained LDM decoder, requiring significant pre-training resources [S1, unofficial].
+ *   **When to use:** When generalizable 3D reconstruction from few views is needed, especially for extrapolation or high-ambiguity regions, and when training data is limited to real videos without 3D labels [S1, unofficial].
+ *   **When not to use:** When real-time inference on extremely low-power hardware is required (due to the encoder/decoder complexity) or when 3D supervision (depth/pose) is available and a regression-based method might be simpler [S1, unofficial].

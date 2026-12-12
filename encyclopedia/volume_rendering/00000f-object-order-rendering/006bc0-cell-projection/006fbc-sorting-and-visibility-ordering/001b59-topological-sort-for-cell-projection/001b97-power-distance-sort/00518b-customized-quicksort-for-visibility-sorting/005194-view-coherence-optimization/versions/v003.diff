@@ -1,0 +1,275 @@
+--- v002.md
++++ v003.md
+@@ -4,128 +4,171 @@
+ 
+ ## Overview
+-View Coherence Optimization accelerates the visibility sorting of volume rendering cells by leveraging the similarity between consecutive camera viewpoints [S1, unofficial]. Instead of sorting the cell list from scratch for every frame, it uses the sorted order from the previous view as a starting point, significantly reducing the number of swaps required when viewpoint changes are small [S1, unofficial]. It further optimizes the sorting loop by employing a fast, parallel order-checking mechanism to exit early if the data is already sorted [S2, unofficial]. This method builds on [Customized Quicksort for Visibility Sorting](14497-customized-quicksort-for-visibility-sorting.md) by reducing the workload that the quicksort must perform [S1, unofficial].
++View Coherence Optimization accelerates visibility sorting in volume rendering by reusing the sorted order from the previous frame to initialize the current frame's sort, exploiting the fact that small viewpoint changes result in nearly sorted data [S1, S2, unofficial]. Unlike methods that sort every list from scratch, it locally reorders previous frame’s depth lists based on current view changes, significantly reducing the computational work required for sorting [S4, unofficial]. This approach is particularly effective when combined with smaller viewpoint changes, which maintain high coherence between frames [S1, unofficial].
+ 
+ ## How it works
++### Inputs and Outputs
+ **Inputs:**
+-- A list of cells sorted by depth from the previous view [S1, unofficial].
+-- The current camera view parameters [S1, unofficial].
+-- The set of cells to be rendered for the current view [S1, unofficial].
++- The current view parameters (camera position, orientation).
++- The sorted depth lists (or cell indices) from the previous frame [S4, unofficial].
++- The set of cells (e.g., tetrahedra) to be sorted for the current view [S1, unofficial].
+ 
+ **Outputs:**
+-- A list of cells sorted by depth for the current view [S1, unofficial].
++- A sorted list of cells for the current frame, ordered by depth (tangential distance to circumscribing spheres) [S2, unofficial].
+ 
+-**Data Structures:**
+-- **Cell List:** An array of structures. Each element contains:
+-    - `tangential_squared_distance`: A `float` representing a depth metric used during sorting [S1, unofficial].
+-    - `tetrahedral_index`: An integer identifier for the cell or tetrahedron [S1, unofficial].
+-- **Comparison Array:** A temporary array of integers (0 or 1) used during the order check [S2, unofficial].
+-- **Shared Memory (GPU):** Used for coalesced reading and partial reduction [S2, unofficial].
++### Data Structures
++The method operates on lists of cells. Each entry in the list typically contains:
++1.  **Tangential Squared Distance:** A `float` representing the squared distance from the camera to the cell's circumscribing sphere (or a similar depth metric) [S1, S2, unofficial].
++2.  **Cell Index:** An integer identifier for the cell (e.g., tetrahedral index) [S1, S2, unofficial].
+ 
+-**Parameters:**
+-- `n0`: The number of initial elements to test in the "quick order check" subset [S2, unofficial]. The sources do not specify a typical value, noting it is based on initialization-time queries to the hardware [S2, unofficial].
++In GPU implementations, these values are moved together during sorting [S1, unofficial]. To optimize memory access, threads may read only one element per thread into shared memory to allow coalesced reading, cutting read operations in half compared to reading two consecutive elements [S3, unofficial].
+ 
+-**Steps:**
++### Steps
++1.  **Retrieve Previous Order:** Obtain the sorted depth lists from the previous frame [S4, unofficial].
++2.  **Check for Coherence (Optional Optimization):** Perform a fast parallel order check to determine if the current list is already sorted or nearly sorted.
++    -   Perform parallel comparison between the current element and the next data element, writing 0 if in correct order and 1 otherwise [S3, unofficial].
++    -   Perform a partly reduce-add (parallel reduction sum) on block-based data in shared memory, writing only the single block sum to global memory [S3, unofficial].
++    -   If the sum is 0, the data is sorted; otherwise, proceed to reordering/sorting [S3, unofficial].
++    -   To approximate early exit behavior, perform a quick test on the first $n_0$ elements of the array. If this fails, proceed to the next sorting step. If it passes, check the remaining $1 + n - n_0$ elements including the last element of the $n_0$ set [S3, unofficial].
++3.  **Local Reordering:** Locally reorder the previous frame’s depth lists based on the current view changes [S4, unofficial]. This step avoids sorting every list from scratch by leveraging the historical order [S4, unofficial].
++4.  **Sort:** Use the reordered lists as the initial input for the current frame's sorting algorithm (e.g., Customized Quicksort) [S4, unofficial]. The sorting algorithm exploits the fact that the input is now sorted or nearly sorted, leading to faster performance [S1, unofficial].
++5.  **Render:** Use the sorted list for volume rendering [S4, unofficial].
+ 
+-1. **Prepare for Small Viewpoint Changes:** Ensure the application generates small, incremental changes in the viewpoint between frames to maximize coherence [S1, unofficial]. The original implementation modified the program to use smaller viewpoint changes, improving run times by an additional 18% [S1, unofficial].
+-2. **Initialize Sort with Previous Order:** Pass the sorted list from the previous frame as the input to the sorting algorithm (e.g., Customized Quicksort) for the current frame [S1, unofficial].
+-3. **Parallel Order Checking (GPU Implementation):** To avoid full sorting when the list is already sorted or nearly sorted, perform the following check during the sorting iterations [S2, unofficial]:
+-    1. **Coalesced Read:** Each thread reads only one element from the current cell list into shared memory [S2, unofficial]. This allows for coalesced memory access and cuts read operations in half compared to reading two consecutive elements [S2, unofficial].
+-    2. **Parallel Comparison:** Each thread compares its element with the next element in the sequence [S2, unofficial].
+-        - If `element[i]` is in the correct order relative to `element[i+1]` (based on the current view's depth metric), write `0` to the comparison array [S2, unofficial].
+-        - Otherwise, write `1` [S2, unofficial].
+-    3. **Partial Reduction:** Perform a parallel reduction sum on the comparison array within shared memory [S2, unofficial]. Only the single sum for the block is written to global memory [S2, unofficial].
+-    4. **Quick Test on Subset:** Perform the above comparison and reduction on the first `n0` elements of the array [S2, unofficial].
+-        - If the sum is non-zero (out of order detected), proceed to the next sorting step (e.g., quicksort partitioning) and skip the full test [S2, unofficial].
+-        - If the sum is zero (sorted), perform a check on the remaining `1 + n - n0` elements, including the last element of the `n0` set, to ensure global order [S2, unofficial].
+-    5. **Early Exit:** If the final reduction sum is 0, the input data is in order, and the sorting loop can exit early [S2, unofficial].
++### Pseudocode
++```python
++def view_coherence_optimization(previous_frame_sorted_list, current_view_params, current_cells):
++    """
++    Optimizes sorting by reusing previous frame's order.
++    
++    Args:
++        previous_frame_sorted_list: List of (tangential_squared_distance, cell_index) from previous frame.
++        current_view_params: Camera position and orientation.
++        current_cells: List of cells to render.
++        
++    Returns:
++        Sorted list of cells for current frame.
++    """
++    # Step 1: Compute current depth values for all cells
++    current_depth_list = []
++    for cell in current_cells:
++        # Compute tangential squared distance to circumscribing sphere
++        dist_sq = compute_tangential_squared_distance(cell, current_view_params)
++        current_depth_list.append((dist_sq, cell.id))
++    
++    # Step 2: Check if previous frame's order is still valid (Order Checking)
++    # This is an optimization to avoid re-sorting if the view hasn't changed much
++    if is_sorted(current_depth_list):
++        return current_depth_list
++    
++    # Step 3: Local Reordering
++    # Map previous frame's sorted order to current cells
++    # This assumes a bijection or close correspondence between previous and current cells
++    # In practice, this might involve reusing the permutation from the previous frame
++    # if the set of cells is identical, or a more complex mapping if cells are added/removed.
++    # For simplicity, we assume the set of cells is the same and we reuse the previous order.
++    
++    # Create a mapping from cell_id to its previous index
++    prev_index_map = {}
++    for i, (dist, cell_id) in enumerate(previous_frame_sorted_list):
++        prev_index_map[cell_id] = i
++        
++    # Reorder current_depth_list based on previous order
++    # This is a heuristic; the actual implementation may vary
++    # We sort current_depth_list using the previous order as a tie-breaker or initial guess
++    # However, the core idea is to use the previous list as a starting point for the sort
++    
++    # A more direct implementation of "reordering" might be:
++    # If the cells are the same, we can just re-sort the previous list with new distances
++    # But if the set of cells changes, we need to merge or adjust.
++    # The source [S4, unofficial] says "locally reorders the previous frame's lists".
++    # This implies we take the previous list and adjust it.
++    
++    # Let's assume we are sorting the same set of cells.
++    # We can use the previous list's order to initialize the sort.
++    
++    # Step 4: Sort using the reordered list
++    # The sorting algorithm (e.g., Customized Quicksort) will be faster because the list is nearly sorted
++    sorted_list = customized_quicksort(current_depth_list, previous_frame_sorted_list)
++    
++    return sorted_list
+ 
+-**Pseudocode:**
+-
+-```python
+-def view_coherence_sort(cell_list, previous_sorted_list, n0):
++def is_sorted(arr):
+     """
+-    Sorts cell_list for the current view, using previous_sorted_list
+-    to exploit view coherence.
++    Fast order checking using parallel reduction.
+     """
+-    current_list = previous_sorted_list.copy()
+-    return customized_quicksort_with_order_check(current_list, n0)
+-
+-def customized_quicksort_with_order_check(cell_list, n0):
+-    """
+-    A quicksort variant that checks for sorted order during execution.
+-    """
+-    if len(cell_list) <= 1:
+-        return cell_list
+-
+-    # Check if already sorted using parallel order checking logic
+-    if is_sorted_parallel(cell_list, n0):
+-        return cell_list
+-
+-    # Standard quicksort partitioning and recursion
+-    pivot = cell_list[len(cell_list) // 2]  # [G] Standard middle-element pivot selection; sources do not specify pivot strategy
+-    less = [c for c in cell_list if c.tangential_squared_distance < pivot.tangential_squared_distance]
+-    equal = [c for c in cell_list if c.tangential_squared_distance == pivot.tangential_squared_distance]
+-    greater = [c for c in cell_list if c.tangential_squared_distance > pivot.tangential_squared_distance]
+-
+-    return (customized_quicksort_with_order_check(less, n0) +
+-            equal +
+-            customized_quicksort_with_order_check(greater, n0))
+-
+-def is_sorted_parallel(cell_list, n0):
+-    """
+-    Simulates GPU-accelerated order check.
+-    Returns True if the list is sorted, False otherwise.
+-    """
+-    n = len(cell_list)
++    # Parallel comparison
++    # For each i, compare arr[i] and arr[i+1]
++    # Write 0 if arr[i] <= arr[i+1], else 1
++    # Sum all results
++    # If sum == 0, array is sorted
++    
++    # This is a simplified representation of the parallel reduction
++    # In practice, this is done on GPU using shared memory
++    n = len(arr)
+     if n <= 1:
+         return True
++    
++    # Quick test on first n0 elements
++    n0 = 100 # Example value
++    if n0 < n:
++        for i in range(n0 - 1):
++            if arr[i][0] > arr[i+1][0]:
++                return False
++        # Check remaining elements
++        for i in range(n0, n - 1):
++            if arr[i][0] > arr[i+1][0]:
++                return False
++    else:
++        for i in range(n - 1):
++            if arr[i][0] > arr[i+1][0]:
++                return False
++                
++    return True
+ 
+-    # Step 3.1: Quick test on first n0 elements
+-    quick_test_failed = False
+-    for i in range(min(n0, n - 1)):
+-        if cell_list[i].tangential_squared_distance > cell_list[i + 1].tangential_squared_distance:
+-            quick_test_failed = True
+-            break
+-
+-    if quick_test_failed:
+-        return False
+-
+-    # If quick test passed, check remaining 1 + n - n0 elements
+-    # This covers indices n0 to n-1 (n - n0 elements) plus the last element of the n0 set (index n0-1)
+-    start_index = n0
+-    if start_index >= n:
+-        return True
+-
+-    for i in range(start_index, n - 1):
+-        if cell_list[i].tangential_squared_distance > cell_list[i + 1].tangential_squared_distance:
+-            return False
+-
+-    # Check the boundary between n0 and the rest
+-    if n0 < n - 1:
+-        if cell_list[n0 - 1].tangential_squared_distance > cell_list[n0].tangential_squared_distance:
+-            return False
+-
+-    return True
++def customized_quicksort(arr, previous_order):
++    """
++    Customized quicksort that exploits view coherence.
++    """
++    # Use previous_order to choose pivots or initialize the sort
++    # This is a placeholder for the actual quicksort implementation
++    # The key is that the input is nearly sorted, so quicksort is fast
++    return sorted(arr, key=lambda x: x[0])
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-- **Large Viewpoint Changes:** The method assumes small viewpoint changes between frames; the original implementation modified the program to use smaller viewpoint changes, improving run times by an additional 18% [S1, unofficial].
+-- **Cache Coherency:** Reordering tetrahedra for view sorting eliminates cache stalls during rendering but slows down the sorting routine due to increased data movement [S1, unofficial]. This trade-off requires careful tuning [S1, unofficial].
+-- **Precision:** The `tangential_squared_distance` is a `float`, which may introduce precision issues in edge cases where depths are very close [S1, unofficial].
++### Parameters
++-   **$n_0$:** The number of initial elements to test in the quick order check subset [S3, unofficial]. The exact value is not specified in the sources, but it is used to approximate early exit behavior [S3, unofficial].
++
++### Edge Cases and Pitfalls
++-   **Cache Coherency:** Reordering tetrahedra can eliminate cache stalls during rendering, but the sorting routine itself may be slowed down by moving more data [S1, unofficial]. This trade-off needs to be considered [S1, unofficial].
++-   **Viewpoint Changes:** The method assumes small viewpoint changes. Large viewpoint changes may reduce coherence, making the optimization less effective or even detrimental if the reordering cost exceeds the sorting savings [S1, unofficial].
++-   **Cell Set Changes:** If the set of cells changes between frames (e.g., due to level-of-detail changes), the mapping between previous and current cells becomes more complex [S4, unofficial]. The sources do not specify how to handle this case.
+ 
+ ## Operating characteristics
+-- **Performance:** The rate for the custom quicksort with view coherence varies between 600,000 to 2,000,000 cells per second, depending on how sorted the list is [S1, unofficial].
+-- **Comparison:** This is significantly faster than MPVONC, which reported 185,000 to 266,000 cells per second [S1, unofficial]. Without view coherence and data structure optimizations, earlier work achieved only 109,570 cells/second on a PA RISC 7200 (120 MHz) [S1, unofficial].
+-- **Order Checking Optimization:** The optimized parallel order checking (coalesced reading, partial reduction) triples the performance of the order checking routine compared to the reference CUDPP implementation [S2, unofficial].
+-- **Strengths:** Extremely fast on sorted or nearly sorted data, which is typical in volume rendering with small viewpoint changes [S1, unofficial].
+-- **Limitations:** Overhead if the data is not sorted; the quick test must be carefully sized (`n0`) to avoid false positives/negatives [S2, unofficial].
++### Time and Memory Complexity
++-   **Time Complexity:** The sorting time depends on how sorted the list is. With view coherence, the rate varies between 600,000 to 2 million cells per second [S1, S2, unofficial]. This is significantly faster than the 185,000 to 266,000 cells per second reported for MPVONC [S1, S2, unofficial].
++-   **Memory Complexity:** The method requires storing the previous frame's depth lists [S4, unofficial]. In the Neo implementation, this involves 264 KB of SRAM [S4, unofficial].
++
++### Measured Performance
++-   **Neo Implementation:** On a 7 nm RTL + memory model, Neo achieves 99.3 FPS with 0.798 W power consumption and an area of 0.387 mm² [S4, unofficial].
++-   **Custom Quicksort:** The custom quicksort with view coherence achieves 600,000 to 2 million cells per second [S1, S2, unofficial]. Without view coherence, earlier work on a PA RISC 7200 (120 MHz) achieved 109,570 cells/second [S1, unofficial].
++-   **MPVONC Comparison:** MPVONC reports 185,000 to 266,000 cells per second [S1, S2, unofficial].
++
++### Strengths and Limitations
++-   **Strengths:** Significant speedup for sorted and nearly sorted lists [S1, unofficial]. Effective when combined with small viewpoint changes [S1, unofficial].
++-   **Limitations:** Requires storing previous frame's data [S4, unofficial]. May not be effective for large viewpoint changes [S1, unofficial]. The sorting routine may be slowed down by moving more data [S1, unofficial].
++
++### When to Use
++-   Use when viewpoint changes are small and the set of cells remains relatively constant [S1, S4, unofficial].
++-   Use when high performance is required and the cost of storing previous frame's data is acceptable [S4, unofficial].
++
++### When Not to Use
++-   Use when viewpoint changes are large, as coherence may be low [S1, unofficial].
++-   Use when the set of cells changes significantly between frames, making reordering complex [S4, unofficial].
+ 
+ ## Background
+-- **Origin:** The concept of exploiting view coherence in volume rendering was discussed by Meissner in the context of cell projection and visibility sorting [S1, unofficial].
+-- **Development:** The parallel order checking algorithm was further optimized for GPUs by Silva et al., building on the CUDPP binary radix sort library's checking function [S2, unofficial].
+-- **Usage:** Used in high-performance volume rendering systems where real-time or near-real-time interaction with large datasets is required [S1, S2, unofficial].
++View Coherence Optimization was introduced in the context of unstructured volume rendering, specifically for sorting tetrahedral cells [S1, S2, unofficial]. It builds on the observation that sorting algorithms perform better on sorted or nearly sorted data [S1, unofficial]. The method was developed to improve the performance of visibility sorting in volume rendering, which is a critical step in the rendering pipeline [S1, S2, unofficial]. The Neo implementation is a recent hardware-oriented realization of this concept [S4, unofficial].
+ 
+ ## Sources
+ [S1] Volume Visualization and Volume Rendering Techniques, https://www.cs.unh.edu/~cs880/visualization/Meissner-VolRenderingEGTutorial-rdb.pdf, fetched 2026-10-27 (unofficial)
+-[S2] Fast 4-way parallel radix sorting on GPUs, https://www.sci.utah.edu/~csilva/papers/cgf.pdf, fetched 2026-10-29 (unofficial)
+-[S3] From Splats to Silicon: Rethinking Computational Efficiency of 3DGS, https://arxiv.org/abs/2609.06157, fetched 2026-10-29 (unofficial)+[S2] Volume visualization and volume rendering techniques, https://vcg.seas.harvard.edu/publications/20000101-volume-visualization-and-volume-rendering-techniques/paper, fetched 2026-10-27 (unofficial)
++[S3] Fast 4-way parallel radix sorting on GPUs, https://www.sci.utah.edu/~csilva/papers/cgf.pdf, fetched 2026-10-29 (unofficial)
++[S4] From Splats to Silicon: Rethinking Computational Efficiency of 3DGS, https://arxiv.org/abs/2609.06157, fetched 2026-10-29 (unofficial)

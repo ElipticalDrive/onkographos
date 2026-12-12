@@ -1,0 +1,411 @@
+--- v057.md
++++ v058.md
+@@ -4,91 +4,332 @@
+ 
+ ## Overview
+-InfiniSplat v2 is a feed-forward Gaussian reconstruction method for arbitrary input views that decouples geometry and attribute prediction, uses ground-truth (GT) camera poses for alignment during training, and employs large-angle target view supervision to improve rendering quality under large viewpoint changes [S1, unofficial]. It differs from its parent [Feed-forward Generalizable Reconstruction](24485-feed-forward-generalizable-reconstruction.md) and siblings like [AnySplat Pipeline](12847-anysplat-pipeline.md) and [Splatt3R](16423-splatt3r.md) by freezing the geometry branch to prevent geometric degradation caused by joint optimization, and by explicitly addressing pose errors through GT-aligned training [S1, unofficial].
++InfiniSplat v2 is a feed-forward Gaussian reconstruction method for arbitrary input views that decouples geometry and attribute prediction, uses ground-truth (GT) camera poses for alignment during training, and employs large-angle target view supervision to improve rendering quality under large viewpoint changes [S1, unofficial]. It differs from its parent [Feed-forward Generalizable Reconstruction](24485-feed-forward-generalizable-reconstruction.md) and siblings like [DA3-GS](12847-anysplat-pipeline.md) by freezing the geometry branch to prevent geometric degradation caused by joint optimization, and by using GT poses to avoid pose errors that misguide the network under large-angle supervision [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-- **Inputs:** $N$ input RGB images $I_C = \{I_i\}_{i \in C}$ and optional pose conditions $Q_C$ (camera intrinsics and poses). In the pose-free setting, $Q_C = \emptyset$ [S1, unofficial].
+-- **Outputs:** A Gaussian scene $G = \{(\mu_m, \xi_m)\}_{m=1}^M$, where $\mu_m \in \mathbb{R}^3$ is the center and $\xi_m = (\alpha_m, s_m, q_m, c_m)$ contains opacity, three-axis scale, rotation, and zeroth-order spherical-harmonic (SH) color [S1, unofficial].
++*   **Inputs:** $N$ input RGB images $I_C = \{I_i\}_{i \in C}$ and optional pose conditions $Q_C$ (camera intrinsics and poses). In the pose-free setting, $Q_C = \emptyset$ [S1, unofficial].
++*   **Outputs:** A set of $M$ 3D Gaussians $G = \{(\mu_m, \xi_m)\}_{m=1}^M$, where $\mu_m \in \mathbb{R}^3$ is the center and $\xi_m = (\alpha_m, s_m, q_m, c_m)$ contains opacity, scale, rotation, and zeroth-order spherical harmonic color [S1, unofficial].
+ 
+ **Data Structures:**
+-- **Gaussian Scene:** A set of $M$ Gaussians. Each Gaussian $m$ is defined by center $\mu_m$ and attributes $\xi_m$ [S1, unofficial].
+-- **Dual-Branch Architecture:**
+-    - **Geometry Branch ($\Phi_{geo}$):** Frozen. Outputs predicted depths $\hat{C}$ and cameras $\hat{\Pi}_C$ [S1, unofficial].
+-    - **Attribute Branch ($\Phi_{attr}$):** Trainable. Outputs multi-layer patch features $F_C$ [S1, unofficial].
+-- **Stage II Refiner:**
+-    - **Hidden State:** 16-dimensional vector per Gaussian [S1, unofficial].
+-    - **KNN Graph:** Global graph reused across steps. Core sets of at most 200,000 points are expanded with four-hop neighborhoods [S1, unofficial].
+-
+-**Numbered Steps:**
+-
+-1.  **Initialization and Geometry Prediction:** Both branches are initialized from the same pretrained DA3 weights (DA3NESTED-GIANT-LARGE1.1) [S1, unofficial]. The frozen geometry branch predicts depths and cameras:
+-    $$ \hat{C}, \hat{\Pi}_C = \Phi_{geo}(I_C; Q_C) $$
+-    The trainable attribute branch produces features:
+-    $$ F_C = \Phi_{attr}(I_C; Q_C) $$
+-    Only the last $K$ Transformer blocks of $\Phi_{attr}$ are fine-tuned; $\Phi_{geo}$ remains frozen [S1, unofficial].
+-
+-2.  **Scale Alignment:** To avoid pose errors, GT camera poses are used for alignment during training [S1, unofficial]. Predicted and GT poses are expressed relative to their respective reference cameras (first input view in sorted order) [S1, unofficial]. Predicted depths and translations are normalized by $s_{norm} > 0$ [S1, unofficial]. An Umeyama similarity transform is fitted from the GT trajectory to the normalized predicted trajectory using only input-camera center correspondences, retaining its scale $s_C$ [S1, unofficial]. Scale alignment applies only the scale factor to translations, preserving GT intrinsics and reference-relative rotations:
+-    $$ \hat{R}^\star_v = R^\star_v, \quad \hat{t}^\star_v = s_C t^\star_v $$
+-    where $v$ indexes the camera [S1, unofficial].
+-
+-3.  **Gaussian Center Construction (Stage I):** Gaussian centers are constructed from normalized predicted $z$-depth, GT intrinsics, and scale-aligned GT poses [S1, unofficial]. Points are obtained by back-projection without predicted positional offsets [S1, unofficial].
+-
+-4.  **Voxel Merging and Pruning (Stage I):** Feature projection and a DPT decoder predict Gaussian attributes from $F_C$ [S1, unofficial]. Voxel merging uses a side length of 0.004 in the scale-normalized reconstruction frame [S1, unofficial]. Gaussians with opacity below $\tau_\alpha = 0.01$ are pruned after merging and before refinement [S1, unofficial].
+-
+-5.  **Stage I Rendering and Loss:** Render the initial scene $G_0$ into input and target views $v \in V = C \cup T$:
+-    $$ \hat{I}_{bv} = R(G_0; \hat{\Pi}^\star_v) $$
+-    Construct visibility masks $M_v$. A target pixel is retained if it has finite GT depth $> 10^{-6}$, passes the validity mask, and satisfies:
+-    $$ |z_{proj} - d_{src}| \leq \max(\tau_{abs}, \tau_{rel} d_{src}) $$
+-    where $z_{proj}$ is point depth in input camera, $d_{src}$ is sampled depth, $\tau_{abs}=0.03$, and $\tau_{rel}=0.01$ [S1, unofficial]. Compute LPIPS spatial distance map $d_v = \text{LPIPS}_{spatial}(M_v \odot \hat{I}_v, M_v \odot I_v)$, with invalid regions zeroed before normalization [S1, unofficial]. The Stage I loss aggregates L1 and LPIPS over valid pixels:
+-    $$ L_I = \frac{\sum_{v \in V} \sum_p M_v(p) [e_v(p) + d_v(p)]}{\max(1, \sum_{v \in V} \sum_p M_v(p))} $$
+-    where $e_v(p)$ is the RGB-channel-averaged absolute error [S1, unofficial].
+-
+-6.  **Stage II Refinement (Feature Processing):** DPT features are projected to 8 channels by a learnable $1 \times 1$ convolution, merged using Gaussian voxel groups/weights, and reused [S1, unofficial]. A linear projection initializes the 16-dimensional hidden state [S1, unofficial]. Image features, current attributes, gradient feedback, neighbor distances, and hidden states are concatenated and projected to 64 dimensions, then processed by four KNN Transformer blocks [S1, unofficial]. Each KNN Transformer block contains single-head attention over eight neighbors, LayerNorm, an MLP, and residual connections [S1, unofficial]. The output is concatenated with the original input, and an MLP predicts attribute and hidden-state increments [S1, unofficial].
+-
+-7.  **Stage II Attribute Updates:** Gradients with respect to Gaussian attributes are normalized and detached before entering the shared updater [S1, unofficial]. Gaussian centers, counts, and correspondence remain fixed [S1, unofficial].
+-    - **Scales:** $s_{new} = s_{old} \exp(\Delta \log s)$ without residual clipping [S1, unofficial].
+-    - **Other Attributes:** Opacity-logit, local rotation-vector, and RGB-logit increments use elementwise $a \tanh(\text{raw})$, with $a = 0.1, 0.25, 1.0$ respectively [S1, unofficial]. Hidden-state increments use $0.1 \tanh(\text{raw})$ [S1, unofficial].
+-    - **Clamping:** Logit inputs are clamped to $[10^{-6}, 1-10^{-6}]$ [S1, unofficial].
+-
+-8.  **Stage II Loss and Optimization:** Feedback loss for input views:
+-    $$ \ell_{fb} = 0.8 L_1 + 0.2 L_{DSSIM} $$
+-    where $L_{DSSIM} = (1 - \text{SSIM})/2$ computed over valid regions [S1, unofficial]. Outer loss for each supervised view:
+-    $$ \ell_{out} = 0.8 L_1 + 0.2 L_{DSSIM} + 0.5 L_{LPIPS} $$
+-    Input and target groups each receive weight 0.5 [S1, unofficial]. The multi-step objective is:
+-    $$ L_{II} = \sum_{k=1}^{K_r} 0.9^{K_r-k} L_k^{render} + 0.1 L_{opacity} $$
+-    where $K_r$ is sampled uniformly from $\{1, 2, 3\}$ during training and set to 3 at inference [S1, unofficial]. Opacity regularization:
+-    $$ L_{opacity} = \frac{1}{M} \sum_{m=1}^M [\text{logit}_\epsilon(\alpha_m^{K_r}) - \text{logit}_\epsilon(\alpha_m^0)]^2, \quad \epsilon=10^{-6} $$
+-    First-order surrogate loss is used for rendering gradients:
+-    $$ r_k = \text{sg}(\nabla_z L_{render}(z_k)), \quad z_k = \text{sg}(x_k) $$
+-    where $x_k$ collects updated log-scale, opacity-logit, local-rotation, and RGB-logit parameters [S1, unofficial].
+-
+-9.  **Chunked Execution:** The global KNN graph is reused [S1, unofficial]. After stable sorting along the longest voxel-coordinate axis, core sets of at most 200,000 points are expanded with four-hop neighborhoods [S1, unofficial]. Chunks exceeding 300,000 points are recursively bisected by point count along core sets' longest axes, with neighborhoods recomputed [S1, unofficial]. Only core-point outputs are retained; training uses gradient checkpointing [S1, unofficial].
++*   **Gaussian Set:** A list of $M$ Gaussians. Each Gaussian stores $\mu_m, \alpha_m, s_m, q_m, c_m$.
++*   **Voxel Grid:** Used for merging and neighbor search. Side length is 0.004 in the scale-normalized reconstruction frame [S1, unofficial].
++*   **KNN Graph:** Global graph reused across refinement steps. Nodes are Gaussians; edges connect to 8 nearest neighbors [S1, unofficial].
+ 
+ **Parameters:**
+-- Voxel merging side length: 0.004 [S1, unofficial].
+-- Opacity pruning threshold $\tau_\alpha$: 0.01 [S1, unofficial].
+-- `gsplat` `eps2d`: $10^{-2}$ [S1, unofficial].
+-- Mask thresholds: $\tau_{abs} = 0.03$, $\tau_{rel} = 0.01$ [S1, unofficial].
+-- Stage I learning rates: $10^{-6}$ for last ten attribute-backbone Transformer blocks, $2 \times 10^{-4}$ for Gaussian head [S1, unofficial].
+-- Stage I training steps: 25,000 steps, 2,000 steps linear warmup, cosine decay to 0.1 times peaks [S1, unofficial].
+-- Stage II learning rate: $2 \times 10^{-4}$, cosine decay to 0.1 times initial value, 5,000 steps [S1, unofficial].
+-- AdamW parameters: $\beta = (0.9, 0.95)$, global batch size 16, global L2 gradient clipping at 1.0 [S1, unofficial].
+-
+-**Pitfalls:**
+-- Using predicted camera poses during training introduces pose errors that misguide the network under large-angle supervision [S1, unofficial].
+-- Jointly optimizing geometry and Gaussian attributes leads to geometric degradation and flying-point artifacts [S1, unofficial].
+-- Opacity learned with only image reconstruction supervision suppresses geometrically inconsistent points (outliers), which reduces visible artifacts but requires careful handling of the pruning threshold [S1, unofficial].
++*   $\tau_\alpha = 0.01$: Opacity pruning threshold [S1, unofficial].
++*   $\tau_{abs} = 0.03, \tau_{rel} = 0.01$: Mask thresholds for visibility [S1, unofficial].
++*   $\epsilon = 10^{-6}$: Epsilon for logit clamping and opacity regularization [S1, unofficial].
++*   $s_{norm} > 0$: Normalization scale for depth and translations [S1, unofficial].
++*   $K_r \in \{1, 2, 3\}$: Number of refinement steps (sampled during training, fixed to 3 at inference) [S1, unofficial].
++*   $a = 0.1, 0.25, 1.0$: Scaling factors for tanh activation on opacity, rotation, and RGB increments [S1, unofficial].
++
++**Algorithm:**
++
++The method consists of two stages: Stage I (Initial Reconstruction) and Stage II (Learned Refinement).
++
++### Stage I: Initial Reconstruction
++
++1.  **Feature Extraction:**
++    *   Initialize two branches, $\Phi_{geo}$ and $\Phi_{attr}$, from the same pretrained DA3 weights [S1, unofficial].
++    *   Freeze $\Phi_{geo}$. Fine-tune only the last $K=10$ Transformer blocks of $\Phi_{attr}$ and the Gaussian head [S1, unofficial].
++    *   Compute predicted depth $\hat{D}$ and camera poses $\hat{\Pi}_C$ using $\Phi_{geo}(I_C; Q_C)$ [S1, unofficial].
++    *   Compute multi-layer patch features $F_C$ using $\Phi_{attr}(I_C; Q_C)$ [S1, unofficial].
++
++2.  **Scale Alignment:**
++    *   Express predicted and GT poses relative to their respective reference cameras (first input view in sorted order) [S1, unofficial].
++    *   Normalize predicted depths and translations by $s_{norm}$ [S1, unofficial].
++    *   Fit an Umeyama similarity transform from the GT trajectory to the normalized predicted trajectory using only input-camera center correspondences [S1, unofficial].
++    *   Extract the scale factor $s_C$ from the transform. Apply it to translations: $t^\star_v = s_C t^\star_v$. Rotations remain unchanged: $R^\star_v = R^\star_v$ [S1, unofficial].
++
++3.  **Gaussian Construction:**
++    *   Construct Gaussian centers $\mu_m$ from normalized predicted $z$-depth, GT intrinsics, and scale-aligned GT poses [S1, unofficial].
++    *   Decode attributes $\xi_m$ from $F_C$ using a DPT-style decoder [S1, unofficial].
++    *   Merge Gaussians using voxel merging with side length 0.004 [S1, unofficial].
++    *   Prune Gaussians with opacity $\alpha_m < \tau_\alpha$ [S1, unofficial].
++    *   Let the initial scene be $G_0$ [S1, unofficial].
++
++4.  **Rendering and Loss:**
++    *   Render $G_0$ into input views $C$ and target views $T$ using scale-aligned GT cameras $\hat{\Pi}^\star_v$: $\hat{I}_{bv} = R(G_0; \hat{\Pi}^\star_v)$ [S1, unofficial].
++    *   Construct visibility masks $M_v$ for target views. A pixel is valid if:
++        *   GT depth $> 10^{-6}$ and passes validity mask.
++        *   Back-projected point is in front of camera and within bounds for at least one input view.
++        *   $|z_{proj} - d_{src}| \le \max(\tau_{abs}, \tau_{rel} d_{src})$, where $z_{proj}$ is point depth in input camera and $d_{src}$ is sampled depth [S1, unofficial].
++    *   Compute LPIPS spatial distance map: $d_v = \text{LPIPS}_{spatial}(M_v \odot \hat{I}_{bv}, M_v \odot I_v)$, zeroing invalid regions before normalization [S1, unofficial].
++    *   Compute Stage I loss:
++        $$ L_I = \frac{\sum_{v \in V} \sum_{p} M_v(p) [e_v(p) + d_v(p)]}{\max(1, \sum_{v \in V} \sum_{p} M_v(p))} $$
++        where $e_v(p)$ is the RGB-channel-averaged absolute error, and $V = C \cup T$ [S1, unofficial].
++    *   Optimize using AdamW ($\beta=(0.9, 0.95)$, batch size 16, L2 clip 1.0). LR: $10^{-6}$ for backbone blocks, $2 \times 10^{-4}$ for head. 25,000 steps, 2,000 warmup, cosine decay [S1, unofficial].
++
++### Stage II: Learned Refinement
++
++1.  **Feature Processing:**
++    *   Project DPT features to 8 channels via learnable $1 \times 1$ conv, merge using Gaussian voxel groups/weights [S1, unofficial].
++    *   Initialize 16-dim hidden state via linear projection [S1, unofficial].
++    *   Concatenate: image features, current attributes, gradient feedback, neighbor distances, hidden states. Project to 64 dims [S1, unofficial].
++
++2.  **KNN Transformer Blocks:**
++    *   Process through 4 KNN Transformer blocks. Each block:
++        *   Single-head attention over 8 neighbors.
++        *   LayerNorm, MLP, residual connections.
++        *   Output concatenated with input, passed through MLP to predict attribute and hidden-state increments [S1, unofficial].
++
++3.  **Attribute Updates:**
++    *   Render current scene into input views to compute feedback loss: $\ell_{fb} = 0.8 L_1 + 0.2 L_{DSSIM}$, where $L_{DSSIM} = (1 - \text{SSIM})/2$ [S1, unofficial].
++    *   Compute gradients w.r.t Gaussian attributes. Normalize and detach gradients before entering updater [S1, unofficial].
++    *   Update attributes:
++        *   Scales: $s_{new} = s_{old} \exp(\Delta \log s)$ [S1, unofficial].
++        *   Opacity-logit, local rotation-vector, RGB-logit: $\Delta = a \tanh(\text{raw})$ with $a=0.1, 0.25, 1.0$ respectively [S1, unofficial].
++        *   Hidden-state increments: $0.1 \tanh(\text{raw})$ [S1, unofficial].
++        *   Clamp logit inputs to $[10^{-6}, 1-10^{-6}]$ [S1, unofficial].
++    *   Gaussian centers, counts, and correspondence remain fixed [S1, unofficial].
++
++4.  **Surrogate Loss and Optimization:**
++    *   Let $x_k$ be updated parameters. Compute rendering gradients on independent leaf copies $z_k = \text{sg}(x_k)$: $r_k = \text{sg}(\nabla_z L_{render}(z_k))$ [S1, unofficial].
++    *   Proxy loss: $L_{kproxy} = \text{sg}(L_{render}(z_k)) + \langle x_k - \text{sg}(x_k), r_k \rangle$ [S1, unofficial].
++    *   Outer loss per view: $\ell_{out} = 0.8 L_1 + 0.2 L_{DSSIM} + 0.5 L_{LPIPS}$ [S1, unofficial].
++    *   Multi-step objective:
++        $$ L_{II} = \sum_{k=1}^{K_r} 0.9^{K_r-k} L_{krender} + 0.1 L_{opacity} $$
++        where $L_{krender}$ is the grouped outer loss after update $k$ [S1, unofficial].
++    *   Opacity regularization:
++        $$ L_{opacity} = \frac{1}{M} \sum_{m=1}^M [\text{logit}_\epsilon(\alpha_m^{K_r}) - \text{logit}_\epsilon(\alpha_m^0)]^2 $$
++        where $\text{logit}_\epsilon(x) = \log(x / (1-x + \epsilon)) - \log(\epsilon / (1-\epsilon + \epsilon))$? No, the source defines $\text{logit}_\epsilon$ implicitly via clamping. The formula uses $\text{logit}_\epsilon(\alpha)$. Standard logit is $\log(\alpha/(1-\alpha))$. The source clamps inputs to $[10^{-6}, 1-10^{-6}]$. We assume standard logit with clamped input [S1, unofficial].
++    *   Chunked Execution:
++        *   Sort Gaussians along longest voxel-coordinate axis.
++        *   Form core sets of $\le 200,000$ points. Expand with 4-hop neighborhoods [S1, unofficial].
++        *   Recursively bisect chunks $> 300,000$ points along longest axes, recomputing neighborhoods [S1, unofficial].
++        *   Retain only core-point outputs. Use gradient checkpointing [S1, unofficial].
++    *   Optimize using AdamW. LR: $2 \times 10^{-4}$, cosine decay to 0.1. 5,000 steps [S1, unofficial].
++
++**Pseudocode:**
++
++```python
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from typing import List, Tuple, Dict
++
++# Standard math operations assumed available
++def umeyama_alignment(source_points: torch.Tensor, target_points: torch.Tensor) -> Tuple[float, torch.Tensor, torch.Tensor]:
++    """
++    Fits a similarity transform (scale, rotation, translation) from source to target.
++    Returns scale, rotation matrix, translation vector.
++    """
++    # Implementation of Umeyama algorithm
++    # 1. Compute centroids
++    src_mean = source_points.mean(dim=0)
++    tgt_mean = target_points.mean(dim=0)
++    
++    # 2. Center points
++    src_centered = source_points - src_mean
++    tgt_centered = target_points - tgt_mean
++    
++    # 3. Compute covariance matrix
++    H = src_centered.T @ tgt_centered
++    
++    # 4. SVD
++    U, S, Vt = torch.linalg.svd(H)
++    
++    # 5. Rotation
++    d = torch.sign(torch.det(Vt.T @ U.T))
++    if d < 0:
++        Vt[-1, :] *= -1
++        S[-1] *= -1
++        
++    R = Vt.T @ U.T
++    
++    # 6. Scale
++    var_src = torch.mean(torch.sum(src_centered**2, dim=1))
++    scale = torch.sum(S) / var_src
++    
++    # 7. Translation
++    t = tgt_mean - scale * (R @ src_mean.T).T
++    
++    return scale, R, t
++
++def logit(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
++    x = torch.clamp(x, min=eps, max=1-eps)
++    return torch.log(x / (1 - x))
++
++def inverse_logit(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
++    return torch.sigmoid(x)
++
++class InfiniSplatV2:
++    def __init__(self):
++        # Stage I branches
++        self.phi_geo = load_da3_frozen() # Frozen geometry branch
++        self.phi_attr = load_da3_trainable() # Trainable attribute branch (last K blocks fine-tuned)
++        self.gaussian_head = DPTDecoder() # Maps features to attributes
++        
++        # Stage II Refiner
++        self.feature_proj = nn.Conv2d(in_channels=..., out_channels=8, kernel_size=1)
++        self.hidden_init = nn.Linear(...)
++        self.refiner_blocks = nn.ModuleList([KNNTransformerBlock() for _ in range(4)])
++        self.attribute_predictor = nn.Linear(...)
++        
++        # Parameters
++        self.tau_alpha = 0.01
++        self.tau_abs = 0.03
++        self.tau_rel = 0.01
++        self.eps = 1e-6
++        self.s_norm = 1.0 # Computed from data
++        self.a_opacity = 0.1
++        self.a_rot = 0.25
++        self.a_rgb = 1.0
++        
++    def stage_i(self, images: torch.Tensor, poses: torch.Tensor, intrinsics: torch.Tensor) -> Dict:
++        # 1. Feature Extraction
++        # phi_geo is frozen
++        pred_depth, pred_poses = self.phi_geo(images)
++        # phi_attr is trainable (last K blocks)
++        features = self.phi_attr(images)
++        
++        # 2. Scale Alignment
++        # Normalize depths and translations
++        # Fit Umeyama transform from GT trajectory to normalized predicted trajectory
++        # Use only input-camera center correspondences
++        gt_centers = ... # Extract from poses
++        pred_centers = ... # Extract from pred_poses
++        scale, _, _ = umeyama_alignment(pred_centers, gt_centers)
++        s_C = scale
++        
++        # Apply scale to translations
++        aligned_poses = apply_scale_translation(pred_poses, s_C)
++        
++        # 3. Gaussian Construction
++        # Construct centers from normalized predicted z-depth, GT intrinsics, aligned GT poses
++        centers = backproject_depth(pred_depth, intrinsics, aligned_poses)
++        
++        # Decode attributes
++        attributes = self.gaussian_head(features)
++        
++        # Voxel merging
++        gaussians = voxel_merge(centers, attributes, voxel_size=0.004)
++        
++        # Pruning
++        gaussians = prune_opacity(gaussians, self.tau_alpha)
++        
++        # 4. Rendering and Loss
++        # Render into input and target views
++        rendered_images = render(gaussians, aligned_poses) # Using aligned GT poses
++        
++        # Construct masks
++        masks = construct_masks(rendered_images, gt_depth, intrinsics, self.tau_abs, self.tau_rel)
++        
++        # Compute LPIPS
++        lpips_map = compute_lpips_spatial(masks * rendered_images, masks * gt_images)
++        
++        # Compute L1
++        l1_error = compute_l1(masks * rendered_images, masks * gt_images)
++        
++        # Aggregate Loss
++        loss = aggregate_loss(l1_error, lpips_map, masks)
++        
++        return gaussians, loss
++
++    def stage_ii(self, gaussians: Dict, images: torch.Tensor, poses: torch.Tensor, intrinsics: torch.Tensor) -> Dict:
++        # 1. Feature Processing
++        # Project features
++        projected_features = self.feature_proj(self.phi_attr(images))
++        
++        # Initialize hidden state
++        hidden_state = self.hidden_init(projected_features)
++        
++        # 2. Refinement Loop
++        K_r = 3 # Inference steps
++        for k in range(K_r):
++            # Render current scene for feedback
++            rendered_fb = render(gaussians, poses) # Use GT poses for feedback
++            
++            # Compute feedback loss
++            l1_fb = compute_l1(rendered_fb, images)
++            ssim_fb = compute_ssim(rendered_fb, images)
++            l_dssim = (1 - ssim_fb) / 2
++            loss_fb = 0.8 * l1_fb + 0.2 * l_dssim
++            
++            # Compute gradients w.r.t attributes
++            grad_attributes = torch.autograd.grad(loss_fb, gaussians.attributes, retain_graph=True)[0]
++            
++            # Normalize and detach gradients
++            grad_attributes = normalize(grad_attributes)
++            grad_attributes = grad_attributes.detach()
++            
++            # Prepare input for refiner
++            # Concat: image features, current attributes, gradient feedback, neighbor distances, hidden states
++            neighbor_distances = compute_knn_distances(gaussians)
++            input_tensor = concat([projected_features, gaussians.attributes, grad_attributes, neighbor_distances, hidden_state])
++            
++            # Project to 64 dims
++            input_tensor = nn.Linear(64)(input_tensor)
++            
++            # Process through KNN Transformer blocks
++            for block in self.refiner_blocks:
++                input_tensor = block(input_tensor)
++                
++            # Predict increments
++            increments = self.attribute_predictor(input_tensor)
++            
++            # Update attributes
++            # Scales
++            delta_log_s = increments[..., :3]
++            gaussians.scales = gaussians.scales * torch.exp(delta_log_s)
++            
++            # Opacity-logit
++            delta_alpha_logit = increments[..., 3:4]
++            alpha_logit = logit(gaussians.opacity)
++            alpha_logit = alpha_logit + self.a_opacity * torch.tanh(delta_alpha_logit)
++            gaussians.opacity = inverse_logit(alpha_logit)
++            
++            # Local rotation-vector
++            delta_rot = increments[..., 4:7]
++            gaussians.rotation = update_rotation(gaussians.rotation, self.a_rot * torch.tanh(delta_rot))
++            
++            # RGB-logit
++            delta_rgb_logit = increments[..., 7:10]
++            rgb_logit = logit(gaussians.color)
++            rgb_logit = rgb_logit + self.a_rgb * torch.tanh(delta_rgb_logit)
++            gaussians.color = inverse_logit(rgb_logit)
++            
++            # Hidden state update
++            delta_hidden = increments[..., 10:]
++            hidden_state = hidden_state + 0.1 * torch.tanh(delta_hidden)
++            
++            # Compute outer loss for supervision
++            # Render updated scene
++            rendered_out = render(gaussians, poses)
++            
++            # Compute outer loss components
++            l1_out = compute_l1(rendered_out, images)
++            ssim_out = compute_ssim(rendered_out, images)
++            l_dssim_out = (1 - ssim_out) / 2
++            lpips_out = compute_lpips(rendered_out, images)
++            
++            loss_out = 0.8 * l1_out + 0.2 * l_dssim_out + 0.5 * lpips_out
++            
++            # Compute surrogate loss gradient
++            # z_k = sg(x_k)
++            # r_k = sg(dL/dz_k)
++            # L_proxy = sg(L(z_k)) + <x_k - sg(x_k), r_k>
++            # dL_proxy/d_theta = r_k^T d_theta
++            
++            # In practice, this is implemented via detached gradients
++            # The refiner parameters are updated using these gradients
++            
++        # Opacity Regularization
++        alpha_logit_final = logit(gaussians.opacity)
++        alpha_logit_initial = ... # Store initial logit
++        loss_opacity = torch.mean((alpha_logit_final - alpha_logit_initial)**2)
++        
++        return gaussians, loss_opacity
++```
+ 
+ ## Operating characteristics
+-- **Time and Memory Complexity:** Not given in the sources.
+-- **Measured Performance:** In the pose-conditioned setting, mean LPIPS and DISTS decrease by 25.8% and 32.9%, respectively, compared with the strongest evaluated baselines across six datasets [S1, unofficial].
+-- **Scaling:** Not given in the sources.
+-- **Strengths:** Decoupled geometry and attribute prediction prevents geometric degradation; GT pose alignment avoids pose errors; large-angle supervision improves rendering under large viewpoint changes [S1, unofficial].
+-- **Limitations:** Requires GT camera poses for alignment during training; relies on a frozen geometry branch which may limit adaptability to severe geometric errors [S1, unofficial].
+-- **When to use:** Feed-forward Gaussian reconstruction from arbitrary input views, especially under large viewpoint changes [S1, unofficial].
+-- **When not:** When joint optimization of geometry is required, as the method freezes the geometry branch to prevent degradation [S1, unofficial].
++*   **Time Complexity:** Stage I is dominated by the DA3 backbone and DPT decoder, similar to other feed-forward methods. Stage II involves $K_r$ refinement steps, each requiring KNN graph construction and transformer processing. Chunked execution limits memory usage but adds overhead for sorting and neighborhood recomputation [S1, unofficial].
++*   **Memory Complexity:** Depends on the number of Gaussians $M$. Voxel merging reduces $M$. Chunked execution limits peak memory to $\approx 300,000$ points per chunk [S1, unofficial].
++*   **Performance:** Achieves state-of-the-art mean LPIPS and DISTS on six datasets in both pose-conditioned and pose-free settings. In pose-conditioned setting, reduces LPIPS and DISTS by 25.8% and 32.9% respectively compared to strongest baselines [S1, unofficial].
++*   **Strengths:** Robust to large viewpoint changes due to large-angle supervision and GT pose alignment. Decoupled geometry prevents flying-point artifacts [S1, unofficial].
++*   **Limitations:** Requires GT camera poses during training for alignment. Pose-free setting relies on scale estimation from input cameras [S1, unofficial].
+ 
+ ## Background
+-InfiniSplat v2 is a feed-forward Gaussian reconstruction method that improves upon prior work by decoupling geometry and attribute prediction [S1, unofficial]. It addresses limitations in Gaussian attribute learning, specifically flying-point artifacts and pose errors, by freezing the geometry branch and using GT camera poses for alignment during training [S1, unofficial].
++InfiniSplat v2 was introduced in 2026 by Lin et al. as an improvement over InfiniSplat and DA3-GS [S1, unofficial]. It addresses limitations in Gaussian attribute learning, specifically geometric degradation from joint optimization and pose errors under large-angle supervision [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,160 @@
+--- v008.md
++++ v009.md
+@@ -46,8 +46,8 @@
+     *   Compute ray length: $D = \text{length}(\vec{last} - \vec{first})$ [S4].
+     *   Compute step vector: $\vec{step} = \vec{d} \times \text{constantH}$ [S4].
+-    *   Initialize accumulator: $\text{color} = (0, 0, 0, 1)$ (where $w$ is accumulated opacity) [S4].
++    *   Initialize accumulator: $\text{color} = (0, 0, 0, 1)$ (where $w$ is accumulated transmittance) [S4].
+ 
+ 4.  **Ray Marching Loop:**
+-    *   Iterate $t$ from $0$ to $D$ with increment $\text{constantH}$:
++    *   Iterate $t$ from $0$ to $D$ (or $t_{near}$ to $t_{far}$) with increment $\text{constantH}$:
+         1.  **Sample Volume:** Calculate sample position $\vec{pos} = \vec{first} + \vec{step} \times t$ [S1]. Convert to texture coordinates:
+             *   If box is $[-1, 1]^3$: $\vec{texPos} = (\vec{pos} + 1) / 2$ [S1].
+@@ -89,82 +89,70 @@
+     return True, t_near, t_far
+ 
+-__global__ void volumeRenderingKernel(
+-    texture<float, 3, cudaReadModeNormalizedFloat> volumeTex,
+-    texture<float4, 2, cudaReadModeElementType> transFuncTex,
+-    surface<void, cudaSurfaceType2D> outputSurf,
+-    int width, int height,
+-    float stepSize,
+-    float opacityThreshold,
+-    float3 boxMin, float3 boxMax
+-) {
+-    int x = blockIdx.x * blockDim.x + threadIdx.x;
+-    int y = blockIdx.y * blockDim.y + threadIdx.y;
++def texture_sample_3d(tex, pos):
++    # Performs trilinear interpolation on the 3D texture at pos
++    return tex[pos]
+ 
+-    if (x >= width || y >= height) return;
++def texture_sample_2d(tex, uv):
++    # Performs bilinear interpolation on the 2D texture at uv
++    return tex[uv]
+ 
+-    // 1. Ray Setup
+-    float u = (x / (float)width) * 2.0f - 1.0f;
+-    float v = (y / (float)height) * 2.0f - 1.0f;
++def volume_rendering_kernel(width, height, volumeTex, transFuncTex, outputSurf, stepSize, opacityThreshold, boxMin, boxMax):
++    x = blockIdx.x * blockDim.x + threadIdx.x
++    y = blockIdx.y * blockDim.y + threadIdx.y
++
++    if x >= width or y >= height:
++        return
++
++    u = (x / width) * 2.0 - 1.0
++    v = (y / height) * 2.0 - 1.0
+     
+-    // Compute ray origin and direction based on camera parameters
+-    float3 origin = computeRayOrigin(u, v); 
+-    float3 direction = normalize(computeRayDirection(u, v));
++    origin = compute_ray_origin(u, v)
++    direction = normalize(compute_ray_direction(u, v))
+     
+-    // Intersect with volume bounding box
+     hit, t_near, t_far = ray_box_intersect(origin, direction, boxMin, boxMax)
+     if not hit:
+-        return  # No intersection
++        return
+ 
+-    float3 rayPos = origin + direction * t_near;
+-    float3 rayStep = direction * stepSize;
++    rayPos = origin + direction * t_near
++    rayStep = direction * stepSize
+     
+-    float4 color = make_float4(0.0f, 0.0f, 0.0f, 1.0f); // w is accumulated opacity
++    color = (0.0, 0.0, 0.0, 1.0) # (R, G, B, transmittance)
+ 
+-    // 2. Ray Marching
+-    for (float t = t_near; t <= t_far; t += stepSize) {
+-        // Convert world position to texture coordinates
+-        // Assuming volume is in [0,1] space
+-        float3 texPos = rayPos; 
++    t = t_near
++    while t <= t_far:
++        # Convert world position to texture coordinates [0, 1]
++        # Assuming volume bounding box is [-1, 1]^3 as per [S1]
++        texPos = (rayPos + 1.0) / 2.0
+         
+-        // Sample volume
+-        float scalar = tex3D(volumeTex, texPos.x, texPos.y, texPos.z);
++        scalar = texture_sample_3d(volumeTex, texPos)
++        samp = texture_sample_2d(transFuncTex, (scalar, 0.5))
+         
+-        // Lookup transfer function
+-        float4 samp = tex2D(transFuncTex, scalar, 0.5f);
++        alpha_now = 1.0 - exp(-0.5 * samp[3])
+         
+-        // Compute opacity from transfer function alpha
+-        float alpha_now = 1.0f - expf(-0.5f * samp.w);
++        samp_rgb = (samp[0] * alpha_now, samp[1] * alpha_now, samp[2] * alpha_now)
+         
+-        // Pre-multiply color
+-        samp.x *= alpha_now;
+-        samp.y *= alpha_now;
+-        samp.z *= alpha_now;
++        color = (
++            color[0] + samp_rgb[0] * color[3],
++            color[1] + samp_rgb[1] * color[3],
++            color[2] + samp_rgb[2] * color[3],
++            1.0 - alpha_now
++        )
+         
+-        // Composite
+-        color.x += samp.x * color.w;
+-        color.y += samp.y * color.w;
+-        color.z += samp.z * color.w;
+-        color.w = 1.0f - alpha_now;
++        if 1.0 - color[3] > opacityThreshold:
++            break
+         
+-        // Early termination
+-        if (1.0f - color.w > opacityThreshold) break;
+-        
+-        // Advance
+-        rayPos += rayStep;
+-    }
++        rayPos += rayStep
++        t += stepSize
+     
+-    // 3. Finalize
+-    color.w = 1.0f - color.w;
++    color = (color[0], color[1], color[2], 1.0 - color[3])
+     
+-    // Convert to uchar4
+-    uchar4 ucolor;
+-    ucolor.x = (uchar)(color.x * 255.0f);
+-    ucolor.y = (uchar)(color.y * 255.0f);
+-    ucolor.z = (uchar)(color.z * 255.0f);
+-    ucolor.w = (uchar)(color.w * 255.0f);
++    ucolor = (
++        int(color[0] * 255),
++        int(color[1] * 255),
++        int(color[2] * 255),
++        int(color[3] * 255)
++    )
+     
+-    // Write to output surface
+-    surf2Dwrite(ucolor, outputSurf, x * sizeof(uchar4), y, cudaBoundaryModeClamp);
+-}
++    surface_write(outputSurf, ucolor, x * 4, y)
+ ```
+ 
+@@ -184,6 +172,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(W \times H \times N)$, where $W, H$ are image dimensions and $N$ is the number of samples per ray. Early Ray Termination reduces the average $N$ [S3][S6, unofficial]. [G]
+-*   **Memory Complexity:** $O(V)$ for volume data, where $V$ is the number of voxels. Texture memory is used for caching [S3]. [G]
++*   **Time Complexity:** $O(W \times H \times N)$, where $W, H$ are image dimensions and $N$ is the number of samples per ray. Early Ray Termination reduces the average $N$ [G].
++*   **Memory Complexity:** $O(V)$ for volume data, where $V$ is the number of voxels. Texture memory is used for caching [G].
+ *   **Performance:** On an NVIDIA GeForce 8400M GS, CUDA-based ray casting achieved 0.703s for a 64x64x64 volume and 0.735s for a 256x256x256 volume, showing a 1.15-1.16x speedup over standard GPU-based (OpenGL shader) implementations [S1]. A 15x speedup over Intel Xeon and 1.5x over CELL processors was reported on an 8800GTX [S5, unofficial].
+ *   **Strengths:** High parallelism, explicit memory control, interoperability with OpenGL via PBOs and CUDA arrays [S1, S4].
+@@ -192,5 +180,5 @@
+ 
+ ## Background
+-CUDA Volume Ray Casting was developed as part of the broader adoption of General-Purpose GPU (GPGPU) computing for scientific visualization. Early implementations demonstrated significant performance gains over CPU-based and standard OpenGL shader-based approaches by leveraging the massive parallelism of CUDA cores [S1][S5, unofficial]. The method is widely used in medical imaging (e.g., OCT visualization) and scientific data analysis where real-time feedback is required [S3]. It builds on the foundational ray casting algorithm [Parent](2517-hardware-and-platform-specific.md) but adapts it to the CUDA execution model [S1]. [G]
++CUDA Volume Ray Casting was introduced to parallelize the ray casting algorithm on the GPU, avoiding intermediate geometric entities and directly generating 2D images from 3D datasets [S1]. Early implementations demonstrated significant performance gains over CPU-based and standard OpenGL shader-based approaches by leveraging the massive parallelism of CUDA cores [S1][S5, unofficial]. The method is widely used in medical imaging (e.g., OCT visualization) and scientific data analysis where real-time feedback is required [S3]. It builds on the foundational ray casting algorithm [Parent](2517-hardware-and-platform-specific.md) but adapts it to the CUDA execution model [S1]. [G]
+ 
+ ## Sources

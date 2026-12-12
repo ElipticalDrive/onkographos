@@ -1,0 +1,209 @@
+--- v019.md
++++ v020.md
+@@ -4,123 +4,115 @@
+ 
+ ## Overview
+-BlitzGS is a distributed 3D Gaussian Splatting (3DGS) framework designed to accelerate city-scale reconstruction by reducing the active Gaussian workload at system, model, and view levels [S1, unofficial]. It distinguishes itself from sibling methods like [Distributed 3D Gaussian Splatting](16979-distributed-3d-gaussian-splatting.md) by using index parity sharding instead of spatial blocks to avoid cross-block redundancy and imbalanced shards, while integrating importance-based pruning and spawning gates to control population density [S1, unofficial].
++BlitzGS is a distributed 3D Gaussian Splatting (3DGS) framework designed to accelerate city-scale reconstruction by reducing the active Gaussian workload at system, model, and view levels [S1, unofficial]. It addresses the inefficiency of existing distributed methods where every iteration preprocesses, communicates, and rasterizes an overly dense set of primitives, most of which contribute negligibly to the loss [S1, unofficial]. Unlike spatial block partitioning which suffers from cross-block visibility waste and load imbalance, BlitzGS shards Gaussians by index parity and employs importance-based filtering to train city-scale scenes in tens of minutes on multiple GPUs [S1, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** A set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ (defined in [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md)), a set of camera poses, and $M$ GPUs [S1, unofficial].
+-*   **Output:** Rendered images and optimized Gaussian parameters (position, covariance, opacity, spherical harmonics coefficients) [S1, unofficial].
++BlitzGS operates on the set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ defined in [Rendering Implementation and Acceleration](21069-rendering-implementation-and-acceleration.md). The method distributes the optimization and rendering across $M$ GPUs.
+ 
+-**Data Structures:**
+-*   **Global Gaussian Set:** Partitioned into $M$ shards. Each GPU $m \in \{0, \dots, M-1\}$ stores a shard $\mathcal{G}^{(m)}$ containing Gaussians with indices $i$ such that $i \pmod M = m$ [S1, unofficial].
+-*   **Tile Ownership:** The image plane is divided into tiles. Each tile is assigned to a specific GPU [S1, unofficial].
++### Inputs and Outputs
++*   **Inputs:** A set of calibrated images, initial 3D Gaussian point cloud, $M$ GPUs.
++*   **Outputs:** Optimized 3D Gaussian parameters (position, covariance, opacity, spherical harmonics coefficients) and rendered novel views.
+ 
+-**Algorithm Steps:**
++### Data Structures
++*   **Global Gaussian Set:** $\{G_i\}_{i=1}^N$.
++*   **Shard:** Each GPU $m \in \{0, \dots, M-1\}$ stores a subset of Gaussians $\mathcal{G}^{(m)}$ based on index parity.
++*   **Tile Assignment:** The image plane is divided into tiles. Each tile is assigned to a specific GPU.
+ 
+-1.  **System-Level Sharding:**
+-    *   Distribute the global Gaussian set across $M$ GPUs based on index parity (even/odd indices for $M=2$, or $i \pmod M$ generally) [S1, unofficial].
+-    *   Each GPU $m$ holds only its shard $\mathcal{G}^{(m)}$ and its corresponding optimizer state [S1, unofficial].
+-    *   Assign tiles of the output image to GPUs. This assignment is static or load-balanced but ensures each tile is owned by one GPU [S1, unofficial].
++### Algorithm Steps
++
++1.  **System-Level Sharding (Index Parity):**
++    Instead of spatial partitioning, Gaussians are distributed across $M$ GPUs based on their index parity. For $M=2$, even-indexed Gaussians go to GPU 0 and odd-indexed to GPU 1. For general $M$, $G_i$ is assigned to GPU $i \pmod M$. This ensures that each GPU holds approximately $N/M$ Gaussians and avoids cross-block visibility issues [S1, unofficial].
+ 
+ 2.  **Model-Level Population Control:**
+-    *   **Importance Scoring:** Perform a lightweight scoring pass to compute an importance signal for each Gaussian. This signal is used to reweight density control gradients [S1, unofficial].
+-    *   **Pruning:** Use the importance signal to prune redundant Gaussians that contribute negligibly to the scene [S1, unofficial].
+-    *   **Spawn Gating:** Before spawning new Gaussians during densification, evaluate a lightweight gate. Candidates predicted not to survive are withheld, limiting peak population [S1, unofficial].
++    *   **Importance Scoring:** A scoring pass evaluates the importance of each Gaussian. This signal is used to prune redundant Gaussians and reweight density control gradients [S1, unofficial].
++    *   **Spawn Gate:** A lightweight gate predicts whether a candidate Gaussian (generated during densification) will survive. Candidates predicted not to survive are withheld before spawning, limiting peak population [S1, unofficial].
+ 
+ 3.  **View-Level Filtering:**
+-    *   **Distance-based LOD:** For each camera, apply a Level-of-Detail (LOD) gate. Gaussians that are too fine (small covariance) relative to the camera distance are dropped [S1, unofficial].
+-    *   **Importance Mask:** Apply an importance-based mask to skip Gaussians with negligible cross-view contribution, further trimming the active set for the current view [S1, unofficial].
++    *   **Distance-based LOD Gate:** Gaussians that are too fine (small covariance) relative to the current camera distance are dropped. This prevents unnecessary computation for high-frequency details that cannot be resolved at the current view [S1, unofficial].
++    *   **Importance-based Mask:** Gaussians with negligible cross-view contribution are masked out, further trimming the active set for each camera [S1, unofficial].
+ 
+-4.  **Distributed Rendering:**
+-    *   Each GPU $m$ projects its local shard $\mathcal{G}^{(m)}$ to screen space [S1, unofficial].
+-    *   Perform alpha blending for the tiles owned by GPU $m$ using only the projected Gaussians that fall within those tiles [S1, unofficial].
+-    *   **Cross-GPU Exchange:** Execute a single all-to-all communication step. Projected Gaussians are routed from their originating GPU to the GPUs that own the tiles they cover [S1, unofficial].
+-    *   **Compositing:** Each GPU composites the final pixel colors for its owned tiles using the received Gaussians from other GPUs [S1, unofficial].
++4.  **Distributed Rendering Loop:**
++    *   **Projection:** Each GPU $m$ projects only its local shard $\mathcal{G}^{(m)}$ to screen space.
++    *   **Communication:** A single all-to-all communication step routes every projected Gaussian to the GPUs owning the tiles it covers.
++    *   **Rasterization:** Each GPU composites the pixels for its assigned tiles using the received Gaussians.
++    *   **Loss Computation:** The loss is computed on the rendered images.
++    *   **Gradient Aggregation:** Gradients are aggregated across GPUs to update the Gaussian parameters [S1, unofficial].
+ 
+-**Pseudocode:**
++### Pseudocode
+ 
+ ```python
+-def blitzgs_train(gaussians, cameras, num_gpus, num_iterations):
+-    # 1. System-Level Sharding
+-    # Partition Gaussians by index parity
+-    shards = {}
+-    for m in range(num_gpus):
+-        shards[m] = [g for i, g in enumerate(gaussians) if i % num_gpus == m]
++def blitzgs_training(images, initial_gaussians, M, num_iterations):
++    """
++    Distributed 3DGS training using BlitzGS.
+     
+-    # Assign tiles to GPUs (simplified: round-robin or fixed mapping)
+-    tile_owners = assign_tiles_to_gpus(num_gpus)
++    Args:
++        images: List of training images.
++        initial_gaussians: Initial set of 3D Gaussians.
++        M: Number of GPUs.
++        num_iterations: Number of training steps.
++    """
++    # System-Level Sharding: Distribute Gaussians by index parity
++    # Each GPU m holds Gaussians with indices i such that i % M == m
++    local_gaussians = partition_by_parity(initial_gaussians, M)
+     
+     for iteration in range(num_iterations):
+-        # 2. Model-Level Population Control
+-        # Compute importance scores for all Gaussians
+-        importance_scores = compute_importance_scores(gaussians)
++        # Model-Level: Importance Scoring and Spawn Gate
++        # Compute importance scores for current Gaussians
++        importance_scores = compute_importance(local_gaussians)
+         
+         # Prune redundant Gaussians based on importance
+-        gaussians = prune_gaussians(gaussians, importance_scores)
++        local_gaussians = prune_gaussians(local_gaussians, importance_scores)
+         
+-        # Spawn gating: filter new candidates before adding to gaussians
+-        # (Assuming densification step happens here)
+-        new_candidates = generate_densification_candidates(gaussians, cameras)
+-        surviving_candidates = spawn_gate(new_candidates, importance_scores)
+-        gaussians = gaussians + surviving_candidates
++        # Spawn new candidates and filter via spawn gate
++        candidates = densify_gaussians(local_gaussians)
++        surviving_candidates = spawn_gate(candidates, importance_scores)
++        local_gaussians = merge(local_gaussians, surviving_candidates)
+         
+-        # 3. View-Level Filtering & Distributed Rendering
+-        for camera in cameras:
+-            active_gaussians = []
+-            
+-            # For each GPU, process its shard
+-            for m in range(num_gpus):
+-                local_shard = shards[m]
+-                
+-                # Apply View-Level Filters
+-                # Distance-based LOD
+-                lod_mask = apply_lod_gate(local_shard, camera)
+-                # Importance mask
+-                imp_mask = apply_importance_mask(local_shard, importance_scores)
+-                
+-                # Combine masks
+-                active_local = [g for g, l, i in zip(local_shard, lod_mask, imp_mask) if l and i]
+-                
+-                # Project active Gaussians
+-                projected = project_gaussians(active_local, camera)
+-                
+-                # Identify which tiles these Gaussians cover
+-                # Store (projected_gaussian, source_gpu_id) for routing
+-                tile_contributions = get_tile_contributions(projected, tile_owners)
+-                
+-                # Store contributions for the all-to-all step
+-                # In a real implementation, this would be a structured buffer
+-                contributions_to_send[m] = tile_contributions
+-            
+-            # 4. Cross-GPU Exchange
+-            # Each GPU sends its contributions to the owners of the tiles they cover
+-            received_contributions = all_to_all(contributions_to_send, tile_owners)
+-            
+-            # Composite pixels for owned tiles
+-            for m in range(num_gpus):
+-                owned_tiles = tile_owners[m]
+-                local_received = received_contributions[m]
+-                
+-                # Render tiles owned by GPU m
+-                render_tiles(owned_tiles, local_received, camera)
++        # View-Level: Filtering
++        # Apply distance-based LOD and importance mask
++        active_gaussians = view_level_filter(local_gaussians, current_camera)
++        
++        # Distributed Rendering
++        # 1. Project local Gaussians
++        projected_gaussians = project(active_gaussians, current_camera)
++        
++        # 2. All-to-All Communication
++        # Route projected Gaussians to tile owners
++        received_gaussians = all_to_all(projected_gaussians, tile_assignments)
++        
++        # 3. Rasterization
++        # Composite pixels for assigned tiles
++        rendered_images = rasterize(received_gaussians, tile_assignments)
++        
++        # 4. Loss and Gradient
++        loss = compute_loss(rendered_images, target_images)
++        gradients = compute_gradients(loss, local_gaussians)
++        
++        # 5. Gradient Aggregation and Update
++        aggregated_gradients = all_reduce(gradients)
++        local_gaussians = update_gaussians(local_gaussians, aggregated_gradients)
++        
++    return local_gaussians
+ ```
+ 
+-**Parameters:**
++### Parameters
+ *   **Hardware:** 4x NVIDIA A6000 GPUs [S1, unofficial].
+-*   **Sharding:** Index parity ($i \pmod M$) [S1, unofficial].
++*   **Sharding Strategy:** Index parity [S1, unofficial].
++*   **LOD Threshold:** Distance-based, specific value not given in sources [S1, unofficial].
++*   **Importance Threshold:** Not given in sources [S1, unofficial].
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Imbalanced Shards:** Spatial block partitioning can lead to imbalanced shards due to uneven scene density. Index parity avoids this by distributing Gaussians evenly by count, not volume [S1, unofficial].
+-*   **Cross-Block Visibility:** Spatial partitioning requires merging or handling visibility across block boundaries, which adds overhead. Index parity sharding eliminates this need as every GPU projects all its Gaussians and communicates only necessary contributions [S1, unofficial].
+-*   **Precision:** Not given in the sources.
++### Edge Cases and Pitfalls
++*   **Load Imbalance:** Index parity assumes uniform distribution of Gaussian indices. If densification creates clusters of indices, load imbalance may occur. The sources mention load-balancers but do not detail them [S1, unofficial].
++*   **Communication Overhead:** The all-to-all step must be efficient. The sources claim a single exchange is sufficient [S1, unofficial].
++*   **Precision:** Standard floating-point precision is assumed [G].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training time is significantly reduced compared to baselines. On the Rubble scene, BlitzGS achieves a scene-average PSNR of 33.79 dB in 39 minutes on 4x A6000 GPUs [S1, unofficial]. On the Residence scene, it achieves 24.66 dB in 38 minutes [S1, unofficial].
+-*   **Comparison:** BlitzGS trains nearly an order of magnitude faster than baselines like Momen.GS (5h 03min, PSNR 31.81) and CityGS-X (4h 45min, PSNR 20.12) while maintaining high quality [S1, unofficial].
+-*   **Memory Complexity:** Each GPU stores only $\approx |G|/M$ Gaussians and their optimizer states, reducing per-GPU memory footprint [S1, unofficial].
+-*   **Strengths:** Eliminates cross-block visibility waste, avoids imbalanced shards, and reduces active Gaussian workload through multi-level filtering [S1, unofficial].
+-*   **Limitations:** Requires cross-GPU communication (all-to-all) at each render step [S1, unofficial].
++*   **Time Complexity:** Training time is significantly reduced compared to baselines. On the Rubble scene, BlitzGS takes 39 minutes to achieve a scene-average PSNR of 33.79 dB, compared to 5 hours 3 minutes for Momen.GS (PSNR 31.81) and 4 hours 45 minutes for CityGS-X (PSNR 20.12) [S1, unofficial]. On the Residence scene, it takes 38 minutes for a PSNR of 24.66 dB [S1, unofficial].
++*   **Memory Complexity:** By pruning redundant Gaussians and gating spawns, the peak population is limited. Each GPU stores only its shard of Gaussians and optimizer state [S1, unofficial].
++*   **Strengths:** Near order-of-magnitude speedup over baselines; avoids cross-block visibility waste; no final merge step required [S1, unofficial].
++*   **Limitations:** Relies on index parity which may not perfectly balance load in all scenes; requires efficient all-to-all communication [S1, unofficial].
++*   **When to Use:** City-scale 3DGS reconstruction where training time is critical and high quality is required [S1, unofficial].
+ 
+ ## Background
+-BlitzGS was introduced by Zhongtao Wang, Huishan Au, Yisong Chen, Meng Gai, Yilong Li, Fei Zhu, Mai Su, Haojie Jin, and Guoping Wang in the paper "BlitzGS: City-Scale Gaussian Splatting at Lightning Speed" [S1, unofficial]. It addresses the high cost of city-scale 3DGS training by unifying sharding, importance-based simplification, and LOD filtering [S1, unofficial].
++BlitzGS was introduced by Zhongtao Wang, Huishan Au, Yisong Chen, Meng Gai, Yilong Li, Fei Zhu, Mai Su, Haojie Jin, and Guoping Wang in the paper "BlitzGS: City-Scale Gaussian Splatting at Lightning Speed" [S1, unofficial]. The work addresses the scalability issues of 3DGS in large-scale environments, building on distributed rendering principles [S1, unofficial].
+ 
+ ## Sources

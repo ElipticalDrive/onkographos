@@ -1,0 +1,406 @@
+--- v022.md
++++ v023.md
+@@ -4,65 +4,76 @@
+ 
+ ## Overview
+-Voxel and Grid-Based Prediction is a neural rendering method that combines voxel-based density representation with Multi-Plane Image (MPI) depth layers to enable efficient volume rendering [S1, unofficial]. It solves the problem of memory inefficiency and slow convergence in dense voxel grids by supporting sparse grids and occupancy caching [S1, unofficial]. Unlike its sibling [GSGEN](8985-gsgen.md) which may use different initialization strategies, this method explicitly structures the scene representation around MPI depth planes within a voxel framework [S1, unofficial]. It sets itself apart from DVGO by supporting sparse grids and MPI depth, whereas DVGO uses dense voxel grids [S1, unofficial].
++Voxel and Grid-Based Prediction is a neural rendering method that combines voxel-based density representation with Multi-Plane Image (MPI) depth layers for efficient volume rendering [S1, unofficial]. It solves the problem of sparse scene representation and memory efficiency by supporting sparse grids and occupancy caching, unlike dense voxel methods such as [DVGO](52-dvgo.md) which uses dense voxel grids [S1, unofficial]. It sets itself apart from sibling methods like [GSGEN](8985-gsgen.md) by explicitly predicting Gaussian parameters from voxel features rather than generating them via separate generative networks, and from [Feed-forward and Generalizable Prediction](15832-feed-forward-and-generalizable-prediction.md) by relying on iterative optimization of grid features rather than a single feed-forward pass [S1, unofficial][G].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-The method takes camera rays (origin $\mathbf{o}$, direction $\mathbf{d}$), scene bounding box ($\mathbf{xyz\_min}, \mathbf{xyz\_max}$), and rendering parameters as input [S1, unofficial]. It outputs rendered RGB images and gradients for optimization [S1, unofficial].
++*   **Inputs:** Camera rays (origin $\mathbf{o}$, direction $\mathbf{d}$), bounding box ($\mathbf{xyz\_min}, \mathbf{xyz\_max}$), and hyperparameters ($mpi\_depth, fast\_color\_thres, rgbnet\_dim$, etc.).
++*   **Outputs:** Rendered color and alpha per ray, and optimized grid features (density, color/feature grids).
+ 
+ **Data Structures:**
+-1.  **Density Grid:** Created via `grid.create_grid` with `density_type` (e.g., 'DenseGrid'), `channels=1`, and `world_size` derived from `_set_grid_resolution` [S1, unofficial].
+-2.  **Act Shift Grid (`act_shift`):** A `DenseGrid` tensor of shape `[1, 1, mpi_depth]` with `requires_grad=False` [S1, unofficial]. It stores logit values to equalize initial alpha contributions across MPI depth layers [S1, unofficial].
+-3.  **Color/Feature Grid (`k0`):** Created via `grid.create_grid` with `k0_type` [S1, unofficial]. If `rgbnet_dim <= 0`, it has `channels=3` for raw RGB [S1, unofficial]. If `rgbnet_dim > 0`, it has `channels=rgbnet_dim` [S1, unofficial].
+-4.  **Mask Cache (`mask_cache`):** A boolean tensor of shape `mask_cache_world_size` [S1, unofficial]. Initialized to all-True if no path is provided; otherwise loaded from file [S1, unofficial].
++1.  **Density Grid:** Created via `grid.create_grid` with `density_type` (e.g., 'DenseGrid'), `channels=1`, and `world_size` derived from `_set_grid_resolution`.
++2.  **Feature/Color Grid ($k_0$):** Created via `grid.create_grid` with `k0_type`. Channels are 3 if `rgbnet_dim <= 0` (raw RGB), otherwise `rgbnet_dim`.
++3.  **Act Shift Grid:** `DenseGrid` tensor of shape `[1, 1, mpi_depth]`, `requires_grad=False`. Initialized to equalize initial alpha contributions across MPI depth layers.
++4.  **Mask Cache:** Boolean tensor of shape `mask_cache_world_size`. Loaded from `mask_cache_path` if provided; otherwise initialized to all-True.
++5.  **Color MLP:** A small neural network for color prediction.
++    *   Input dimension: $dim_0 = (3 + 3 \cdot viewbase\_pe \cdot 2) + k_0\_dim$.
++    *   Architecture: `Linear(dim0, rgbnet_width)` $\rightarrow$ `ReLU` $\rightarrow$ `(rgbnet_depth-2)` layers of `Linear(rgbnet_width, rgbnet_width)` + `ReLU` $\rightarrow$ `Linear(rgbnet_width, 3)`.
++    *   Initialization: Final layer bias initialized to 0.
++6.  **View Frequency Buffer:** Powers of 2: $[2^0, 2^1, \dots, 2^{(viewbase\_pe-1)}]$.
+ 
+ **Parameters:**
+-*   `xyz_min`, `xyz_max`: Scene bounding box coordinates (`torch.Tensor`) [S1, unofficial].
+-*   `mpi_depth`: Number of MPI depth planes [S1, unofficial].
+-*   `fast_color_thres`: Threshold for occupancy mask updates [S1, unofficial].
+-*   `rgbnet_dim`: Color feature vector dimension. If $\le 0$, uses raw RGB [S1, unofficial].
+-*   `rgbnet_depth`, `rgbnet_width`: MLP depth and width [S1, unofficial].
+-*   `viewbase_pe`: Number of positional encoding frequencies for view direction [S1, unofficial].
+-*   `voxel_size_ratio`: Constant $256.0 / \text{mpi\_depth}$ [S1, unofficial].
+-
+-**Numbered Steps:**
++*   `xyz_min`, `xyz_max`: Scene bounding box coordinates.
++*   `mpi_depth`: Number of MPI depth planes.
++*   `fast_color_thres`: Threshold for occupancy mask updates.
++*   `rgbnet_dim`: Color feature dimension. If $\le 0$, uses raw RGB.
++*   `rgbnet_depth`, `rgbnet_width`: MLP depth and width.
++*   `viewbase_pe`: Number of positional encoding frequencies for view direction.
++*   `voxel_size_ratio`: Constant $256.0 / mpi\_depth$.
++
++**Steps:**
+ 
+ 1.  **Initialize Density Grid:**
+-    Set initial density values $g[i]$ for all $i \in [0, \text{mpi\_depth})$ to:
+-    $$ g[i] = \frac{1.0}{\text{mpi\_depth}} - 10^{-6} $$
+-    This ensures uniform initial transmittance [S1, unofficial].
+-
+-2.  **Initialize Act Shift Grid:**
+-    Compute conditional probability $p[i]$ for $i > 0$:
+-    $$ p[i] = \frac{1 - \sum_{k=0}^{i+1} g[k]}{1 - \sum_{k=0}^{i} g[k]} $$
+-    with $p[0] = 1 - g[0]$ [S1, unofficial].
+-    Calculate `act_shift` grid value at layer $i$:
+-    $$ \text{act\_shift}[i] = \log \left( \left( p[i] \right)^{-1 / \text{voxel\_size\_ratio}} - 1 \right) $$
+-    where $\text{voxel\_size\_ratio} = 256.0 / \text{mpi\_depth}$ [S1, unofficial].
+-
+-3.  **Initialize Color MLP (if `rgbnet_dim > 0`):**
+-    *   Create `k0` grid with `channels=rgbnet_dim` [S1, unofficial].
+-    *   Initialize MLP: `Linear(dim0, rgbnet_width)`, `ReLU`, `(rgbnet_depth-2)` layers of `Linear(rgbnet_width, rgbnet_width)` + `ReLU`, final `Linear(rgbnet_width, 3)` [S1, unofficial].
+-    *   Set final MLP bias to 0: `nn.init.constant_(self.rgbnet[-1].bias, 0)` [S1, unofficial].
+-    *   Initialize view direction positional encoding buffer with powers of 2: $[2^0, 2^1, \dots, 2^{\text{viewbase\_pe}-1}]$ [S1, unofficial].
+-    *   Input dimension to MLP: $\text{dim0} = (3 + 3 \times \text{viewbase\_pe} \times 2) + k0\_dim$, combining original RGB (3), view PE ($3 \times \text{viewbase\_pe} \times 2$), and feature grid ($k0\_dim$) [S1, unofficial].
+-
+-4.  **Initialize Mask Cache:**
+-    If `mask_cache_path` is provided, load from file [S1, unofficial]. Else, create a boolean tensor of size `mask_cache_world_size` initialized to all-True [S1, unofficial].
+-
+-5.  **Ray Casting and Sampling:**
+-    *   Compute $t_{\min}$ and $t_{\max}$ for each ray against the bounding box [S1, unofficial].
+-    *   Infer number of samples per ray based on `stepdist` [S1, unofficial].
+-    *   Sample points on rays within the bounding box [S1, unofficial]. Points outside the box are masked [S1, unofficial].
+-
+-6.  **Occupancy Cache Updates:**
+-    *   **`update_occupancy_cache`:** Query density at cache grid points. Activate voxels. Apply `max_pool3d(kernel=3, padding=1)`. Update mask where $\alpha > \text{fast\_color\_thres}$ [S1, unofficial].
+-    *   **`scale_volume_grid`:** If new `world_size` product $\le 256^3$, recompute `mask_cache` by combining old mask with $\alpha > \text{fast\_color\_thres}$ after `max_pool3d` smoothing [S1, unofficial].
+-    *   **`update_occupancy_cache_lt_nviews`:** For each ray batch, sample points. Accumulate gradient counts in `ones.grid.grad` [S1, unofficial]. Update mask where count $\ge \text{maskout\_lt\_nviews}$ [S1, unofficial].
++    Set initial density values $g[i]$ for each MPI layer $i \in [0, mpi\_depth)$ to ensure uniform initial transmittance:
++    $$ g[i] = \frac{1.0}{mpi\_depth} - 10^{-6} $$
++
++2.  **Compute Conditional Probabilities and Act Shift:**
++    Compute conditional probability $p[i]$ for layer $i$:
++    $$ p[0] = 1 - g[0] $$
++    $$ p[i] = \frac{1 - \sum_{j=0}^{i} g[j]}{1 - \sum_{j=0}^{i-1} g[j]} \quad \text{for } i > 0 $$
++    Initialize `act_shift` grid value at layer $i$:
++    $$ \text{act\_shift}[i] = \log\left( \left( p[i] \right)^{-1 / \text{voxel\_size\_ratio}} - 1 \right) $$
++
++3.  **Compute World Size:**
++    Calculate `world_size` based on `mpi_depth` and scene dimensions:
++    $$ r = \sqrt{\frac{\text{num\_voxels}}{mpi\_depth \cdot \prod (\mathbf{xyz\_max} - \mathbf{xyz\_min})[:2]}} $$
++    $$ \text{world\_size}[0:2] = (\mathbf{xyz\_max} - \mathbf{xyz\_min})[:2] \cdot r $$
++    $$ \text{world\_size}[2] = mpi\_depth $$
++
++4.  **Ray Sampling and Bounding Box Intersection:**
++    For each ray $(\mathbf{o}, \mathbf{d})$, compute intersection $[t_{min}, t_{max}]$ with the bounding box:
++    $$ t_{min} = \max(\min(\max(\min(a_x, b_x), \min(a_y, b_y)), \min(a_z, b_z)), \text{near}) $$
++    $$ t_{max} = \max(\min(\min(\max(a_x, b_x), \max(a_y, b_y)), \max(a_z, b_z)), \text{far}) $$
++    Where $a_x = (\mathbf{xyz\_max}_x - o_x)/d_x$ (handling $d_x=0$ as $10^{-6}$), $b_x = (\mathbf{xyz\_min}_x - o_x)/d_x$, etc.
++    Compute number of samples $N$ per ray:
++    $$ N = \max\left(\left\lceil \frac{(t_{max} - t_{min}) \|\mathbf{d}\|}{\text{stepdist}} \right\rceil, 1\right) $$
++    Sample points along rays within $[t_{min}, t_{max}]$ using `stepdist`.
++
++5.  **Occupancy Caching (Optional):**
++    *   **Update Occupancy Cache:** Query density at cache grid points. Activate voxels. Apply `max_pool3d(kernel=3, padding=1)`. Update mask where $\alpha > \text{fast\_color\_thres}$.
++    *   **Update Occupancy Cache (Low Views):** For each ray batch, sample points. Accumulate gradient counts. Update mask where count $\ge \text{maskout\_lt\_nviews}$.
++    *   **Scale Volume Grid:** If new `world_size` product $\le 256^3$, recompute mask_cache by combining old mask with alpha $> \text{fast\_color\_thres}$ after `max_pool3d` smoothing.
++
++6.  **Feature Extraction and Rendering:**
++    *   Query density grid at sampled points to get density $\sigma$.
++    *   Query feature/color grid ($k_0$) at sampled points.
++    *   Compute view direction positional encoding using `viewfreq` buffer.
++    *   Concatenate: $[\text{RGB from } k_0, \text{View PE}, \text{Feature from } k_0]$.
++    *   Pass through Color MLP to get RGB color.
++    *   Render using MPI volume rendering with `act_shift` adjustments.
+ 
+ 7.  **Total Variation Gradient Scaling:**
+-    Scale weights for total variation regularization:
+-    $$ w_{xy} = \text{weight} \times \frac{\max(\text{world\_size}[0:2])}{128} $$
+-    $$ w_z = \text{weight} \times \frac{\text{mpi\_depth}}{128} $$
+-    [S1, unofficial]
++    Apply scaling weights for total variation loss:
++    $$ w_{xy} = \text{weight} \cdot \frac{\max(\text{world\_size}[0:2])}{128} $$
++    $$ w_z = \text{weight} \cdot \frac{mpi\_depth}{128} $$
+ 
+ **Pseudocode:**
+@@ -71,93 +82,151 @@
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
+ 
+ class VoxelGridPrediction:
+-    def __init__(self, xyz_min, xyz_max, mpi_depth, num_voxels, 
+-                 rgbnet_dim=0, rgbnet_depth=3, rgbnet_width=128, 
+-                 viewbase_pe=4, fast_color_thres=0.0, density_type='DenseGrid'):
++    def __init__(self, xyz_min, xyz_max, mpi_depth, fast_color_thres, 
++                 rgbnet_dim=64, rgbnet_depth=3, rgbnet_width=128, 
++                 viewbase_pe=4, voxel_size_ratio=256.0):
+         self.xyz_min = xyz_min
+         self.xyz_max = xyz_max
+         self.mpi_depth = mpi_depth
++        self.fast_color_thres = fast_color_thres
+         self.rgbnet_dim = rgbnet_dim
+-        self.fast_color_thres = fast_color_thres
+-        self.voxel_size_ratio = 256.0 / mpi_depth
+-        
+-        # Compute world size
+-        r = torch.sqrt(torch.tensor(num_voxels) / mpi_depth / 
+-                       torch.prod(xyz_max[:2] - xyz_min[:2]))
+-        self.world_size = torch.zeros(3)
+-        self.world_size[:2] = (xyz_max[:2] - xyz_min[:2]) * r
+-        self.world_size[2] = mpi_depth
+-        
+-        # Initialize Density Grid
+-        self.density_grid = self.create_grid(density_type, channels=1, world_size=self.world_size)
+-        # Initialize uniform density
+-        self.density_grid.data.fill_(1.0 / mpi_depth - 1e-6)
+-        
+-        # Initialize Act Shift Grid
+-        self.act_shift = self.create_grid('DenseGrid', channels=1, world_size=[1, 1, mpi_depth])
+-        self.act_shift.requires_grad = False
+-        self.init_act_shift()
+-        
+-        # Initialize Color Grid and MLP
+-        k0_dim = 3 if rgbnet_dim <= 0 else rgbnet_dim
+-        self.k0_grid = self.create_grid(density_type, channels=k0_dim, world_size=self.world_size)
+-        self.dim0 = (3 + 3 * viewbase_pe * 2) + k0_dim
+-        
+-        if rgbnet_dim > 0:
+-            self.rgbnet = self.init_color_mlp(self.dim0, rgbnet_depth, rgbnet_width)
+-        else:
+-            self.rgbnet = None
++        self.voxel_size_ratio = voxel_size_ratio
++        
++        # Initialize grids (simplified placeholder for grid.create_grid)
++        # density grid: channels=1
++        self.density_grid = self.create_grid(channels=1)
++        
++        # k0 grid: channels=3 if rgbnet_dim <= 0 else rgbnet_dim
++        k0_channels = 3 if rgbnet_dim <= 0 else rgbnet_dim
++        self.k0_grid = self.create_grid(channels=k0_channels)
++        
++        # act_shift grid: [1, 1, mpi_depth]
++        self.act_shift = self.init_act_shift()
++        
++        # Mask cache
++        self.mask_cache = torch.ones(self.get_mask_cache_size(), dtype=torch.bool)
++        
++        # Color MLP
++        self.viewbase_pe = viewbase_pe
++        self.rgbnet_depth = rgbnet_depth
++        self.rgbnet_width = rgbnet_width
++        self.init_color_mlp()
++        
++        # View freq buffer
++        self.viewfreq = torch.tensor([2**i for i in range(viewbase_pe)], dtype=torch.float)
++
++    def init_act_shift(self):
++        # Step 1: Initialize density values g[i]
++        g = torch.full((self.mpi_depth,), 1.0 / self.mpi_depth - 1e-6)
++        
++        # Step 2: Compute conditional probabilities p[i]
++        p = torch.zeros(self.mpi_depth)
++        p[0] = 1.0 - g[0]
++        sum_g = g[0]
++        for i in range(1, self.mpi_depth):
++            sum_g += g[i]
++            p[i] = (1.0 - sum_g) / (1.0 - (sum_g - g[i]))
+             
+-        # Initialize Mask Cache
+-        self.mask_cache_world_size = self.world_size.int()
+-        self.mask_cache = torch.ones(self.mask_cache_world_size, dtype=torch.bool)
+-
+-    def init_act_shift(self):
+-        g = 1.0 / self.mpi_depth - 1e-6
+-        p = torch.zeros(self.mpi_depth)
+-        p[0] = 1.0 - g
+-        
+-        for i in range(1, self.mpi_depth):
+-            sum_g_prev = i * g
+-            sum_g_curr = (i + 1) * g
+-            p[i] = (1.0 - sum_g_curr) / (1.0 - sum_g_prev)
+-            
+-        exponent = -1.0 / self.voxel_size_ratio
+-        act_shift_vals = torch.log(torch.pow(p, exponent) - 1.0)
+-        self.act_shift.data[0, 0, :] = act_shift_vals
+-
+-    def init_color_mlp(self, dim0, depth, width):
++        # Compute act_shift
++        act_shift = torch.log((p ** (-1.0 / self.voxel_size_ratio)) - 1.0)
++        return nn.Parameter(act_shift.view(1, 1, self.mpi_depth), requires_grad=False)
++
++    def init_color_mlp(self):
++        # dim0 = (3 + 3 * viewbase_pe * 2) + k0_dim
++        k0_dim = self.rgbnet_dim if self.rgbnet_dim > 0 else 3
++        dim0 = 3 + 3 * self.viewbase_pe * 2 + k0_dim
++        
+         layers = []
+-        layers.append(nn.Linear(dim0, width))
++        layers.append(nn.Linear(dim0, self.rgbnet_width))
+         layers.append(nn.ReLU())
+         
+-        for _ in range(depth - 2):
+-            layers.append(nn.Linear(width, width))
++        for _ in range(self.rgbnet_depth - 2):
++            layers.append(nn.Linear(self.rgbnet_width, self.rgbnet_width))
+             layers.append(nn.ReLU())
+             
+-        layers.append(nn.Linear(width, 3))
+-        nn.init.constant_(layers[-1].bias, 0)
+-        
+-        return nn.Sequential(*layers)
+-
+-    def create_grid(self, grid_type, channels, world_size):
+-        # Allocates a tensor with shape [1, channels] + world_size
+-        return torch.zeros([1, channels] + world_size.int().tolist(), requires_grad=True)
+-
+-    def sample_rays(self, rays_o, rays_d, near, far, stepdist):
+-        # Compute t_min, t_max and infer n_samples via CUDA kernels [S1, unofficial]
+-        # Return rays_pts, mask_outbbox, ray_id, step_id, N_steps, t_min, t_max
+-        # Not given in the sources.
+-
+-    def update_occupancy_cache(self, density_grid):
+-        # Query density at cache grid points, activate, apply max_pool3d(kernel=3, padding=1)
+-        # Update mask where alpha > fast_color_thres [S1, unofficial]
+-        # Not given in the sources.
+-
+-    def scale_volume_grid(self, new_world_size):
+-        if torch.prod(new_world_size) <= 256**3:
+-            # Recompute mask_cache by combining old mask with alpha > fast_color_thres after max_pool3d smoothing [S1, unofficial]
+-            # Not given in the sources.
++        layers.append(nn.Linear(self.rgbnet_width, 3))
++        self.rgbnet = nn.Sequential(*layers)
++        
++        # Initialize final MLP bias to 0
++        nn.init.constant_(self.rgbnet[-1].bias, 0)
++
++    def compute_world_size(self, num_voxels):
++        # world_size[:2] = (xyz_max - xyz_min)[:2] * r
++        # r = sqrt(num_voxels / mpi_depth / prod(xyz_max - xyz_min)[:2])
++        scene_dim_2d = self.xyz_max[:2] - self.xyz_min[:2]
++        prod_2d = scene_dim_2d[0] * scene_dim_2d[1]
++        r = torch.sqrt(num_voxels / self.mpi_depth / prod_2d)
++        world_size = torch.zeros(3)
++        world_size[:2] = scene_dim_2d * r
++        world_size[2] = self.mpi_depth
++        return world_size
++
++    def sample_rays(self, rays_o, rays_d, stepdist, near=0.0, far=100.0):
++        # Compute t_min, t_max
++        # Handle zero direction components
++        d_safe = torch.where(rays_d == 0, 1e-6, rays_d)
++        
++        ax = (self.xyz_max[0] - rays_o[:, 0]) / d_safe[:, 0]
++        ay = (self.xyz_max[1] - rays_o[:, 1]) / d_safe[:, 1]
++        az = (self.xyz_max[2] - rays_o[:, 2]) / d_safe[:, 2]
++        
++        bx = (self.xyz_min[0] - rays_o[:, 0]) / d_safe[:, 0]
++        by = (self.xyz_min[1] - rays_o[:, 1]) / d_safe[:, 1]
++        bz = (self.xyz_min[2] - rays_o[:, 2]) / d_safe[:, 2]
++        
++        t_min = torch.clamp(torch.stack([
++            torch.max(torch.min(torch.min(ax, bx), torch.min(ay, by)), torch.min(az, bz))
++        ]).T, min=near, max=far)
++        
++        t_max = torch.clamp(torch.stack([
++            torch.min(torch.max(torch.max(ax, bx), torch.max(ay, by)), torch.max(az, bz))
++        ]).T, min=near, max=far)
++        
++        # Compute n_samples
++        rnorm = torch.norm(rays_d, dim=1)
++        n_samples = torch.clamp(torch.ceil((t_max - t_min) * rnorm / stepdist), min=1).long()
++        
++        # Sample points
++        # ... (Implementation of point sampling along rays)
++        # Return points, masks, etc.
++        pass
++
++    def forward(self, rays_o, rays_d):
++        # 1. Sample points
++        points, masks, ray_ids, step_ids, n_samples, t_min, t_max = self.sample_rays(rays_o, rays_d, stepdist=0.01)
++        
++        # 2. Query Density Grid
++        density = self.query_grid(self.density_grid, points)
++        
++        # 3. Query Feature Grid
++        features = self.query_grid(self.k0_grid, points)
++        
++        # 4. Compute View PE
++        # Normalize direction
++        dir_norm = rays_d[ray_ids] / (torch.norm(rays_d[ray_ids], dim=1, keepdim=True) + 1e-6)
++        # Expand for PE
++        dir_expanded = dir_norm.unsqueeze(1).repeat(1, self.viewbase_pe * 2, 1).view(-1, 3 * self.viewbase_pe * 2)
++        
++        # 5. Prepare MLP Input
++        # Concatenate RGB (if rgbnet_dim <= 0, features are RGB), View PE, and Features
++        if self.rgbnet_dim <= 0:
++            rgb_from_grid = features[:, :3]
++            mlp_input = torch.cat([rgb_from_grid, dir_expanded, features[:, 3:]], dim=1)
++        else:
++            mlp_input = torch.cat([dir_expanded, features], dim=1)
++            
++        # 6. Color MLP
++        color = self.rgbnet(mlp_input)
++        
++        # 7. Render
++        # ... (MPI Volume Rendering with act_shift)
++        pass
++
++    def query_grid(self, grid, points):
++        # Trilinear interpolation
++        # ...
++        pass
+ ```
+ 
+@@ -165,30 +234,35 @@
+ 
+ ### [Gaussian Splatting Attribute Prediction](9961-gaussian-splatting-attribute-prediction.md)
+-Refines 3D Gaussian primitives by predicting additive residuals to initial rendering attributes using a voxel transformer, correcting errors on a per-voxel basis to preserve high-frequency details.
++Gaussian Splatting Attribute Prediction is a method for refining 3D Gaussian primitives by predicting additive residuals to initial rendering attributes, rather than regenerating them from scratch. It solves the problem of high-frequency detail loss in coarse initializations by using a voxel transformer to correct errors on a per-voxel basis. The approach operates on the Gaussian set's geometric and color parameters via residual correction.
+ 
+ ### [GO-Surf Neural Feature Grid Optimization](15383-go-surf-neural-feature-grid-optimization.md)
+-Optimizes a multi-resolution neural feature grid for high-fidelity 3D surface reconstruction from RGB-D observations, combining explicit grid storage with implicit SDF decoding for faster convergence than MLP-based methods.
++GO-Surf is a differentiable volume rendering method that optimizes a multi-resolution neural feature grid to reconstruct high-fidelity 3D surfaces from RGB-D observations. It solves the problem of fast, dense surface reconstruction by combining explicit grid-based feature storage with implicit SDF decoding, significantly reducing optimization time compared to fully implicit MLP-based methods like NeuralRGB-D. It sets itself apart by using a multi-resolution grid to store geometry and color features, allowing for faster convergence and higher detail capture, albeit at the cost of higher memory usage.
+ 
+ ### [Feed-forward and Generalizable Prediction](15832-feed-forward-and-generalizable-prediction.md)
+-Predicts 3D Gaussian Splatting representations directly from input images in a single forward pass, eliminating per-scene optimization. It uses complex cross-view aggregation mechanisms and predicts explicit Gaussian primitives rather than latent codes.
++Feed-forward and Generalizable Prediction methods predict 3D Gaussian Splatting (3DGS) parameters directly from input images in a single neural network pass, eliminating the iterative per-scene optimization required by traditional 3DGS [G]. This family solves the latency bottleneck of scene-specific training, enabling real-time novel view synthesis for unseen scenes [G]. It differs from sibling methods like [Gaussian Splatting Attribute Prediction](9961-gaussian-splatting-attribute-prediction.md) by focusing on the end-to-end reconstruction of geometry and appearance from raw pixels, and from [GO-Surf Neural Feature Grid Optimization](15383-go-surf-neural-feature-grid-optimization.md) by operating on explicit Gaussian primitives rather than neural feature grids [G].
+ 
+ ### [Gaussian Parameter Prediction](18303-gaussian-parameter-prediction.md)
+-Derives geometric and appearance parameters of 3D Gaussians directly from pooled features or unprojected depth maps, avoiding iterative densification or mesh embedding.
++Gaussian Parameter Prediction derives the geometric and appearance parameters of 3D Gaussians from input data to enable novel view synthesis. It solves the problem of regenerating the Gaussian set directly from features or depth maps without iterative optimization. It differs from its siblings by focusing on direct prediction from pooled features or unprojected depth maps rather than iterative densification or mesh embedding.
+ 
+ ### 3D Gaussians Prediction from Voxels
+-Predicts a set of learnable Gaussian parameters for each voxel $v$, including center offset, opacity, covariance, and spherical harmonic color [S2]. The output dimension per Gaussian is 38, comprising offset (3), opacity (1), covariance (6), and spherical harmonic color (28) [S2]. The final 3D Gaussian center $\mu_j$ is computed as $\mu_j = r \cdot (\sigma(\bar{\mu}_j) - 0.5) + \text{Center}_j$, where $\sigma$ is sigmoid, $\bar{\mu}_j$ is the predicted offset, $\text{Center}_j$ is the voxel centroid, and $r$ is a scaling factor set to 3 times the voxel size [S2]. The sigmoid activation restricts the learnable offset to a localized neighborhood; the $-0.5$ shift facilitates symmetrical, bi-directional movement from the voxel center [S2].
++Predicts a set of learnable Gaussian parameters for each voxel $v$, including center offset, opacity, covariance, and spherical harmonic color [S2]. The output dimension per Gaussian is 38, comprising offset (3), opacity (1), covariance (6), and spherical harmonic color (28) [S2]. The final 3D Gaussian center $\mu_j$ is computed by applying a sigmoid activation to the predicted offset $\bar{\mu}_j$, shifting by -0.5, scaling by $r$, and adding the voxel centroid $\text{Center}_j$:
++$$ \mu_j = r \cdot (\sigma(\bar{\mu}_j) - 0.5) + \text{Center}_j $$
++where $r$ is the scaling factor for the Gaussian center offset, set to 3 times the voxel size [S2]. The sigmoid activation restricts the learnable offset to a localized neighborhood; the -0.5 shift facilitates symmetrical, bi-directional movement from the voxel center [S2].
+ 
+ ### GS-LRM / Long-LRM
+-Predicts 3D Gaussians directly from input, bypassing the triplane-to-Gaussians conversion step, resulting in faster downstream rendering [S3, unofficial].
++Predict 3D Gaussians directly (not triplane $\to$ Gaussians). Faster downstream rendering [S3, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time and Memory Complexity:** Uses sparse grids and occupancy caching to reduce memory usage compared to dense voxel grids [S1, unofficial]. Complexity scales with `mpi_depth` and grid resolution [S1, unofficial].
+-*   **Measured Performance:** Supports sparse grids and occupancy caching, improving efficiency over dense voxel methods like DVGO [S1, unofficial].
+-*   **Scaling:** Scales with `mpi_depth` and grid resolution. The `scale_volume_grid` function handles dynamic resolution changes when `world_size` product $\le 256^3$ [S1, unofficial].
+-*   **Strengths:** Efficient volume rendering with MPI, sparse grid support, occupancy caching for dynamic scenes [S1, unofficial].
+-*   **Limitations:** Requires careful tuning of `mpi_depth` and grid resolution [S1, unofficial].
++*   **Time Complexity:** Depends on the number of sampled points per ray and the depth of the color MLP. Sparse grids reduce the number of active voxels queried.
++*   **Memory Complexity:** Proportional to the size of the density grid, feature grid, and mask cache. Sparse grids significantly reduce memory usage compared to dense grids [S1, unofficial].
++*   **Measured Performance:** Not given in the sources.
++*   **Scaling:** Supports sparse grids and occupancy caching to handle large scenes [S1, unofficial].
++*   **Strengths:** Efficient volume rendering with MPI layers; sparse grid support for memory efficiency; occupancy caching for faster training [S1, unofficial].
++*   **Limitations:** Requires iterative optimization; memory usage can be high for dense grids [S1, unofficial].
++*   **When to use:** When memory efficiency is critical and the scene can be represented sparsely; when MPI layers are beneficial for depth representation [S1, unofficial].
++*   **When not:** When real-time feed-forward prediction is required; when the scene is dense and sparse representation is inefficient [S1, unofficial][G].
+ 
+ ## Background
+-Originated in the context of neural rendering, specifically as an improvement over DVGO [S1, unofficial]. It combines voxel-based density with MPI depth layers to enhance rendering efficiency and quality [S1, unofficial].
++Originated in the kakaobrain/nerf-factory repository [S1, unofficial]. It combines voxel-based density representation with Multi-Plane Image (MPI) depth layers for efficient volume rendering [S1, unofficial]. It is a variant of DirectMPIGO [S1, unofficial].
+ 
+ ## Sources

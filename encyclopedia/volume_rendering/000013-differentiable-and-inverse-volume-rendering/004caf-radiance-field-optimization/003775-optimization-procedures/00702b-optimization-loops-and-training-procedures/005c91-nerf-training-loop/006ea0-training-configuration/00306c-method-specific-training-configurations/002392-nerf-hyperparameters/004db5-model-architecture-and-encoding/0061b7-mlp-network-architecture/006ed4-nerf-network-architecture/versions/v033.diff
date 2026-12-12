@@ -1,0 +1,136 @@
+--- v032.md
++++ v033.md
+@@ -4,67 +4,75 @@
+ 
+ ## Overview
+-The NeRF Network Architecture is a fully-connected ResNet-based function $f$ that maps spatial coordinates and view directions to volume density and color. It solves the problem of representing continuous radiance fields from discrete input views by predicting per-point attributes for volumetric rendering [S1]. It is distinguished from standard single-view NeRFs by its ability to aggregate features from multiple source views using average pooling, enabling arbitrary view counts as input [S1]. It differs from hash-grid variants like Instant-NGP by using a pure ResNet structure without spatial hashing in its primary definition [S1], though hybrid implementations exist [S2].
++The NeRF Network Architecture is a fully-connected ResNet-based function $f$ that maps spatial coordinates and encoded features to volume density and color [S1]. It solves the problem of representing continuous radiance fields from discrete input views by predicting per-point attributes for volumetric rendering [S1]. It is distinguished from standard single-view NeRFs by its ability to aggregate features from multiple source views using average pooling, enabling arbitrary view counts as input [S1]. A hybrid variant replaces the initial feature extraction with a hash grid encoder followed by an MLP [S2].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** Spatial coordinates $\mathbf{x} \in \mathbb{R}^3$, view direction $\mathbf{v} \in \mathbb{R}^3$, and aggregated feature vectors from $N$ source views.
+-*   **Output:** Volume density $\sigma \in \mathbb{R}$ and RGB color $\mathbf{c} \in \mathbb{R}^3$.
++*   **Input:** Spatial coordinates $\mathbf{x} \in \mathbb{R}^3$, view direction $\mathbf{v} \in \mathbb{R}^3$, and aggregated feature vectors from $N$ source views [S1, S2].
++*   **Output:** Volume density $\sigma \in \mathbb{R}$ and RGB color $\mathbf{c} \in \mathbb{R}^3$ [S1, S2].
+ 
+ **Data Structures:**
+-1.  **ResNet Blocks:** 5 blocks, each with width 512.
++1.  **ResNet Blocks:** 5 blocks, each with width 512 [S1].
+ 2.  **Linear Layers:** Fully connected layers followed by ReLU activations [S1].
+ 3.  **Hash Grid Encoder (Hybrid Variant):** 16 levels, coarse resolution 16, finest resolution 2048, 2 feature dimensions per entry [S2].
+ 4.  **MLP (Hybrid Variant):** 4 fully-connected layers with residual connections, SiLU activations, 4-channel output [S2].
++5.  **Background Module:** 3 fully-connected layers conditioning on ray direction [S2].
+ 
+ **Numbered Steps:**
+-1.  **Feature Extraction:** For each source view, extract features using a backbone network (e.g., ResNet) [S1].
+-2.  **Aggregation:** After block 3 of the feature extractor, aggregate features across all source views using an average-pooling operation to handle arbitrary numbers of views [S1].
++1.  **Feature Extraction:** Process source views through a backbone network (e.g., ImageNet-pretrained ResNet) [S1].
++2.  **Aggregation:** After block 3, aggregate features across all source views using an average-pooling operation to handle arbitrary view counts [S1].
+ 3.  **Coordinate Encoding:** Encode spatial coordinates $\mathbf{x}$ and view direction $\mathbf{v}$ using positional encoding $\gamma$ with 6 exponentially increasing frequencies [S1].
+-4.  **Network Forward Pass:**
+-    *   Pass encoded coordinates and aggregated features through the ResNet blocks [S1].
+-    *   *Hybrid Variant:* Query the hash grid encoder with $\mathbf{x}$ to get features, then pass through the MLP [S2].
+-5.  **Activation:** Apply Sigmoid activation to the density output to constrain it to $[0, 1]$ before volumetric rendering [S2].
++4.  **Network Forward Pass:** Pass encoded coordinates and aggregated features through the ResNet blocks [S1]. In the hybrid variant, query the hash grid encoder with $\mathbf{x}$ to get features, then pass through the MLP [S2].
++5.  **Activation:** Apply Sigmoid activation to the density output before volumetric rendering [S2].
+ 6.  **Background Module:** Condition on ray direction $\mathbf{v}$ using a separate module with three fully-connected layers to model background scene properties [S2].
+ 
+ **Pseudocode:**
+ ```python
+-def nerf_forward(x, v, view_features):
+-    """
+-    x: (3,) spatial coordinates
+-    v: (3,) view direction
+-    view_features: (N, C) aggregated features from N views
+-    """
++import math
++
++def positional_encoding(x, num_frequencies=6):
++    out = []
++    for i in range(num_frequencies):
++        freq = 2.0 ** i * math.pi
++        out.append(math.sin(freq * x))
++        out.append(math.cos(freq * x))
++    return out
++
++def fc_relu(input_vec, weight, bias):
++    out = [sum(w * inp for w, inp in zip(row, input_vec)) + b for row, b in zip(weight, bias)]
++    return [max(0.0, v) for v in out]
++
++def nerf_forward(x, v, view_features, W_resnet, b_resnet, W_out, b_out):
+     # 1. Aggregate features across views (PixelNeRF style)
+-    # view_features is assumed to be aggregated via average pooling after block 3
+-    aggregated_features = torch.mean(view_features, dim=0) 
+-    
++    num_views = len(view_features)
++    feat_dim = len(view_features[0])
++    aggregated = [sum(view_features[i][j] for i in range(num_views)) / num_views for j in range(feat_dim)]
++
+     # 2. Positional Encoding
+-    # gamma denotes positional encoding with 6 exponentially increasing frequencies
+     x_encoded = positional_encoding(x, num_frequencies=6)
+     v_encoded = positional_encoding(v, num_frequencies=6)
+-    
+-    # 3. ResNet Forward Pass
+-    # 5 ResNet blocks, width 512
+-    h = linear_relu_block(x_encoded, aggregated_features)
+-    for i in range(5):
+-        h = resnet_block(h)
+-        
++
++    # 3. ResNet Forward Pass (5 blocks, width 512)
++    h = x_encoded + aggregated
++    for _ in range(5):
++        h = fc_relu(h, W_resnet, b_resnet)
++        h = [h[i] + residual[i] for i, residual in enumerate(h)] # Residual connection
++
+     # 4. Output Prediction
+     # Output: density (1 channel) and color (3 channels)
+-    density_raw, color = output_layer(h)
+-    
++    out = fc_relu(h, W_out, b_out)
++    density_raw = out[0]
++    color = out[1:4]
++
+     # 5. Density Activation
+-    density = torch.sigmoid(density_raw)
+-    
++    density = 1.0 / (1.0 + math.exp(-density_raw)) # Sigmoid
++
+     return density, color
+ 
+-def background_module(v):
+-    """
+-    Conditions on ray direction for background scene.
+-    """
++def background_module(v, W_bg, b_bg):
++    # Conditions on ray direction for background scene
+     v_encoded = positional_encoding(v, num_frequencies=6)
+-    h = linear_relu_block(v_encoded)
+-    for i in range(3):
+-        h = linear_relu_block(h)
++    h = v_encoded
++    for _ in range(3):
++        h = fc_relu(h, W_bg, b_bg)
+     return h
+ ```
+@@ -100,14 +108,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of ResNet blocks and width. Aggregation is $O(N)$ where $N$ is the number of views [S1].
+-*   **Memory Complexity:** Proportional to the number of parameters in the ResNet (5 blocks $\times$ 512 width) [S1]. Hash grid variants add memory proportional to grid size [S2].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Performance:** Achieves high image quality metrics (PSNR, SSIM) on synthetic datasets [S1].
+ *   **Strengths:** Handles arbitrary numbers of input views; robust feature aggregation [S1].
+-*   **Limitations:** Computationally expensive for high-resolution features; not tuned extensively due to cost [S1].
++*   **Limitations:** Computationally expensive; not tuned extensively due to cost [S1].
+ *   **When to Use:** Multi-view reconstruction with varying numbers of input images [S1].
+-*   **When Not to Use:** Real-time rendering without acceleration structures; single-view reconstruction without sufficient context [S1].
++*   **When Not to Use:** Not given in the sources.
+ 
+ ## Background
+-Originated in the pixelNeRF paper (2021) by Wang et al., which extended NeRF to handle one or few images by using a ResNet architecture to aggregate features from source views [S1]. The hash-grid variant was later introduced in NeuralLift-360 (2023) to improve training speed and memory efficiency [S2].
++Originated in the pixelNeRF paper (2021) by Wang et al., which extended NeRF to handle one or few images by using a ResNet architecture to aggregate features from source views [S1]. A hybrid implementation using a hash grid encoder and MLP was later adopted in NeuralLift-360 (2023) to speed up training [S2].
+ 
+ ## Sources

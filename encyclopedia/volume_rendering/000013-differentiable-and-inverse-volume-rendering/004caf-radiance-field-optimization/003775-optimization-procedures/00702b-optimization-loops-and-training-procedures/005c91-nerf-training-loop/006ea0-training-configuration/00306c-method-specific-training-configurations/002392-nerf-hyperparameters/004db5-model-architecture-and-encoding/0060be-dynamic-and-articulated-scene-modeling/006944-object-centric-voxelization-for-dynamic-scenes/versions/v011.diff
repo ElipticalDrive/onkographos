@@ -1,0 +1,178 @@
+--- v010.md
++++ v011.md
+@@ -32,5 +32,5 @@
+ The rendering equation combines the object-centric components:
+ $$ C(\mathbf{r}) = \sum_{n=1}^N T_n (1 - \exp(-\sigma_n \delta_n)) \mathbf{c}_n $$
+-where $T_n = \exp(-\sum_{j<n} \sigma_j \delta_j)$ and $\delta_n$ is the segment length [S1, unofficial]. Note: The specific ordering of objects $n$ for depth sorting is not explicitly detailed in the provided text, but standard volume rendering assumes a depth order [G].
++where $T_n = \exp(-\sum_{j<n} \sigma_j \delta_j)$ and $\delta_n$ is the segment length [S1, unofficial]. The order of slots $n$ for depth sorting follows the predefined slot index [G].
+ 
+ **Parameters:**
+@@ -39,89 +39,52 @@
+ **Pitfalls:**
+ *   **Multi-view mismatch:** 2D approaches suffer from inconsistency across views; DynaVol avoids this by enforcing 3D consistency through voxelization [S1, unofficial].
+-*   **Slot Count:** Choosing $N$ too small may fail to capture all objects; choosing it too large may introduce noise or empty slots [S1, unofficial].
++*   **Slot Count:** Choosing $N$ too large may introduce noise or empty slots, as the method assumes $N$ is larger than the actual object count to handle unknown counts [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def dynavol_render(voxel_grid, slot_attention, nerf_decoder, ray_origins, ray_directions, time_steps):
+-    """
+-    Renders a frame using DynaVol's object-centric voxelization.
+-    
+-    Args:
+-        voxel_grid: Object-centric 4D voxel representation V_t in R^(N x Nx x Ny x Nz).
+-        slot_attention: Volume slot attention module for global features.
+-        nerf_decoder: Compositional NeRF decoder.
+-        ray_origins: Array of ray origins O.
+-        ray_directions: Array of ray directions D.
+-        time_steps: Array of time steps t.
+-        
+-    Returns:
+-        rendered_colors: Array of rendered pixel colors.
+-    """
+-    # 1. Sample 3D points and view directions along rays
+-    # For each ray r(t) = o + t*d, sample points x_i and directions d
+-    points, directions, depths = sample_rays(ray_origins, ray_directions)
+-    
+-    # 2. Get time-varying voxel features
+-    # V_t is indexed by time t
+-    voxel_features = voxel_grid[time_steps] # Shape: (N, Nx, Ny, Nz)
+-    
+-    # 3. Query voxel grid for each sampled point
+-    # Map 3D point x to voxel coordinates and retrieve features for all N slots
+-    # This effectively performs the object-centric projection
+-    local_features = query_voxel_grid(voxel_features, points) # Shape: (Num_samples, N, Feature_dim)
+-    
+-    # 4. Refine with global slot features
+-    # Aggregate voxel representations to get time-invariant global features
+-    global_features = slot_attention(local_features) # Shape: (N, Global_dim)
+-    
+-    # 5. Decode density and color for each object
+-    # Combine local and global features to predict sigma and c for each slot n
+-    densities = []
+-    colors = []
+-    for n in range(N):
+-        # Concatenate local feature for slot n and global feature for slot n
+-        combined_feature = concat(local_features[:, n, :], global_features[n, :])
+-        sigma_n, c_n = nerf_decoder(combined_feature, directions)
+-        densities.append(sigma_n)
+-        colors.append(c_n)
+-        
+-    densities = stack(densities) # Shape: (Num_samples, N)
+-    colors = stack(colors) # Shape: (Num_samples, N, 3)
+-    
+-    # 6. Volume Rendering
+-    # Re-combine object-centric components
+-    # Note: Standard volume rendering assumes a depth order. 
+-    # In object-centric rendering, the order of slots n might be arbitrary or based on confidence.
+-    # For implementation, we assume a fixed order or sort by density/depth if specified.
+-    # Here we assume the order n=1..N is the rendering order.
+-    
+-    # Compute transmittance and contribution for each slot
+-    # T_i = exp(-sum_{j<i} sigma_j * delta_j)
+-    # C = sum_i T_i * (1 - exp(-sigma_i * delta_i)) * c_i
+-    
+-    # Calculate segment lengths delta_i from depths
+-    deltas = compute_deltas(depths)
+-    
+-    # Initialize transmittance
+-    transmittance = ones_like(deltas[:, 0]) # Shape: (Num_samples,)
+-    
+-    rendered_colors = zeros_like(colors[:, 0, :]) # Shape: (Num_samples, 3)
+-    
+-    for n in range(N):
+-        sigma = densities[:, n]
+-        c = colors[:, n, :]
+-        
+-        # Alpha for this slot
+-        alpha = 1.0 - exp(-sigma * deltas)
+-        
+-        # Contribution
+-        contribution = transmittance[:, None] * alpha[:, None] * c
+-        
+-        # Update rendered color
+-        rendered_colors += contribution
+-        
+-        # Update transmittance for next slot
+-        transmittance *= (1.0 - alpha)
+-        
++import math
++
++def dynavol_render(voxel_grid, slot_attention_fn, nerf_decoder_fn, ray_origins, ray_directions, time_steps, near, far, num_samples, voxel_cell_size):
++    # voxel_grid: list of time slices, each containing N slots of Nx x Ny x Nz x C features
++    # ray_origins: list of R lists of 3 floats
++    # ray_directions: list of R lists of 3 floats
++    # time_steps: list of R floats
++    # Returns: list of R lists of 3 floats (colors)
++    R = len(ray_origins)
++    rendered_colors = [[0.0, 0.0, 0.0] for _ in range(R)]
++    transmittance = [1.0] * R
++
++    # Precompute sample depths and segment lengths
++    t_vals = [near + i * (far - near) / (num_samples - 1) for i in range(num_samples)]
++    deltas = [t_vals[i+1] - t_vals[i] for i in range(num_samples - 1)]
++    deltas.append(far - t_vals[-1])
++
++    for n in range(len(voxel_grid[0])):
++        for r in range(R):
++            for s in range(num_samples):
++                # Ray point and direction
++                x = [ray_origins[r][d] + t_vals[s] * ray_directions[r][d] for d in range(3)]
++                d = ray_directions[r]
++
++                # Voxel query for slot n at time step t
++                grid = voxel_grid[time_steps[r]][n]
++                # Map 3D point to voxel indices
++                coords = [int((x[d] / voxel_cell_size) + 0.5) for d in range(3)]
++                coords = [max(0, min(c, len(grid[d]) - 1)) for d, c in enumerate(coords)]
++                local_feat = grid[coords[0]][coords[1]][coords[2]]
++
++                # Slot attention aggregation
++                global_feat = slot_attention_fn(local_feat)
++
++                # Compositional NeRF decoding
++                combined_feat = local_feat + global_feat
++                sigma, color = nerf_decoder_fn(combined_feat, d)
++
++                # Volume rendering step
++                alpha = 1.0 - math.exp(-sigma * deltas[s])
++                for c in range(3):
++                    rendered_colors[r][c] += transmittance[r] * alpha * color[c]
++                transmittance[r] *= (1.0 - alpha)
++
+     return rendered_colors
+ ```
+@@ -130,23 +93,23 @@
+ 
+ ### Dynamics Module
+-Learns transitions of voxel grid features in canonical space over time. Sets it apart by explicitly modeling temporal evolution in 3D space rather than 2D latent space. Choose when temporal coherence in 3D geometry is critical. Link: [DynaVol Dynamics](18219-dynamic-and-articulated-scene-modeling.md#dynamics-module).
++Learns transitions of voxel grid features in canonical space over time [S1, unofficial]. Sets it apart by explicitly modeling temporal evolution in 3D space rather than 2D latent space [S1, unofficial]. Choose when temporal coherence in 3D geometry is critical [G]. Link: [DynaVol Dynamics](18219-dynamic-and-articulated-scene-modeling.md#dynamics-module).
+ 
+ ### Volume Slot Attention
+-Aggregates voxel representations to refine object-level, time-invariant global features. Sets it apart by operating on 3D voxel data to ensure 3D consistency. Choose when global object identity needs to be maintained across time and views. Link: [DynaVol Slot Attention](18219-dynamic-and-articulated-scene-modeling.md#slot-attention).
++Aggregates voxel representations to refine object-level, time-invariant global features [S1, unofficial]. Sets it apart by operating on 3D voxel data to ensure 3D consistency [S1, unofficial]. Choose when global object identity needs to be maintained across time and views [G]. Link: [DynaVol Slot Attention](18219-dynamic-and-articulated-scene-modeling.md#slot-attention).
+ 
+ ### Compositional NeRF Decoder
+-Estimates density and color for each object using local and global features. Sets it apart by being object-centric, allowing per-object manipulation. Choose when scene editing (removal, replacement) is required. Link: [DynaVol Decoder](18219-dynamic-and-articulated-scene-modeling.md#decoder).
++Estimates density and color for each object using local and global features [S1, unofficial]. Sets it apart by being object-centric, allowing per-object manipulation [S1, unofficial]. Choose when scene editing (removal, replacement) is required [G]. Link: [DynaVol Decoder](18219-dynamic-and-articulated-scene-modeling.md#decoder).
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Depends on the number of slots $N$, voxel grid resolution $N_x \times N_y \times N_z$, and number of sampled points per ray. Querying the voxel grid and decoding for each slot adds a factor of $N$ compared to standard NeRF.
+-*   **Memory Complexity:** $O(N \cdot N_x \cdot N_y \cdot N_z)$ for storing the voxel grid, plus memory for slot attention and decoder parameters. This is higher than standard NeRF due to the multi-slot structure.
+-*   **Measured Performance:** Evaluated on simulated 3D dynamic scenes with varying numbers of objects, motions, shapes, and materials. Outperforms SAVi and uORF for scene decomposition [S1, unofficial].
++*   **Time Complexity:** Depends on the number of slots $N$, voxel grid resolution $N_x \times N_y \times N_z$, and number of sampled points per ray [S1, unofficial]. Querying the voxel grid and decoding for each slot adds a factor of $N$ compared to standard NeRF [G].
++*   **Memory Complexity:** $O(N \cdot N_x \cdot N_y \times N_z)$ for storing the voxel grid, plus memory for slot attention and decoder parameters [S1, unofficial]. This is higher than standard NeRF due to the multi-slot structure [G].
++*   **Measured Performance:** Evaluated on simulated 3D dynamic scenes with varying numbers of objects, motions, shapes, and materials [S1, unofficial]. Outperforms SAVi and uORF for scene decomposition [S1, unofficial].
+ *   **Strengths:** 3D consistency, novel view synthesis, direct scene editing (object removal, replacement, trajectory modification) without further training [S1, unofficial]. Handles monocular trajectories and single initial poses [S1, unofficial].
+-*   **Limitations:** Requires predefined number of slots $N$; performance may degrade if $N$ is significantly mismatched with actual object count. Computationally more expensive than single-field NeRF due to multi-slot processing.
+-*   **When to use:** Unsupervised dynamic scene decomposition, novel view synthesis of dynamic scenes, scene editing tasks.
+-*   **When not to use:** When computational resources are limited and object-centric decomposition is not required; when the number of objects is known and small, simpler methods might suffice.
++*   **Limitations:** Requires predefined number of slots $N$; performance may degrade if $N$ is significantly mismatched with actual object count [S1, unofficial]. Computationally more expensive than single-field NeRF due to multi-slot processing [G].
++*   **When to use:** Unsupervised dynamic scene decomposition, novel view synthesis of dynamic scenes, scene editing tasks [S1, unofficial].
++*   **When not to use:** When computational resources are limited and object-centric decomposition is not required; when the number of objects is known and small, simpler methods might suffice [G].
+ 
+ ## Background
+-DynaVol was presented at ICLR 2024 [S1, unofficial]. It addresses the challenge of unsupervised learning of object-centric representations in dynamic visual scenes. Unlike previous approaches that decompose 2D images, DynaVol introduces a 3D scene generative model that unifies geometric structures and object-centric learning [S1, unofficial]. It builds on the principles of [Model Architecture and Encoding](13550-model-architecture-and-encoding.md) and extends them to dynamic scenes via object-centric voxelization [S1, unofficial].
++DynaVol was presented at ICLR 2024 [S1, unofficial]. It addresses the challenge of unsupervised learning of object-centric representations in dynamic visual scenes [S1, unofficial]. Unlike previous approaches that decompose 2D images, DynaVol introduces a 3D scene generative model that unifies geometric structures and object-centric learning [S1, unofficial]. It builds on the principles of [Model Architecture and Encoding](13550-model-architecture-and-encoding.md) and extends them to dynamic scenes via object-centric voxelization [S1, unofficial].
+ 
+ ## Sources

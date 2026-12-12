@@ -1,0 +1,251 @@
+--- v003.md
++++ v004.md
+@@ -8,10 +8,11 @@
+ ## How it works
+ **Inputs:**
+-- `volume`: 3D volume data in a bricked layout with a 1-voxel zero border [S1, unofficial].
++- `volume`: 3D volume data in a bricked layout with a 1-voxel zero border on every side [S1, unofficial].
+ - `sources`: Tensor of shape `[V, 3]` containing source positions for $V$ views [S1, unofficial].
+ - `detectors`: Tensor of shape `[R, 3]` containing detector element positions for $R$ rays [S1, unofficial].
+ - `box`: Array of 12 floats: `[cx, cy, cz, hx, hy, hz, inv_vx, inv_vy, inv_vz, cx_stored, cy_stored, cz_stored]` defining the volume center, half-extents, inverse voxel spacing, and stored coordinate of the center [S1, unofficial].
+-- `grad`: Tensor of shape `[R, C]` containing the upstream gradients of the projection loss with respect to the forward projection outputs for $C$ channels [S1, unofficial].
++- `grad`: Tensor of shape `[R, C]` containing upstream gradients for $C$ channels [S1, unofficial].
+ - `n`: Number of sample points along each ray [S1, unofficial].
++- `view_indices`: Array of shape `[R]` mapping each ray to its corresponding view index [S1, unofficial].
+ 
+ **Outputs:**
+@@ -35,7 +36,9 @@
+ 
+ 1.  **Initialization**: For each thread processing a ray $r$ and channel $c$:
+-    - Fetch gradient $g = \text{grad}[r][c]$. If $g == 0$, skip.
+-    - Construct `ConeRay` from `sources` and `detectors` using `cone_ray()`. If the ray is invalid (misses volume or zero length), skip.
+-    - Initialize accumulators: $F = 0$, $G[3] = \{0, 0, 0\}$, $M[3] = \{0, 0, 0\}$, and `loaded` index = `0xffffffff`.
++    - Fetch gradient $g = \text{grad}[r][c]$ [S1, unofficial].
++    - If any $g[c] \neq 0$, proceed; otherwise skip [S1, unofficial].
++    - Construct `ConeRay` from `sources` and `detectors` using `cone_ray()` [S1, unofficial].
++    - If the ray is invalid (misses volume or zero length), skip [S1, unofficial].
++    - Initialize accumulators: $F = 0$, $G[3] = \{0, 0, 0\}$, $M[3] = \{0, 0, 0\}$, and `loaded` index = `0xffffffff` [S1, unofficial].
+ 
+ 2.  **Ray Sampling Loop**: For $k$ from $0$ to $n-1$:
+@@ -43,9 +46,9 @@
+       $$ p_x = px + k \cdot sx, \quad p_y = py + k \cdot sy, \quad p_z = pz + k \cdot sz $$
+     - Determine the 8-voxel stencil index. If `s.index != loaded`:
+-      - Fetch the 8 voxel values from the volume at the stencil corners.
+-      - Store them in a temporary buffer $v[q]$.
+-      - Set `loaded = s.index`.
++      - Fetch the 8 voxel values from the volume at the stencil corners [S1, unofficial].
++      - Store them in a temporary buffer $v[q]$ [S1, unofficial].
++      - Set `loaded = s.index` [S1, unofficial].
+     - Compute trilinear interpolation value $f$ and its spatial derivatives $f_x, f_y, f_z$ with respect to the sample position [S1, unofficial].
+-    - Compute weight $w = (k + 0.5) / n$.
++    - Compute weight $w = (k + 0.5) / n$ [S1, unofficial].
+     - Accumulate:
+       $$ F \leftarrow F + f $$
+@@ -54,5 +57,5 @@
+ 
+ 3.  **Geometry Gradient Calculation**:
+-    - Let $E = (ex, ey, ez)$, $L = length$, $\tau_e = entry / L$, $\tau_x = exit / L$, $\delta = \tau_x - \tau_e$, and $step = weight$.
++    - Let $E = (ex, ey, ez)$, $L = length$, $\tau_e = entry / L$, $\tau_x = exit / L$, $\delta = \tau_x - \tau_e$, and $step = weight$ [S1, unofficial].
+     - Scale $G$ and $M$ by the box inverse voxel spacing components (indices 6, 7, 8 in `box`) [S1, unofficial].
+     - Compute dot products:
+@@ -78,6 +81,6 @@
+ 
+ 5.  **Output and Reduction**:
+-    - Write `grad_detectors[3*r + a] = gd[a]` for active rays.
+-    - Reduce $gs[a]$ across the warp using shuffle operations.
++    - Write `grad_detectors[3*r + a] = gd[a]` for active rays [S1, unofficial].
++    - Reduce $gs[a]$ across the warp using shuffle operations [S1, unofficial].
+     - If the thread is the first in the warp and the total sum is non-zero, `atomicAdd` to `grad_sources[3*view + a]` [S1, unofficial].
+ 
+@@ -85,5 +88,7 @@
+ 
+ ```python
+-def cone_geometry_grad(volume, sources, detectors, box, grad, n):
++import math
++
++def cone_geometry_grad(volume, sources, detectors, box, grad, n, view_indices):
+     """
+     Computes gradients w.r.t source and detector positions.
+@@ -94,9 +99,13 @@
+     grad: [R, C]
+     n: int
++    view_indices: [R]
+     """
+-    grad_sources = torch.zeros_like(sources)
+-    grad_detectors = torch.zeros_like(detectors)
++    V = len(sources)
++    R = len(detectors)
++    C = grad.shape[1]
+     
+-    # Precompute box constants
++    grad_sources = [[0.0, 0.0, 0.0] for _ in range(V)]
++    grad_detectors = [[0.0, 0.0, 0.0] for _ in range(R)]
++    
+     cx, cy, cz = box[0], box[1], box[2]
+     hx, hy, hz = box[3], box[4], box[5]
+@@ -104,76 +113,60 @@
+     cx_s, cy_s, cz_s = box[9], box[10], box[11]
+     
+-    # Helper: Clip ray against box
+     def clip_ray(source, detector):
+         sx, sy, sz = source
+-        dx, dy, dz = detector - source
+-        L = np.linalg.norm(dx, dy, dz)
++        dx, dy, dz = detector[0] - sx, detector[1] - sy, detector[2] - sz
++        L = math.sqrt(dx*dx + dy*dy + dz*dz)
+         if L <= 0: return None
+-        
+         ux, uy, uz = dx/L, dy/L, dz/L
+         ox, oy, oz = sx - cx, sy - cy, sz - cz
+-        
+-        entry = 0.0
+-        exit = L
+-        entry_axis = -1
+-        exit_axis = -1
++        entry, exit_t = 0.0, L
++        entry_axis, exit_axis = -1, -1
+         missed = False
+-        
+         for axis, origin, direction, half in [(0, ox, ux, hx), (1, oy, uy, hy), (2, oz, uz, hz)]:
+-            if abs(direction) > 1e-7:
+-                t0 = (-half - origin) / direction
+-                t1 = (half - origin) / direction
+-                lower, upper = min(t0, t1), max(t0, t1)
++            if abs(direction) > 1.1920929e-7:
++                t0, t1 = (-half - origin)/direction, (half - origin)/direction
++                lower, upper = (t0, t1) if t0 < t1 else (t1, t0)
+                 if lower > entry:
+-                    entry = lower
+-                    entry_axis = axis
+-                if upper < exit:
+-                    exit = upper
+-                    exit_axis = axis
++                    entry, entry_axis = lower, axis
++                if upper < exit_t:
++                    exit_t, exit_axis = upper, axis
+             elif abs(origin) > half:
+                 missed = True
+-        
+-        if missed or (exit - entry) <= 0:
+-            return None
+-            
+-        span = exit - entry
++        if missed or (exit_t - entry) <= 0: return None
++        span = exit_t - entry
+         weight = span / n
+-        
+-        # First sample point in stored voxel coords
+         first_t = entry + 0.5 * weight
+         px = (first_t * ux + ox) * inv_vx + cx_s
+         py = (first_t * uy + oy) * inv_vy + cy_s
+         pz = (first_t * uz + oz) * inv_vz + cz_s
+-        
+         sx_step = weight * ux * inv_vx
+         sy_step = weight * uy * inv_vy
+         sz_step = weight * uz * inv_vz
+-        
+-        return {
+-            'px': px, 'py': py, 'pz': pz,
+-            'sx': sx_step, 'sy': sy_step, 'sz': sz_step,
+-            'weight': weight,
+-            'entry': entry, 'exit': exit, 'length': L,
+-            'ex': ux, 'ey': uy, 'ez': uz,
+-            'entry_axis': entry_axis, 'exit_axis': exit_axis
+-        }
+-
+-    # Helper: Trilinear derivative
++        return {'px': px, 'py': py, 'pz': pz, 'sx': sx_step, 'sy': sy_step, 'sz': sz_step,
++                'weight': weight, 'entry': entry, 'exit': exit_t, 'length': L,
++                'ex': ux, 'ey': uy, 'ez': uz, 'entry_axis': entry_axis, 'exit_axis': exit_axis}
++
+     def trilinear_derivs(v, x, y, z):
+         # v is [2,2,2] tensor of voxel values
+-        # Returns f, fx, fy, fz
+-        # Standard trilinear interpolation derivatives
+-        # ... implementation details omitted for brevity, assumed standard ...
+-        pass
+-
+-    # Process rays
++        dx, dy, dz = x - math.floor(x), y - math.floor(y), z - math.floor(z)
++        # Precompute weights
++        w000 = (1-dx)*(1-dy)*(1-dz)
++        w100 = dx*(1-dy)*(1-dz)
++        w010 = (1-dx)*dy*(1-dz)
++        w110 = dx*dy*(1-dz)
++        w001 = (1-dx)*(1-dy)*dz
++        w101 = dx*(1-dy)*dz
++        w011 = (1-dx)*dy*dz
++        w111 = dx*dy*dz
++        f = (w000*v[0][0][0] + w100*v[1][0][0] + w010*v[0][1][0] + w110*v[1][1][0] +
++             w001*v[0][0][1] + w101*v[1][0][1] + w011*v[0][1][1] + w111*v[1][1][1])
++        fx = (w100-v[0][0][0] + w110-v[0][1][0] + w101-v[0][0][1] + w111-v[0][1][1])
++        fy = (w010-v[0][0][0] + w110-v[1][0][0] + w011-v[0][0][1] + w111-v[1][0][1])
++        fz = (w001-v[0][0][0] + w101-v[1][0][0] + w011-v[0][1][0] + w111-v[1][1][0])
++        return f, fx, fy, fz
++
+     for r in range(R):
+         det = detectors[r]
+-        # Find which view this detector belongs to? 
+-        # In the kernel, detectors are per-ray, sources are per-view.
+-        # The mapping is implicit in the batch structure or explicit in 'view' index.
+-        # Assuming 'view' is passed or derived. For simplicity, assume view index is known.
+-        view_idx = r // (W * H) # Example mapping, actual depends on layout
+-        
++        view_idx = view_indices[r]
+         src = sources[view_idx]
+         ray = clip_ray(src, det)
+@@ -186,25 +179,22 @@
+         
+         for k in range(n):
+-            # Sample position
+             px = ray['px'] + k * ray['sx']
+             py = ray['py'] + k * ray['sy']
+             pz = ray['pz'] + k * ray['sz']
+             
+-            # Get stencil index and fetch voxels
+-            # ... logic to get 8 voxels based on px, py, pz ...
+-            # v = fetch_voxels(px, py, pz)
+-            
+-            # Compute f, fx, fy, fz
+-            # f, fx, fy, fz = trilinear_derivs(v, px, py, pz)
+-            
++            # Stencil index calculation (simplified for pseudocode)
++            x0, y0, z0 = int(math.floor(px)), int(math.floor(py)), int(math.floor(pz))
++            stencil_idx = (z0 * volume.shape[1] + y0) * volume.shape[0] + x0
++            if stencil_idx != loaded_idx:
++                # Fetch 8 voxels from volume at stencil corners
++                v = [[[[volume[x][y][z] for z in range(z0, z0+2)] for y in range(y0, y0+2)] for x in range(x0, x0+2)]]
++                loaded_idx = stencil_idx
++            
++            f, fx, fy, fz = trilinear_derivs(v, px, py, pz)
+             w = (k + 0.5) / n
+             
+             F += f
+-            G[0] += fx
+-            G[1] += fy
+-            G[2] += fz
+-            M[0] += w * fx
+-            M[1] += w * fy
+-            M[2] += w * fz
++            G[0] += fx; G[1] += fy; G[2] += fz
++            M[0] += w * fx; M[1] += w * fy; M[2] += w * fz
+             
+         # Scale G and M by inverse voxel spacing
+@@ -244,5 +234,7 @@
+                 
+         grad_detectors[r] = gd
+-        grad_sources[view_idx] += gs # Atomic add in kernel
++        grad_sources[view_idx][0] += gs[0]
++        grad_sources[view_idx][1] += gs[1]
++        grad_sources[view_idx][2] += gs[2]
+         
+     return grad_sources, grad_detectors
+@@ -266,6 +258,6 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity**: Linear with respect to the number of rays $R$, views $V$, and samples $n$. The kernel launch bounds are set to 128 threads [S1, unofficial].
+-- **Memory Complexity**: Linear with respect to the volume size and batch size. Bricks of $4 \times 4 \times 4$ voxels are used to keep 8 voxels in one or two 256-byte blocks [S1, unofficial].
++- **Time Complexity**: Linear with respect to the number of rays $R$, views $V$, and samples $n$ [S1, unofficial]. The kernel launch bounds are set to 128 threads [S1, unofficial].
++- **Memory Complexity**: Linear with respect to the volume size and batch size [S1, unofficial]. Bricks of $4 \times 4 \times 4$ voxels are used to keep 8 voxels in one or two 256-byte blocks [S1, unofficial].
+ - **Performance**: On an RTX 2080 Ti, for a $512 \times 512$ resolution, batch 4, 360 views, the CUDA exact backend performs the adjoint in ~1.963 ms (Parallel) or ~2.983 ms (Fan) [S1, unofficial].
+ - **Strengths**: Exact adjoint of the forward projection; efficient memory access via bricked layout and vector loads for interleaved channels [S1, unofficial].

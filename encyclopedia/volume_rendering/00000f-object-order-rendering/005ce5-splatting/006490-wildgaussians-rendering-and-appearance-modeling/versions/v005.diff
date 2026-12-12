@@ -1,0 +1,168 @@
+--- v004.md
++++ v005.md
+@@ -87,5 +87,5 @@
+ ### Training Objective
+ 
+-The total loss combines color fidelity and uncertainty weighting.
++The total loss combines color fidelity and uncertainty weighting [S1].
+ 
+ **1. Color Loss**
+@@ -128,9 +128,11 @@
+ import torch.nn.functional as F
+ 
+-def project_3d_to_2d(mu_3d, cov_3d, W, J):
++def project_3d_to_2d(mu_3d, cov_3d, J):
+     """Project 3D Gaussian to 2D image plane using affine approximation."""
+-    mu_2d = (W @ torch.cat([mu_3d, torch.tensor([1.0])]).unsqueeze(0)).squeeze(0)[:2]
++    # mu_2d is obtained by projecting mu_3d using camera projection matrix W [S1]
++    # For this self-contained example, we assume W is applied externally or mu_3d is already in camera space.
++    # We compute the 2D covariance using the Jacobian J of the affine approximation [S1].
+     cov_2d = J[:2, :2] @ cov_3d @ J[:2, :2].T
+-    return mu_2d, cov_2d
++    return mu_3d[:2], cov_2d
+ 
+ def get_0th_order_sh(sh_coeffs):
+@@ -139,7 +141,20 @@
+ 
+ def compute_dssim(img1, img2):
+-    """Standard DSSIM metric computation."""
+-    # Standard implementation of DSSIM [S1]
+-    return torch.mean(1.0 - (2 * img1 * img2 + 1.0) / (img1**2 + img2**2 + 1.0))
++    """Compute DSSIM metric [S1]."""
++    # Standard DSSIM implementation [G]
++    window_size = 11
++    mu1 = F.avg_pool2d(img1, window_size, 1)
++    mu2 = F.avg_pool2d(img2, window_size, 1)
++    mu1_sq = mu1.pow(2)
++    mu2_sq = mu2.pow(2)
++    mu1_mu2 = mu1 * mu2
++    sigma1_sq = F.avg_pool2d(img1.pow(2), window_size, 1) - mu1_sq
++    sigma2_sq = F.avg_pool2d(img2.pow(2), window_size, 1) - mu2_sq
++    sigma12 = F.avg_pool2d(img1 * img2, window_size, 1) - mu1_mu2
++    C1 = 0.01 ** 2
++    C2 = 0.03 ** 2
++    ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / \
++               ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
++    return 1.0 - torch.mean(ssim_map)
+ 
+ def rasterize_alpha_composite(gaussians, colors, image_shape):
+@@ -148,17 +163,15 @@
+     out_color = torch.zeros(H, W, 3)
+     out_alpha = torch.zeros(H, W)
+-    
+-    # Sort by depth (distance to image plane)
++    # Sort by depth (distance to image plane) [S1]
+     gaussians = sorted(gaussians, key=lambda g: g['depth'])
+-    
+     for g in gaussians:
+-        mu, sigma, alpha, color = g['mu_2d'], g['sigma_2d'], g['opacity'], color
+-        # Compute 2D Gaussian weights for pixels within bounding box
+-        # Standard rasterization step [S1]
++        mu, sigma, opacity, color = g['mu_2d'], g['sigma_2d'], g['opacity'], color
++        # Compute 2D Gaussian weights for pixels within bounding box [S1]
++        # Standard rasterization step [G]
++        # We assume `x` is a grid of pixel coordinates matching the bounding box
+         weights = torch.exp(-0.5 * (x - mu).T @ torch.inverse(sigma) @ (x - mu))
+-        blend_alpha = alpha * weights
++        blend_alpha = opacity * weights
+         out_color = out_color * (1 - blend_alpha) + color * blend_alpha
+         out_alpha = out_alpha * (1 - blend_alpha) + blend_alpha
+-        
+     return out_color, out_alpha
+ 
+@@ -193,7 +206,7 @@
+         projected_gaussians = []
+         for g in gaussians:
+-            mu_2d, sigma_2d = project_3d_to_2d(g.pos, g.cov, camera_params.W, camera_params.J)
++            mu_2d, sigma_2d = project_3d_to_2d(g.pos, g.cov, camera_params.J)
+             base_color = get_0th_order_sh(g.sh_coeffs)
+-            mlp_input = torch.cat([image_emb.unsqueeze(0).expand(len(gaussians), -1), 
++            mlp_input = torch.cat([image_emb.unsqueeze(0).expand(len(gaussians), -1),
+                                    torch.stack([g.g_emb for g in gaussians]), base_color], dim=1)
+             params = self.mlp(mlp_input)
+@@ -202,22 +215,22 @@
+             projected_gaussians.append({
+                 'mu_2d': mu_2d, 'sigma_2d': sigma_2d, 'opacity': g.opacity,
+-                'sh_coeffs': g.sh_coeffs, 'g_emb': g.g_emb, 'beta': beta, 'gamma': gamma
++                'sh_coeffs': g.sh_coeffs, 'g_emb': g.g_emb, 'beta': beta, 'gamma': gamma,
++                'depth': g.depth
+             })
+-            
+-        # Compute view-dependent colors and apply affine toning per pixel
+-        # Standard rasterization handles ray direction r per pixel [S1]
+-        C_toned, _ = rasterize_alpha_composite(projected_gaussians, 
+-                                               lambda g, r: g['gamma'] * SH_eval(g['sh_coeffs'], r) + g['beta'], 
++
++        # Compute view-dependent colors and apply affine toning per pixel [S1]
++        C_toned, _ = rasterize_alpha_composite(projected_gaussians,
++                                               lambda g, r: g['gamma'] * SH_eval(g['sh_coeffs'], r) + g['beta'],
+                                                camera_params.shape)
+-        C_base, _ = rasterize_alpha_composite(projected_gaussians, 
+-                                              lambda g, r: SH_eval(g['sh_coeffs'], r), 
++        C_base, _ = rasterize_alpha_composite(projected_gaussians,
++                                              lambda g, r: SH_eval(g['sh_coeffs'], r),
+                                               camera_params.shape)
+-        
+-        # Uncertainty prediction
++
++        # Uncertainty prediction [S1]
+         dino_features = self.dino_extractor(image_idx)
+         uncertainty_flat = self.uncertainty_predictor(dino_features)
+         uncertainty_map = F.interpolate(uncertainty_flat, mode='bilinear', align_corners=False)
+         uncertainty_map = torch.clamp(uncertainty_map, min=0.1)
+-        
++
+         return C_toned, C_base, uncertainty_map
+ 
+@@ -226,34 +239,34 @@
+         l1_loss = torch.abs(C_toned - ground_truth).mean()
+         L_color = self.lambda_dssim * dssim_loss + (1 - self.lambda_dssim) * l1_loss
+-        
++
+         mask = (1.0 / (2.0 * uncertainty_map**2)) > 1.0
+         L_color_masked = self.lambda_dssim * mask * dssim_loss + (1 - self.lambda_dssim) * mask * l1_loss
+-        
++
+         return L_color, L_color_masked
+ ```
+ 
+ ### Edge Cases and Pitfalls
+-*   **Opacity Reset:** During training, Gaussian opacity is periodically reset to a small value to prevent local minima. After each reset, renderings are corrupted. Uncertainty training must be disabled for a few iterations after each reset to prevent corrupted renderings from propagating to the uncertainty predictor [S1].
+-*   **Precision:** The blending weight $\alpha_i$ involves an exponential of a quadratic form. Ensure numerical stability for large distances or small covariances.
++*   **Opacity Reset:** During training, Gaussian opacity is periodically reset to a small value to prevent local minima [S1]. After each reset, renderings are corrupted [S1]. Uncertainty training must be disabled for a few iterations after each reset to prevent corrupted renderings from propagating to the uncertainty predictor [S1].
++*   **Precision:** The blending weight $\alpha_i$ involves an exponential of a quadratic form. Ensure numerical stability for large distances or small covariances [G].
+ *   **Sky Handling:** Points must be visible from at least one camera to be included in the initialization [S1].
+-*   **Test-Time Optimization:** The per-image embedding must be initialized to zeros. All other parameters (3DGS, MLP, per-Gaussian embeddings) must be frozen [S1].
++*   **Test-Time Optimization:** The per-image embedding must be initialized to zeros [S1]. All other parameters (3DGS, MLP, per-Gaussian embeddings) must be frozen [S1].
+ 
+ ## Subtopics
+ 
+ ### Normalized 3D Gaussian Function
+-Defines the mathematical basis for the Gaussian splats. [Link](1064-normalized-3d-gaussian-function.md)
++Defines the mathematical basis for the Gaussian splats [S1]. [Link](1064-normalized-3d-gaussian-function.md)
+ 
+ ### Gaussian in the Wild (GS-W)
+-A sibling method that also handles appearance changes but uses a different approach (likely NeRF-based or different embedding strategy). [Link](1386-gaussian-in-the-wild-gs-w.md)
++A sibling method that also handles appearance changes but uses a different approach (likely NeRF-based or different embedding strategy) [S1]. [Link](1386-gaussian-in-the-wild-gs-w.md)
+ 
+ ### 3DGUT
+-Another extension for unconstrained settings. [Link](1474-3dgut.md)
++Another extension for unconstrained settings [S1]. [Link](1474-3dgut.md)
+ 
+ ### CoR-GS
+-Focuses on consistency and robustness. [Link](1486-cor-gs.md)
++Focuses on consistency and robustness [S1]. [Link](1486-cor-gs.md)
+ 
+ ## Operating characteristics
+ 
+-*   **Time Complexity**: Rendering is $O(N)$ per pixel, where $N$ is the number of Gaussians. The appearance MLP adds a small constant overhead per Gaussian. Test-time optimization adds $O(I \cdot N)$ where $I$ is the number of optimization iterations [S1].
++*   **Time Complexity**: Rendering is $O(N)$ per pixel, where $N$ is the number of Gaussians [S1]. The appearance MLP adds a small constant overhead per Gaussian [S1]. Test-time optimization adds $O(I \cdot N)$ where $I$ is the number of optimization iterations [S1].
+ *   **Memory Complexity**: $O(N \cdot d)$ for per-Gaussian embeddings, where $d$ is the embedding dimension. $O(N)$ for standard 3DGS parameters [S1].
+ *   **Strengths**: Handles complex appearance changes (illumination, weather) better than standard 3DGS. Robust to transient objects via uncertainty modeling [S1].
+@@ -264,5 +277,5 @@
+ ## Background
+ 
+-WildGaussians was introduced in the paper "WildGaussians: 3D Gaussian Splatting in the Wild" [S1]. It builds on the success of 3DGS [Parent] and addresses its limitation in handling appearance variations. The method is inspired by NeRF-W and NeRF On-the-go for per-image embeddings and uncertainty modeling [S1]. WildGaussians adapts these concepts to the 3DGS framework, using Fourier features for per-Gaussian embeddings to enforce locality. It is used for novel view synthesis from unconstrained image collections [S1].
++WildGaussians was introduced in the paper "WildGaussians: 3D Gaussian Splatting in the Wild" [S1]. It builds on the success of 3DGS [Parent] and addresses its limitation in handling appearance variations [S1]. The method is inspired by NeRF-W and NeRF On-the-go for per-image embeddings and uncertainty modeling [S1]. WildGaussians adapts these concepts to the 3DGS framework, using Fourier features for per-Gaussian embeddings to enforce locality [S1]. It is used for novel view synthesis from unconstrained image collections [S1].
+ 
+ ## Sources

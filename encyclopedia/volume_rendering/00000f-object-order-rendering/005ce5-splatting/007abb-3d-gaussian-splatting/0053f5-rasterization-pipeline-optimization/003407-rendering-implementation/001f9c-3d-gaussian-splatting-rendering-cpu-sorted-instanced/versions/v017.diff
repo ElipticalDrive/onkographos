@@ -1,0 +1,153 @@
+--- v016.md
++++ v017.md
+@@ -8,15 +8,10 @@
+ ## How it works
+ **Inputs:**
+-*   A set of $N$ 3D Gaussians, each defined by:
+-    *   Centroid $\mu \in \mathbb{R}^3$ (world space).
+-    *   Scale $s \in \mathbb{R}^3$ (log-scale or linear).
+-    *   Rotation $q \in \mathbb{R}^4$ (quaternion).
+-    *   Opacity $\sigma \in \mathbb{R}$ (pre-sigmoid).
+-    *   Spherical Harmonics (SH) coefficients $c_{l,m}$ for color.
+-*   Camera matrices: View $V$ ($4 \times 4$) and Projection $P$ ($4 \times 4$).
+-*   Viewport dimensions $W, H$.
++*   A set of $N$ 3D Gaussians, each defined by centroid $\mu \in \mathbb{R}^3$ (world space), scale $s \in \mathbb{R}^3$, rotation $q \in \mathbb{R}^4$ (quaternion), opacity $\sigma \in \mathbb{R}$ (pre-sigmoid), and Spherical Harmonics (SH) coefficients $c_{l,m}$ for color [S1, S4, S5, S6, unofficial].
++*   Camera matrices: View $V$ ($4 \times 4$) and Projection $P$ ($4 \times 4$) [G].
++*   Viewport dimensions $W, H$ [G].
+ 
+ **Outputs:**
+-*   An RGB image with alpha channel, composited via front-to-back blending.
++*   An RGB image with alpha channel, composited via front-to-back blending [G].
+ 
+ **Data Structures:**
+@@ -44,5 +39,5 @@
+ 2.  **CPU Depth Sorting:**
+     *   Compute depth for each visible splat. In OpenGL camera space (looking down $-Z$), sort by increasing $Z$ (far-to-near) [S1, unofficial].
+-    *   Depth key: $z_{cam} = \mu_{cam}.z$ [S1, unofficial].
++    *   Depth key: $z_{cam} = (V \cdot [\mu; 1]).z$ [S1, unofficial].
+     *   Sort the list of splats back-to-front [S3, S1, unofficial].
+     *   *Optimization:* Re-sort only when camera direction changes by $>1\%$ of bounding radius or on explicit trigger [S5, S3, S6, unofficial].
+@@ -87,38 +82,46 @@
+ 
+ ```python
+-def render_cpu_sorted_instanced(gs, camera, width, height):
++import math
++
++def render_cpu_sorted_instanced(gaussians, view_matrix, proj_matrix, viewport_width, viewport_height):
+     """
+-    gs: List of Gaussian objects with .mean, .scale, .rot, .opacity, .sh_coeffs
+-    camera: Object with .view_matrix, .proj_matrix, .width, .height
++    gaussians: List of Gaussian objects with .mean, .scale, .rot, .opacity, .sh_coeffs
++    view_matrix: 4x4 numpy array
++    proj_matrix: 4x4 numpy array
++    viewport_width: int
++    viewport_height: int
+     """
+-    view = camera.view_matrix
+-    proj = camera.proj_matrix
+-    W, H = camera.width, camera.height
+-    
+     # 1. Preprocessing & Culling
+     visible_splats = []
+-    for i, g in enumerate(gs):
++    for i, g in enumerate(gaussians):
+         # Transform to camera space
+-        pos_cam = view @ np.array([*g.mean, 1.0])
++        pos_cam = transform_point(view_matrix, g.mean)
+         z_cam = pos_cam[2]
+         
+-        # Project to image
+-        pos_clip = proj @ pos_cam
+-        pos_ndc = pos_clip[:3] / pos_clip[3]
+-        u_mean, v_mean = pos_ndc[:2] * [W/2, H/2] + [W/2, H/2]
++        # Project to image plane
++        pos_clip = transform_point(proj_matrix, pos_cam)
++        pos_ndc = (pos_clip[0] / pos_clip[3], pos_clip[1] / pos_clip[3])
++        u_mean = pos_ndc[0] * (viewport_width / 2) + (viewport_width / 2)
++        v_mean = pos_ndc[1] * (viewport_height / 2) + (viewport_height / 2)
+         
+         # Frustum Culling
+-        if not (0 <= u_mean < W and 0 <= v_mean < H):
+-            continue
+-        if z_cam > 0: # Behind camera in OpenGL
++        if not (0 <= u_mean < viewport_width and 0 <= v_mean < viewport_height):
++            continue
++        if z_cam > 0:  # Behind camera in OpenGL
+             continue
+             
+         # 2D Covariance & Bounding Box
+-        # Simplified: Assume isotropic or precomputed 2D cov
+-        # Compute eigenvalues lambda1, lambda2
+-        # ... (Eigen decomposition logic from S1) ...
++        # Compute 2D covariance eigenvalues lambda1, lambda2
++        a = cov_2d[0][0] + 0.3
++        b = cov_2d[1][0]
++        d = cov_2d[1][1] + 0.3
++        det = a * d - b * b
++        mid = 0.5 * (a + d)
++        rad = math.sqrt(max(mid * mid - det, 0.0))
++        lambda1 = max(mid + rad, 0.01)
++        lambda2 = max(mid - rad, 0.01)
+         
+         # 3-sigma radius
+-        radius = 3.0 * np.sqrt(max(lambda1, lambda2))
++        radius = 3.0 * math.sqrt(max(lambda1, lambda2))
+         
+         # Bounding Box
+@@ -127,5 +130,5 @@
+         
+         # Check bounds
+-        if u_max < 0 or u_min >= W or v_max < 0 or v_min >= H:
++        if u_max < 0 or u_min >= viewport_width or v_max < 0 or v_min >= viewport_height:
+             continue
+             
+@@ -152,13 +155,38 @@
+     
+     # 4. Render Loop (Conceptual)
+-    glDisable(GL_DEPTH_TEST)
+-    glEnable(GL_BLEND)
+-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
++    disable_depth_test()
++    enable_blending()
++    set_blend_func(BLEND_SRC_ALPHA, BLEND_ONE_MINUS_SRC_ALPHA)
+     
+     # Bind textures and shader
+     # For each batch (if N > 65535):
+-    #   glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, batch_size)
++    #   draw_instanced(triangle_strip, 0, 4, batch_size)
+     
+-    return composite_result
++    return composite_image
++
++# Helper definitions
++def transform_point(M, p):
++    """Applies 4x4 matrix M to point p (assumes homogeneous w=1)."""
++    return M @ [p[0], p[1], p[2], 1.0]
++
++def disable_depth_test():
++    """Disables the depth buffer test in the graphics pipeline."""
++    pass
++
++def enable_blending():
++    """Enables alpha blending in the graphics pipeline."""
++    pass
++
++def set_blend_func(src, dst):
++    """Sets the source and destination blend factors."""
++    pass
++
++def draw_instanced(mode, first, count, instance_count):
++    """Issues an instanced draw call to the GPU."""
++    pass
++
++def composite_image():
++    """Returns the final alpha-blended framebuffer contents."""
++    pass
+ ```
+ 
+@@ -205,5 +233,4 @@
+ *   Mobile-GS reports up to 127 FPS on modern mobile GPUs with SH0 and OIT [S5, unofficial].
+ *   QA Validation: 9 poses rendered, luminance variance ∈ [130.0, 2818.7], zero blank poses [S5, unofficial].
+-*   Blending Validation (8k splats): Mean-abs-diff min 0.23, median 4.15, max 5.58 over 77 pairs [S5, unofficial].
+ 
+ **Strengths:**

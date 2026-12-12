@@ -1,0 +1,172 @@
+--- v004.md
++++ v005.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method implements splat rasterization on GPUs by simulating a dedicated rasterization unit using standard graphics pipeline stages: vertex shaders for transformation and bounding box calculation, point primitives for fragment generation, and fragment shaders for kernel evaluation and depth computation [S2]. It solves the problem of efficiently rendering large-scale Gaussian splats with physically-based relighting and AR scene occlusion on Metal GPUs [S1]. It differs from standard splatting by performing lighting and occlusion checks per-vertex to modulate coverage and color before fragment generation, reducing fragment shader workload and enabling early discard of occluded primitives [S1]. It also differs from the fragment-based approach [Single-pass vertex-based multi-view PBR](23102-single-pass-vertex-based-multi-view-pbr.md) by shifting the ray-splat intersection calculation to the vertex stage, resulting in a conceptually elegant but performance-limited implementation due to hardware architecture constraints [S1].
++This method implements splat rasterization on GPUs by simulating a dedicated rasterization unit using standard graphics pipeline stages: vertex shaders for transformation and bounding box calculation, point primitives for fragment generation, and fragment shaders for kernel evaluation and depth computation [S2]. It solves the problem of efficiently rendering textured splats using standard hardware primitives [S2]. It differs from standard splatting by computing the inverse mapping matrix and conservative bounding box in the vertex shader, and differs from the fragment-based approach [Single-pass vertex-based multi-view PBR](23102-single-pass-vertex-based-multi-view-pbr.md) by shifting the ray-splat intersection calculation to the vertex stage, resulting in a conceptually elegant but performance-limited implementation due to hardware architecture constraints [S1].
+ 
+ ## How it works
+@@ -50,100 +50,73 @@
+ 
+ ```python
+-# Vertex Shader
++# Standard linear algebra and vector operations assumed [G]
++def mad(a, b, c):
++    return a * b + c
++
+ def vertex_shader(splat_data):
+-    # splat_data contains: center (3), major_axis (3), minor_axis (3),
+-    #                      tc_center (2), tc_major_end (2), tc_minor_end (2)
+-    
+-    # 1. Transform to window coordinates
+-    center_win = transform_to_window(splat_data.center)
+-    major_end_win = transform_to_window(splat_data.center + splat_data.major_axis)
+-    minor_end_win = transform_to_window(splat_data.center + splat_data.minor_axis)
+-    
+-    # 2. Compute projected axes
+-    projU = major_end_win - center_win
+-    projV = minor_end_win - center_win
+-    
+-    # 3. SVD to find ellipse axes
+-    # M = [projU, projV]
++    # splat_data: center(3), major_axis(3), minor_axis(3),
++    #             tc_center(2), tc_major_end(2), tc_minor_end(2)
++    # 1. Transform to window coordinates (standard MVP transform) [G]
++    center_w = mvp_transform(splat_data.center)
++    major_end_w = mvp_transform(splat_data.center + splat_data.major_axis)
++    minor_end_w = mvp_transform(splat_data.center + splat_data.minor_axis)
++
++    # 2. Compute projected axes (conjugated radii) [S1]
++    projU = major_end_w - center_w
++    projV = minor_end_w - center_w
++
++    # 3. SVD to find ellipse axes [S1]
+     U, Sigma, Vt = svd([projU, projV])
+-    ellipse_axes = U * Sigma # Columns of U * Sigma are the ellipse axes
+-    
+-    # 4. Compute bounding box
+-    # Conservative 2D AABB of the projected splat
+-    min_x = min(center_win.x, major_end_win.x, minor_end_win.x)
+-    max_x = max(center_win.x, major_end_win.x, minor_end_win.x)
+-    min_y = min(center_win.y, major_end_win.y, minor_end_win.y)
+-    max_y = max(center_win.y, major_end_win.y, minor_end_win.y)
+-    
++    ellipse_axes = U * Sigma
++
++    # 4. Conservative 2D AABB [S2]
++    min_x = min(center_w.x, major_end_w.x, minor_end_w.x)
++    max_x = max(center_w.x, major_end_w.x, minor_end_w.x)
++    min_y = min(center_w.y, major_end_w.y, minor_end_w.y)
++    max_y = max(center_w.y, major_end_w.y, minor_end_w.y)
++
+     bbox_center = vec2((min_x + max_x) / 2, (min_y + max_y) / 2)
+     bbox_size = max(max_x - min_x, max_y - min_y)
+-    
+-    # 5. Compute scaling factors for texture coordinates
+-    # Scale factors to map screen coords to texture atlas coords
++
++    # 5. Compute inverse mapping matrix N_k [S2]
++    N_k = compute_inverse_mapping_matrix(projU, projV, center_w)
++
++    # 6. Compute scaling factors for texture coordinates [S1]
+     scale_x = (max_x - min_x) / texture_width
+     scale_y = (max_y - min_y) / texture_height
+-    
+-    # 6. Compute inverse mapping matrix N_k
+-    # This matrix defines the inverse mapping M_k^-1
+-    N_k = compute_inverse_mapping_matrix(projU, projV, center_win)
+-    
+-    return {
+-        'bbox_center': bbox_center,
+-        'bbox_size': bbox_size,
+-        'N_k': N_k,
+-        'scale_x': scale_x,
+-        'scale_y': scale_y,
+-        'tc_center': splat_data.tc_center,
+-        'tc_major_end': splat_data.tc_major_end,
+-        'tc_minor_end': splat_data.tc_minor_end
+-    }
+ 
+-# Fragment Shader
+-def fragment_shader(vertex_output, fragment_pos):
+-    # fragment_pos is the screen position of the fragment
+-    
+-    # 1. Check if fragment is inside the bounding box (conservative check)
+-    if not is_inside_bbox(fragment_pos, vertex_output['bbox_center'], vertex_output['bbox_size']):
++    return bbox_center, bbox_size, N_k, scale_x, scale_y, splat_data.tc_center
++
++def fragment_shader(v_out, frag_pos):
++    bbox_center, bbox_size, N_k, scale_x, scale_y, tc_center = v_out
++
++    # 1. Bounding box check [S2]
++    if not is_inside_bbox(frag_pos, bbox_center, bbox_size):
+         discard()
+-        
+-    # 2. Check if fragment is inside the ellipse
+-    # Use the inverse mapping matrix N_k
+-    # Let p be the vector from bbox_center to fragment_pos
+-    p = fragment_pos - vertex_output['bbox_center']
+-    
+-    # Transform p using N_k
+-    # N_k is transmitted as 3 column vectors
+-    # The matrix multiplication requires two MAD instructions
+-    transformed_p = mad(vertex_output['N_k'].col1, p.x) + mad(vertex_output['N_k'].col2, p.y)
+-    
+-    # The fourth component of the result is the accurate window-space depth
+-    depth = transformed_p.w
+-    
+-    # Check if inside ellipse (assuming normalized coordinates in transformed space)
+-    # Typically: x^2 + y^2 <= 1
+-    if transformed_p.x**2 + transformed_p.y**2 > 1.0:
++
++    # 2. Ellipse check & depth using N_k [S2]
++    # N_k is transmitted as three column vectors
++    p = frag_pos - bbox_center
++    # Matrix multiplication using two MAD instructions [S2]
++    res = mad(N_k.col1, p.x) + mad(N_k.col2, p.y)
++    depth = res.w  # Fourth component of the matrix product [S2]
++
++    # Check if fragment is inside the ellipse [S1]
++    if res.x**2 + res.y**2 > 1.0:
+         discard()
+-        
+-    # 3. Calculate texture coordinates
+-    # Apply scaling factors to fragment position relative to bbox center
+-    tex_u = vertex_output['tc_center'].x + (fragment_pos.x - vertex_output['bbox_center'].x) * vertex_output['scale_x']
+-    tex_v = vertex_output['tc_center'].y + (fragment_pos.y - vertex_output['bbox_center'].y) * vertex_output['scale_y']
+-    
+-    # 4. Fetch color and weight
+-    # Precomputed 2D kernel in a texture
++
++    # 3. Calculate texture coordinates [S1]
++    tex_u = tc_center.x + (frag_pos.x - bbox_center.x) * scale_x
++    tex_v = tc_center.y + (frag_pos.y - bbox_center.y) * scale_y
++
++    # 4. Fetch weight and color [S1, S2]
+     weight = texture_fetch(kernel_texture, vec2(tex_u, tex_v))
+     color = texture_fetch(color_atlas, vec2(tex_u, tex_v))
+-    
+-    # 5. Output
+-    # Discard fragments outside splat using alpha test (if weight is 0)
++
++    # 5. Alpha test & blending [S2]
+     if weight == 0.0:
+         discard()
+-        
+-    # Multiply attributes by weight and accumulate via blending
+-    return {
+-        'color': color * weight,
+-        'depth': depth,
+-        'alpha': weight
+-    }
++
++    return color * weight, depth, weight
+ ```
+ 
+@@ -191,5 +164,4 @@
+ **When to Use:**
+ *   Use when efficient GPU-based splat rasterization is required with standard graphics pipeline stages [S2].
+-*   Use when rendering large-scale Gaussian splats with physically-based relighting and AR scene occlusion on Metal GPUs [S1].
+ 
+ **When Not to Use:**

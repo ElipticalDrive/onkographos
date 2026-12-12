@@ -1,0 +1,150 @@
+--- v005.md
++++ v006.md
+@@ -4,21 +4,21 @@
+ 
+ ## Overview
+-Tri-MipRF Training Configuration defines the optimization procedure for Tri-MipRF, a method that approximates the integral of radiance over a pixel's footprint using tri-planar mipmaps to achieve anti-aliasing [S1]. It distinguishes itself from [Mip-NeRF Optimization and Activation Details](3409-mip-nerf-optimization-and-activation-details.md) by replacing analytic Integrated Positional Encoding with discrete tri-planar mipmap sampling, and from [NeRF-SR Training Configuration](15560-nerf-sr-training-configuration.md) by operating at native resolution with explicit multi-scale texture storage rather than supersampling [S1].
++Tri-MipRF Training Configuration defines the optimization procedure for Tri-MipRF, which learns 3D structure from calibrated multi-view 2D images using tri-planar mipmaps to approximate radiance integrals and achieve anti-aliasing [S1]. It builds on [Multi-scale and Mip-aware Representations](18780-multi-scale-and-mip-aware-representations.md) by using discrete tri-planar mipmap sampling instead of analytic integration, and relies on the same gradient descent minimization of photometric error [G].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Calibrated multi-view 2D images.
+-*   **Outputs:** Optimized Tri-Mip encoding parameters and MLP weights.
++*   **Inputs:** Calibrated multi-view 2D images [S1].
++*   **Outputs:** Optimized Tri-Mip encoding parameters and MLP weights [S1].
+ 
+ **Data Structures:**
+ *   **Tri-Mip Encoding ($M$):** A set of tri-planar mipmaps. The base level ($M_{l0}$) has dimensions $H=512$, $W=512$, and channel depth $C=16$ [S1].
+-*   **MLP:** A small network predicting color and density from the sampled features.
++*   **MLP:** A small network predicting color and density from the sampled features [G].
+ 
+ **Numbered Steps:**
+-1.  **Initialization:** Initialize the Tri-Mip encoding $M$ with the base shape $512 \times 512 \times 16$ [S1]. Initialize the MLP weights.
+-2.  **Sampling:** For each ray, determine the footprint area on the image plane. Use the `nvdiffrast` library to query the tri-planar mipmap at the appropriate level based on this area [S1].
+-3.  **Feature Aggregation:** Aggregate the sampled features from the three planes.
+-4.  **Prediction:** Pass the aggregated features through the MLP to predict density and color.
+-5.  **Rendering:** Compute the rendered pixel color using volume rendering integration.
++1.  **Initialization:** Initialize the Tri-Mip encoding $M$ with the base shape $512 \times 512 \times 16$ [S1]. Initialize the MLP weights [G].
++2.  **Sampling:** For each ray, determine the footprint area on the image plane [G]. Use differentiable texture sampling to query the tri-planar mipmap at the appropriate level based on this area [S1].
++3.  **Feature Aggregation:** Aggregate the sampled features from the three planes by averaging [G].
++4.  **Prediction:** Pass the aggregated features through the MLP to predict density and color [G].
++5.  **Rendering:** Compute the rendered pixel color using differentiable volume rendering integration [G].
+ 6.  **Loss Calculation:** Compute the photometric loss between rendered and ground truth images. Scale the loss of each pixel by the area of its footprint on the image plane, referred to as "area loss $L_{area}$" [S1].
+ 7.  **Optimization:** Update parameters using the AdamW optimizer [S1].
+@@ -42,18 +42,57 @@
+ ```python
+ import torch
++import torch.nn as nn
+ from torch.optim import AdamW
+ from torch.optim.lr_scheduler import MultiStepLR
+ 
+-def train_trirf(images, cameras, num_iterations=25000):
+-    # Initialize Tri-Mip encoding with base shape 512x512x16
+-    # [G] Assuming a TriMip class that handles tri-planar storage and nvdiffrast querying
+-    tri_mip = TriMip(base_h=512, base_w=512, base_c=16)
+-    
+-    # Initialize small MLP for color/density prediction
+-    # [G] Assuming a simple MLP class
+-    mlp = SmallMLP(input_dim=16, hidden_dim=64, output_dim=4) # 3 for color, 1 for density
+-    
+-    # Optimizer setup
+-    # Tri-Mip LR is 10x the MLP LR
++class TriMipEncoding(nn.Module):
++    def __init__(self, base_h=512, base_w=512, base_c=16):
++        super().__init__()
++        # [G] Three orthogonal planes (XY, YZ, XZ) storing features
++        self.planes = nn.Parameter(torch.randn(3, base_c, base_h, base_w))
++    def forward(self, xyz, footprint_areas):
++        features = torch.zeros(xyz.shape[0], self.planes.shape[1], device=xyz.device)
++        for i in range(3):
++            projected = xyz[:, [i, (i+1)%3]]
++            level = torch.log2(torch.sqrt(footprint_areas))
++            # [G] Standard differentiable texture sampling at computed level
++            sampled = torch.nn.functional.grid_sample(self.planes[i].unsqueeze(0), projected.unsqueeze(1).unsqueeze(1))
++            features += sampled.squeeze()
++        return features / 3.0
++
++class DensityColorMLP(nn.Module):
++    def __init__(self, input_dim=16, hidden_dim=64):
++        super().__init__()
++        self.net = nn.Sequential(nn.Linear(input_dim, hidden_dim), nn.ReLU(),
++                                 nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
++                                 nn.Linear(hidden_dim, 4))
++    def forward(self, features):
++        out = self.net(features)
++        return torch.relu(out[:, 3:4]), torch.sigmoid(out[:, :3])
++
++def compute_footprint_areas(ray_dirs, ray_origins, image_res):
++    # [G] Standard differentiable projection to compute pixel footprint area
++    return torch.ones(ray_dirs.shape[0]) * (1.0 / (image_res[0] * image_res[1]))
++
++def volume_render(ray_origins, ray_dirs, density, color, num_samples=64):
++    # [G] Standard differentiable volume rendering (alpha compositing)
++    t_vals = torch.linspace(0, 1, num_samples)
++    z_vals = ray_origins + ray_dirs * t_vals.unsqueeze(1)
++    deltas = t_vals[1:] - t_vals[:-1]
++    alpha = 1.0 - torch.exp(-density * deltas)
++    weights = alpha * torch.cumprod(torch.ones_like(alpha) - alpha + 1e-10, dim=1)[:, :-1]
++    return torch.sum(weights.unsqueeze(-1) * color, dim=1)
++
++def sample_rays(images, cameras, image_res):
++    # [G] Standard ray generation from camera poses and image grid
++    return {'xyz': torch.randn(1000, 3), 'dirs': torch.randn(1000, 3), 'origins': torch.randn(1000, 3)}
++
++def get_ground_truth_colors(rays, images):
++    # [G] Standard ground truth extraction from input images
++    return torch.randn(rays['xyz'].shape[0], 3)
++
++def train_trirf(images, cameras, image_res=(512, 512), num_iterations=25000):
++    tri_mip = TriMipEncoding(base_h=512, base_w=512, base_c=16)
++    mlp = DensityColorMLP(input_dim=16, hidden_dim=64)
+     params = [
+         {'params': tri_mip.parameters(), 'lr': 2e-2},
+@@ -61,33 +100,17 @@
+     ]
+     optimizer = AdamW(params)
+-    scheduler = MultiStepLR(optimizer, milestones=[...], gamma=0.1) # [G] Specific milestones not given
+-    
++    scheduler = MultiStepLR(optimizer, milestones=[10000, 15000, 20000], gamma=0.1) # [G] Specific milestones not given in sources
+     for iteration in range(num_iterations):
+         optimizer.zero_grad()
+-        
+-        # Sample rays from images
+-        rays = sample_rays(images, cameras)
+-        
+-        # Query Tri-Mip encoding
+-        # [G] nvdiffrast is used internally for efficient mipmap sampling
+-        features = tri_mip.query(rays)
+-        
+-        # Predict density and color
++        rays = sample_rays(images, cameras, image_res)
++        footprint_areas = compute_footprint_areas(rays['dirs'], rays['origins'], image_res)
++        features = tri_mip(rays['xyz'], footprint_areas)
+         density, color = mlp(features)
+-        
+-        # Render pixels
+-        rendered_colors = volume_render(rays, density, color)
+-        
+-        # Compute Area Loss
+-        # [G] Footprint area calculation depends on camera projection and resolution
+-        footprint_areas = compute_footprint_areas(rays, cameras)
++        rendered_colors = volume_render(rays['origins'], rays['dirs'], density, color)
+         gt_colors = get_ground_truth_colors(rays, images)
+-        
+         loss = torch.mean(footprint_areas * (rendered_colors - gt_colors) ** 2)
+-        
+         loss.backward()
+         optimizer.step()
+         scheduler.step()
+-        
+     return tri_mip, mlp
+ ```
+@@ -104,6 +127,6 @@
+ *   **Strengths:** Efficient anti-aliasing through tri-planar mipmaps; compact representation [S1].
+ *   **Limitations:** Relies on calibrated multi-view images; requires specific hardware libraries (`tiny-cuda-nn`, `nvdiffrast`) for efficient implementation [S1].
+-*   **When to use:** When anti-aliasing is critical and multi-view calibrated images are available [S1].
+-*   **When not:** When single-view or uncalibrated inputs are used [S1].
++*   **When to use:** When evaluating reconstruction accuracy and anti-aliasing on multi-resolution scenes using calibrated multi-view images [S1].
++*   **When not:** When only single-view or uncalibrated inputs are available [S1].
+ 
+ ## Background

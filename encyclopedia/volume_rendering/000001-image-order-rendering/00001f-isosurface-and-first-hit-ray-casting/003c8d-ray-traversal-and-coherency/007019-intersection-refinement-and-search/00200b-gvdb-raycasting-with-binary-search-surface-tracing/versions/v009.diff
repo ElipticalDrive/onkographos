@@ -1,0 +1,338 @@
+--- v008.md
++++ v009.md
+@@ -4,251 +4,100 @@
+ 
+ ## Overview
+-A GPU-based raycasting method that traces rays through a GVDB sparse voxel dataset to find the first intersection with an isosurface defined by a Signed Distance Field (SDF) channel [S1, unofficial][S2, unofficial]. It employs a coarse grid-based ray march followed by a binary search refinement to locate the surface, then computes surface normals, shading, and screen-space flow [S1, unofficial][S2, unofficial]. It is distinguished from sibling methods by its specific integration with the GVDB sparse voxel architecture, utilizing brick-based traversal and explicit SDF gradient computation for shading, rather than raw voxel intensity or algebraic surface approximations [S1, unofficial][S2, unofficial].
++A GPU raycasting method that traces rays through a GVDB sparse voxel dataset to find the first surface intersection using a Signed Distance Field (SDF) [S1, S2, unofficial]. It employs a coarse grid-based search followed by a binary search for precision [S1, unofficial]. Unlike [Volumetric Isosurface Rendering with Intersection Refinement](958-volumetric-isosurface-rendering-with-intersection-refinement.md) which may use fixed steps without SDF guidance, this method leverages the SDF channel for robust boundary detection and normal computation [S1, S2, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** GVDB sparse voxel dataset containing an SDF channel (`VoxelBuffer::CHANNEL_SDF`), view matrices (current and next for flow), light direction, eye direction, isosurface threshold (`SCN_THRESH`), and rendering parameters (viewport, binary search steps, specular exponent) [S1, unofficial][S2, unofficial].
+-*   **Output:** Per-pixel buffers containing hit position, surface normal, color (ambient + diffuse + specular), screen-space flow vector, and depth [S2, unofficial].
++*   **Input:** Ray origin $\mathbf{o}$, ray direction $\mathbf{d}$ (normalized), GVDB sparse voxel volume, isosurface threshold $\tau$ (SCN_THRESH), step size $h$ (SCN_PSTEP), binary search iterations $N_{bin}$ (binarySearchSteps), specular exponent $\alpha$ (specularExponent), viewport bounds.
++*   **Output:** Hit point $\mathbf{p}_{hit}$, surface normal $\mathbf{n}$, color $\mathbf{c}$, screen-space flow, depth, ambient occlusion (AO).
+ 
+ **Data Structures:**
+-*   **VolumeSampler:** A functor wrapping a reference to `VoxelData`. It provides an operator `()` that takes a 3D integer position `pos` and retrieves the SDF value from the SDF channel using `data.get_voxel(pos, VoxelBuffer::CHANNEL_SDF, defval)`, where `defval.f` is a constant representing a value far outside the surface (e.g., `constants::SDF_FAR_OUTSIDE`) [S1, unofficial].
+-*   **GVDB Node:** Represents a sparse voxel brick [S2, unofficial].
++*   **VoxelData:** Contains the SDF channel. Access via `data.get_voxel(pos, VoxelBuffer::CHANNEL_SDF, defval)` where `defval.f = constants::SDF_FAR_OUTSIDE` [S1, unofficial].
++*   **Leaf Node:** Contains atlas offset and bounds. World position $\mathbf{p}_{world}$ is converted to index coordinates $p$ using:
++    $$ p = \frac{\mathbf{p}_{world} - \mathbf{v}_{min}}{v_{del}[0]} $$
++    where $\mathbf{v}_{min}$ is node minimum bounds and $v_{del}[0]$ is voxel size [S2, unofficial].
++
++**Steps:**
++
++1.  **Initialization:** Initialize per-pixel ray origin $\mathbf{r}_{pos}$ and direction $\mathbf{r}_{dir}$ from view matrices [S2, unofficial]. Check if pixel is within viewport [minX, minY, maxX, maxY] [S2, unofficial].
++
++2.  **Coarse Marching:** Call `raySurfaceTrilinearBrickCustom`.
++    *   Get leaf node and atlas offset [S2, unofficial].
++    *   Convert world position to index coordinates [S2, unofficial].
++    *   Step ray with fixed step size $h$ (SCN_PSTEP), checking texture value `tex3D` against threshold $\tau$ (SCN_THRESH) [S2, unofficial].
++    *   Handle bounds: Loop condition checks $p.x/y/z \ge 0$ and $< gvdb->res[0]$. If `getNodeAtPoint` returns `nullptr`, yield 0 [S2, unofficial].
++    *   **Offset Correction:** To account for interpolation effects where voxels influence a region centered on their lower corner extending up to 0.5 units, offset the ray or search by $(0.5, 0.5, 0.5)$ [S1, unofficial]. This prevents missing voxels where matter shows up at the lower corner [S1, unofficial].
++    *   Upon threshold hit (value $\ge \tau$), record `hit_distance_prev` and `hit_distance` [S1, unofficial].
++
++3.  **Binary Search Refinement:** If $N_{bin} > 0$, refine the distance using `approximate_distance_to_isosurface_binary_search` [S1, unofficial].
++    *   Define interval $[t_{lower}, t_{upper}]$ using `hit_distance_prev` and `hit_distance` from coarse phase [S1, unofficial].
++    *   **Boundary Adjustment:**
++        *   If SDF at start point $\mathbf{pos}_0$ is negative (below surface), step back 0.5 units up to 4 times until SDF is positive [S1, unofficial].
++        *   If SDF at end point $\mathbf{pos}_1$ (at distance $d_1$) is positive (above surface), step forward 0.5 units up to 4 times until SDF is negative [S1, unofficial].
++    *   **Loop:** Execute binary search for $N_{bin}$ iterations [S1, S2, unofficial].
++        *   Calculate midpoint distance $d_m = 0.5 \cdot (d_0 + d_1)$ [S1, unofficial].
++        *   Evaluate SDF at $\mathbf{pos}_0 + \mathbf{d} \cdot d_m$ [S1, unofficial].
++        *   Update $d_0/\text{sdf}_0$ or $d_1/\text{sdf}_1$ based on sign change relative to $\text{sdf}_0$ [S1, unofficial].
++        *   Pseudocode implementation:
++            ```python
++            t_lower = t_current - SCN_PSTEP
++            t_upper = t_current
++            for i in range(binarySearchSteps):
++                t_middle = 0.5 * (t_lower + t_upper)
++                p = p_start + t_middle * dir
++                # tex3D accesses the SDF channel
++                if tex3D(gvdb_vol_in[chan], p.x + o.x, p.y + o.y, p.z + o.z) >= SCN_THRESH:
++                    t_upper = t_middle
++                else:
++                    t_lower = t_middle
++            p_hit = p_start + t_lower * dir
++            ```
++            [S2, unofficial]
++    *   **Final Selection:** Select the final distance as the one ($d_0$ or $d_1$) with the smaller absolute SDF value [S1, unofficial].
++
++4.  **Normal Computation:** If `normal_enabled` is true, compute the normal by interpolating the raw SDF gradient at $\mathbf{p}_{hit}$ using `get_interpolated_raw_sdf_gradient` and normalizing it [S1, unofficial].
++
++5.  **Shading:**
++    *   Start with `ambientColor` [S2, unofficial].
++    *   **Diffuse:** Add `diffuseColor * abs(dot(norm, lightDir))` [S2, unofficial].
++    *   **Specular:** Compute reflection vector $\mathbf{R} = \text{normalize}(\text{reflect3}(\text{lightDir}, \text{norm}))$ [S2, unofficial].
++        $$ \text{specular} = c_{spec} \cdot \frac{\alpha + 2}{6.82} \cdot \max(0, \mathbf{R} \cdot \mathbf{E})^\alpha $$
++        where $c_{spec}$ is specular color, $\alpha$ is specularExponent, $\mathbf{E}$ is eye direction [S2, unofficial].
++        Pseudocode:
++        ```python
++        R = normalize(reflect3(lightDir, norm))
++        color += specularColor * ((specularExponent + 2) / (2 * 3.41)) * pow(max(0.0f, dot(R, eyedir)), specularExponent)
++        ```
++        [S2, unofficial]
++
++6.  **Screen-Space Flow:** Compute flow by projecting hit point to current and next view matrices, dividing by $w$, subtracting screen coordinates, and scaling by 0.5 [S2, unofficial].
++    $$ \text{flow} = 0.5 \cdot (\text{screenCurrent} - \text{screenNext}) $$
++    where screenCurrent and screenNext are normalized screen-space coordinates [S2, unofficial].
++
++7.  **Depth and AO:** Compute depth from `screenCurrent.z` [S2, unofficial]. Compute ambient occlusion via `computeAmbientOcclusion` [S2, unofficial].
++
++8.  **Output:** Write results (hit point, normal, color, flow, depth, AO) to output buffer [S2, unofficial].
+ 
+ **Parameters:**
+-*   `SCN_THRESH`: Isosurface threshold. Sampling values $\ge$ this indicate volume interior [S2, unofficial].
+-*   `SCN_PSTEP`: Fixed step size for coarse ray marching, used to advance ray and align to brick boundaries [S2, unofficial].
+-*   `binarySearchSteps`: Number of binary search iterations for refinement. Typical value: 10 [S2, unofficial].
+-*   `specularExponent`: Shininess exponent for Blinn-Phong specular highlight [S2, unofficial].
+-*   `viewport`: Valid pixel range `[minX, minY, maxX, maxY]` [S2, unofficial].
+-*   `normal_enabled`: Boolean flag to enable/disable normal calculation [S1, unofficial].
++*   `binary_search_iterations` ($N_{bin}$): Typical value > 0 for precision, 0 for speed [S1, unofficial]. Typical value 10 [S2, unofficial].
++*   `SCN_PSTEP`: Fixed step size for ray marching [S2, unofficial].
++*   `SCN_THRESH`: Isosurface threshold value [S2, unofficial].
++*   `specularExponent` ($\alpha$): Shininess exponent [S2, unofficial].
++*   `normal_enabled`: Boolean flag [S1, unofficial].
+ 
+-**Algorithm Steps:**
+-
+-1.  **Ray Initialization:** For each pixel in the `viewport`, compute ray origin $\mathbf{o}$ and direction $\mathbf{d}$ from the view matrices [S2, unofficial].
+-2.  **Coarse Marching:** Call `raySurfaceTrilinearBrickCustom` [S2, unofficial].
+-    *   Get the leaf node and atlas offset for the current ray position [S2, unofficial].
+-    *   Convert world position $\mathbf{p}_{world}$ to index coordinates $p$ using:
+-        $$ p = \frac{\mathbf{p}_{world} - \mathbf{v}_{min}}{\mathbf{v}_{del}[0]} $$
+-        where $\mathbf{v}_{min}$ is node minimum bounds and $\mathbf{v}_{del}[0]$ is voxel size [S2, unofficial].
+-    *   Step the ray by `SCN_PSTEP`. At each step, sample the SDF using `tex3D` at the offset position [S2, unofficial].
+-    *   **Pitfall:** Voxels influenced by marching cubes are centered on their lower corner, extending 0.5 units. To prevent missing voxels due to interpolation artifacts, offset the ray sampling position by $(0.5, 0.5, 0.5)$ [S1, unofficial].
+-    *   If `tex3D` value $\ge$ `SCN_THRESH`, a hit is detected [S2, unofficial]. Record `hit_distance_prev` (previous distance) and `hit_distance` (current distance) [S1, unofficial].
+-    *   If the ray exceeds volume bounds ($p.x/y/z < 0$ or $\ge$ `gvdb->res[0]`) or hits an invalid node, terminate and return no hit [S2, unofficial].
+-3.  **Binary Search Refinement:** If a hit was detected and `binarySearchSteps > 0`:
+-    *   Define interval $[t_{lower}, t_{upper}] = [\text{hit\_distance\_prev}, \text{hit\_distance}]$ [S2, unofficial].
+-    *   Let $\mathbf{p}_{start}$ be the ray origin at the start of the coarse step, and $\mathbf{dir}$ be the ray direction [S2, unofficial].
+-    *   **Adjust Start Point:** If the SDF at $\mathbf{p}_{start} + t_{lower} \cdot \mathbf{dir}$ is negative (below surface), step back by 0.5 units up to 4 times until the SDF is positive [S1, unofficial].
+-    *   **Adjust End Point:** If the SDF at $\mathbf{p}_{start} + t_{upper} \cdot \mathbf{dir}$ is positive (above surface), step forward by 0.5 units up to 4 times until the SDF is negative [S1, unofficial].
+-    *   **Loop:** For `i` from 0 to `binarySearchSteps - 1`:
+-        *   Calculate midpoint distance: $t_{middle} = 0.5 \cdot (t_{lower} + t_{upper})$ [S2, unofficial].
+-        *   Evaluate position: $\mathbf{p}_{mid} = \mathbf{p}_{start} + t_{middle} \cdot \mathbf{dir}$ [S2, unofficial].
+-        *   Sample SDF at $\mathbf{p}_{mid}$ (with 0.5 offset) [S2, unofficial].
+-        *   If SDF $\ge$ `SCN_THRESH` (inside), set $t_{upper} = t_{middle}$ [S2, unofficial].
+-        *   Else (outside), set $t_{lower} = t_{middle}$ [S2, unofficial].
+-    *   **Final Position:** Select the distance $t_{final}$ corresponding to the endpoint with the smaller absolute SDF value (typically $t_{lower}$ if the interval brackets the surface correctly) [S1, unofficial].
+-    *   Compute final hit point: $\mathbf{p}_{hit} = \mathbf{p}_{start} + t_{final} \cdot \mathbf{dir}$ [S2, unofficial].
+-4.  **Normal Computation:** If `normal_enabled`:
+-    *   Compute the gradient $\nabla f$ at $\mathbf{p}_{hit}$ using `get_interpolated_raw_sdf_gradient` [S1, unofficial].
+-    *   Normalize the gradient to get the surface normal $\mathbf{n}$ [S1, unofficial].
+-5.  **Shading:**
+-    *   **Ambient:** Start with `ambientColor` [S2, unofficial].
+-    *   **Diffuse:** Add `diffuseColor * max(0.0, \mathbf{n} \cdot \mathbf{l})`, where $\mathbf{l}$ is the light direction [S2, unofficial].
+-    *   **Specular:** Compute reflection vector $\mathbf{R} = \text{normalize}(2(\mathbf{n} \cdot \mathbf{l})\mathbf{n} - \mathbf{l})$ [G].
+-        *   Compute eye direction $\mathbf{E}$ (from hit point to camera) [G].
+-        *   Add specular term:
+-            $$ c_{spec} \cdot \frac{\alpha + 2}{6.82} \cdot \max(0, \mathbf{R} \cdot \mathbf{E})^\alpha $$
+-            where $c_{spec}$ is specular color and $\alpha$ is `specularExponent` [S2, unofficial]. Note: The constant $6.82$ is $2 \times 3.41$ [S2, unofficial].
+-6.  **Flow and Depth:**
+-    *   Project $\mathbf{p}_{hit}$ into screen space using current view matrix to get $\mathbf{s}_{current}$ and next view matrix to get $\mathbf{s}_{next}$ [S2, unofficial].
+-    *   Compute flow:
+-        $$ \text{flow} = 0.5 \cdot (\mathbf{s}_{current} - \mathbf{s}_{next}) $$
+-        [S2, unofficial].
+-    *   Compute depth from $\mathbf{s}_{current}.z$ [S2, unofficial].
+-7.  **Output:** Write hit point, normal, color, flow, and depth to the output buffer [S2, unofficial].
+-
+-**Pseudocode:**
+-
+-```python
+-def gvdb_raytrace_binary_search(ray_origin, ray_dir, gvdb_data, params):
+-    """
+-    ray_origin: tuple (ox, oy, oz)
+-    ray_dir: tuple (dx, dy, dz)
+-    gvdb_data: object with res, get_node_at_point, sample_sdf, get_interpolated_raw_sdf_gradient
+-    params: object containing SCN_THRESH, SCN_PSTEP, binarySearchSteps, specularExponent, etc.
+-    """
+-    t_current = 0.0
+-    p_start = ray_origin
+-    hit_found = False
+-    t_lower = 0.0
+-    t_upper = 0.0
+-    
+-    # Coarse Marching
+-    while True:
+-        p_world = (p_start[0] + t_current * ray_dir[0],
+-                   p_start[1] + t_current * ray_dir[1],
+-                   p_start[2] + t_current * ray_dir[2])
+-        
+-        # Check bounds
+-        if not (0 <= p_world[0] < gvdb_data.res[0] and
+-                0 <= p_world[1] < gvdb_data.res[1] and
+-                0 <= p_world[2] < gvdb_data.res[2]):
+-            break
+-            
+-        node = gvdb_data.get_node_at_point(p_world)
+-        if node is None:
+-            break
+-            
+-        # Convert to index coordinates
+-        p_idx = ((p_world[0] - node.v_min[0]) / node.v_del[0],
+-                 (p_world[1] - node.v_min[1]) / node.v_del[1],
+-                 (p_world[2] - node.v_min[2]) / node.v_del[2])
+-                 
+-        # Sample SDF with 0.5 offset
+-        sdf_val = gvdb_data.sample_sdf(p_idx[0] + 0.5, p_idx[1] + 0.5, p_idx[2] + 0.5, node)
+-        
+-        if sdf_val >= params.SCN_THRESH:
+-            t_lower = t_current - params.SCN_PSTEP
+-            t_upper = t_current
+-            hit_found = True
+-            break
+-            
+-        t_current += params.SCN_PSTEP
+-        
+-    if not hit_found:
+-        return None, None, None, None, None
+-
+-    # Binary Search Refinement
+-    # Adjust start point (t_lower) if SDF is negative
+-    pos0 = (p_start[0] + t_lower * ray_dir[0],
+-            p_start[1] + t_lower * ray_dir[1],
+-            p_start[2] + t_lower * ray_dir[2])
+-    for _ in range(4):
+-        p_idx0 = ((pos0[0] - node.v_min[0]) / node.v_del[0] + 0.5,
+-                  (pos0[1] - node.v_min[1]) / node.v_del[1] + 0.5,
+-                  (pos0[2] - node.v_min[2]) / node.v_del[2] + 0.5)
+-        if gvdb_data.sample_sdf(p_idx0[0], p_idx0[1], p_idx0[2], node) < 0:
+-            pos0 = (pos0[0] - 0.5 * ray_dir[0],
+-                    pos0[1] - 0.5 * ray_dir[1],
+-                    pos0[2] - 0.5 * ray_dir[2])
+-        else:
+-            break
+-            
+-    # Adjust end point (t_upper) if SDF is positive
+-    pos1 = (p_start[0] + t_upper * ray_dir[0],
+-            p_start[1] + t_upper * ray_dir[1],
+-            p_start[2] + t_upper * ray_dir[2])
+-    for _ in range(4):
+-        p_idx1 = ((pos1[0] - node.v_min[0]) / node.v_del[0] + 0.5,
+-                  (pos1[1] - node.v_min[1]) / node.v_del[1] + 0.5,
+-                  (pos1[2] - node.v_min[2]) / node.v_del[2] + 0.5)
+-        if gvdb_data.sample_sdf(p_idx1[0], p_idx1[1], p_idx1[2], node) > 0:
+-            pos1 = (pos1[0] + 0.5 * ray_dir[0],
+-                    pos1[1] + 0.5 * ray_dir[1],
+-                    pos1[2] + 0.5 * ray_dir[2])
+-        else:
+-            break
+-            
+-    for i in range(params.binarySearchSteps):
+-        t_middle = 0.5 * (t_lower + t_upper)
+-        p_mid = (p_start[0] + t_middle * ray_dir[0],
+-                 p_start[1] + t_middle * ray_dir[1],
+-                 p_start[2] + t_middle * ray_dir[2])
+-        p_idx_mid = ((p_mid[0] - node.v_min[0]) / node.v_del[0] + 0.5,
+-                     (p_mid[1] - node.v_min[1]) / node.v_del[1] + 0.5,
+-                     (p_mid[2] - node.v_min[2]) / node.v_del[2] + 0.5)
+-        sdf_mid = gvdb_data.sample_sdf(p_idx_mid[0], p_idx_mid[1], p_idx_mid[2], node)
+-        
+-        if sdf_mid >= params.SCN_THRESH:
+-            t_upper = t_middle
+-        else:
+-            t_lower = t_middle
+-            
+-    # Select final distance
+-    p_lower = (p_start[0] + t_lower * ray_dir[0],
+-               p_start[1] + t_lower * ray_dir[1],
+-               p_start[2] + t_lower * ray_dir[2])
+-    p_upper = (p_start[0] + t_upper * ray_dir[0],
+-               p_start[1] + t_upper * ray_dir[1],
+-               p_start[2] + t_upper * ray_dir[2])
+-    p_idx_lower = ((p_lower[0] - node.v_min[0]) / node.v_del[0] + 0.5,
+-                   (p_lower[1] - node.v_min[1]) / node.v_del[1] + 0.5,
+-                   (p_lower[2] - node.v_min[2]) / node.v_del[2] + 0.5)
+-    p_idx_upper = ((p_upper[0] - node.v_min[0]) / node.v_del[0] + 0.5,
+-                   (p_upper[1] - node.v_min[1]) / node.v_del[1] + 0.5,
+-                   (p_upper[2] - node.v_min[2]) / node.v_del[2] + 0.5)
+-    sdf_lower = gvdb_data.sample_sdf(p_idx_lower[0], p_idx_lower[1], p_idx_lower[2], node)
+-    sdf_upper = gvdb_data.sample_sdf(p_idx_upper[0], p_idx_upper[1], p_idx_upper[2], node)
+-    
+-    if abs(sdf_lower) < abs(sdf_upper):
+-        t_final = t_lower
+-        p_hit = p_lower
+-    else:
+-        t_final = t_upper
+-        p_hit = p_upper
+-        
+-    # Normal Computation
+-    normal = None
+-    if params.normal_enabled:
+-        grad = gvdb_data.get_interpolated_raw_sdf_gradient(p_hit)
+-        mag = (grad[0]**2 + grad[1]**2 + grad[2]**2)**0.5
+-        if mag > 0:
+-            normal = (grad[0]/mag, grad[1]/mag, grad[2]/mag)
+-        else:
+-            normal = (0.0, 1.0, 0.0)
+-            
+-    # Shading
+-    ambient = params.ambientColor
+-    diffuse = params.diffuseColor * max(0.0, normal[0]*params.lightDir[0] + normal[1]*params.lightDir[1] + normal[2]*params.lightDir[2])
+-    
+-    # R = 2 * dot(N, L) * N - L
+-    dot_nl = normal[0]*params.lightDir[0] + normal[1]*params.lightDir[1] + normal[2]*params.lightDir[2]
+-    R = (2*dot_nl*normal[0] - params.lightDir[0],
+-         2*dot_nl*normal[1] - params.lightDir[1],
+-         2*dot_nl*normal[2] - params.lightDir[2])
+-    R_mag = (R[0]**2 + R[1]**2 + R[2]**2)**0.5
+-    if R_mag > 0:
+-        R = (R[0]/R_mag, R[1]/R_mag, R[2]/R_mag)
+-        
+-    E = (params.camera_position[0] - p_hit[0],
+-         params.camera_position[1] - p_hit[1],
+-         params.camera_position[2] - p_hit[2])
+-    E_mag = (E[0]**2 + E[1]**2 + E[2]**2)**0.5
+-    if E_mag > 0:
+-        E = (E[0]/E_mag, E[1]/E_mag, E[2]/E_mag)
+-        
+-    specular = params.specularColor * ((params.specularExponent + 2) / 6.82) * max(0.0, R[0]*E[0] + R[1]*E[1] + R[2]*E[2])**params.specularExponent
+-    color = (ambient[0] + diffuse[0] + specular[0],
+-             ambient[1] + diffuse[1] + specular[1],
+-             ambient[2] + diffuse[2] + specular[2])
+-             
+-    # Flow and Depth
+-    # Project p_hit using current and next view matrices
+-    screen_current = project_to_screen(p_hit, params.current_view_matrix)
+-    screen_next = project_to_screen(p_hit, params.next_view_matrix)
+-    flow = (0.5 * (screen_current[0] - screen_next[0]),
+-            0.5 * (screen_current[1] - screen_next[1]))
+-    depth = screen_current[2]
+-    
+-    return p_hit, normal, color, flow, depth
+-
+-def project_to_screen(point, view_matrix):
+-    # Standard perspective projection
+-    x, y, z = point
+-    w = view_matrix[3][0]*x + view_matrix[3][1]*y + view_matrix[3][2]*z + view_matrix[3][3]
+-    if w == 0: w = 1e-6
+-    return (view_matrix[0][0]*x + view_matrix[0][1]*y + view_matrix[0][2]*z + view_matrix[0][3]) / w, \
+-           (view_matrix[1][0]*x + view_matrix[1][1]*y + view_matrix[1][2]*z + view_matrix[1][3]) / w, \
+-           (view_matrix[2][0]*x + view_matrix[2][1]*y + view_matrix[2][2]*z + view_matrix[2][3]) / w
+-```
++**Edge Cases and Pitfalls:**
++*   **Voxel Offset:** Voxels polygonized using marching cubes influence a region centered on their lower corner, extending up to 0.5 units. A ray might miss a voxel if not offset [S1, unofficial].
++*   **Bounds:** Ray marching may exceed volume bounds or hit invalid nodes. Handled by loop condition checking $p.x/y/z \ge 0$ and $< gvdb->res[0]$, and `getNodeAtPoint` returning `nullptr` which yields 0 [S2, unofficial].
++*   **SDF Sign:** Binary search boundaries must be adjusted if initial SDF signs are incorrect (negative start or positive end) by stepping 0.5 units up to 4 times [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \cdot M)$ where $N$ is the number of pixels and $M$ is the number of coarse steps plus binary search iterations [S1, unofficial][S2, unofficial]. The coarse step size `SCN_PSTEP` determines $N$ [S2, unofficial]. Binary search adds a constant factor (typically 10 iterations) [S1, unofficial][S2, unofficial].
+-*   **Memory Complexity:** $O(1)$ per pixel for the kernel state, plus the memory required for the GVDB sparse voxel structure [S1, unofficial][S2, unofficial].
+-*   **Performance:** Fast for sparse datasets due to GVDB's sparse traversal [S1, unofficial][S2, unofficial]. The binary search provides high precision without excessive sampling [S1, unofficial][S2, unofficial].
+-*   **Strengths:** Robust surface detection with SDF, efficient sparse voxel traversal, accurate normals via SDF gradient, supports screen-space flow for temporal effects [S1, unofficial][S2, unofficial].
+-*   **Limitations:** Requires SDF channel in GVDB [S1, unofficial][S2, unofficial]. Precision depends on `binarySearchSteps` [S1, unofficial][S2, unofficial].
++*   **Time Complexity:** Linear in the number of coarse steps plus logarithmic in precision for binary search ($O(N_{coarse} + N_{bin})$) [S1, S2, unofficial].
++*   **Memory Complexity:** Depends on GVDB sparse voxel structure [S2, unofficial].
++*   **Strengths:** Robust surface detection using SDF; handles sparse vox efficiently; provides screen-space flow for temporal effects [S2, unofficial].
++*   **Limitations:** Requires SDF channel; coarse step size must be small enough to not skip thin features; binary search adds overhead [S1, S2, unofficial].
++*   **When to use:** When high-precision surface intersection is needed in sparse voxel volumes, especially for shading and flow computation [S2, unofficial].
++*   **When not to use:** When SDF is not available or performance is critical and precision can be sacrificed [S1, unofficial].
+ 
+ ## Background
+-This method is part of the Godot Voxel plugin ecosystem, specifically leveraging the GVDB (GPU Voxel Database) sparse voxel architecture [S1, unofficial]. It is used for real-time isosurface rendering in voxel-based environments, providing shading and flow information for visual effects [S1, unofficial][S2, unofficial].
++Originating from the GVDB (GPU Voxel Database) ecosystem, this method is implemented in the Godot Voxel plugin [S1, unofficial]. It is also referenced in research on adaptive sampling and reconstruction for volume visualization [S2, unofficial]. The method combines sparse voxel traversal with SDF-based refinement to achieve accurate isosurface rendering on the GPU [S1, S2, unofficial].
+ 
+ ## Sources

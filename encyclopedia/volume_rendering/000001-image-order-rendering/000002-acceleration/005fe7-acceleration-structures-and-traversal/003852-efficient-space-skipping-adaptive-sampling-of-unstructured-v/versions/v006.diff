@@ -1,0 +1,150 @@
+--- v005.md
++++ v006.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-The method renders unstructured volumes (e.g., tetrahedral meshes) by partitioning the domain, accelerating traversal with hardware ray tracing, and adapting sample density.
++The method renders unstructured volumes (e.g., tetrahedral meshes) by partitioning the domain, accelerating traversal with hardware ray tracing, and adapting sample density [S2, unofficial].
+ 
+ ### Inputs and Outputs
+@@ -48,6 +48,6 @@
+         *   Trace ray against OptiX BVH with **back-face culling** to find the nearest intersection at $t_{entry} \ge t_{start}$ [S1].
+         *   If no intersection is found, terminate the ray, composite the accumulated color/opacity with the background, and write to the framebuffer [S1].
+-        *   Let the intersected partition be $P$.
+-        *   If $P$'s `max_opacity` is 0 (completely transparent), skip $P$. Set $t_{start} = t_{entry} + \epsilon$ (or use $t_{exit}$ of previous if applicable, but here we just advance past the transparent region) and continue loop [S1]. *Note: The source specifies setting $t_{min}$ to $t_{exit} - \epsilon$ to find the next partition, implying we first find the exit of the current partition.*
++        *   Let the intersected partition be $P$ [S1].
++        *   If $P$'s `max_opacity` is 0 (completely transparent), skip $P$ [S1]. Set $t_{start} = t_{exit} - \epsilon$ and continue loop [S1].
+         *   Trace ray against OptiX BVH with **front-face culling** starting from $t_{entry}$ to find the exit point $t_{exit}$ [S1].
+         *   Set $t_{start} = t_{exit} - \epsilon$ to handle coplanar boundaries [S1].
+@@ -67,24 +67,21 @@
+ 
+ ```python
+-def render_unstructured_volume(mesh, transfer_function, camera, s1, s2, p):
++def render_unstructured_volume(mesh_elements, transfer_function, camera, s1, s2, p):
+     # 1. Preprocessing: Build Partition Structure
+-    kd_tree = build_kd_tree(mesh.elements)
++    kd_tree = build_kd_tree(mesh_elements)
+     partitions = []
+-    global_min_var = infinity
+-    global_max_var = -infinity
+-
+-    for leaf in kd_tree.leaves:
+-        contained_elements = get_elements_in_leaf(leaf, mesh)
+-        
+-        # Compute scalar range
+-        min_val = infinity
+-        max_val = -infinity
+-        for elem in contained_elements:
+-            min_val = min(min_val, elem.min_scalar)
+-            max_val = max(max_val, elem.max_scalar)
+-        
+-        # Compute variance and opacity from transfer function
+-        # Transfer function maps scalar range [min_val, max_val] to color/opacity
+-        # Variance is computed over this range
++    global_min_var = float('inf')
++    global_max_var = float('-inf')
++
++    for leaf in kd_tree.get_leaves():
++        contained = get_elements_in_leaf(leaf, mesh_elements)
++        
++        min_val = float('inf')
++        max_val = float('-inf')
++        for elem in contained:
++            min_val = min(min_val, elem.scalar_min)
++            max_val = max(max_val, elem.scalar_max)
++            
++        # Compute variance and opacity from transfer function over [min_val, max_val]
+         color_variance = compute_transfer_function_variance(transfer_function, min_val, max_val)
+         max_opacity = compute_max_opacity(transfer_function, min_val, max_val)
+@@ -92,6 +89,6 @@
+         # Shrink bounding box
+         leaf_bounds = leaf.bounding_box
+-        element_bounds = union_of_element_bounds(contained_elements)
+-        shrunk_bounds = intersect(leaf_bounds, element_bounds)
++        elem_bounds = union_of_element_bounds(contained)
++        shrunk_bounds = intersect(leaf_bounds, elem_bounds)
+         
+         partitions.append({
+@@ -111,5 +108,5 @@
+             part['normalized_variance'] = 0.0
+ 
+-    # Build OptiX BVH from shrunk bounds
++    # Build OptiX BVH
+     triangles = tessellate_bounding_boxes([p['bounds'] for p in partitions])
+     optix_bvh = build_optix_bvh(triangles)
+@@ -117,13 +114,16 @@
+     # 2. Ray Casting
+     framebuffer = empty_image(camera.resolution)
++    epsilon = 1e-6
+     
+     for y in range(camera.resolution.height):
+         for x in range(camera.resolution.width):
+             ray_origin, ray_direction = camera.get_ray(x, y)
+-            accumulated_color = (0, 0, 0)
++            accumulated_color = [0.0, 0.0, 0.0]
+             accumulated_opacity = 0.0
+             t_start = 0.0
++            max_samples = 10000
+             
+-            while accumulated_opacity < 1.0:
++            while accumulated_opacity < 1.0 and max_samples > 0:
++                max_samples -= 1
+                 # Find entry point with back-face culling
+                 hit_entry = optix_bvh.trace(ray_origin, ray_direction, t_min=t_start, cull_mode='BACK')
+@@ -139,5 +139,5 @@
+                 
+                 if hit_exit is None:
+-                    t_exit = infinity # Should not happen if BVH is closed, but handle gracefully
++                    t_exit = float('inf')
+                 else:
+                     t_exit = hit_exit.t
+@@ -145,5 +145,5 @@
+                 # Check for transparency
+                 if partition['max_opacity'] == 0:
+-                    # Skip this partition
++                    # Skip this partition, advance to next
+                     t_start = t_exit - epsilon
+                     continue
+@@ -156,14 +156,11 @@
+                 while t_sample < t_exit:
+                     point = ray_origin + t_sample * ray_direction
+-                    
+-                    # Query unstructured mesh for scalar value at point
+-                    # This involves finding the containing element and interpolating
+-                    scalar_value = query_unstructured_mesh(mesh, point)
+-                    
++                    scalar_value = query_unstructured_mesh(mesh_elements, point)
+                     color, opacity = transfer_function(scalar_value)
+                     
+-                    # Front-to-back compositing
+                     alpha = 1.0 - accumulated_opacity
+-                    accumulated_color += color * opacity * alpha
++                    accumulated_color[0] += color[0] * opacity * alpha
++                    accumulated_color[1] += color[1] * opacity * alpha
++                    accumulated_color[2] += color[2] * opacity * alpha
+                     accumulated_opacity += opacity * alpha
+                     
+@@ -176,4 +173,16 @@
+ 
+     return framebuffer
++
++# Helper definitions (standard geometric/math operations)
++def build_kd_tree(elements): return KDTree(elements)
++def get_elements_in_leaf(leaf, mesh): return leaf.get_intersected_elements(mesh)
++def compute_transfer_function_variance(tf, min_val, max_val): return tf.compute_variance(min_val, max_val)
++def compute_max_opacity(tf, min_val, max_val): return tf.compute_max_opacity(min_val, max_val)
++def union_of_element_bounds(elements): return BoundingBox.union([e.bounding_box for e in elements])
++def intersect(box_a, box_b): return box_a.intersection(box_b)
++def tessellate_bounding_boxes(bboxes): return [bbox.to_triangles() for bbox in bboxes]
++def build_optix_bvh(triangles): return BVH(triangles)
++def empty_image(res): return ImageBuffer(res.width, res.height)
++def query_unstructured_mesh(mesh, point): return mesh.point_query(point)
+ ```
+ 
+@@ -204,5 +213,5 @@
+ ## Background
+ *   **Origin:** The method was introduced in a paper presented at IEEE VIS 2019 [S1].
+-*   **Context:** Direct volume rendering of unstructured meshes is expensive due to the cost of sampling. Prior work focused on rasterization or naive ray tracing. This method leverages the Turing GPU architecture's RT cores to accelerate traversal and sampling [S1].
++*   **Context:** Direct volume rendering of unstructured meshes is expensive due to the cost of sampling. Prior work focused on rasterization or naive ray tracing [S1]. This method leverages the Turing GPU architecture's RT cores to accelerate traversal and sampling [S1].
+ *   **Development:** It builds on prior work by Wald et al. on hardware-accelerated ray tracing for unstructured volumes [S1] and extends it with space skipping and adaptive sampling strategies [S1]. It contrasts with methods like SparseLeap and Ganter et al. which rely on octrees or summed area tables and require rebuilds [S1].
+ 

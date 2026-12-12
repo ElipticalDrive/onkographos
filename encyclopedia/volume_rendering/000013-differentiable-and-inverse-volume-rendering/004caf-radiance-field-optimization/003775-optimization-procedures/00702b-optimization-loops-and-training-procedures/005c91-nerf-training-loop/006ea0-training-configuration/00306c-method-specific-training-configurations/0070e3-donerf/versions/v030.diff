@@ -1,0 +1,358 @@
+--- v029.md
++++ v030.md
+@@ -3,185 +3,167 @@
+ 
+ ## Overview
+-DONeRF is a training configuration and architectural variant that replaces the standard NeRF raymarching scheme with a dual-network approach to enable real-time rendering [S4]. It uses a "depth oracle" network to predict sample locations along each ray, drastically reducing the number of samples sent through the subsequent "shading" network [S1, unofficial][S4]. Unlike standard NeRF, which relies on uniform or stratified sampling across the entire ray, DONeRF uses a classification-based volume representation derived from ground truth depth maps to guide a sparse, local sampling strategy [S1, unofficial][S4]. This separation allows DONeRF to achieve higher quality and significantly faster inference than NeRF while maintaining a compact memory footprint comparable to a single MLP [S4].
++DONeRF is a training configuration for neural radiance fields that replaces the standard dense raymarching of NeRF with a dual-network architecture: a **depth oracle network** that predicts sample locations and a **shading network** that renders color and density using only a few samples per ray [S4]. It solves the prohibitive computational cost of NeRF by drastically reducing the number of MLP evaluations required per pixel, enabling real-time rendering (e.g., 20 fps at 400×400) while maintaining or exceeding NeRF's image quality [S4]. Unlike standard NeRF, which uses hierarchical uniform/logarithmic sampling, DONeRF relies on supervised depth information (or extracted depth) to guide a classification-based oracle, making it distinct from unsupervised acceleration methods like [NeRF Hyperparameters](3065-nerf-hyperparameters.md) or [AR-NeRF Training Configuration](12407-ar-nerf-training-configuration.md) [S4].
+ 
+ ## How it works
+-DONeRF consists of two distinct neural networks: a **Depth Oracle Network** and a **Shading Network** [S2, S4]. The pipeline operates in five stages: ray unification, non-linear depth consideration, oracle classification, space warping, and shading accumulation [S4].
++**Inputs and Outputs:**
++*   **Inputs:** Camera pose (origin and direction), ground truth depth maps (or extracted depth maps for the no-GT variant), and RGB images.
++*   **Outputs:** Rendered RGB color and accumulated opacity for each pixel.
+ 
+-### Inputs and Outputs
+-*   **Inputs:** Camera position, viewing direction, and (for training) ground truth depth maps [S2, S4].
+-*   **Outputs:** RGB color and accumulated opacity for each pixel [S2, S4].
++**Data Structures:**
++1.  **View Cell:** A bounding box with a primary orientation and maximum viewing angle (e.g., ±30° pitch, ±20° yaw) defining the valid region for ray origins and directions [S4].
++2.  **Depth Oracle Network:** An 8-layer MLP with 256 hidden units per layer, ReLU activation, and no positional encoding [S2, S4].
++3.  **Shading Network:** An 8-layer MLP with 256 hidden units per layer, using positional encoding (63-dim for position, 27-dim for direction) [S2, S4].
++4.  **Discretized Depth Ranges:** The depth range is divided into $K$ bins (typically $K=5$) for classification [S4].
+ 
+-### Data Structures and Network Layouts
++**Numbered Steps:**
+ 
+-**1. Depth Oracle Network**
+-*   **Architecture:** 8 hidden layers, 256 hidden units per layer, ReLU activation. The output layer is linear [S2, S4].
+-*   **Input:** Concatenation of 3D position $x \in \mathbb{R}^3$ and view direction $d \in S^2$ [S2].
+-*   **Encoding:** No positional or Fourier encoding is used for inputs [S2, S4].
+-*   **Additional Inputs:** $I$ 3D positions along the ray are provided as additional inputs to the first layer [S4]. These positions are placed at the centers of discretized depth ranges [S4]. The standard configuration uses $I=128$ [S4].
+-*   **Output:** A probability distribution over discretized depth bins (classification) [S4].
++1.  **Ray Unification:** Transform ray origins and directions into a unified space relative to the view cell. This ensures that identical rays have identical depth values regardless of the camera's absolute position within the cell [S4].
++2.  **Depth Oracle Inference:**
++    *   Input to Oracle: Concatenated position $\mathbf{x} \in \mathbb{R}^3$ and direction $\mathbf{d} \in S^2$. Additionally, provide $I$ 3D positions along the ray (typically $I=128$) placed at the centers of the discretized depth ranges [S4].
++    *   The oracle outputs a classification probability distribution over $K$ depth bins [S4].
++    *   The bins are logarithmically spaced to match the shading network's sampling strategy [S4].
++3.  **Sample Selection:** Select $N_s$ sample locations along the ray based on the oracle's classification (e.g., the centers of the highest-probability bins) [S2, S4].
++4.  **Space Warping:** Warp the selected sample positions towards the view cell to better capture high-frequency details in the foreground and background [S4].
++5.  **Shading Network Evaluation:**
++    *   Input to Shading: Positional encoding of the warped sample positions $\gamma(\mathbf{x})$ and directions $\gamma(\mathbf{d})$ [S2].
++    *   Output: Volume density $\sigma$ and color $\mathbf{c}$ for each of the $N_s$ samples [S2].
++6.  **Volume Rendering:** Perform standard differentiable volume rendering (raymarching accumulation) using the $\sigma$ and $\mathbf{c}$ from the shading network to produce the final pixel color $\hat{C}$ and opacity $\alpha$ [S4].
+ 
+-**2. Shading Network**
+-*   **Architecture:** 8 hidden layers, 256 hidden units per layer, ReLU activation [S2, S4].
+-*   **Input:** 3D position $x$ and view direction $d$ [S2].
+-*   **Encoding:** Positional encoding is applied [S2].
+-    *   $\gamma(x)$: 63-dimensional vector.
+-    *   $\gamma(d)$: 27-dimensional vector.
+-*   **Usage:** $\gamma(x)$ is fed into the first layer. $\gamma(d)$ is concatenated to the feature vector before the last layer [S2].
+-*   **Output:** RGB color $c \in \mathbb{R}^3$ and volume density $\sigma \in \mathbb{R}^+$ [S2].
++**Formulas:**
++*   **Opacity Loss ($\text{loss}_O$):** Prevents dark pixel artifacts by forcing accumulated opacity to be at least 1 for opaque surfaces [S4]:
++    $$
++    \text{loss}_O = \begin{cases} 
++    0, & \text{if } \sum_{i=1}^X \delta_i \geq 1 \\
++    \left( \left( \sum_{i=1}^X \delta_i \right) - 1 \right)^2, & \text{otherwise}
++    \end{cases}
++    $$
++    where $X$ is the number of samples per ray and $\delta_i$ is the transmittance contribution of sample $i$ [S4].
++*   **Total Loss:**
++    $$
++    \text{loss} = \alpha \cdot \text{loss}_{\text{MSE}} + \beta \cdot \text{loss}_O
++    $$
++    where $\text{loss}_{\text{MSE}}$ is the mean squared error between rendered and ground truth RGB, $\alpha = 1.0$, and $\beta = 10.0$ [S4].
++*   **# Run (Computational Efficiency Metric):**
++    $$
++    \# \text{Run} = 1 + \frac{N_s}{N_p}
++    $$
++    where $N_s$ is the number of samples selected by the oracle and $N_p$ is the number of grouped samples (in standard DONeRF, $N_p=1$) [S2].
+ 
+-### Numbered Steps
+-
+-1.  **Ray Unification:** Rays are mapped to a unified space (e.g., a sphere surrounding a "view cell") to ensure identical rays have identical depth values regardless of camera pose [S4].
+-2.  **Depth Discretization and Transformation:** Ground truth depth is filtered and discretized into bins [S4]. A logarithmic transformation is applied to these bins to match the shading network's sampling strategy [S4].
+-3.  **Oracle Inference:** The Depth Oracle Network takes the unified ray parameters and $I$ candidate positions [S4]. It outputs a classification probability for each bin, indicating the likelihood of a surface intersection at that depth range [S4].
+-4.  **Sample Selection and Warping:** The shading network selects $N_s$ samples based on the oracle's predictions [S4]. These sample positions are warped towards the view cell to better capture high-frequency details in the foreground and background [S4].
+-5.  **Shading and Accumulation:** The Shading Network evaluates the selected samples to produce color and density [S4]. The final RGBA color is computed via standard volume rendering accumulation [S4].
+-
+-### Formulas
+-
+-**Opacity Loss ($\text{loss}_O$):**
+-To prevent dark pixel artifacts caused by low sample counts failing to accumulate to full opacity, an opacity loss is added [S4]:
+-
+-$$
+-\text{loss}_O = 
+-\begin{cases} 
+-0, & \text{if } \sum_{i=1}^X \delta_i \geq 1 \\
+-\left( \left( \sum_{i=1}^X \delta_i \right) - 1 \right)^2, & \text{otherwise}
+-\end{cases}
+-$$
+-
+-Where:
+-*   $X$ is the number of samples per ray [S4].
+-*   $\delta_i$ is the opacity contribution (weight) of sample $i$ [S4].
+-*   The sum is computed per ray before applying the loss [S4].
+-
+-**Total Loss:**
+-$$
+-\text{loss} = \alpha \cdot \text{loss}_{\text{MSE}} + \beta \cdot \text{loss}_{O}
+-$$
+-
+-Where:
+-*   $\text{loss}_{\text{MSE}}$ is the Mean Squared Error between rendered RGB and ground truth RGB [S4].
+-*   $\alpha = 1.0$ [S4].
+-*   $\beta = 10.0$ [S4].
+-
+-**Depth Classification Loss:**
+-Binary Cross-Entropy (BCE) loss is used for the depth oracle network [S4].
+-
+-### Parameters and Typical Values
+-*   **Network Size:** Both networks have 8 hidden layers with 256 units [S4].
+-*   **Samples per Ray ($N_s$):** DONeRF typically uses 2–4 samples per pixel (e.g., DONeRF-2, DONeRF-4) [S4].
+-*   **Oracle Inputs ($I$):** 128 positions provided to the oracle [S4].
++**Parameters:**
++*   **Samples per Ray ($N$):** Typically 2, 4, 8, or 16. DONeRF-4 uses 4 samples [S4].
++*   **Oracle Inputs ($I$):** Number of 3D positions provided to the oracle. Final configuration uses $I=128$ [S4].
+ *   **Filter Sizes:** Neighborhood filter $K=5$, Depth smoothing filter $Z=5$ [S4].
+ *   **Training Iterations:** 300,000 iterations for the oracle, followed by 300,000 iterations for the shading network [S4].
+ *   **Optimizer:** Adam, learning rate 0.0005, batch size 4096 samples per iteration [S4].
+-*   **Resolution:** Training often uses 400x400 pixels [S2, S4].
++*   **Loss Weights:** $\alpha=1.0$ (MSE), $\beta=10.0$ (Opacity) [S4].
+ 
+-### Edge Cases and Pitfalls
+-*   **Dark Pixels:** Low sample counts can cause rays to fail to accumulate to opacity 1, resulting in dark artifacts [S4]. This is mitigated by the opacity loss term [S4].
+-*   **Reflective/Transparent Surfaces:** Single depth estimates are insufficient for mirrors or refractive surfaces [S4]. DONeRF struggles to replicate view-dependent phenomena like reflections [S4].
+-*   **No Ground Truth Depth:** If GT depth is unavailable, a dense NeRF (12 layers, 512 units, 128 samples/ray) is trained first to extract depth maps, which are then used to train the DONeRF model (DONeRF-X-noGT) [S4]. This approach loses about 1 dB on average compared to the ground-truth supervised version, and background noise can occur because the extracted NeRF depth maps may output high-frequency values in empty space, creating zero-contribution samples [S4].
+-*   **Cheating:** Shading networks with low sample counts may "cheat" by relying on opacity outputs to mix background color [S4]. The opacity loss prevents this [S4].
+-
+-### Pseudocode
++**Pseudocode:**
+ 
+ ```python
+-import math
++def train_donerrf(view_cell, images, depths, num_iterations_oracle=300000, num_iterations_shading=300000):
++    # Initialize networks
++    oracle_net = MLP(layers=[3+3+128, 256, 256, 256, 256, 256, 256, 256, K]) # K bins
++    shading_net = MLP(layers=[63+27, 256, 256, 256, 256, 256, 256, 256, 4]) # RGB + sigma
++    
++    # Phase 1: Train Oracle
++    optimizer_oracle = Adam(oracle_net.parameters(), lr=0.0005)
++    for i in range(num_iterations_oracle):
++        batch_rays = sample_rays_from_view_cell(view_cell, images)
++        batch_depths = get_depths_for_rays(depths, batch_rays)
++        
++        # Ray Unification
++        unified_rays = unify_rays(batch_rays, view_cell)
++        
++        # Generate I input positions (logarithmically spaced centers of K bins)
++        input_positions = generate_log_positions(unified_rays, K, I=128)
++        
++        # Oracle Forward Pass
++        # Input: x, d, and input_positions
++        oracle_logits = oracle_net(unified_rays.x, unified_rays.d, input_positions)
++        oracle_probs = softmax(oracle_logits, dim=-1)
++        
++        # Oracle Loss: BCE against discretized ground truth depth bins
++        gt_bin_indices = discretize_depth(batch_depths, K)
++        loss_oracle = binary_cross_entropy(oracle_probs, gt_bin_indices)
++        
++        optimizer_oracle.zero_grad()
++        loss_oracle.backward()
++        optimizer_oracle.step()
+ 
+-def generate_rays(ray_data):
+-    return [(origin, direction) for origin, direction in ray_data]
++    # Phase 2: Train Shading
++    optimizer_shading = Adam(shading_net.parameters(), lr=0.0005)
++    for i in range(num_iterations_shading):
++        batch_rays = sample_rays_from_view_cell(view_cell, images)
++        unified_rays = unify_rays(batch_rays, view_cell)
++        
++        # Oracle Inference for Sample Selection
++        input_positions = generate_log_positions(unified_rays, K, I=128)
++        oracle_logits = oracle_net(unified_rays.x, unified_rays.d, input_positions)
++        oracle_probs = softmax(oracle_logits, dim=-1)
++        
++        # Select Ns samples based on oracle probabilities
++        # In practice, this involves selecting indices from the K bins
++        sample_indices = select_samples(oracle_probs, Ns=4) 
++        sample_depths = get_depths_from_bins(sample_indices, K)
++        
++        # Warp samples towards view cell
++        warped_samples = warp_samples(sample_depths, view_cell)
++        
++        # Shading Network Forward Pass
++        # Apply positional encoding
++        gamma_x = positional_encoding(warped_samples, num_freqs=10) # 63-dim
++        gamma_d = positional_encoding(unified_rays.d, num_freqs=6)   # 27-dim
++        
++        # Concatenate gamma_x at first layer, gamma_d before last layer
++        shading_outputs = shading_net(gamma_x, gamma_d)
++        sigma = shading_outputs[..., 3:4]
++        color = shading_outputs[..., 0:3]
++        
++        # Volume Rendering
++        rendered_color, accumulated_opacity = volume_render(warped_samples, sigma, color)
++        
++        # Loss Calculation
++        loss_mse = mean_squared_error(rendered_color, batch_rays.gt_color)
++        loss_opacity = opacity_loss(accumulated_opacity) # Eq 9
++        loss = 1.0 * loss_mse + 10.0 * loss_opacity
++        
++        optimizer_shading.zero_grad()
++        loss.backward()
++        optimizer_shading.step()
+ 
+-def unify_rays(rays):
+-    return [(unify(origin), direction) for origin, direction in rays]
++def render_donerrf(ray, view_cell, oracle_net, shading_net, Ns=4):
++    unified_ray = unify_ray(ray, view_cell)
++    input_positions = generate_log_positions(unified_ray, K=5, I=128)
++    
++    oracle_logits = oracle_net(unified_ray.x, unified_ray.d, input_positions)
++    oracle_probs = softmax(oracle_logits, dim=-1)
++    
++    sample_indices = select_samples(oracle_probs, Ns=Ns)
++    sample_depths = get_depths_from_bins(sample_indices, K)
++    warped_samples = warp_samples(sample_depths, view_cell)
++    
++    gamma_x = positional_encoding(warped_samples, num_freqs=10)
++    gamma_d = positional_encoding(unified_ray.d, num_freqs=6)
++    
++    shading_outputs = shading_net(gamma_x, gamma_d)
++    sigma = shading_outputs[..., 3:4]
++    color = shading_outputs[..., 0:3]
++    
++    rendered_color, accumulated_opacity = volume_render(warped_samples, sigma, color)
++    return rendered_color
+ 
+-def discretize_and_log_transform(depths, num_bins=128):
+-    return [int(math.log(d + 1e-6)) % num_bins for d in depths]
+-
+-def generate_candidate_positions(unified_rays, num_candidates=128):
+-    I = num_candidates
+-    positions = []
+-    for origin, direction in unified_rays:
+-        ray_positions = []
+-        for i in range(I):
+-            t = math.exp(math.log(0.1) + (i + 0.5) / I * (math.log(100.0) - math.log(0.1)))
+-            pos = (origin[0] + t * direction[0], origin[1] + t * direction[1], origin[2] + t * direction[2])
+-            ray_positions.append(pos)
+-        positions.append(ray_positions)
+-    return positions
+-
+-def select_samples(oracle_probs, Ns=4):
+-    indices = sorted(range(len(oracle_probs)), key=lambda k: oracle_probs[k], reverse=True)[:Ns]
+-    return indices
+-
+-def warp_samples(sample_positions, view_cell_center=(0.0, 0.0, 0.0)):
+-    return [(p[0] * 0.5 + view_cell_center[0] * 0.5,
+-             p[1] * 0.5 + view_cell_center[1] * 0.5,
+-             p[2] * 0.5 + view_cell_center[2] * 0.5) for p in sample_positions]
+-
+-def volume_render(colors, densities):
+-    alphas = [1.0 - math.exp(-d) for d in densities]
+-    transmittance = [math.exp(-sum(a for a in alphas[:i])) for i in range(len(alphas) + 1)]
+-    weights = [a * t for a, t in zip(alphas, transmittance[:-1])]
+-    rendered_color = sum(c * w for c, w in zip(colors, weights))
+-    accumulated_opacity = sum(weights)
+-    return rendered_color, accumulated_opacity
+-
+-def binary_cross_entropy(pred, target):
+-    return -sum(t * math.log(p + 1e-6) + (1 - t) * math.log(1 - p + 1e-6) for p, t in zip(pred, target)) / len(pred)
+-
+-def mean_squared_error(pred, target):
+-    return sum((p - t) ** 2 for p, t in zip(pred, target)) / len(pred)
+-
+-def train_depth_oracle(oracle_net, dataloader, optimizer, num_iterations=300000):
+-    for iteration in range(num_iterations):
+-        batch = next(dataloader)
+-        rays = batch['rays']
+-        gt_depths = batch['gt_depths']
+-        unified_rays = unify_rays(rays)
+-        target_bins = discretize_and_log_transform(gt_depths)
+-        candidate_positions = generate_candidate_positions(unified_rays)
+-        oracle_output = oracle_net(unified_rays, candidate_positions)
+-        loss = binary_cross_entropy(oracle_output, target_bins)
+-        optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
+-
+-def train_shading_network(shading_net, oracle_net, dataloader, optimizer, num_iterations=300000):
+-    oracle_net.eval()
+-    for iteration in range(num_iterations):
+-        batch = next(dataloader)
+-        rays = batch['rays']
+-        gt_colors = batch['gt_colors']
+-        unified_rays = unify_rays(rays)
+-        candidate_positions = generate_candidate_positions(unified_rays)
+-        oracle_probs = oracle_net(unified_rays, candidate_positions)
+-        selected_sample_indices = select_samples(oracle_probs, Ns=4)
+-        sample_positions = candidate_positions[selected_sample_indices]
+-        warped_positions = warp_samples(sample_positions)
+-        colors, densities = shading_net(warped_positions, rays)
+-        rendered_colors, accumulated_opacities = volume_render(colors, densities)
+-        loss_mse = mean_squared_error(rendered_colors, gt_colors)
+-        opacity_loss = sum(
+-            0.0 if ray_opacity >= 1.0 else (ray_opacity - 1.0)**2
+-            for ray_opacity in accumulated_opacities
+-        ) / len(accumulated_opacities)
+-        alpha = 1.0
+-        beta = 10.0
+-        loss = alpha * loss_mse + beta * opacity_loss
+-        optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
+-
+-def render_image(oracle_net, shading_net, ray_data):
+-    rays = generate_rays(ray_data)
+-    unified_rays = unify_rays(rays)
+-    candidate_positions = generate_candidate_positions(unified_rays)
+-    oracle_probs = oracle_net(unified_rays, candidate_positions)
+-    selected_indices = select_samples(oracle_probs, Ns=4)
+-    sample_positions = candidate_positions[selected_indices]
+-    warped_positions = warp_samples(sample_positions)
+-    colors, densities = shading_net(warped_positions, rays)
+-    final_colors, _ = volume_render(colors, densities)
+-    return final_colors
++def opacity_loss(accumulated_opacity):
++    # Eq 9: Penalty if sum of delta (opacity contribution) < 1
++    # Note: accumulated_opacity is usually sum(T_i * (1-exp(-sigma_i * delta_i)))
++    # The loss in [S4] uses sum(delta_i) which implies sum of transmittance weights?
++    # Actually, [S4] says "accumulated ray opacity delta". 
++    # In standard volume rendering, opacity = 1 - T_final.
++    # The formula in [S4] uses sum(delta_i). Let's assume delta_i is the opacity contribution (1-exp(-sigma*dist)).
++    # If sum(opacity_contributions) < 1, penalize.
++    sum_opacity_contributions = accumulated_opacity # Assuming this represents the sum of (1-exp(-sigma*dist))
++    if sum_opacity_contributions >= 1.0:
++        return 0.0
++    else:
++        return (sum_opacity_contributions - 1.0)**2
+ ```
+ 
+@@ -192,14 +174,15 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Inference cost is significantly reduced compared to NeRF [S4]. DONeRF requires approximately 4.35 MFLOP per pixel [S4].
+-*   **Memory Complexity:** Compact. Requires memory for two MLPs (Oracle and Shading) [S4]. No additional memory for explicit caching or acceleration structures (unlike NSVF) [S4].
+-*   **Performance:** On an NVIDIA RTX 3090 at 800x800 resolution with 2 samples/ray, DONeRF renders in ~51.3 ms (~20 fps) [S4]. At 400x400, it renders at 22 ms per frame [S4].
+-*   **Quality:** Achieves an average PSNR of 31.14 dB, compared to NeRF's 30.52 dB [S4]. At 16 samples, DONeRF can achieve up to 7 dB higher PSNR than NeRF [S4].
+-*   **Speedup:** Inference costs are reduced by up to 48x compared to NeRF when conditioning on available ground truth depth information [S4].
++*   **Time Complexity:** Inference cost is reduced by up to 48× compared to NeRF [S4]. DONeRF requires approximately 4.35 MFLOP per pixel [S4].
++*   **Memory Complexity:** Compact; requires only two MLPs (oracle and shading) with no additional memory for explicit caching or acceleration structures (unlike NSVF) [S4].
++*   **Measured Performance:** On an NVIDIA RTX 3090 at 800×800 resolution with 2 samples/ray, DONeRF renders in ~51.3 ms (~20 fps) [S4]. At 400×400, it renders in 22 ms per frame [S4].
++*   **Quality:** Achieves an average PSNR of 31.14 dB compared to NeRF's 30.52 dB [S4]. At 16 samples, DONeRF can achieve up to 7 dB higher PSNR than NeRF [S4].
+ *   **Strengths:** Real-time rendering capability, high quality, compact memory footprint, robust to large scenes [S4].
+-*   **Limitations:** Requires ground truth depth for optimal training (though no-GT variant exists with quality loss), struggles with reflective/transparent surfaces, not end-to-end trainable (oracle and shading are trained sequentially) [S1, unofficial][S3, S4].
++*   **Limitations:** Requires high-quality depth supervision (or a pre-trained dense NeRF for initialization) [S1, unofficial][S4]. Struggles with reflective/transparent surfaces due to single-depth estimation [S4]. Not end-to-end trainable in the original formulation [S3].
++*   **When to Use:** Real-time applications (VR, games) with synthetic data or scenes where depth maps are available/estimable [S4].
++*   **When Not to Use:** Scenes with complex transparency/reflections, or when ground truth depth is unavailable and a pre-trained NeRF cannot be used for initialization [S1, unofficial][S4].
+ 
+ ## Background
+-DONeRF was introduced by Nüchter et al. in the paper "DONeRF: Towards Real‐Time Rendering of Compact Neural Radiance Fields using Depth Oracle Networks" [S4]. It addresses the prohibitive computational cost of NeRF, which requires dozens of petaFLOPS for real-time rendering [S4]. The method leverages the availability of ground truth depth in synthetic scenes to train a depth oracle network, enabling interactive rate rendering [S1, unofficial]. It is used in applications requiring real-time neural rendering of synthetic content, such as games and virtual reality [S4].
++DONeRF was introduced by Nüchter et al. in 2021 [S4]. It was developed to address the computational bottleneck of NeRF, which requires dozens of petaFLOPS for high-quality rendering [S4]. The method builds on the idea of using depth supervision to guide sampling, a concept also explored in Depth-Supervised NeRF [S1, unofficial]. DONeRF was implemented using custom CUDA kernels and TensorRT for real-time performance [S4].
+ 
+ ## Sources

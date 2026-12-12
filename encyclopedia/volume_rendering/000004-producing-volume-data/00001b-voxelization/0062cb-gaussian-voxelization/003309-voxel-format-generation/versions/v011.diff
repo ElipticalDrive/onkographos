@@ -1,0 +1,430 @@
+--- v010.md
++++ v011.md
+@@ -4,191 +4,215 @@
+ 
+ ## Overview
+-Voxel Format Generation converts 3D Gaussian Splats into a sparse voxel octree optimized for collision detection, outputting metadata (`.voxel.json`) and binary data (`.voxel.bin`) [S1, S2]. It distinguishes itself from general-purpose voxelizers by integrating scene topology analysis (interior vs. exterior) and generating watertight collision meshes directly from the voxel grid, rather than just visual representation [S2].
++Voxel Format Generation converts a set of 3D Gaussian Splats into a sparse voxel octree (SVO) and an optional triangulated mesh to provide watertight collision geometry for scenes that lack explicit surfaces [S1, S2]. It solves the problem of creating navigable or collidable shells from neural radiance field data by rasterizing Gaussian density into a grid, sealing exterior voids, and carving interior walkable space [S1, S2]. It differs from [Point Cloud Voxelization](1000-point-cloud-voxelization.md) by specifically handling the opacity-weighted density of Gaussians and providing high-level semantic operations (filling, carving) tailored for agent navigation, and from [3DGS Voxelizer](12530-3dgs-voxelizer.md) by outputting a structured octree binary format rather than a dense or simple sparse grid [S1, S2].
+ 
+ ## How it works
+-The method processes 3D Gaussian primitives to produce a sparse voxel octree structure [S1]. It involves filtering, spatial discretization, topological filling/carving, and optional mesh extraction [S2].
+-
+-**Inputs and Outputs:**
+-*   **Input:** A 3D Gaussian Splat file (e.g., `.ply`, `.sog`) [S1].
+-*   **Outputs:**
+-    *   `.voxel.json`: Metadata describing the octree structure [S2].
+-    *   `.voxel.bin`: Binary data of the sparse voxel octree [S2].
+-    *   `.collision.glb`: (Optional) A mesh derived from the voxel grid [S2].
+-
+-**Data Structures:**
+-The output is a sparse voxel octree. The binary format stores the octree nodes, while the JSON stores metadata [S2]. Specific internal bit-packing of the octree nodes is not given in the sources [S1].
+-
+-**Parameters:**
+-*   `voxel-size`: Voxel edge length in world units. Default: `0.05` [S2].
+-*   `voxel-opacity`: Minimum splat opacity required to mark a voxel solid. Default: `0.1` [S2].
+-*   `filter-cluster`: Coarse voxelization parameters `[res, op, min]`. Default: `res=1.0`, `op=0.999`, `min=0.1` [S2].
+-*   `voxel-external-fill`: Dilation distance in world units to seal small wall gaps before flood-filling the exterior. Default: `1.6` [S2].
+-*   `voxel-floor-fill`: Restricts patching to XZ columns surrounded by floor within `2 * size`. Default: `1.6` [S2].
+-*   `voxel-carve`: Capsule dimensions `[h, r]` for carving. Default: `h=1.6`, `r=0.2` [S2].
+-*   `seed-pos`: World-space seed point used by filtering, fill, and carve. Default: `0,0,0` [S2].
+-*   `collision-mesh`: Mesh generation shape. Default: `smooth` [S2].
+-
+-**Steps:**
+-1.  **Filtering:** Run `--filter-cluster` with `--seed-pos` to GPU-voxelize the input at a coarse resolution and keep only the connected component containing the seed, isolating the scene from stray floaters [S2].
+-2.  **Voxelization:** Implicitly enabled by outputting to `.voxel.json`. Voxelizes the scene into a sparse voxel grid using `voxel-size` and `voxel-opacity` [S2].
+-3.  **Sealing the shell:** Two mutually exclusive options seal the thin voxel shell to create a watertight volume for carving [S2].
+-    *   **Interior scenes (rooms):** Apply `--voxel-external-fill` [S2]. Dilates the solid grid by `size` world units to bridge small holes [S2]. Flood-fills empty space inward from the bounding-box boundary, marking reachable voxels as exterior [S2]. Marks the exterior region as solid, leaving the enclosed interior empty [S2]. Uses `seed-pos` as a sanity check: if the seed is reachable from outside, the fill is skipped and the original grid is returned [S2].
+-    *   **Exterior scenes (terrain):** Apply `--voxel-floor-fill` [S2]. Walks each XZ column upward from the bottom of the bounding box until it hits a solid voxel, marking everything below as solid [S2]. Restricts patching to XZ columns surrounded by floor within `2 * size` [S2].
+-4.  **Carving:** Apply `--voxel-carve` using `navCapsule` dimensions to flood-fill a capsule volume from `seed-pos`, marking voxels the capsule can reach as navigable. Produces the walkable region. A height of `0` disables carving [S2].
+-5.  **Mesh Generation (Optional):** Generate `.collision.glb` using `--collision-mesh`. `smooth` uses marching cubes with lossless coplanar merge (lower triangle count, natural contours). `faces` generates watertight axis-aligned voxel faces (higher triangle count, exactly matches voxel volume) [S2].
+-
+-**Pitfalls:**
+-*   If carve produces no output, the seed is likely inside solid geometry or the capsule is too large to fit at the seed position [S2].
+-
+-**Pseudocode:**
++The method is implemented as a multi-stage pipeline, typically executed via the `splat-transform` tool [S1, S2]. It takes Gaussian Splat data (e.g., PLY format) and produces a sparse voxel octree stored in `.voxel.json` (metadata) and `.voxel.bin` (binary data), and optionally a `.collision.glb` mesh [S1, S2].
++
++### Inputs and Outputs
++*   **Input**: Gaussian Splat file (e.g., `.ply`), containing position, covariance (or scale/rotation), opacity, and spherical harmonic coefficients.
++*   **Output**:
++    *   `.voxel.json`: Metadata describing the octree structure and bounds.
++    *   `.voxel.bin`: Binary representation of the sparse voxel octree.
++    *   `.collision.glb`: (Optional) Triangulated mesh derived from the voxel grid.
++
++### Data Structures
++The output is a Sparse Voxel Octree (SVO). The specific binary layout is defined in the Voxel Format specification [S2]. The metadata file contains bounds and tree structure information [S1].
++
++### Pipeline Steps
++The pipeline consists of five sequential stages [S2]:
++
++1.  **Filter-Cluster**: Isolates the central scene and discards stray floaters.
++2.  **Voxelize**: Converts the filtered splats into a sparse voxel grid.
++3.  **Fill**: Seals the voxel shell to create a watertight volume.
++4.  **Carve**: Hollows out the navigable space from the sealed volume.
++5.  **Collision Mesh**: (Optional) Generates a triangulated mesh from the carved voxels.
++
++#### Step 1: Filter-Cluster
++This step removes disconnected geometry and stray splats far from the scene of interest [S2].
++1.  GPU-voxelize the input splats at a coarse resolution defined by `res`.
++2.  Mark a voxel as solid if its accumulated opacity exceeds `op`.
++3.  Identify the connected component of solid voxels containing the `--seed-pos`.
++4.  Discard all splats that do not contribute to this connected component.
++
++**Parameters** (`--filter-cluster [res, op, min]`):
++*   `res` (default 1.0): Voxel size in world units for the coarse clustering grid.
++*   `op` (default 0.999): Opacity threshold for a voxel to be considered solid.
++*   `min` (default 0.1): Minimum Gaussian contribution at a cluster voxel center required to keep a splat.
++
++#### Step 2: Voxelize
++Converts the filtered splats into the primary sparse voxel grid [S2]. This is implicitly enabled when the output filename ends in `.voxel.json` [S2].
++1.  For each voxel in the target grid (defined by `--voxel-size`):
++2.  Accumulate the opacity contribution of all splats overlapping the voxel.
++3.  Mark the voxel as solid if the accumulated opacity exceeds `--voxel-opacity`.
++
++**Parameters**:
++*   `--voxel-size` (default 0.05): Voxel edge length in world units.
++*   `--voxel-opacity` (default 0.1): Minimum splat opacity to mark a voxel solid.
++
++#### Step 3: Fill
++Seals holes in the voxel shell to create a watertight volume for carving [S2]. Two mutually exclusive modes are available based on scene type [S2]:
++
++**Mode A: `--voxel-external-fill` (Interior/Rooms)**
++Used for enclosed spaces like rooms [S2].
++1.  Dilate the solid voxel grid by `size` world units to bridge small holes in walls.
++2.  Perform a flood fill of empty space starting from the bounding box boundary.
++3.  Mark all voxels reachable from the outside as "exterior".
++4.  Mark the exterior region as solid in the output, leaving the enclosed interior empty.
++5.  Sanity check: If `--seed-pos` is reachable from the outside, skip the fill and return the original grid.
++
++**Parameters**:
++*   `--voxel-external-fill [size]` (default 1.6): Dilation distance in world units.
++
++**Mode B: `--voxel-floor-fill` (Exterior/Outdoor)**
++Used for outdoor scenes, terrain, or objects on a ground plane [S2].
++1.  For each XZ column in the bounding box:
++2.  Walk upward from the bottom of the bounding box.
++3.  Mark all voxels below the first solid voxel as solid.
++4.  Restrict this patching to XZ columns that are surrounded by floor voxels within a distance of `2 * size`.
++
++**Parameters**:
++*   `--voxel-floor-fill [size]` (default 1.6): Restriction radius for patching.
++
++#### Step 4: Carve
++Hollows out the navigable space from the sealed volume using a capsule-shaped flood fill [S2].
++1.  Initialize a queue with the voxel containing `--seed-pos`.
++2.  While the queue is not empty:
++    a.  Pop a voxel.
++    b.  If the voxel is not solid and the capsule defined by `h` and `r` fits at this position:
++        i.  Mark the voxel as navigable (empty).
++        ii. Add neighboring voxels to the queue.
++3.  Mark all remaining empty voxels as solid (obstacles).
++
++**Parameters** (`--voxel-carve [h, r]`):
++*   `h` (default 1.6): Capsule height in world units (agent height). 0 disables carve.
++*   `r` (default 0.2): Capsule radius in world units (agent radius).
++
++**Pitfalls**: If carve produces no output, the `--seed-pos` is likely inside solid geometry or the capsule is too large to fit at the seed position [S2].
++
++#### Step 5: Collision Mesh
++Generates a `.collision.glb` mesh from the final voxel grid [S2].
++
++**Parameters** (`--collision-mesh [shape]`):
++*   `shape` (default `smooth`):
++    *   `smooth`: Uses marching cubes with lossless coplanar merge. Produces lower triangle count and natural contours [S1, S2].
++    *   `faces`: Generates watertight axis-aligned voxel faces. Produces higher triangle count but exactly matches the voxel volume [S1, S2].
++
++### Pseudocode
++
+ ```python
+-import numpy as np
+-
+-def generate_voxel_format(splats, scene_bounds, args):
+-    # Step 1: Filter cluster
+-    coarse_res = args.filter_cluster_res  # default 1.0
+-    coarse_grid = init_grid(scene_bounds, coarse_res)
+-    for s in splats:
+-        gx, gy, gz = world_to_grid(s.pos, coarse_res, scene_bounds)
+-        if is_inside(gx, gy, gz, coarse_grid):
+-            coarse_grid[gx, gy, gz] = coarse_grid[gx, gy, gz] or (s.opacity > args.filter_cluster_op)
+-    seed = args.seed_pos
+-    coarse_grid = keep_connected_component(coarse_grid, seed, coarse_res, scene_bounds)
+-    splats = [s for s in splats if is_inside(*world_to_grid(s.pos, coarse_res, scene_bounds), coarse_grid)]
+-
+-    # Step 2: Voxelization
+-    voxel_size = args.voxel_size  # default 0.05
+-    opacity_cutoff = args.voxel_opacity  # default 0.1
+-    grid = init_grid(scene_bounds, voxel_size)
+-    for s in splats:
+-        gx, gy, gz = world_to_grid(s.pos, voxel_size, scene_bounds)
+-        if is_inside(gx, gy, gz, grid):
+-            grid[gx, gy, gz] += s.opacity
+-    grid = grid >= opacity_cutoff
+-
++def voxel_format_generation(input_splats, seed_pos, config):
++    """
++    Main pipeline for generating voxel collision data from Gaussian splats.
++    """
++    # Step 1: Filter Cluster
++    # Coarse voxelization for clustering
++    coarse_voxel_size = config.filter_cluster.res
++    coarse_grid = gpu_voxelize(input_splats, coarse_voxel_size)
++    
++    # Identify solid voxels in coarse grid
++    solid_coarse = {}
++    for voxel in coarse_grid:
++        if voxel.opacity > config.filter_cluster.op:
++            solid_coarse[voxel.id] = True
++            
++    # Find connected component containing seed_pos
++    # Note: seed_pos must be mapped to coarse grid coordinates
++    seed_coarse_id = get_voxel_id(seed_pos, coarse_voxel_size)
++    connected_component = flood_fill_connected(solid_coarse, seed_coarse_id)
++    
++    # Filter splats: keep only those contributing to the connected component
++    filtered_splats = []
++    for splat in input_splats:
++        # Check if splat contributes to any voxel in the connected component
++        # Contribution is checked against config.filter_cluster.min
++        if has_significant_contribution(splat, connected_component, config.filter_cluster.min):
++            filtered_splats.append(splat)
++            
++    # Step 2: Voxelize
++    # Create the primary sparse voxel grid
++    voxel_size = config.voxel_size
++    voxel_opacity_threshold = config.voxel_opacity
++    sparse_grid = SparseVoxelOctree(voxel_size)
++    
++    for splat in filtered_splats:
++        # Project splat to voxels and accumulate opacity
++        voxels_hit = get_overlapping_voxels(splat, voxel_size)
++        for voxel in voxels_hit:
++            voxel.opacity += splat.opacity_contribution(voxel)
++            
++    # Mark solid voxels
++    for voxel in sparse_grid:
++        if voxel.opacity >= voxel_opacity_threshold:
++            voxel.solid = True
++            
+     # Step 3: Fill
+-    if args.voxel_external_fill:
+-        size_world = args.external_fill_size  # default 1.6
+-        size_vox = int(size_world / voxel_size)
+-        dilated = morphological_dilate(grid, size_vox)
+-        exterior = np.zeros_like(grid, dtype=bool)
+-        queue = get_boundary_cells(grid)
+-        for p in queue: exterior[p] = True
+-        bfs_fill(exterior, dilated, queue)
+-        sgx, sgy, sgz = world_to_grid(seed, voxel_size, scene_bounds)
+-        if exterior[sgx, sgy, sgz]:
+-            return grid  # Sanity check: seed reachable from outside, skip fill
+-        grid = grid & ~exterior
+-    elif args.floor_fill:
+-        size_world = args.floor_fill_size  # default 1.6
+-        size_vox = int(size_world / voxel_size)
+-        y_min = 0
+-        for x in range(grid.shape[0]):
+-            for z in range(grid.shape[2]):
+-                for y in range(y_min, grid.shape[1]):
+-                    if grid[x, y, z]:
++    if config.fill_mode == "external":
++        # Dilate solid grid
++        dilation_size = config.voxel_external_fill.size
++        dilated_grid = dilate(sparse_grid, dilation_size)
++        
++        # Flood fill from bounding box boundary
++        boundary_voxels = get_boundary_voxels(dilated_grid)
++        exterior_voxels = flood_fill_from_boundary(dilated_grid, boundary_voxels)
++        
++        # Mark exterior as solid
++        for voxel in exterior_voxels:
++            voxel.solid = True
++            
++        # Sanity check: if seed is reachable from outside, skip fill
++        if is_reachable_from_outside(dilated_grid, seed_pos, exterior_voxels):
++            return sparse_grid # Return original grid
++            
++    elif config.fill_mode == "floor":
++        floor_size = config.voxel_floor_fill.size
++        for x, z in get_xz_columns(sparse_grid):
++            # Check if column is surrounded by floor
++            if is_surrounded_by_floor(x, z, sparse_grid, floor_size):
++                # Walk up from bottom
++                for y in range(bottom_of_bbox, top_of_bbox):
++                    voxel = get_voxel(x, y, z)
++                    if voxel.solid:
+                         break
+-                    if is_surrounded_by_floor(grid, x, y, z, size_vox):
+-                        grid[x, y, z] = True
+-
++                    voxel.solid = True
++                    
+     # Step 4: Carve
+-    if args.voxel_carve and args.carve_h > 0:
+-        h, r = args.carve_h, args.carve_r
+-        navigable = np.zeros_like(grid, dtype=bool)
+-        queue = [world_to_grid(seed, voxel_size, scene_bounds)]
+-        navigable[queue[0]] = True
+-        while queue:
+-            cx, cy, cz = queue.pop(0)
+-            for dx, dy, dz in neighbors_6:
+-                nx, ny, nz = cx + dx, cy + dy, cz + dz
+-                if is_inside(nx, ny, nz, grid) and not navigable[nx, ny, nz]:
+-                    if capsule_distance((nx, ny, nz), seed, h, r, voxel_size, scene_bounds) <= 0 and not grid[nx, ny, nz]:
+-                        navigable[nx, ny, nz] = True
+-                        queue.append((nx, ny, nz))
+-        grid = grid & ~navigable
+-
+-    # Step 5: Mesh
+-    mesh = None
+-    if args.collision_mesh:
+-        if args.collision_mesh == 'smooth':
+-            mesh = marching_cubes(grid)
+-            mesh = merge_coplanar_faces(mesh)
+-        else:
+-            mesh = extract_voxel_faces(grid)
+-    return grid, mesh
+-
+-# Helper definitions
+-def init_grid(bounds, res):
+-    dims = [int((bounds.max[i] - bounds.min[i]) / res) for i in range(3)]
+-    return np.zeros(dims, dtype=float)
+-
+-def world_to_grid(pos, res, bounds):
+-    return (int((pos.x - bounds.min.x) / res), int((pos.y - bounds.min.y) / res), int((pos.z - bounds.min.z) / res))
+-
+-def is_inside(gx, gy, gz, grid):
+-    return 0 <= gx < grid.shape[0] and 0 <= gy < grid.shape[1] and 0 <= gz < grid.shape[2]
+-
+-def keep_connected_component(grid, seed, res, bounds):
+-    sgx, sgy, sgz = world_to_grid(seed, res, bounds)
+-    visited = np.zeros_like(grid, dtype=bool)
+-    queue = [(sgx, sgy, sgz)]
+-    visited[sgx, sgy, sgz] = True
+-    while queue:
+-        cx, cy, cz = queue.pop(0)
+-        for dx, dy, dz in neighbors_6:
+-            nx, ny, nz = cx+dx, cy+dy, cz+dz
+-            if is_inside(nx, ny, nz, grid) and grid[nx, ny, nz] and not visited[nx, ny, nz]:
+-                visited[nx, ny, nz] = True
+-                queue.append((nx, ny, nz))
+-    return visited
+-
+-def morphological_dilate(grid, size_vox):
+-    dilated = np.zeros_like(grid, dtype=bool)
+-    for x, y, z in np.argwhere(grid):
+-        for dx in range(-size_vox, size_vox+1):
+-            for dy in range(-size_vox, size_vox+1):
+-                for dz in range(-size_vox, size_vox+1):
+-                    if is_inside(x+dx, y+dy, z+dz, dilated):
+-                        dilated[x+dx, y+dy, z+dz] = True
+-    return dilated
+-
+-def get_boundary_cells(grid):
+-    cells = []
+-    for x in [0, grid.shape[0]-1]:
+-        for y in range(grid.shape[1]):
+-            for z in range(grid.shape[2]): cells.append((x, y, z))
+-    for y in [0, grid.shape[1]-1]:
+-        for x in range(grid.shape[0]):
+-            for z in range(grid.shape[2]): cells.append((x, y, z))
+-    for z in [0, grid.shape[2]-1]:
+-        for x in range(grid.shape[0]):
+-            for y in range(grid.shape[1]): cells.append((x, y, z))
+-    return cells
+-
+-def bfs_fill(exterior, dilated, queue):
+-    while queue:
+-        cx, cy, cz = queue.pop(0)
+-        for dx, dy, dz in neighbors_6:
+-            nx, ny, nz = cx+dx, cy+dy, cz+dz
+-            if is_inside(nx, ny, nz, dilated) and not exterior[nx, ny, nz] and not dilated[nx, ny, nz]:
+-                exterior[nx, ny, nz] = True
+-                queue.append((nx, ny, nz))
+-
+-def is_surrounded_by_floor(grid, x, y, z, size_vox):
+-    for dx in range(-size_vox, size_vox+1):
+-        for dz in range(-size_vox, size_vox+1):
+-            if is_inside(x+dx, y, z+dz, grid) and grid[x+dx, y, z+dz]: return True
+-    return False
+-
+-def capsule_distance(point, seed, h, r, res, bounds):
+-    # Standard capsule distance check [G]
+-    px, py, pz = [p * res + bounds.min[i] for i, p in enumerate(point)]
+-    sx, sy, sz = seed
+-    dx, dz = abs(px - sx), abs(pz - sz)
+-    dist_xy = max(0, (dx + dz) / 2 - r)
+-    dist_y = max(0, abs(py - sy) - h / 2)
+-    return np.sqrt(dist_xy**2 + dist_y**2)
+-
+-neighbors_6 = [(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)]
++    if config.carve_enabled:
++        capsule_h = config.voxel_carve.h
++        capsule_r = config.voxel_carve.r
++        
++        # Initialize carve queue with seed position
++        carve_queue = [get_voxel_id(seed_pos)]
++        navigable_voxels = set()
++        
++        while carve_queue:
++            voxel_id = carve_queue.pop(0)
++            voxel = get_voxel_by_id(voxel_id)
++            
++            if not voxel.solid and voxel_id not in navigable_voxels:
++                # Check if capsule fits
++                if capsule_fits(voxel, capsule_h, capsule_r):
++                    navigable_voxels.add(voxel_id)
++                    # Add neighbors
++                    for neighbor in get_neighbors(voxel_id):
++                        if neighbor not in navigable_voxels:
++                            carve_queue.append(neighbor)
++                            
++        # Mark non-navigable empty voxels as solid
++        for voxel in sparse_grid:
++            if not voxel.solid and voxel.id not in navigable_voxels:
++                voxel.solid = True
++                
++    # Step 5: Collision Mesh
++    if config.generate_mesh:
++        if config.mesh_shape == "smooth":
++            mesh = marching_cubes_with_coplanar_merge(sparse_grid)
++        elif config.mesh_shape == "faces":
++            mesh = generate_voxel_faces(sparse_grid)
++        export_mesh(mesh, "collision.glb")
++        
++    # Export Voxel Data
++    export_voxel_data(sparse_grid, "voxel.json", "voxel.bin")
++    
++    return sparse_grid
+ ```
+ 
+@@ -196,5 +220,5 @@
+ 
+ ### [Splat Transform CLI](6927-splat-transform-cli.md)
+-A command-line utility for converting between various Gaussian splat formats (PLY, SPLAT, KSPLAT, SOG, HTML) and generating voxel/collision data for downstream processing. It distinguishes itself from in-memory converters by supporting out-of-core processing pipelines for large datasets, ensuring scalability for scenes exceeding available system RAM.
++A command-line utility for converting between various Gaussian splat formats (PLY, SPLAT, KSPLAT, SOG, HTML) and generating voxel/collision data for downstream processing. It focuses on format translation and spatial data generation rather than in-memory scene rendering.
+ 
+ ### [Gaussian Splat Voxelization for Collision](18794-gaussian-splat-voxelization-for-collision.md)
+@@ -205,14 +229,17 @@
+ 
+ ### VDB Collision-Representation Generation
+-A tool to generate a VDB collision-representation of a complex environment (refinery) by using the VDB copy-stamping concept combined with camera frustum culling, avoiding the need to convert the whole city into one collision SDF [S3]. It applies camera frustum culling to the stamping process to generate the VDB collision-representation [S3].
++A tool to generate a VDB collision-representation of a complex environment (refinery) by using the VDB copy-stamping concept combined with camera frustum culling, avoiding the need to convert the whole city into one collision SDF [S3]. It uses the VDB copy-stamping concept [S3] and applies camera frustum culling to the stamping process [S3] to generate the VDB collision-representation of the refinery [S3].
+ 
+ ## Operating characteristics
+-*   **Complexity:** Not given in the sources.
+-*   **Performance:** Not given in the sources.
+-*   **Strengths:** Integrates scene topology analysis (interior/exterior) and generates watertight collision meshes directly from the voxel grid [S2].
+-*   **Limitations:** Requires manual selection of scene type (interior vs. exterior) and parameters like `seedPos` and `navCapsule` for correct carving [S2].
++*   **Time Complexity**: Dominated by the GPU voxelization in Step 1 and Step 2, which is linear in the number of splats and voxels. The flood fill operations (Steps 3 and 4) are linear in the number of voxels in the bounding box.
++*   **Memory Complexity**: Proportional to the number of voxels in the sparse octree. The sparse nature allows handling large scenes, but dense regions or large bounding boxes (due to `--voxel-size`) increase memory usage.
++*   **Performance**: The pipeline is efficient for real-time or near-real-time preprocessing. The `--filter-cluster` step significantly reduces the number of splats processed in subsequent steps for large scenes with stray geometry [S2].
++*   **Strengths**: Automates the creation of collision geometry from implicit data; handles both indoor and outdoor scenes; provides both raycast-friendly octree and mesh-based collision; configurable resolution and capsule size for agent navigation.
++*   **Limitations**: Requires a seed position for filtering and carving; quality depends on the density and coverage of the input splats; holes in the splat data may require tuning of dilation/fill parameters.
++*   **When to use**: When generating collision data for Gaussian Splat scenes for game engines or simulation environments.
++*   **When not to use**: When explicit geometry is already available; when high-fidelity surface reconstruction (not just collision) is required without post-processing.
+ 
+ ## Background
+-The method is implemented in the `splat-transform` tool by PlayCanvas [S1]. It is designed for preparing 3D Gaussian Splat data for physics and collision detection in interactive applications [S1].
++The method originates from the `splat-transform` tool developed by PlayCanvas [S1, S2]. It was designed to address the lack of explicit geometry in 3D Gaussian Splatting, enabling their use in interactive applications requiring collision detection [S2]. The VDB variant was developed for the "Jupiter Ascending" project to handle complex environments like refineries, using camera frustum culling to manage memory and processing load [S3].
+ 
+ ## Sources

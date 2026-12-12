@@ -1,0 +1,114 @@
+--- v010.md
++++ v011.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method defines the standard photometric loss function for optimizing radiance fields, combining Huber loss for robustness against outliers with binary masking to exclude invalid or empty regions from the gradient update. It differs from plain MSE loss by reducing sensitivity to saturated pixels and noise, and from unmasked loss by ignoring background or invalid samples that would otherwise bias the optimization [S1, unofficial].
++This method computes a photometric training loss for radiance fields by applying a Huber loss to predicted RGB values, masked by ray validity, and aggregates it with other loss components [S1, unofficial]. It builds on the masked loss aggregation framework from [Masked and Weighted Losses](15713-masked-and-weighted-losses.md) [G]. It differs from plain MSE loss by reducing sensitivity to large errors, and from unmasked loss by excluding invalid rays from the gradient update [S1, unofficial].
+ 
+ ## How it works
+@@ -10,6 +10,6 @@
+ - `pred_rgbds`: Tensor of shape $(N, 4)$ containing predicted RGB and depth values for $N$ rays [S1, unofficial].
+ - `gt_rgba_f32`: Ground truth RGBA image tensor [S1, unofficial].
+-- `bg`: Background color value (typically white or black) [S1, unofficial].
+-- `ray_is_valid`: Boolean mask of shape $(N,)$ indicating valid rays (e.g., within bounding box, not saturated) [S1, unofficial].
++- `bg`: Background color value passed to the blending function [S1, unofficial].
++- `ray_is_valid`: Boolean mask of shape $(N,)$ indicating valid rays [S1, unofficial].
+ - `n_valid_rays`: Scalar count of valid rays [S1, unofficial].
+ 
+@@ -23,17 +23,18 @@
+ 
+ **Steps:**
+-1.  **Render Predictions:** Compute predicted RGB and depth values for the current set of world-space rays using the radiance field model [S1, unofficial].
+-2.  **Split Predictions:** Separate the predicted RGBD tensor into RGB and depth components. The RGB component is used for the photometric loss [S1, unofficial].
+-    $$ \text{pred\_rgbs}, \text{pred\_depths} = \text{split}(\text{pred\_rgbds}, [3]) $$
+-3.  **Blend Ground Truth:** Blend the ground truth RGBA image with the background color to match the rendering conditions of the predicted values. This ensures that empty space (where the ray does not hit an object) is compared against the background color in the ground truth [S1, unofficial].
+-    $$ \text{gt\_rgbs} = \text{blend}(\text{gt\_rgba}, \text{bg}) $$
+-4.  **Compute Huber Loss:** Calculate the per-ray Huber loss between predicted RGB and blended ground truth RGB. The Huber loss uses a delta parameter $\delta = 0.1$ [S1, unofficial].
+-    $$ L_{huber}(p, g) = \begin{cases} \frac{1}{2}(p - g)^2 & \text{if } |p - g| \le \delta \\ \delta(|p - g| - \frac{1}{2}\delta) & \text{otherwise} \end{cases} $$
+-5.  **Apply Mask:** Mask the per-ray loss. If a ray is invalid (`ray_is_valid` is False), the loss for that ray is set to 0 [S1, unofficial].
+-    $$ L_{masked, ray} = \begin{cases} \text{mean}(L_{huber}(\text{pred\_rgbs}, \text{gt\_rgbs})) & \text{if } \text{ray\_is\_valid} \\ 0 & \text{otherwise} \end{cases} $$
+-    *Note: The source implementation averages the RGB channels for each ray before masking [S1, unofficial].*
+-6.  **Aggregate:** Sum the masked losses for all rays and divide by the number of valid rays to get the mean loss. Guard against division by zero if `n_valid_rays` is 0 [G].
+-    $$ \text{loss\_rgb} = \frac{\sum_{i=1}^{N} L_{masked, ray}^{(i)}}{\max(1, \text{n\_valid\_rays})} $$
+-7.  **Combine:** Add other loss components (e.g., TV loss, regularization) if present in the batch metrics [S1, unofficial].
++1. **Render Predictions:** Compute predicted RGB and depth values for the current set of world-space rays using the radiance field model [S1, unofficial].
++2. **Split Predictions:** Separate the predicted RGBD tensor into RGB and depth components. The RGB component is used for the photometric loss [S1, unofficial].
++3. **Blend Ground Truth:** Blend the ground truth RGBA image with the background color to match the rendering conditions of the predicted values [S1, unofficial].
++4. **Compute Huber Loss:** Calculate the per-ray Huber loss between predicted RGB and blended ground truth RGB. The Huber loss uses a delta parameter $\delta = 0.1$ [S1, unofficial].
++5. **Apply Mask:** Mask the per-ray loss. If a ray is invalid (`ray_is_valid` is False), the loss for that ray is set to 0 [S1, unofficial].
++6. **Aggregate:** Sum the masked losses for all rays and divide by the number of valid rays to get the mean loss. Guard against division by zero if `n_valid_rays` is 0 [G].
++7. **Combine:** Add other loss components (e.g., TV loss, regularization) if present in the batch metrics [S1, unofficial].
++
++**Formulas:**
++$$ L_{huber}(p, g) = \begin{cases} \frac{1}{2}(p - g)^2 & \text{if } |p - g| \le \delta \\ \delta(|p - g| - \frac{1}{2}\delta) & \text{otherwise} \end{cases} $$
++$$ L_{ray} = \frac{1}{3} \sum_{c=1}^{3} L_{huber}(p_c, g_c) $$
++$$ L_{masked, ray} = \begin{cases} L_{ray} & \text{if } \text{ray\_is\_valid} \\ 0 & \text{otherwise} \end{cases} $$
++$$ \text{loss\_rgb} = \frac{\sum_{i=1}^{N} L_{masked, ray}^{(i)}}{\max(1, \text{n\_valid\_rays})} $$
++where $p_c$ and $g_c$ are the predicted and ground truth RGB channels, $\delta = 0.1$, and $N$ is the number of rays [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -42,27 +43,23 @@
+     # Step 2: Split predictions
+     pred_rgbs = pred_rgbds[:, :3]
+-    # pred_depths = pred_rgbds[:, 3:] # Not used in photometric loss
+     
+-    # Step 3: Blend ground truth
+-    # Assuming blend_rgba_image_array handles the blending of RGBA with background
+-    gt_rgbs = blend_rgba_image_array(gt_rgba_f32, bg)
++    # Step 3: Blend ground truth (standard alpha compositing)
++    gt_rgbs = gt_rgba_f32[:, :3] * gt_rgba_f32[:, 3:] + bg * (1.0 - gt_rgba_f32[:, 3:])
+     
+     # Step 4 & 5: Compute Huber loss and apply mask
+-    # Huber loss with delta=0.1, averaged over RGB channels per ray
+-    # jnp.array_split is used in source to split, but direct slicing is clearer here
+-    huber_losses = optax.huber_loss(pred_rgbs, gt_rgbs, delta=0.1)
+-    per_ray_loss = huber_losses.mean(axis=-1) # Average over 3 RGB channels
++    delta = 0.1
++    diff = pred_rgbs - gt_rgbs
++    abs_diff = abs(diff)
++    huber_losses = where(abs_diff <= delta, 0.5 * diff**2, delta * (abs_diff - 0.5 * delta))
++    per_ray_loss = mean(huber_losses, axis=-1)
+     
+-    # Mask: 0 if invalid, else the computed loss
+-    masked_losses = jnp.where(ray_is_valid, per_ray_loss, 0.0)
++    masked_losses = where(ray_is_valid, per_ray_loss, 0.0)
+     
+     # Step 6: Aggregate
+-    # Guard against division by zero [G]
+-    valid_count = jnp.sum(ray_is_valid.astype(jnp.float32))
++    valid_count = sum(ray_is_valid.astype(float))
+     if valid_count == 0:
+         return 0.0
+     
+-    loss_rgb = jnp.sum(masked_losses) / valid_count
+-    
++    loss_rgb = sum(masked_losses) / valid_count
+     return loss_rgb
+ ```
+@@ -70,9 +67,9 @@
+ **Parameters:**
+ - `delta`: Huber loss threshold, typically 0.1 [S1, unofficial].
+-- `bg`: Background color, typically white (1.0) or black (0.0) depending on dataset [S1, unofficial].
++- `bg`: Background color value passed to the blending function [S1, unofficial].
+ 
+ **Edge Cases:**
+ - **No Valid Rays:** If `n_valid_rays` is 0, the loss is set to 0.0 to prevent NaN gradients [G].
+-- **Saturated Pixels:** Saturated pixels (over- or undersaturation) lack reliable texture cues and act as outliers. While this method uses Huber loss for robustness, specific variants like SH Masking use explicit saturation masks [S2].
++- **Saturated Pixels:** Saturated pixels (over- or undersaturation) lack reliable texture cues and act as outliers. Specific variants like SH Masking use explicit saturation masks [S2].
+ 
+ ## Subtopics
+@@ -98,5 +95,5 @@
+ - **Time Complexity:** $O(N)$ where $N$ is the number of rays, as it involves element-wise operations and a sum [S1, unofficial].
+ - **Memory Complexity:** $O(N)$ to store intermediate loss tensors [S1, unofficial].
+-- **Strengths:** Huber loss is more robust to outliers (e.g., noise, saturated pixels) than MSE [S1, unofficial]. Masking prevents background/empty space from dominating the loss, focusing optimization on the object [S1, unofficial].
++- **Strengths:** Huber loss is more robust to outliers (e.g., noise, saturated pixels) than MSE [S1, unofficial]. Masking excludes invalid rays from the gradient update [S1, unofficial].
+ - **Limitations:** Requires a valid mask to be computed beforehand [S1, unofficial]. Huber loss is slightly more computationally expensive than MSE due to the conditional check [S1, unofficial].
+ - **When to use:** Standard for differentiable volume rendering optimization, especially when dealing with noisy data or saturated pixels [S1, unofficial][S2].
+@@ -104,5 +101,5 @@
+ 
+ ## Background
+-Originated in the context of differentiable volume rendering optimization, specifically in implementations like jaxngp [S1, unofficial]. The use of Huber loss and masking is standard in NeRF-like architectures to handle the challenges of sparse and noisy training data [S1, unofficial]. Convergence hinge loss was introduced in VoxGRAF to ensure balanced foreground/background generation [S2].
++Originated in the context of differentiable volume rendering optimization, specifically in implementations like jaxngp [S1, unofficial]. Convergence hinge loss was introduced in VoxGRAF to ensure balanced foreground/background generation [S2].
+ 
+ ## Sources

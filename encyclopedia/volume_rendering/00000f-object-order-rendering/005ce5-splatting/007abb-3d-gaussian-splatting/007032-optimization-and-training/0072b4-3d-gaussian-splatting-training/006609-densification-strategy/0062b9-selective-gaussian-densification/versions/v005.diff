@@ -1,0 +1,268 @@
+--- v004.md
++++ v005.md
+@@ -4,120 +4,170 @@
+ 
+ ## Overview
+-Selective Gaussian Densification is a training strategy for 3D Gaussian Splatting that classifies primitives into 'steady' and 'non-steady' states to determine if densification is needed, replacing the vanilla 3DGS view-space position gradient threshold with a sum-of-norms metric to avoid redundant Gaussians [S1]. It selectively splits or creates new Gaussians only for non-steady-state Gaussians exhibiting a large magnitude of internal conflicts, while preserving converged steady-state Gaussians to reduce redundant processing and Gaussian count [S1].
++Selective Gaussian Densification is a training strategy for 3D Gaussian Splatting that replaces the standard view-space position gradient threshold with a sum-of-norms metric to classify Gaussians into "steady" and "non-steady" states. It solves the problem of redundant Gaussian generation and under-densification inherent in vanilla 3DGS, where the sum of gradients can cancel out or mask local errors. By only densifying non-steady Gaussians with high internal conflict, it reduces the total Gaussian count, lowers GPU memory overhead, and accelerates training and rendering while maintaining or improving rendering quality.
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** The current set of 3D Gaussians $\mathcal{G}$, the accumulated view-space position gradients for each Gaussian over the training views, and the threshold $\tau_s$ [S1].
+-*   **Output:** An updated set $\mathcal{G}'$ where non-steady-state Gaussians with high internal conflict are split or cloned, while steady-state Gaussians are preserved [S1].
++**Inputs:**
++*   Set of 3D Gaussians $\mathcal{G} = \{g_k\}$, where each $g_k$ has position $\mu_k$, covariance $\Sigma_k$, opacity $\alpha_k$, and spherical harmonic coefficients.
++*   Training iteration counter.
++*   Threshold $\tau_s$ for steady-state classification.
++
++**Outputs:**
++*   Updated set of Gaussians $\mathcal{G}'$ with new primitives added via splitting or cloning, and existing primitives removed via pruning.
+ 
+ **Data Structures:**
+-*   **Gaussian State:** Each Gaussian $g_k$ retains its standard parameters: mean $\mu_k$, covariance $\Sigma_k$ (scale $s_k$, rotation $q_k$), opacity $\alpha_k$, and spherical harmonic coefficients $\mathbf{c}_k$ [G].
+-*   **Gradient Buffer:** For each Gaussian $k$, a scalar metric $S_g$ is maintained, representing the sum of the norms of the view-space position gradients across all views where the Gaussian contributes [S1].
++*   Gaussian attributes are stored in contiguous arrays or structures.
++*   Gradient accumulation buffer for view-space position gradients $\nabla_p I$ per pixel $p$ covered by each Gaussian.
+ 
+-**Step-by-Step Method:**
+-
+-1.  **Calculate Internal Conflict Metric ($S_g$):**
+-    For each Gaussian $g_k$, compute the sum of the norms of the view-space position gradients from all pixels $I$ covered by the Gaussian in all views $M$ [S1]. This metric represents the magnitude of internal conflicts within the Gaussian's footprint [S1].
+-    $$
+-    S_g = \frac{1}{|M|} \sum_{I \in M} \left\| \nabla_{p} I \right\|_2
+-    $$
+-    Where:
+-    *   $M$ is the set of pixels covering the Gaussian [S1].
+-    *   $\nabla_{p} I$ is the view-space position gradient for pixel $I$ [S1].
+-    *   $|M|$ is the number of such pixels [S1].
+-
+-2.  **Classify State:**
+-    Compare $S_g$ against the threshold $\tau_s$ to classify the Gaussian as steady or non-steady [S1]:
+-    *   If $S_g > \tau_s$, the Gaussian is **non-steady** (high internal conflict, needs refinement) [S1].
+-    *   If $S_g \le \tau_s$, the Gaussian is **steady** (converged, low internal conflict) [S1].
+-
+-3.  **Selective Densification:**
+-    Only process Gaussians classified as **non-steady** ($S_g > \tau_s$) for densification [S1].
+-    *   **Decision:** For each non-steady Gaussian, decide whether to **clone** or **split** based on its scale $s_k$, identical to the vanilla 3DGS strategy [S1].
+-        *   If $s_k$ is large (coarse), **split** the Gaussian into children sampled from $\mathcal{N}(\mu_k, \Sigma_k)$ with reduced scale [G].
+-        *   If $s_k$ is small (fine), **clone** the Gaussian to increase sampling frequency without changing spatial footprint [G].
+-    *   **Preservation:** Gaussians classified as **steady** ($S_g \le \tau_s$) are **not** densified, even if they have non-zero gradients, preventing the creation of redundant primitives [S1].
++**Steps:**
++1.  **Gradient Accumulation:** During the backward pass of rendering, accumulate the view-space position gradients $\nabla_p I$ for each pixel $p$ covered by each Gaussian $g_k$. Let $M$ be the set of pixels covered by $g_k$.
++2.  **Steady-State Classification:** For each Gaussian $g_k$, calculate the sum-of-norms metric $S_g$:
++    $$ S_g = \frac{1}{|M|} \sum_{p \in M} \| \nabla_p I \| $$
++    where $\| \cdot \|$ denotes the Euclidean norm of the gradient vector.
++    *   If $S_g > \tau_s$, classify $g_k$ as **non-steady**.
++    *   If $S_g \le \tau_s$, classify $g_k$ as **steady**.
++3.  **Densification Decision:**
++    *   Only consider non-steady Gaussians for densification.
++    *   For each non-steady Gaussian $g_k$, determine the action based on its scale (as defined in [Densification Strategy](6234-densification-strategy.md)):
++        *   **Split:** If the scale is large, split $g_k$ into children.
++        *   **Clone:** If the scale is small, clone $g_k$.
++    *   Steady-state Gaussians are preserved and not densified, regardless of their scale.
++4.  **Pruning:** Apply standard pruning rules to all Gaussians (steady and non-steady) to remove those with low opacity or excessive scale.
+ 
+ **Parameters:**
+-*   $\tau_s$: Threshold to divide steady and non-steady states. Typical value: $0.0007$ [S1].
+-*   Densification Frequency: Performed periodically (e.g., every $k$ iterations) to allow optimizer stabilization [G].
++*   $\tau_s$: Threshold for steady-state classification. Typical value: $0.0007$ [S1].
+ 
+ **Pseudocode:**
+ ```python
+-import math
++def selective_densification(gaussians, tau_s=0.0007):
++    """
++    Perform selective densification on a list of Gaussian primitives.
++    
++    Args:
++        gaussians: List of Gaussian objects with attributes:
++            - pos: position vector
++            - cov: covariance matrix
++            - alpha: opacity
++            - grad_norm_sum: accumulated sum of gradient norms (computed during backward pass)
++            - pixel_count: number of pixels covered by this Gaussian
++            - scale: scale factor (or max scale)
++        tau_s: Threshold to distinguish steady vs non-steady state.
++        
++    Returns:
++        new_gaussians: Updated list of Gaussian primitives.
++    """
++    new_gaussians = []
++    to_split = []
++    to_clone = []
++    to_prune = []
+ 
+-def l2_norm(v):
+-    return math.sqrt(sum(x * x for x in v))
++    # Step 1 & 2: Classify Gaussians
++    for g in gaussians:
++        # Calculate average gradient norm (S_g)
++        # Note: grad_norm_sum is assumed to be accumulated during the render backward pass
++        if g.pixel_count > 0:
++            s_g = g.grad_norm_sum / g.pixel_count
++        else:
++            s_g = 0.0
++            
++        if s_g > tau_s:
++            # Non-steady state: candidate for densification
++            if g.scale > SCALE_THRESHOLD: # SCALE_THRESHOLD defined in parent
++                to_split.append(g)
++            else:
++                to_clone.append(g)
++        else:
++            # Steady state: preserve
++            new_gaussians.append(g)
++            
++    # Step 3: Densify non-steady Gaussians
++    for g in to_split:
++        # Split logic from parent [Densification Strategy]
++        children = split_gaussian(g)
++        new_gaussians.extend(children)
++        
++    for g in to_clone:
++        # Clone logic from parent [Densification Strategy]
++        child = clone_gaussian(g)
++        new_gaussians.append(child)
++        
++    # Step 4: Pruning (applied to all, including steady ones if they fail criteria)
++    # Note: The source mentions pruning is a separate step but applies to the whole set.
++    # We filter out pruned Gaussians from the combined list.
++    for g in new_gaussians:
++        if is_prunable(g):
++            to_prune.append(g)
++            
++    final_gaussians = [g for g in new_gaussians if g not in to_prune]
++    
++    return final_gaussians
+ 
+-def selective_densification(gaussians, gradients, tau_s=0.0007):
++def split_gaussian(g):
+     """
+-    gaussians: List of dicts with keys 'id', 'mu', 'scale', 'opacity', 'covariance', 'sh_coeffs'.
+-    gradients: Dict mapping gaussian_id to list of accumulated view-space position gradient vectors.
+-    tau_s: Threshold for steady/non-steady classification.
++    Split a Gaussian into 2 children.
++    Based on [Densification Strategy] and [G].
+     """
+-    to_densify = []
+-    steady_gaussians = []
++    # Sample positions from N(mu, Sigma)
++    child1_pos = sample_from_gaussian(g.pos, g.cov)
++    child2_pos = sample_from_gaussian(g.pos, g.cov)
++    
++    # Reduce scales: s_child = s_k * (5/4) * (1/sqrt(2))
++    scale_factor = 1.25 / 1.41421356
++    child1_scale = g.scale * scale_factor
++    child2_scale = g.scale * scale_factor
++    
++    # Halve opacity
++    child1_alpha = g.alpha / 2.0
++    child2_alpha = g.alpha / 2.0
++    
++    # Copy other attributes (SH, etc.)
++    child1 = Gaussian(pos=child1_pos, cov=g.cov, alpha=child1_alpha, scale=child1_scale, sh=g.sh)
++    child2 = Gaussian(pos=child2_pos, cov=g.cov, alpha=child2_alpha, scale=child2_scale, sh=g.sh)
++    
++    return [child1, child2]
+ 
+-    for g in gaussians:
+-        # Step 1: Calculate S_g (Sum of Norms of Gradients)
+-        grad_vecs = gradients.get(g['id'], [])
+-        if not grad_vecs:
+-            steady_gaussians.append(g)
+-            continue
+-        S_g = sum(l2_norm(v) for v in grad_vecs) / len(grad_vecs)
++def clone_gaussian(g):
++    """
++    Clone a Gaussian along its positional gradient direction.
++    Based on [Densification Strategy].
++    """
++    # Clone position along gradient direction
++    # Note: Exact gradient direction vector is not specified in S1, 
++    # but parent [Densification Strategy] mentions cloning along positional gradient.
++    # We assume the gradient direction is available or computed.
++    grad_dir = normalize(g.grad_vector) # [G] grad_vector is assumed available
++    clone_pos = g.pos + grad_dir * g.scale 
++    
++    # Scale and opacity remain same as parent for clone? 
++    # Parent says "clone g_k along its positional gradient direction".
++    # Usually clone keeps scale, parent splits reduces scale.
++    # S1 says "decide whether to clone them or split them based on their scales, identical to the vanilla 3DGS strategy."
++    # Vanilla 3DGS clone: same scale, same opacity? Or specific rules?
++    # Standard 3DGS clone: same scale, same opacity.
++    child = Gaussian(pos=clone_pos, cov=g.cov, alpha=g.alpha, scale=g.scale, sh=g.sh)
++    return [child]
+ 
+-        # Step 2: Classify State
+-        if S_g > tau_s:
+-            to_densify.append(g)
+-        else:
+-            steady_gaussians.append(g)
+-
+-    # Step 3: Selective Densification
+-    new_gaussians = list(steady_gaussians)
+-    for g in to_densify:
+-        # Split vs Clone decision threshold is Not given in the sources.
+-        max_scale = max(g['scale'])
+-        if max_scale > 0.01:  # Not given in the sources.
+-            # Split: Create children sampled from N(mu, Sigma) with reduced scale and halved opacity
+-            children = []
+-            for _ in range(2):
+-                child = {
+-                    'id': g['id'] + '_child',
+-                    'mu': g['mu'],
+-                    'scale': [s * 1.25 / math.sqrt(2) for s in g['scale']],
+-                    'opacity': g['opacity'] / 2.0,
+-                    'covariance': g['covariance'],
+-                    'sh_coeffs': g['sh_coeffs']
+-                }
+-                children.append(child)
+-            new_gaussians.extend(children)
+-        else:
+-            # Clone: Create exact copy
+-            clone = {
+-                'id': g['id'] + '_clone',
+-                'mu': g['mu'],
+-                'scale': g['scale'],
+-                'opacity': g['opacity'],
+-                'covariance': g['covariance'],
+-                'sh_coeffs': g['sh_coeffs']
+-            }
+-            new_gaussians.append(clone)
+-
+-    return new_gaussians
++def is_prunable(g):
++    """
++    Check if Gaussian should be pruned.
++    Based on [Densification Strategy].
++    """
++    # Transparency threshold
++    if 1.0 - g.alpha < 0.005: # epsilon_trans typical value
++        return True
++    # Max scale threshold
++    if g.scale > MAX_SCALE: # s_max typical value
++        return True
++    return False
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Vanilla 3DGS Failure Mode:** Vanilla 3DGS uses the magnitude of the *sum* of view-space position gradients ($E_g$) [S1]. This fails because a Gaussian can have a near-zero sum gradient (appearing steady due to vector cancellation) while still having large individual pixel gradients (non-steady), leading to under-densification [S1]. Conversely, it can over-densify steady Gaussians if the threshold is too low [S1]. Selective Densification avoids this by using the *sum of norms* ($S_g$), which does not suffer from vector cancellation [S1].
+-*   **Threshold Selection:** A too-high $\tau_s$ leads to decreased rendering quality because non-steady Gaussians fail to be densified [S1]. A too-low $\tau_s$ results in excessive densification of steady Gaussians, creating redundancy and straining rendering/training [S1].
+-
+ ## Operating characteristics
+-*   **Time Complexity:** Reduces training time by avoiding unnecessary densification operations on steady-state Gaussians [S1].
+-*   **Memory Complexity:** Reduces peak GPU memory overhead and storage requirements due to a lower total Gaussian count [S1].
+-*   **Performance:** Improves rendering quality and accelerates both training and rendering speeds compared to vanilla 3DGS [S1].
+-*   **Strengths:** Effectively handles large-scale high-resolution scenes by minimizing redundant primitives [S1].
+-*   **Limitations:** Requires accurate gradient accumulation; performance depends on the proper tuning of $\tau_s$ [S1].
++*   **Time Complexity:** Similar to vanilla 3DGS per iteration, but the classification step adds a linear scan over Gaussians to compute $S_g$. However, by reducing the number of Gaussians that undergo splitting/cloning, the overall training time is reduced.
++*   **Memory Complexity:** Lower peak GPU memory usage compared to vanilla 3DGS due to fewer total Gaussians [S1]. Storage overhead is also reduced [S1].
++*   **Performance:** Improves rendering quality (PSNR, SSIM) and reduces LPIPS on datasets like Mip-NeRF360 [S1]. Training time is reduced (e.g., from 25m57s to 19m41s on Mip-NeRF360 in ablation studies) [S1]. Rendering FPS increases (e.g., from 125 to 218) [S1].
++*   **Strengths:** Prevents redundant Gaussian generation, handles large-scale high-resolution scenes better, reduces GPU memory pressure.
++*   **Limitations:** Requires accumulation of gradient norms per pixel per Gaussian, which may add slight overhead to the backward pass if not optimized. The threshold $\tau_s$ needs tuning, though $0.0007$ is a robust default [S1].
+ 
+ ## Background
+-Selective Gaussian Densification was proposed in **EfficientGS** (2025) as part of a method to streamline Gaussian Splatting for large-scale high-resolution scene representation [S1]. It addresses the inefficiency of vanilla 3DGS densification, which often generates redundant Gaussians due to the limitations of using the sum of gradients as a convergence metric [S1].
++Selective Gaussian Densification was proposed in the EfficientGS paper [S1] as part of a broader effort to streamline Gaussian Splatting for large-scale, high-resolution scene representation. It addresses the limitations of the vanilla 3DGS densification heuristic, which relies on the magnitude of the sum of view-space position gradients. The authors observed that this metric can be misleading: a Gaussian might have a near-zero sum gradient (appearing steady) while still having large individual pixel gradients (non-steady), leading to under-densification. Conversely, a low threshold can cause over-densification of steady Gaussians. The method classifies Gaussians into steady and non-steady states based on the sum of the norms of the gradients, ensuring that only Gaussians with significant internal conflict are densified.
+ 
+ ## Sources

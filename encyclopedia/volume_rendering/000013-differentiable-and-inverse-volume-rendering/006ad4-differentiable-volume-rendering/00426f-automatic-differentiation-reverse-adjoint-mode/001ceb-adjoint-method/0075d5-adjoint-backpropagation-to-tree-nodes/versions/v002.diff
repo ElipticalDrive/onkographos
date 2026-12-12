@@ -1,0 +1,177 @@
+--- v001.md
++++ v002.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method computes the gradients of a rendering loss with respect to moment attributes stored in a spatial tree (such as a Barnes-Hut tree) by backpropagating derivatives from the differentiable rendering stage to all tree nodes that contributed to the primal query [S1]. It sets itself apart from naive automatic differentiation by allowing the spatial pruning performed during the primal query to apply to the adjoint computation, thereby avoiding the linear complexity of visiting all leaves when the primal query terminates early at a cluster node [S1].
++This method computes the gradients of a rendering loss with respect to moment attributes stored in a spatial tree by backpropagating derivatives from the differentiable rendering stage to all tree nodes that contributed to the primal query [S1]. It sets itself apart from naive automatic differentiation by decoupling gradient accumulation from gradient propagation, allowing the primal query's spatial pruning to apply to the adjoint computation and avoiding the need to visit all leaves when the primal query terminates early at a cluster node [S1].
+ 
+ ## How it works
+@@ -15,5 +15,5 @@
+ *   **Node Properties:**
+     *   $\widehat{A}_t$: The aggregated attribute value (mass/weight) of node $t$ [S1].
+-    *   $\widehat{p}_t$: The centroid (center of mass) of node $t$ [S1].
++    *   $\widehat{p}_t$: The node position vector [S1].
+ 
+ **Parameters:**
+@@ -25,9 +25,9 @@
+ 2.  For each node $t \in \mathcal{T}_{contrib}$:
+     a. Compute the displacement vector $\Delta_t = \widehat{p}_t - x$ [S1].
+-    b. Compute the squared distance $D_t = \|\Delta_t\|^2$ [S1].
+-    c. Evaluate the smoothing function $S\left(\frac{\|\Delta_t\|}{\varepsilon}\right)$ [S1].
+-    d. Compute the gradient increment:
+-       $$ \Delta (db_t) = \widehat{A}_t S\left(\frac{\|\Delta_t\|}{\varepsilon}\right) \frac{\Delta_t}{D_t^{3/2}} \cdot db_\varepsilon(x) $$
+-       Note: The dot product $\cdot$ indicates the interaction between the directional derivative term and the scalar/vector derivative from rendering [S1].
++    b. Compute the distance $r_t = \|\Delta_t\|$ [G].
++    c. Evaluate the smoothing term $S\left(\frac{r_t}{\varepsilon}\right)$ [S1].
++    d. Compute the gradient increment using the differentiated formula:
++       $$ \Delta (db_t) = \widehat{A}_t S\left(\frac{r_t}{\varepsilon}\right) \frac{\Delta_t}{r_t^3} \cdot db_\varepsilon(x) \quad (53) $$
++       [S1]
+     e. Update the node's gradient attribute:
+        $$ db_t \leftarrow db_t + \Delta (db_t) $$
+@@ -36,107 +36,50 @@
+ **Pseudocode:**
+ ```python
+-def adjoint_backprop_to_tree_nodes(tree_nodes_contrib, x, epsilon, db_epsilon):
++import numpy as np
++
++def adjoint_backprop_to_tree_nodes(contributing_nodes, x, epsilon, db_epsilon):
+     """
+     Backpropagates derivative db_epsilon(x) to all contributing tree nodes.
+     
+     Args:
+-        tree_nodes_contrib: List of tree nodes that contributed to the primal query.
+-        x: Query point (vector).
++        contributing_nodes: List of tree nodes that contributed to the primal query.
++        x: Query point (numpy array, shape (3,)).
+         epsilon: Smoothing parameter (scalar).
+-        db_epsilon: Derivative provided by differentiable rendering (vector).
++        db_epsilon: Derivative provided by differentiable rendering (scalar or vector).
+         
+     Returns:
+         Updated tree nodes with modified gradient attributes db_t.
+     """
+-    for node in tree_nodes_contrib:
+-        # Retrieve node properties
+-        A_hat = node.accumulated_attribute # \widehat{A}_t
+-        p_hat = node.centroid              # \widehat{p}_t
++    for node in contributing_nodes:
++        A_hat = node.accumulated_attribute
++        p_hat = node.position
+         
+-        # Compute displacement and distance
+-        delta = p_hat - x                  # \widehat{p}_t - x
+-        dist_sq = dot(delta, delta)        # ||\widehat{p}_t - x||^2
+-        dist = sqrt(dist_sq)               # ||\widehat{p}_t - x||
++        delta = p_hat - x
++        dist = np.linalg.norm(delta)
+         
+-        # Evaluate smoothing function
+-        # Note: S is defined in the primal query context; assume it is available
+-        s_val = smoothing_function(dist / epsilon)
+-        
+-        # Compute gradient increment
+-        # Formula: A_t * S(...) * (delta / ||delta||^3) . db_epsilon
+-        # delta / ||delta||^3 = delta / (dist^2 * dist) = delta / (dist_sq * dist)
++        # Guard against division by zero for degenerate cases [G]
+         if dist < 1e-9:
+-            # Guard against division by zero for degenerate cases [G]
+             continue
+             
+-        direction_factor = delta / (dist_sq * dist)
++        # S is the smoothing kernel defined in the primal query [S1]
++        s_val = smoothing_kernel(dist / epsilon)
+         
+-        # Dot product of the directional term and the rendering derivative
+-        # The source uses a dot product notation, implying db_epsilon is a vector
+-        # and the term before it is a vector. The result is a scalar multiplier
+-        # applied to the vector gradient db_t? Or is db_t a vector and this is
+-        # an outer product? 
+-        # Source Eq 53: ... \cdot d\tilde{b}_\epsilon(x). 
+-        # Given db_t is vector-valued, and the term is a vector, 
+-        # the dot product suggests a scalar result. 
+-        # However, gradients w.r.t vector attributes are usually vectors.
+-        # Re-reading: "increments the (vector-valued) gradient attribute db_t".
+-        # If db_epsilon is a scalar derivative of a scalar loss, then the term
+-        # is a vector. If db_epsilon is a vector (Jacobian row), it might be
+-        # an outer product. 
+-        # Standard adjoint for scalar loss: db_t += vector_term * scalar_db.
+-        # The source writes " \cdot d\tilde{b}_\epsilon(x) ". 
+-        # In Eq 26 (primal), the term is a vector. 
+-        # If the loss is scalar, db_epsilon is scalar. 
+-        # If the loss is vector, db_epsilon is vector.
+-        # Given "vector-valued gradient attribute", and the dot product symbol,
+-        # it is most likely that the term before the dot is a vector and 
+-        # db_epsilon is a scalar, or the dot represents a tensor contraction.
+-        # However, standard notation \cdot usually means dot product.
+-        # Let's assume scalar loss for simplicity unless specified otherwise.
+-        # If db_epsilon is scalar:
+-        scalar_factor = dot(direction_factor, db_epsilon) # This would be wrong if db_epsilon is scalar.
++        # Compute directional term: delta / ||delta||^3
++        direction_term = delta / (dist ** 3)
+         
+-        # Correction: If db_epsilon is a scalar derivative dL/dx, 
+-        # then the gradient w.r.t node attribute is:
+-        # dL/db_t = dL/dx * dx/db_t
+-        # The term \widehat{A}_t S(...) \frac{\widehat{p}_t - x}{\|\widehat{p}_t - x\|^3} 
+-        # is dx/db_t (Jacobian of query w.r.t node attribute).
+-        # So we multiply this vector by the scalar db_epsilon.
+-        
+-        # Re-evaluating the dot product in Eq 53:
+-        # " \cdot d\tilde{b}_\epsilon(x) "
+-        # If db_epsilon is a vector (e.g. gradient of a vector loss), 
+-        # and the term is a vector, a dot product yields a scalar.
+-        # But db_t is vector-valued. 
+-        # It is more likely that the source implies a tensor contraction or 
+-        # that db_epsilon is a scalar. 
+-        # Let's look at Eq 25/26 context. 
+-        # Usually, for scalar loss, we just scale the vector.
+-        # If the source explicitly uses \cdot, and db_epsilon is a vector,
+-        # it might be computing the component of the gradient along the derivative direction?
+-        # Or, more likely, db_epsilon is a scalar in this specific context of 
+-        # "derivative provided by differentiable rendering" for a scalar loss.
+-        # Let's assume scalar db_epsilon for the implementation of the vector update.
+-        
+-        # If db_epsilon is scalar:
+-        increment = A_hat * s_val * direction_factor * db_epsilon
+-        
+-        # If db_epsilon is vector and we need to update vector db_t:
+-        # The source might be using \cdot to denote the operation that maps 
+-        # the vector Jacobian row to the gradient vector.
+-        # Without further clarification, we assume scalar db_epsilon 
+-        # as is standard for "derivative" in many rendering contexts.
+-        # If db_epsilon is vector, the update would likely be an outer product 
+-        # or specific contraction not fully detailed here.
+-        # Given the ambiguity, we implement the scalar case which is the 
+-        # most common "derivative" input.
+-        
++        # Apply source formula (53): A_t * S(...) * (delta / ||delta||^3) . db_epsilon
++        # The dot product contracts the directional term with the rendering derivative [S1]
++        if np.isscalar(db_epsilon):
++            increment = A_hat * s_val * direction_term * db_epsilon
++        else:
++            scalar_factor = np.dot(direction_term, db_epsilon)
++            increment = A_hat * s_val * direction_term * scalar_factor
++            
+         node.gradient_attribute += increment
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Zero Distance:** If $\|\widehat{p}_t - x\| \approx 0$, the term $\frac{\widehat{p}_t - x}{\|\widehat{p}_t - x\|^3}$ becomes undefined. A guard is required [G].
+-*   **Smoothing Function:** The function $S(\cdot)$ must be differentiable and consistent with the primal query [S1].
++*   **Zero Distance:** If $\|\widehat{p}_t - x\| \approx 0$, the term $\frac{\widehat{p}_t - x}{\|\widehat{p}_t - x\|^3}$ becomes undefined. A numerical guard is required [G].
++*   **Smoothing Function:** The function $S(\cdot)$ must be differentiable and consistent with the primal query's kernel definition [S1].
+ 
+ ## Subtopics
+@@ -146,8 +89,8 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear in the number of contributing nodes to the primal query. If the primal query visits $N_{contrib}$ nodes, the adjoint query also visits $N_{contrib}$ nodes [S1]. This is significantly faster than visiting all leaves $M$ if $N_{contrib} \ll M$ [S1].
++*   **Time Complexity:** Linear in the number of contributing nodes to the primal query [S1].
+ *   **Memory Complexity:** Requires storing gradient attributes $db_t$ for all nodes in the tree [S1].
+-*   **Strengths:** Reuses the spatial hierarchy and pruning logic of the primal query, ensuring efficiency [S1].
+-*   **Limitations:** Requires storing the list of contributing nodes from the primal query or re-traversing the tree to identify them [S1].
++*   **Strengths:** Not given in the sources.
++*   **Limitations:** Not given in the sources.
+ 
+ ## Background

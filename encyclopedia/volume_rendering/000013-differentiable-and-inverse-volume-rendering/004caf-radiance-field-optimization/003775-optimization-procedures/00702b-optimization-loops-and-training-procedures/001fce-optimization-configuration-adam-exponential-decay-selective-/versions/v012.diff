@@ -1,0 +1,219 @@
+--- v011.md
++++ v012.md
+@@ -4,8 +4,8 @@
+ 
+ ## Overview
+-This configuration defines the standard optimization procedure for training neural radiance field models, combining the Adam optimizer with an exponential learning rate decay schedule and selective L2 regularization [S4, unofficial]. It addresses the need for stable convergence and high-fidelity reconstruction of geometry and appearance in implicit representations by decoupling the optimization of network weights from positional encodings and appearance embeddings [S2][S4, unofficial]. It sets itself apart from specialized solvers (like BFGS or Gradient Descent) by focusing on hyperparameter configuration and training schedules rather than the gradient computation method or loss function formulation itself [S2].
++This configuration defines the standard optimization procedure for training neural radiance field models, combining the Adam optimizer with an exponential learning rate decay schedule and selective L2 regularization [S4, unofficial]. It applies L2 decay selectively to network weights while explicitly disabling it for positional encodings and appearance embeddings to prevent divergence during long training runs [S4, unofficial]. It sets itself apart from specialized solvers (like BFGS or Gradient Descent) by focusing on hyperparameter configuration and training schedules rather than the gradient computation method or loss function formulation itself [S2].
+ 
+ ## How it works
+-The method configures the optimizer and learning rate schedule for training radiance field models, targeting the color MLP, Gaussian color features, and Gaussian biases [S1][S4, unofficial]. It combines the Adam optimizer with a cosine or exponential decay schedule that reduces learning rates from group-specific initial values to a common final rate [S4, unofficial][S2].
++The method configures the optimizer and learning rate schedule for training radiance field models, targeting the color MLP, Gaussian color features, and Gaussian biases [S1][S4, unofficial]. It combines the Adam optimizer with an exponential decay schedule that reduces learning rates from group-specific initial values to a common final rate [S4, unofficial][S2].
+ 
+ ### Inputs and Outputs
+@@ -16,6 +16,5 @@
+   - `param_labels`: Dictionary mapping parameter names to optimizer targets [S4, unofficial].
+ - **Outputs**:
+-  - Updated parameters `θ` after one optimization step [S4, unofficial].
+-  - Updated optimizer states (momentum and variance estimates) [S4, unofficial].
++  - Updated parameters and optimizer states (first and second moment estimates) after each step [G].
+ 
+ ### Data Structures
+@@ -61,128 +60,59 @@
+      - Render prediction and compute loss [S2].
+      - Compute gradients `grad` with respect to parameters [S2].
+-     - Apply L2 regularization to gradients for parameters where `mask` is `True` [S4, unofficial].
+-       - Regularized gradient: `grad_reg = grad + weight_decay * param` for masked parameters [G].
+-     - Update parameters using `multi_transform` with `grad_reg` [S4, unofficial].
++     - Apply selective L2 regularization: for parameters where `mask` is `True`, add `weight_decay * param` to the gradient [S4, unofficial].
++     - Update parameters using `multi_transform` with the regularized gradients [S4, unofficial].
+ 
+ ### Pseudocode
+ ```python
+-import jax
+-import jax.numpy as jnp
+-import optax
++def initialize_optimizer(lr, param_labels, mask, weight_decay=1e-6):
++    network_config = {"b1": 0.9, "b2": 0.99, "eps": 1e-15, "eps_root": 1e-15}
++    ae_config = {"b1": 0.9, "b2": 0.99, "eps": 1e-8, "eps_root": 0.0}
++    lr_schedule = {"init_value": lr, "transition_steps": 10000, "decay_rate": 1/3, 
++                   "staircase": True, "transition_begin": 10000, "end_value": lr/100}
++    transforms = {"network": network_config, "ae": ae_config}
++    return transforms, lr_schedule
+ 
+-def initialize_optimizer(lr, param_labels, mask, weight_decay=1e-6):
+-    """
+-    Initialize the optimization configuration.
+-    
+-    Args:
+-        lr: Initial learning rate.
+-        param_labels: Dict mapping param names to optimizer targets ("network" or "ae").
+-        mask: Dict specifying which params get L2 decay.
+-        weight_decay: L2 regularization coefficient.
+-        
+-    Returns:
+-        optimizer: Combined optimizer.
+-        lr_schedule: Learning rate schedule.
+-    """
+-    # Network optimizer settings
+-    network_optimizer = optax.adam(
+-        learning_rate=lr,  # Will be replaced by schedule
+-        b1=0.9,
+-        b2=0.99,
+-        eps=1e-15,
+-        eps_root=1e-15
+-    )
+-    
+-    # Appearance embedding optimizer settings
+-    ae_optimizer = optax.adam(
+-        learning_rate=1e-4,
+-        b1=0.9,
+-        b2=0.99,
+-        eps=1e-8,
+-        eps_root=0.0
+-    )
+-    
+-    # Learning rate schedule
+-    lr_schedule = optax.exponential_decay(
+-        init_value=lr,
+-        transition_steps=10000,
+-        decay_rate=1/3,
+-        staircase=True,
+-        transition_begin=10000,
+-        end_value=lr/100
+-    )
+-    
+-    # Combine optimizers
+-    transforms = {"network": network_optimizer, "ae": ae_optimizer}
+-    optimizer = optax.multi_transform(transforms, param_labels)
+-    
+-    return optimizer, lr_schedule
++def compute_lr(step, lr_schedule):
++    if step < lr_schedule["transition_begin"]:
++        return lr_schedule["init_value"]
++    steps_since = step - lr_schedule["transition_begin"]
++    if lr_schedule["staircase"]:
++        steps_since = steps_since // lr_schedule["transition_steps"]
++    return max(lr_schedule["init_value"] * (lr_schedule["decay_rate"] ** steps_since), lr_schedule["end_value"])
+ 
+-def apply_l2_decay(grads, params, mask, weight_decay):
+-    """
+-    Apply selective L2 regularization to gradients.
+-    
+-    Args:
+-        grads: Gradient dictionary.
+-        params: Parameter dictionary.
+-        mask: Boolean mask dictionary.
+-        weight_decay: L2 coefficient.
+-        
+-    Returns:
+-        Regularized gradients.
+-    """
+-    def apply_mask(grad, param, mask_val):
+-        if mask_val:
+-            return grad + weight_decay * param
+-        else:
+-            return grad
+-            
+-    # Apply mask recursively or element-wise depending on structure
+-    # Assuming flat dicts for simplicity in this pseudocode
++def apply_selective_l2(grads, params, mask, weight_decay):
+     reg_grads = {}
+     for key in grads:
+         if key in mask:
+             mask_val = mask[key]
+-            if isinstance(mask_val, dict):
+-                # Handle nested masks if necessary
+-                # For this implementation, we assume mask values are bools for leaf nodes
+-                # or we iterate through the structure. 
+-                # Given the source layout, mask is nested.
+-                # We will assume a helper to flatten or iterate.
+-                # For brevity, assuming flat structure or simple iteration:
+-                reg_grads[key] = apply_mask(grads[key], params[key], mask_val)
++            if isinstance(mask_val, bool):
++                if mask_val:
++                    reg_grads[key] = grads[key] + weight_decay * params[key]
++                else:
++                    reg_grads[key] = grads[key]
+             else:
+-                reg_grads[key] = apply_mask(grads[key], params[key], mask_val)
++                reg_grads[key] = apply_selective_l2(grads[key], params[key], mask_val, weight_decay)
+         else:
+             reg_grads[key] = grads[key]
+     return reg_grads
+ 
+-def optimize_step(optimizer, lr_schedule, grads, params, mask, weight_decay):
+-    """
+-    Perform one optimization step.
+-    
+-    Args:
+-        optimizer: Combined optimizer.
+-        lr_schedule: Learning rate schedule.
+-        grads: Gradients.
+-        params: Parameters.
+-        mask: L2 mask.
+-        weight_decay: L2 coefficient.
+-        
+-    Returns:
+-        new_params: Updated parameters.
+-        opt_state: Updated optimizer state.
+-    """
+-    # Get current learning rate
+-    current_lr = lr_schedule(optimizer.state.count)
+-    
+-    # Apply L2 decay selectively
+-    reg_grads = apply_l2_decay(grads, params, mask, weight_decay)
+-    
+-    # Update parameters
+-    updates, opt_state = optimizer.update(reg_grads, optimizer.state)
+-    new_params = optax.apply_updates(params, updates)
+-    
+-    return new_params, opt_state
++def adam_step(params, grads, m, v, t, lr, b1, b2, eps, eps_root):
++    m = b1 * m + (1 - b1) * grads
++    v = b2 * v + (1 - b2) * (grads ** 2)
++    m_hat = m / (1 - b1 ** t)
++    v_hat = v / (1 - b2 ** t)
++    updates = -lr * m_hat / (jnp.sqrt(v_hat) + eps + eps_root)
++    new_params = params + updates
++    return new_params, m, v
++
++def optimize_step(optimizer, lr_schedule, grads, params, mask, weight_decay, opt_state):
++    t = opt_state["step"] + 1
++    lr = compute_lr(t, lr_schedule)
++    reg_grads = apply_selective_l2(grads, params, mask, weight_decay)
++    config = optimizer["network"]
++    new_params, m, v = adam_step(params, reg_grads, opt_state["m"], opt_state["v"], t, lr, 
++                                 config["b1"], config["b2"], config["eps"], config["eps_root"])
++    new_opt_state = {"step": t, "m": m, "v": v}
++    return new_params, new_opt_state
+ ```
+ 
+@@ -191,6 +121,6 @@
+ - `b1`: 0.9 [S4, unofficial].
+ - `b2`: 0.99 [S4, unofficial].
+-- `eps`: $1 \times 10^{-15}$ [S4, unofficial].
+-- `eps_root`: $1 \times 10^{-15}$ [S4, unofficial].
++- `eps`: $1 \times 10^{-15}$ for network optimizer, $1 \times 10^{-8}$ for appearance embedding optimizer [S4, unofficial].
++- `eps_root`: $1 \times 10^{-15}$ for network optimizer, 0 for appearance embedding optimizer [S4, unofficial].
+ - `transition_steps`: 10,000 [S4, unofficial].
+ - `decay_rate`: $1/3$ [S4, unofficial].
+@@ -231,5 +161,5 @@
+ 
+ ### CATRF Training Configuration
+-- **Steps**: 1. Train radiance-field backbone for 30k iterations. 2. Apply progressive scaling: bilinearly upsample plane resolutions (and line vectors) at steps [2000, 3000, 4000, 5500, 7000]. 3. Recompute alpha-mask on schedule [2000, 4000, 6000, 11000, 16000, 21000, 26000]. 4. Use Adam optimizer with lr=0.02 for radiance-field model and lr=0.001 for renderer MLP. 5. Renderer MLP has two hidden layers (128 units, ReLU) and a 3-channel head with sigmoid [S5].
++- **Steps**: 1. Train radiance-field backbone for 30k iterations [S5]. 2. Apply progressive scaling: bilinearly upsample plane resolutions (and line vectors) at steps [2000, 3000, 4000, 5500, 7000] [S5]. 3. Recompute alpha-mask on schedule [2000, 4000, 6000, 11000, 16000, 21000, 26000] [S5]. 4. Use Adam optimizer with lr=0.02 for radiance-field model and lr=0.001 for renderer MLP [S5]. 5. Renderer MLP has two hidden layers (128 units, ReLU) and a 3-channel head with sigmoid [S5].
+ - **Parameters**:
+   - `lr`: 0.02 for radiance-field model, 0.001 for renderer MLP [S5].
+@@ -246,11 +176,8 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity**: Not given in the sources.
+-- **Memory Complexity**: Not given in the sources.
+ - **Measured Performance**:
+   - Convergence time: 9 to 13 hours on a single NVIDIA RTX 3090 GPU, depending on scene size [S2].
+   - Convergence time: ~3K iterations (~12 minutes) on a single NVIDIA GeForce GTX 3090 GPU for a 540x540 monocular video of 200 frames [S6, unofficial].
+   - Convergence time: 200,000 iterations [S3].
+-- **Scaling**: Not given in the sources.
+ - **Strengths**: Stable convergence for ill-conditioned systems [S1]; high-fidelity reconstruction of geometry and appearance [S2]; efficient training with selective L2 decay preventing divergence [S4, unofficial].
+ - **Limitations**: Learning rate schedule delay due to staircase function [S4, unofficial]; L2 decay must be carefully masked to avoid divergence [S4, unofficial].

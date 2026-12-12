@@ -1,0 +1,125 @@
+--- v009.md
++++ v010.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Last Layer Re-training is a technique for instantly propagating a color edit from a single user-provided view to an entire pre-trained Neural Radiance Field (NeRF) by selectively fine-tuning only the last layer of the color Multi-Layer Perceptron (MLP) [S1]. It addresses the limitations of full retraining, which is computationally expensive and risks overwriting existing view-dependent information, and methods like ICE-NeRF, which suffer from color bleeding at object boundaries [S1]. By freezing the pre-trained feature encodings and density MLP, it preserves multi-view consistency for view-dependent effects (e.g., specularities) while achieving high-quality edits in under 5 seconds [S1].
++Last Layer Re-training is a technique for instantly propagating a color edit from a single user-provided view to an entire pre-trained Neural Radiance Field (NeRF) by selectively fine-tuning only the last layer of the color Multi-Layer Perceptron (MLP) [S1]. It addresses the limitations of full retraining, which is computationally expensive and alters important view-dependent information already present in the NeRF, and methods like ICE-NeRF, which suffer from color bleeding at object boundaries [S1]. By freezing the pre-trained feature encodings and density MLP, it preserves multi-view consistency for view-dependent effects (e.g., specularities) [S1]. The method achieves these edits in under 5 seconds per scene [S1].
+ 
+ ## How it works
+@@ -14,5 +14,5 @@
+ The color MLP takes as input the concatenation of multiresolution hash grid features $f_x$ and a view direction encoding $\gamma(\theta)$ [S1].
+ *   $f_x = \{f_{x,0} \oplus f_{x,1} \oplus \dots \oplus f_{x,L}\}$, where $\oplus$ denotes concatenation [S1].
+-*   The MLP structure consists of hidden layers and a final output layer. The "last layer" refers to the final linear mapping from the penultimate layer's output to the color vector [S1].
++*   The MLP structure consists of hidden layers and a final output layer [S1]. The "last layer" refers to the final linear mapping from the penultimate layer's output to the color vector [S1].
+ 
+ **Parameters:**
+@@ -33,47 +33,65 @@
+ **Pseudocode:**
+ ```python
+-# Pre-trained NeRF components
+-# density_mlp: frozen, outputs density
+-# color_mlp: frozen except last layer
+-# hash_grids: frozen, outputs features f_x
+-# view_encoding: frozen, outputs gamma(theta)
+-
+-# Inputs
+-edited_image = load_user_edit() # Shape: (H, W, 3)
+-camera_params = get_camera_for_edited_view() # Intrinsics, extrinsics
++# Inputs: pre-trained NeRF components (density_mlp, color_mlp, hash_grids, view_encoding),
++#         edited_image (H, W, 3), camera_intrinsics, camera_extrinsics
++# Freeze all pre-trained weights
++for param in density_mlp.parameters(): param.requires_grad = False
++for param in color_mlp.parameters(): param.requires_grad = False
++for hash_grid in hash_grids: hash_grid.requires_grad = False
++for param in view_encoding.parameters(): param.requires_grad = False
+ 
+ # Initialize last layer weights for optimization
+-phi_last = copy(color_mlp.last_layer_weights)
+-phi_last.requires_grad = True
+-optimizer = Adam([phi_last], lr=0.01)
++phi_last = color_mlp.last_layer.weight.clone().detach().requires_grad_(True)
++# Adam optimizer state initialization (momentum and variance buffers) [G]
++m = zeros_like(phi_last)
++v = zeros_like(phi_last)
++beta1, beta2, eps = 0.9, 0.999, 1e-8
++lr = 0.01
+ 
+ for step in range(200):
+-    # 1. Sample rays through the edited view
+-    rays = generate_rays(camera_params, edited_image.shape)
+-    
++    # 1. Generate rays for the edited view
++    rays = []
++    for i in range(W):
++        for j in range(H):
++            origin = camera_extrinsics.inverse() @ [i, j, 0, 1]
++            direction = camera_extrinsics.inverse() @ [i, j, 1, 0] - origin
++            rays.append((origin, direction))
++
+     # 2. Forward pass through frozen parts to get penultimate activations
+-    # For each ray sample point x and view direction theta:
+-    #   f_x = concatenate(hash_grids.sample(x))
+-    #   gamma_theta = view_encoding.encode(theta)
+-    #   input_to_color_mlp = concatenate(f_x, gamma_theta)
+-    #   h_x_theta = color_mlp.hidden_layers(input_to_color_mlp)
+-    
++    activations = []
++    for origin, direction in rays:
++        # [G] Standard volume rendering depth sampling along ray
++        for t in sample_depths(origin, direction):
++            x = origin + t * direction
++            theta = normalize(direction)
++            # Hash grid features
++            f_x = concatenate([hash_grids.sample(x, level) for level in range(L)])
++            # View direction encoding
++            gamma_theta = view_encoding.encode(theta)
++            # Concatenate and pass through frozen color MLP hidden layers
++            h_x_theta = color_mlp.hidden_layers(concatenate(f_x, gamma_theta))
++            activations.append(h_x_theta)
++
+     # 3. Forward pass through trainable last layer
+-    #   c_prime = phi_last(h_x_theta)
+-    
+-    # 4. Volume rendering to get pixel color C'_ij
+-    #   C_prime_ij = volume_render(rays, density_mlp, c_prime)
+-    
+-    # 5. Compute Loss
+-    #   C_ij = edited_image[pixel_coords]
+-    #   loss = sum((C_prime_ij - C_ij)^2)
+-    
+-    # 6. Backpropagate and update
+-    optimizer.zero_grad()
+-    loss.backward()
+-    optimizer.step()
++    c_prime = [phi_last(h) for h in activations]
+ 
+-# Update the NeRF model with the new last layer weights
+-color_mlp.last_layer_weights = phi_last.detach()
++    # 4. Volume rendering to get pixel colors
++    # [G] Standard alpha-compositing along rays
++    rendered_colors = volume_render(rays, density_mlp, c_prime)
++
++    # 5. Compute loss against edited image
++    target_colors = edited_image.flatten(0, 1) # (H*W, 3)
++    loss = sum((rendered_colors - target_colors)**2)
++
++    # 6. Backpropagate and update (Adam step)
++    grad = autograd.grad(loss, phi_last)[0]
++    m = beta1 * m + (1 - beta1) * grad
++    v = beta2 * v + (1 - beta2) * grad**2
++    m_hat = m / (1 - beta1**(step + 1))
++    v_hat = v / (1 - beta2**(step + 1))
++    phi_last = phi_last - lr * m_hat / (sqrt(v_hat) + eps)
++
++# Update model
++color_mlp.last_layer.weight = phi_last.detach()
+ ```
+ 
+@@ -89,5 +107,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Significantly faster than full NeRF retraining because only the last layer's parameters are updated. The source reports edits in under 5 seconds per scene [S1].
+-*   **Memory Complexity:** Low additional memory overhead compared to full retraining, as only the last layer's weights need to be stored in the optimizer state [S1].
++*   **Memory Complexity:** Memory overhead is reduced compared to full retraining because only the last layer's weights are updated [S1].
+ *   **Performance:** Achieves higher-quality edits than full retraining in some cases by preserving useful pre-trained information [S1].
+ *   **Limitations:** May cause color bleeding in regions not explicitly edited if segmentation is not applied [S1]. Requires a pre-trained NeRF as input [S1].

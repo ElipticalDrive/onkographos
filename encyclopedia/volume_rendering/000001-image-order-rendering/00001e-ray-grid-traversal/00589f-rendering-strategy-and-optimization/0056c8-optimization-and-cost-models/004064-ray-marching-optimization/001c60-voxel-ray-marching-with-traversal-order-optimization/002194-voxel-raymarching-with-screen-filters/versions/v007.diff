@@ -1,0 +1,450 @@
+--- v006.md
++++ v007.md
+@@ -4,198 +4,285 @@
+ 
+ ## Overview
+-Voxel Raymarching with Screen Filters is a fragment shader technique for rendering voxelized data that combines ray traversal through a 3D texture with screen-space visual effects [S1, unofficial]. It differs from its parent [Voxel Ray Marching with Traversal Order Optimization](1251-voxel-ray-marching-with-traversal-order-optimization.md) by applying screen-space filters (normal, position, depth, iterations, flat color, and toon) to the final color output rather than relying solely on traversal optimization [S1, unofficial]. It is distinct from the [Voxel Visualization Ray Marcher](3432-voxel-visualization-ray-marcher.md) by using these screen filters and a complex lighting model with specular and diffuse directions, rather than a fixed-step traversal with explicit alpha compositing [S1, unofficial].
++Voxel Raymarching with Screen Filters is a fragment shader technique for rendering transparent voxels that combines ray-marched lighting with post-process screen-space effects and velocity/depth buffer generation [S2, unofficial]. It differs from its parent, [Voxel Ray Marching with Traversal Order Optimization](1251-voxel-ray-marching-with-traversal-order-optimization.md), by extending the basic traversal loop with complex lighting calculations (specular, diffuse, emissive) and explicit screen-space filtering passes [S1, unofficial]. Unlike [Voxel Visualization Ray Marcher](3432-voxel-visualization-ray-marcher.md), which uses fixed-step marching and pre-computed origins, this method dynamically computes ray directions and applies screen filters based on hit status [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Ray origin, ray direction, scene data (including `worldWidth`, `time`, `screenFilter` flag, `tonemap` flag), camera data (`prevPosition`, `prevRotation`), previous depth texture, color texture, position texture [S1, unofficial].
+-*   **Outputs:** Final color written to `colorTexture`, velocity written to `velocityTexture`, depth written to `currentDepthTexture` [S1, unofficial].
++*   **Inputs:** Ray origin, ray direction, scene data (world width, time, screen filter ID, tonemap mode), camera data (previous position/rotation), previous depth texture, color texture.
++*   **Outputs:** Final color (written to `colorTexture`), velocity vector (written to `velocityTexture`), depth value (written to `currentDepthTexture`), world position (written to `positionTexture` if no filter).
+ 
+ **Data Structures:**
+-*   `RayHit`: Contains `status` (int), `position` (vec3<f32>), `normal` (vec3<f32>), `voxelData` (u32), `uv` (vec2<f32>), `worldUV` (vec2<f32>), `iterations` (u32) [S1, unofficial].
+-*   `VoxelData` (u32): Packed 32-bit integer. Bits 7–4 store `albedoIndex` (4 bits). Bits 3–0 store `materialIndex` (4 bits) [S1, unofficial].
+-*   `Material`: Contains `emissive` (bool), `specular` (float) [S1, unofficial].
+-*   `SceneData`: Contains `worldWidth` (int), `time` (float), `screenFilter` (int), `tonemap` (int) [S1, unofficial].
+-*   `CameraData`: Contains `position` (vec3<f32>), `prevPosition` (vec3<f32>), `prevRotation` (mat4x4<f32>) [S1, unofficial].
++*   `RayHit`: Struct containing `status` (int: 0=empty, 2=world hit, 3=out of bounds), `position` (vec3<f32>), `normal` (vec3<f32>), `uv` (vec2<f32>), `worldUV` (vec2<f32>), `voxelData` (u32), `iterations` (u32).
++*   `VoxelData` (u32): Packed 32-bit integer. Bits 7–4 store `albedoIndex` (4 bits, 0-15). Bits 3–0 store `materialIndex` (4 bits, 0-15).
++*   `SceneData`: Contains `worldWidth` (f32), `time` (f32), `screenFilter` (int), `tonemap` (int).
++*   `CameraData`: Contains `position` (vec3<f32>), `prevPosition` (vec3<f32>), `prevRotation` (mat4<f32>).
++*   `Material`: Struct with `emissive` (bool), `specular` (f32).
++*   `COLORS`: Array of 16 `vec3<f32>` albedos.
++*   `MATERIALS`: Array of 16 `Material` structs.
++
++**Steps:**
++
++1.  **Ray Marching:**
++    *   Initialize `rayPos = floor(rayOrigin)`.
++    *   Compute `rayStep = sign(rayDir)`.
++    *   Compute `maxTranslation = ((0.5 + rayPos) + 0.5 * rayStep - rayOrigin) / rayDir`.
++    *   Compute `deltaTranslation = rayStep / rayDir`.
++    *   Loop `steps` from 0 to `maxSteps`:
++        *   Sample `voxelData = GetVoxel(vec3<u32>(rayPos))`.
++        *   If `voxelData != 0`:
++            *   Compute intersection depth with voxel box `[rayPos, rayPos + 1.0]` using `RayBoxIntersect`.
++            *   Compute `intersectionPosition = rayOrigin + rayDir * intersectionDepth`.
++            *   Compute `direction = intersectionPosition - (rayPos + 0.5)`.
++            *   Compute `absoluteDirection = abs(direction)`.
++            *   Determine `intersectionNormal` and `uv` based on dominant axis of `absoluteDirection`:
++                *   If `absoluteDirection.y` is max: `normal = (0, sign(direction.y), 0)`, `uv = (fract(intersectionPosition.x), fract(intersectionPosition.z))`.
++                *   Else: `normal = (0, 0, sign(direction.z))`, `uv = (fract(intersectionPosition.x), fract(intersectionPosition.y))`.
++            *   Set `result` with `status=2`, `position=intersectionPosition`, `normal`, `uv`, `worldUV`, `voxelData`, `iterations=steps`. Return `result`.
++        *   Advance ray:
++            *   `rayAdvanceMask = maxTranslation.xyz <= min(maxTranslation.yzx, maxTranslation.zxy)`.
++            *   `maxTranslation += rayAdvanceMask * deltaTranslation`.
++            *   `rayPos += rayAdvanceMask * rayStep`.
++            *   `steps += 1`.
++            *   Check bounds: If `rayPos` out of `[0, worldSize)`, set `status=3`, return.
++    *   If loop finishes without hit, set `status=0`, compute final position via `RayBoxIntersect`, return.
++
++2.  **Hit Processing:**
++    *   Let `hitWorld = (result.status == 2)`.
++    *   If `hitWorld`:
++        *   Extract `albedoIndex = (result.voxelData >> 4) & 0xF`.
++        *   Extract `materialIndex = result.voxelData & 0xF`.
++        *   `albedo = COLORS[albedoIndex]`.
++        *   `material = MATERIALS[materialIndex]`.
++        *   Initialize `color = vec3<f32>(0.0)`, `throughput = vec3<f32>(1.0)`, `bounceCount = 0`.
++        *   **Lighting Loop (Single Bounce in Source):**
++            *   Compute `seed = (result.position + vec3<f32>(sceneData.time * 17.0, sceneData.time * 29.0, sceneData.time * 41.0)) * f32(pixelPos.x) / f32(pixelPos.y)`.
++            *   Compute `specularDir = reflect(rayDir, result.normal)`.
++            *   Compute `diffuseDir = normalize(result.normal + RandomDirection(seed))`.
++            *   If `material.emissive`: `color += throughput * albedo`; break loop.
++            *   If `material.specular > 0.0`: `bounceCount += 1`; `throughput *= (1.0 - material.specular * 0.1)`.
++            *   Compute `sunContribution = Sunlight(result.position, result.normal)`.
++            *   `color += throughput * (albedo * sunContribution) * (1.0 - material.specular)`.
++            *   `throughput *= albedo`.
++            *   Update `rayDir = mix(diffuseDir, specularDir, material.specular)`.
++            *   Update `rayPos = result.position - 0.001 * rayDir`.
++        *   If skybox hit (else branch of world hit, i.e., `status != 2`): `color += throughput * Skybox(rayDir)`.
++    *   **Screen Filters:**
++        *   If `hitWorld && sceneData.screenFilter != 0`:
++            *   Filter 1 (Normal): `color = (result.normal / 2.0) + 0.5`.
++            *   Filter 2 (Position): `color = result.position / f32(sceneData.worldWidth)`.
++            *   Filter 3 (Iterations): `color = vec3<f32>(1.0 - (f32(result.iterations) / 50.0))`.
++            *   Filter 4 (Flat color): `norm = (result.normal / 2.0) + 0.5`; `brightness = norm.x * 0.2 + norm.y * 0.4 + norm.z * 0.6`; `color = albedo * brightness`.
++            *   Filter 5 (Depth): `depth = distance(cameraData.position, result.position)`; `color = vec3<f32>(1.0 - depth / f32(sceneData.worldWidth) * 2.0)`.
++            *   Filter 6 (Toon):
++                *   Sample `d0` from `previousDeptTexture` at `pixelPos`.
++                *   Sample `d1` at `pixelPos + (1,0)`.
++                *   Sample `d2` at `pixelPos + (0,1)`.
++                *   Sample `d3` at `pixelPos + (1,1)`.
++                *   `mean = (d0 + d1 + d2 + d3) / 4.0`.
++                *   `variance = (pow(d0 - mean, 2.0) + pow(d1 - mean, 2.0) + pow(d2 - mean, 2.0) + pow(d3 - mean, 2.0)) / 4.0`.
++                *   `color = (vec3<f32>(1.0) - vec3<f32>(variance)) * albedo`.
++        *   Else (No Filter):
++            *   Write `result.position` to `positionTexture`.
++            *   Apply Tonemapping: If `sceneData.tonemap == 0`, `color = tonemapACES(color)`. If `sceneData.tonemap == 1`, `color = tonemapReinhard(color)`.
++    *   **Post-Processing:**
++        *   `color = gammaCorrect(color)`.
++        *   Write `color` to `colorTexture`.
++
++3.  **Velocity and Depth Buffer Writing:**
++    *   If `!hitWorld`:
++        *   Write `vec4<f32>(1000000000.0, 1000000000.0, 0.0, 0.0)` to `velocityTexture`.
++        *   Write `vec4<f32>(1000000000.0, 1000000000.0, 0.0, 0.0)` to `currentDepthTexture`.
++    *   Else:
++        *   `prevPixelPos = WorldToClipSpace(result.position, cameraData.prevPosition, cameraData.prevRotation)`.
++        *   `pixelVelocity = vec2<f32>(pixelPos) - prevPixelPos`.
++        *   Write `pixelVelocity` to `velocityTexture`.
++        *   `depth = distance(cameraData.position, result.position)`.
++        *   Write `depth` to `currentDepthTexture`.
+ 
+ **Pseudocode:**
+ 
+ ```python
+-def voxel_raymarching_with_screen_filters(pixel_pos, ray_origin, ray_dir, scene_data, camera_data, previous_depth_texture):
+-    max_steps = 50
+-    ray_pos = (int(ray_origin[0]), int(ray_origin[1]), int(ray_origin[2]))
+-    ray_step = tuple(1.0 if d >= 0 else -1.0 for d in ray_dir)
+-    
+-    # Precompute traversal deltas [S1, unofficial]
+-    max_translation = tuple(((0.5 + ray_pos[i]) + 0.5 * ray_step[i] - ray_origin[i]) / ray_dir[i] for i in range(3))
+-    delta_translation = tuple(ray_step[i] / ray_dir[i] for i in range(3))
+-    
++fn VoxelRaymarchingWithScreenFilters(pixelPos: vec2<u32>, rayOrigin: vec3<f32>, rayDir: vec3<f32>, sceneData: SceneData, cameraData: CameraData, previousDeptTexture: Texture2D) -> void:
++    # 1. Ray Marching
++    worldSize = f32(sceneData.worldWidth)
++    rayPos = floor(rayOrigin)
++    rayStep = sign(rayDir)
++    maxTranslation = ((0.5 + rayPos) + 0.5 * rayStep - rayOrigin) / rayDir
++    deltaTranslation = rayStep / rayDir
+     steps = 0
+-    hit_world = False
+-    result_hit = None
+-    
+-    while steps < max_steps:
+-        if any(p >= scene_data['worldWidth'] or p < 0 for p in ray_pos):
++    maxSteps = 50 # Typical value from Filter 3 denominator
++    
++    result = RayHit()
++    result.status = 0
++    result.iterations = maxSteps
++    
++    while steps < maxSteps:
++        voxelData = GetVoxel(vec3<u32>(rayPos))
++        
++        if voxelData != 0:
++            intersectionDepth = 0.0
++            RayBoxIntersect(rayOrigin, rayDir, rayPos, rayPos + vec3<f32>(1.0), &intersectionDepth)
++            intersectionPosition = rayOrigin + rayDir * intersectionDepth
++            
++            direction = intersectionPosition - (rayPos + vec3<f32>(0.5))
++            absoluteDirection = abs(direction)
++            
++            if absoluteDirection.y > absoluteDirection.x and absoluteDirection.y > absoluteDirection.z:
++                intersectionNormal = vec3<f32>(0.0, sign(direction.y), 0.0)
++                result.uv = vec2<f32>(fract(intersectionPosition.x), fract(intersectionPosition.z))
++                result.worldUV = vec2<f32>(intersectionPosition.x / worldSize, intersectionPosition.z / worldSize)
++            else:
++                intersectionNormal = vec3<f32>(0.0, 0.0, sign(direction.z))
++                result.uv = vec2<f32>(fract(intersectionPosition.x), fract(intersectionPosition.y))
++                result.worldUV = vec2<f32>(intersectionPosition.x / worldSize, intersectionPosition.y / worldSize)
++                
++            result.normal = intersectionNormal
++            result.status = 2
++            result.voxelData = voxelData
++            result.position = intersectionPosition
++            result.iterations = u32(steps)
+             break
+             
+-        # [G] GetVoxel returns 32-bit packed data at ray_pos
+-        voxel_data = get_voxel(ray_pos)
+-        
+-        if voxel_data != 0:
+-            intersection_depth = ray_box_intersect(ray_origin, ray_dir, ray_pos, (ray_pos[0]+1, ray_pos[1]+1, ray_pos[2]+1))
+-            if intersection_depth is None: intersection_depth = 0.0
+-            intersection_position = tuple(ray_origin[i] + ray_dir[i]*intersection_depth for i in range(3))
+-            
+-            direction = tuple(intersection_position[i] - (ray_pos[i] + 0.5) for i in range(3))
+-            abs_dir = tuple(abs(d) for d in direction)
+-            
+-            if abs_dir[1] > abs_dir[0] and abs_dir[1] > abs_dir[2]:
+-                intersection_normal = (0.0, 1.0 if direction[1] > 0 else -1.0, 0.0)
+-            else:
+-                intersection_normal = (0.0, 0.0, 1.0 if direction[2] > 0 else -1.0)
+-                
+-            result_hit = {'status': 2, 'position': intersection_position, 'normal': intersection_normal, 
+-                          'voxelData': voxel_data, 'iterations': steps}
+-            hit_world = True
++        rayAdvanceMask = maxTranslation.xyz <= min(maxTranslation.yzx, maxTranslation.zxy)
++        maxTranslation = maxTranslation + vec3<f32>(rayAdvanceMask) * deltaTranslation
++        rayPos = rayPos + vec3<f32>(vec3<i32>(rayAdvanceMask)) * rayStep
++        steps += 1
++        
++        if rayPos.x >= worldSize or rayPos.x < 0.0 or rayPos.y >= worldSize or rayPos.y < 0.0 or rayPos.z >= worldSize or rayPos.z < 0.0:
++            result.status = 3
+             break
+             
+-        ray_advance_mask = tuple(max_translation[i] <= min(max_translation[(i+1)%3], max_translation[(i+2)%3]) for i in range(3))
+-        max_translation = tuple(max_translation[i] + ray_advance_mask[i]*delta_translation[i] for i in range(3))
+-        ray_pos = tuple(ray_pos[i] + int(ray_advance_mask[i])*ray_step[i] for i in range(3))
+-        steps += 1
+-        
+-    if not hit_world:
+-        result_hit = {'status': 3, 'position': tuple(ray_origin[i] + ray_dir[i]*1000.0 for i in range(3)), 
+-                      'normal': (0.0, 0.0, 0.0), 'voxelData': 0, 'iterations': steps}
+-
+-    color = (0.0, 0.0, 0.0)
+-    throughput = (1.0, 1.0, 1.0)
+-    
+-    if hit_world:
+-        albedo_index = (result_hit['voxelData'] >> 4) & 0xF
+-        material_index = result_hit['voxelData'] & 0xF
+-        albedo = COLORS[albedo_index]
+-        material = MATERIALS[material_index]
+-        
+-        # Guard against division by zero [S1, unofficial]
+-        y_denom = pixel_pos[1] if pixel_pos[1] != 0 else 1.0
+-        seed = tuple((result_hit['position'][i] + scene_data['time'] * [17.0, 29.0, 41.0][i]) * pixel_pos[0] / y_denom for i in range(3))
+-        
+-        specular_dir = reflect(ray_dir, result_hit['normal'])
+-        diffuse_dir = normalize(tuple(result_hit['normal'][i] + random_direction(seed)[i] for i in range(3)))
+-        
+-        if material['emissive']:
+-            color = tuple(color[i] + throughput[i]*albedo[i] for i in range(3))
+-            
+-        if material['specular'] > 0.0:
+-            throughput = tuple(t * (1.0 - material['specular'] * 0.1) for t in throughput)
+-            
+-        sun_contribution = sunlight(result_hit['position'], result_hit['normal'])
+-        color = tuple(color[i] + throughput[i]*(albedo[i]*sun_contribution)*(1.0 - material['specular']) for i in range(3))
+-        throughput = tuple(t * a for t, a in zip(throughput, albedo))
+-        
+-        # [G] Update ray for next march: ray_pos = intersection_position - 0.001*ray_dir; ray_dir = mix(diffuse_dir, specular_dir, material.specular)
++    if result.status == 0:
++        intersectionDepth = 0.0
++        RayBoxIntersect(rayOrigin, rayDir, rayPos, rayPos + vec3<f32>(1.0), &intersectionDepth)
++        result.position = rayOrigin + rayDir * intersectionDepth
++
++    # 2. Hit Processing
++    hitWorld = (result.status == 2)
++    color = vec3<f32>(0.0)
++    
++    if hitWorld:
++        albedoIndex = (result.voxelData >> 4) & 0xF
++        materialIndex = result.voxelData & 0xF
++        albedo = COLORS[albedoIndex]
++        material = MATERIALS[materialIndex]
++        
++        seed = (result.position + vec3<f32>(sceneData.time * 17.0, sceneData.time * 29.0, sceneData.time * 41.0)) * f32(pixelPos.x) / f32(pixelPos.y)
++        specularDir = reflect(rayDir, result.normal)
++        diffuseDir = normalize(result.normal + RandomDirection(seed))
++        
++        throughput = vec3<f32>(1.0)
++        
++        if material.emissive:
++            color += throughput * albedo
++        else:
++            if material.specular > 0.0:
++                throughput *= (1.0 - material.specular * 0.1)
++            
++            sunContribution = Sunlight(result.position, result.normal)
++            color += throughput * (albedo * sunContribution) * (1.0 - material.specular)
++            throughput *= albedo
++            
++            # Note: Source updates rayDir and rayPos but does not loop for multiple bounces in the provided snippet
++            # rayDir = mix(diffuseDir, specularDir, material.specular)
++            # rayPos = result.position - 0.001 * rayDir
++            
+     else:
+-        color = tuple(color[i] + throughput[i]*skybox(ray_dir)[i] for i in range(3))
+-
+-    if hit_world and scene_data['screenFilter'] != 0:
+-        f = scene_data['screenFilter']
+-        if f == 1:
+-            color = tuple(n/2.0 + 0.5 for n in result_hit['normal'])
+-        elif f == 2:
+-            color = tuple(p/scene_data['worldWidth'] for p in result_hit['position'])
+-        elif f == 3:
+-            color = tuple(1.0 - steps/50.0 for _ in range(3))
+-        elif f == 4:
+-            norm = tuple(n/2.0 + 0.5 for n in result_hit['normal'])
+-            brightness = sum(norm[i]*[0.2, 0.4, 0.6][i] for i in range(3))
+-            color = tuple(a*brightness for a in albedo)
+-        elif f == 5:
+-            depth_val = distance(camera_data['position'], result_hit['position'])
+-            color = tuple(1.0 - depth_val/scene_data['worldWidth']*2.0 for _ in range(3))
+-        elif f == 6:
+-            d0 = sample_depth(previous_depth_texture, pixel_pos)
+-            d1 = sample_depth(previous_depth_texture, (pixel_pos[0]+1, pixel_pos[1]))
+-            d2 = sample_depth(previous_depth_texture, (pixel_pos[0], pixel_pos[1]+1))
+-            d3 = sample_depth(previous_depth_texture, (pixel_pos[0]+1, pixel_pos[1]+1))
++        color += throughput * Skybox(rayDir) # throughput assumed 1.0 if no hit
++        
++    # Screen Filters
++    if hitWorld and sceneData.screenFilter != 0:
++        filterId = sceneData.screenFilter
++        if filterId == 1:
++            color = (result.normal / 2.0) + 0.5
++        elif filterId == 2:
++            color = result.position / worldSize
++        elif filterId == 3:
++            color = vec3<f32>(1.0 - (f32(result.iterations) / 50.0))
++        elif filterId == 4:
++            norm = (result.normal / 2.0) + 0.5
++            brightness = norm.x * 0.2 + norm.y * 0.4 + norm.z * 0.6
++            color = albedo * brightness
++        elif filterId == 5:
++            depth = distance(cameraData.position, result.position)
++            color = vec3<f32>(1.0 - depth / worldSize * 2.0)
++        elif filterId == 6:
++            d0 = previousDeptTexture.Sample(pixelPos)
++            d1 = previousDeptTexture.Sample(pixelPos + vec2<u32>(1, 0))
++            d2 = previousDeptTexture.Sample(pixelPos + vec2<u32>(0, 1))
++            d3 = previousDeptTexture.Sample(pixelPos + vec2<u32>(1, 1))
+             mean = (d0 + d1 + d2 + d3) / 4.0
+-            variance = sum((d - mean)**2 for d in [d0, d1, d2, d3]) / 4.0
+-            color = tuple((1.0 - variance)*a for a in albedo)
++            variance = (pow(d0 - mean, 2.0) + pow(d1 - mean, 2.0) + pow(d2 - mean, 2.0) + pow(d3 - mean, 2.0)) / 4.0
++            color = (vec3<f32>(1.0) - vec3<f32>(variance)) * albedo
++            
+     else:
+-        # [G] Write pixelWorldPosition to positionTexture
+-        if scene_data['tonemap'] == 0:
+-            color = tonemap_aces(color)
+-        elif scene_data['tonemap'] == 1:
+-            color = tonemap_reinhard(color)
+-            
+-    color = gamma_correct(color)
+-    
+-    if not hit_world:
+-        write_velocity(velocity_texture, pixel_pos, (1e9, 1e9, 0.0, 0.0))
++        # Write position if no filter
++        positionTexture.Write(pixelPos, result.position)
++        
++        # Tonemapping
++        if sceneData.tonemap == 0:
++            color = tonemapACES(color)
++        elif sceneData.tonemap == 1:
++            color = tonemapReinhard(color)
++            
++    # Gamma Correction
++    color = gammaCorrect(color)
++    colorTexture.Write(pixelPos, color)
++    
++    # Velocity and Depth
++    if not hitWorld:
++        velocityTexture.Write(pixelPos, vec4<f32>(1000000000.0, 1000000000.0, 0.0, 0.0))
++        currentDepthTexture.Write(pixelPos, vec4<f32>(1000000000.0, 1000000000.0, 0.0, 0.0))
+     else:
+-        prev_pixel_pos = world_to_clip_space(result_hit['position'], camera_data['prevPosition'], camera_data['prevRotation'])
+-        pixel_velocity = (pixel_pos[0] - prev_pixel_pos[0], pixel_pos[1] - prev_pixel_pos[1])
+-        write_velocity(velocity_texture, pixel_pos, (pixel_velocity[0], pixel_velocity[1], 0.0, 0.0))
+-        
+-    if not hit_world:
+-        write_depth(current_depth_texture, pixel_pos, (1e9, 1e9, 0.0, 0.0))
+-    else:
+-        depth_val = distance(camera_data['position'], result_hit['position'])
+-        write_depth(current_depth_texture, pixel_pos, (depth_val, 0.0, 0.0, 0.0))
+-        
+-    return color
+-
+-def ray_box_intersect(ray_origin, ray_dir, box_min, box_max):
+-    """Standard slab method for ray-AABB intersection, handling zero direction components correctly [G]."""
+-    t_min = 0.0
+-    t_max = float('inf')
+-    for i in range(3):
+-        if ray_dir[i] == 0.0:
+-            if ray_origin[i] < box_min[i] or ray_origin[i] > box_max[i]:
+-                return None
+-        else:
+-            t1 = (box_min[i] - ray_origin[i]) / ray_dir[i]
+-            t2 = (box_max[i] - ray_origin[i]) / ray_dir[i]
+-            if t1 > t2: t1, t2 = t2, t1
+-            t_min = max(t_min, t1)
+-            t_max = min(t_max, t2)
+-        if t_min > t_max:
+-            return None
+-    return t_min if t_max > 0.0 else None
+-
+-# [G] Standard math helpers: reflect(v, n), normalize(v), random_direction(seed), sunlight(pos, n), skybox(d), tonemap_aces(c), tonemap_reinhard(c), gamma_correct(c), world_to_clip_space(pos, prev_pos, prev_rot), sample_depth(tex, uv), write_velocity(tex, uv, val), write_depth(tex, uv, val), distance(a, b)
+-# [G] Global lookups: COLORS, MATERIALS, velocity_texture, current_depth_texture
++        prevPixelPos = WorldToClipSpace(result.position, cameraData.prevPosition, cameraData.prevRotation)
++        pixelVelocity = vec2<f32>(pixelPos) - prevPixelPos
++        velocityTexture.Write(pixelPos, vec4<f32>(pixelVelocity.x, pixelVelocity.y, 0.0, 0.0))
++        
++        depth = distance(cameraData.position, result.position)
++        currentDepthTexture.Write(pixelPos, vec4<f32>(depth, depth, 0.0, 0.0))
++
++fn RayBoxIntersect(rayOrigin: vec3<f32>, rayDir: vec3<f32>, boxMin: vec3<f32>, boxMax: vec3<f32>, intersectionDepth: &f32) -> bool:
++    originToBoxMaximumVector = (boxMax - rayOrigin) / rayDir
++    originToBoxMinimumVector = (boxMin - rayOrigin) / rayDir
++    
++    maximumVector = max(originToBoxMaximumVector, originToBoxMinimumVector)
++    minimumVector = min(originToBoxMaximumVector, originToBoxMinimumVector)
++    
++    backIntersectionDepth = min(maximumVector.x, min(maximumVector.y, maximumVector.z))
++    *intersectionDepth = max(max(minimumVector.x, 0.0), max(minimumVector.y, minimumVector.z))
++    
++    return backIntersectionDepth > *intersectionDepth
+ ```
+ 
+ **Parameters:**
+-*   `max_steps`: 50 (inferred from Filter 3 normalization divisor) [S1, unofficial].
+-*   `worldWidth`: Size of the voxel world in units [S1, unofficial].
+-*   `screenFilter`: Integer 0-6. 0 disables filters [S1, unofficial].
+-*   `tonemap`: Integer 0 (ACES) or 1 (Reinhard) [S1, unofficial].
++*   `maxSteps`: 50 (inferred from Filter 3 normalization).
++*   `worldWidth`: Scene-dependent.
++*   `screenFilter`: 0-6.
++*   `tonemap`: 0 (ACES) or 1 (Reinhard).
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Division by Zero:** The random seed calculation divides by `pixelPos.y`. If `pixelPos.y` is 0, this results in infinity or NaN. A guard is required [S1, unofficial].
+-*   **Transparency Limitations:** Transparency falls back to grayscale when used outside the same voxel volume due to alpha channel limitations [S2, unofficial].
+-*   **Unimplemented Features:** Transparency is not tested in the current project; a test project is planned for later [S2, unofficial].
+-*   **Typo in Source:** The source refers to `previousDeptTexture` (typo for Depth) [S1, unofficial].
++*   Division by zero in seed calculation if `pixelPos.y` is 0 [S1, unofficial].
++*   Transparency falls back to grayscale when used outside the same voxel volume due to alpha channel limitations [S2, unofficial].
++*   Transparency is not tested in the current project [S2, unofficial].
++*   Typo in source variable name `previousDeptTexture` [S1, unofficial].
+ 
+ ## Subtopics
+ 
+-### [Voxel Visualization Ray Marcher](3432-voxel-visualization-ray-marcher.md)
+-A fragment shader technique that ray marches through a 3D texture to visualize voxelized data by accumulating color along a ray until opacity saturates or the ray exits the volume. It differs from its parent [Voxel Raymarching with Screen Filters](2555-voxel-raymarching-with-screen-filters.md) by using a fixed-step traversal loop with explicit alpha compositing in the fragment shader, rather than relying on pre-filtered screen-space accumulation or hierarchical traversal structures.
+-
+-### [Voxel Ray Marching with Sector-Based Indexing](6915-voxel-ray-marching-with-sector-based-indexing.md)
+-A ray marching algorithm for rendering voxel scenes that utilizes a sector-based storage layout to index voxels and a bounding box intersection test to step through the volume. It differs from its parent [Voxel Raymarching with Screen Filters](2555-voxel-raymarching-with-screen-filters.md) by explicitly organizing voxel data into fixed-size sectors to optimize memory access patterns during traversal, rather than relying solely on screen-space filtering heuristics. It is distinct from the [Voxel Visualization Ray Marcher](3432-voxel-visualization-ray-marcher.md) by its specific use of sector-based indexing for global voxel lookup.
++### Exit Face Culling in Voxel Raymarching
++A rendering optimization that prevents visual artifacts by skipping the drawing of voxel exit faces, only rendering the entry face [S3, unofficial]. During ray traversal, when the ray exits a voxel, immediately skip rendering that face. Only process and render the face where the ray initially entered the voxel [S3, unofficial]. This ensures the "exit" should never ever happen if the ray travels to the next voxel [S3, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of steps taken until a hit or exit [G]. The screen filters add constant time overhead per pixel [G].
+-*   **Memory Complexity:** Low, primarily storing the voxel texture and screen buffers (depth, velocity, color) [G].
+-*   **Performance:** Performance depends heavily on the density of the voxel world and the `max_steps` limit. The use of screen filters requires additional texture samples (e.g., for the Toon filter), increasing memory bandwidth usage [S1, unofficial].
+-*   **Strengths:** Provides flexible visual debugging and stylized rendering via screen filters. Integrates lighting calculations directly into the raymarching loop [S1, unofficial].
+-*   **Limitations:** Transparency support is incomplete/untested [S2, unofficial]. The Toon filter requires sampling neighboring depth values, which can be costly [S1, unofficial]. The random seed calculation is sensitive to pixel coordinates [S1, unofficial].
++*   **Time Complexity:** Linear with respect to the number of steps (`maxSteps`) per pixel. Each step involves a voxel lookup and potential intersection calculation.
++*   **Memory Complexity:** Constant per pixel for registers, plus storage for textures (`colorTexture`, `velocityTexture`, `currentDepthTexture`, `positionTexture`, `previousDeptTexture`).
++*   **Performance:** Dependent on `worldWidth` and `maxSteps`. The use of screen filters adds minimal overhead compared to the ray marching itself, except for Filter 6 (Toon) which requires 4 texture samples.
++*   **Strengths:** Supports complex lighting (specular, diffuse, emissive) and various visual styles via screen filters. Generates velocity and depth buffers for post-processing.
++*   **Limitations:** Transparency handling is limited and untested [S2, unofficial]. Single-bounce lighting in the provided snippet may not support full path tracing.
++*   **When to use:** When visual style (filters) and basic lighting are required for voxel data, and velocity/depth buffers are needed.
++*   **When not to use:** When high-fidelity global illumination or tested transparency is required.
+ 
+ ## Background
+-This method originates from a WebGPU voxel raymarching implementation [S1, unofficial]. It is also associated with a Godot voxel project [S2, unofficial]. The technique combines standard raymarching traversal with screen-space post-processing effects [S1, unofficial].
++Originating from unofficial WebGPU voxel raymarching implementations [S1, unofficial] and Godot voxel plugins [S2, unofficial], this method combines ray marching with screen-space effects. The exit face culling variant was discussed in the context of smooth terrain generation [S3, unofficial].
+ 
+ ## Sources
+ [S1] jamestkiernan/webgpu-voxel-raymarching, https://github.com/jamestkiernan/webgpu-voxel-raymarching, fetched 2026-10-24 (unofficial)
+-[S2] viktor-ferenczi/godot-voxel, https://github.com/viktor-ferenczi/godot-voxel, fetched 2026-10-24 (unofficial)+[S2] viktor-ferenczi/godot-voxel, https://github.com/viktor-ferenczi/godot-voxel, fetched 2026-10-24 (unofficial)
++[S3] Smooth terrain with voxel DDA raymarching, https://www.youtube.com/watch?v=CxoC0E7inUg, fetched 2026-10-25 (unofficial)

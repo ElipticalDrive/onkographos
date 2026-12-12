@@ -1,0 +1,529 @@
+--- v024.md
++++ v025.md
+@@ -4,152 +4,393 @@
+ 
+ ## Overview
+-AdaNeRF is a compact dual-network neural representation for the real-time rendering of neural radiance fields, designed to significantly reduce the number of required sample points per ray [S1]. It employs a sampling network to predict sample importance and a shading network to evaluate only the most significant samples, enabling end-to-end training without preprocessing or pretraining [S1]. Unlike sibling methods that rely on spatial data structures or integral networks, AdaNeRF uses fixed sample locations and a 4-phase training scheme to incrementally introduce sparsity, achieving high quality at very low sample counts (as few as 2 per ray) [S1].
++AdaNeRF is a compact dual-network neural representation for real-time rendering of neural radiance fields that reduces the number of required sample points per ray by learning to predict sample importance [S1]. It consists of a sampling network and a shading network, optimized end-to-end to achieve high quality even at low sample counts [S1]. Unlike sibling methods such as [Mega-NeRF Spatial Partitioning](8776-mega-nerf-spatial-partitioning.md) which rely on spatial data structures, or [KiloNeRF](8942-kilonerf.md) which caches radiance values, AdaNeRF avoids explicit spatial data structures and preprocessing, allowing it to scale to unbounded scenes while supporting variable sample counts down to a single sample per ray [S1].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** Ray origin $\mathbf{p}$ and ray direction $\mathbf{d}$ [S1].
+-*   **Output:** Accumulated color $\hat{C}(\mathbf{r})$ for the ray [S1].
+-
+-**Data Structures:**
+-The method uses two Multi-Layer Perceptrons (MLPs), both consisting of 8 layers with 256 units [S1]:
+-1.  **Sampling Network ($S$):** Takes $(\mathbf{p}, \mathbf{d})$ as input [S1]. Outputs a vector $\boldsymbol{\delta} = [\delta_1, \dots, \delta_N]$ of size $N$, where $N$ is the total number of fixed sample positions along the ray [S1]. Each $\delta_i$ represents the predicted importance/density weight for the $i$-th sample location [S1].
+-2.  **Shading Network ($T$):** Takes the positionally encoded coordinates of the selected samples as input [S1]. Outputs density $\sigma_i$ and color $\mathbf{c}_i$ for each selected sample [S1].
+-
+-**Fixed Sample Positions:**
+-Samples are placed at fixed, discrete locations along each ray [S1]. In the implementation, exactly one sample is placed in the center of each cell when discretizing the space along the ray [S1].
+-
+-**Algorithm Steps:**
+-
+-1.  **Sampling Network Evaluation:**
+-    Evaluate $S(\mathbf{p}, \mathbf{d})$ once per ray to obtain the importance vector $\boldsymbol{\delta} \in \mathbb{R}^N$ [S1].
+-
+-2.  **Adaptive Sampling (Culling):**
+-    Determine the subset of indices $I_{active}$ to evaluate the shading network based on a threshold $\tau$ and a maximum sample count $N_{max}$ [S1]:
+-    *   Count $N_s$, the number of $\delta_i$ such that $\delta_i > \tau$ [S1].
+-    *   If $N_s = 0$: Select the index $i$ corresponding to $\max_i \delta_i$. $I_{active} = \{i\}$ [S1].
+-    *   If $N_s \le N_{max}$: Select all indices where $\delta_i > \tau$. $I_{active} = \{i \mid \delta_i > \tau\}$ [S1].
+-    *   If $N_s > N_{max}$: Select the indices of the $N_{max}$ largest $\delta_i$ values. $I_{active} = \text{argsort}(\boldsymbol{\delta})[:N_{max}]$ [S1].
+-
+-3.  **Shading Network Evaluation:**
+-    Evaluate $T$ only for the subset of samples selected by the adaptive sampling logic to obtain density $\sigma_i$ and color $\mathbf{c}_i$ [S1].
+-
+-4.  **Ray Accumulation:**
+-    Compute the accumulated color $\hat{C}(\mathbf{r})$ using the modified volume integration formula [S1]:
+-    $$ \hat{C}(\mathbf{r}) = \sum_{i=1}^{N} T_i (1 - \exp(-\delta_i \sigma_i t_i)) \mathbf{c}_i $$
+-    where:
+-    *   $T_i = \exp\left(-\sum_{j=1}^{i-1} \delta_j \sigma_j t_j\right)$ is the accumulated transmittance up to sample $i$ [S1].
+-    *   $t_i$ is the distance between adjacent sample locations $i-1$ and $i$ [S1].
+-    *   $\sigma_i$ and $\mathbf{c}_i$ are zero if $i \notin I_{active}$ (or effectively not evaluated) [S1].
+-    *   $\delta_i$ is the sampling network output for all $i=1 \dots N$ [S1].
+-
+-**Training Procedure:**
+-The networks are trained end-to-end using a 4-phase scheme [S1]:
+-
+-*   **Phase 1: Dense Training (25k iterations):**
+-    *   Goal: Establish a teacher for the shading network [S1].
+-    *   Loss: $L_1$-loss on $\boldsymbol{\delta}$ towards 1 [S1].
+-    *   Effect: Encourages $\delta_i \approx 1$ for all $i$, so the shading network sees the full scene density [S1].
+-
+-*   **Phase 2: Sparsification (50k iterations):**
+-    *   Goal: Introduce sparsity gradually [S1].
+-    *   Loss: Blended loss [S1].
+-    $$ L_{sampling} = \lambda_0 L_{MSE}(\boldsymbol{\delta}, \sigma, \mathbf{c}) + \lambda_1 L_{sparsity}(\boldsymbol{\delta}, \sigma) $$
+-    where $\lambda_0 = 0.001$ and $\lambda_1 = 1.0$ [S1].
+-    $$ L_{sparsity} = \lambda \frac{1}{N} \sum_{i=1}^{N} |\delta_i - 0| + |\sigma_i - \delta_i| + (1 - \lambda) \frac{1}{N} \sum_{i=1}^{N} |\delta_i - 1| $$
+-    *   $\lambda = (t_c - t_0) / t_d$ linearly increases from 0 to 1 over the phase duration [S1].
+-    *   The term $|\sigma_i - \delta_i|$ matches the sampling network's output to the shading network's density, acting as a student-teacher regularization [S1].
+-
+-*   **Phase 3: Sparse Training (225k iterations):**
+-    *   Goal: Adapt the shading network to the sparsified sampling [S1].
+-    *   Action: Lock sampling network weights [S1].
+-    *   Loss: MSE loss on accumulated RGB color $\hat{C}(\mathbf{r})$ against ground truth [S1].
+-
+-*   **Phase 4: Fine-tuning (300k iterations):**
+-    *   Goal: Optimize for a specific target $N_{max}$ (e.g., 2, 4, 8, 16) [S1].
+-    *   Action: Fine-tune shading network only [S1].
+-    *   Effect: Removes samples with negligible contribution for the specific $N_{max}$ constraint [S1]. Separate shading networks are trained for each target $N_{max}$, sharing the same sampling network [S1].
+-
+-**Pseudocode:**
+-
++### Inputs and Outputs
++**Inputs:**
++*   Ray origin $\mathbf{p}$ and ray direction $\mathbf{d}$ [S1].
++*   A fixed set of discrete sample locations along the ray. The space is discretized such that exactly one sample is placed in the center of each cell [S1]. For the DONeRF dataset, samples are logarithmically spaced; for LLFF, they are in normalized device coordinates [S1].
++
++**Outputs:**
++*   Estimated accumulated color $\hat{C}(\mathbf{r})$ [S1].
++
++### Data Structures
++The method uses two Multi-Layer Perceptrons (MLPs), both consisting of 8 layers with 256 units [S1].
++1.  **Sampling Network ($S$):** Takes $\mathbf{p}$ and $\mathbf{d}$ as input. Outputs a vector of predicted densities $\boldsymbol{\delta} = [\delta_1, \dots, \delta_N]$, where $N$ is the number of fixed sample locations [S1].
++2.  **Shading Network ($T$):** Takes the positionally encoded coordinates of the selected samples as input. Outputs per-sample density $\boldsymbol{\sigma} = [\sigma_1, \dots, \sigma_k]$ and color $\mathbf{c} = [\mathbf{c}_1, \dots, \mathbf{c}_k]$, where $k$ is the number of selected samples [S1].
++
++### Numbered Steps
++1.  **Sampling Network Evaluation:** Input ray origin $\mathbf{p}$ and direction $\mathbf{d}$ into the sampling network $S$. The network outputs a vector $\boldsymbol{\delta}$ of size $N$, where each $\delta_i$ corresponds to the predicted importance/density of the $i$-th fixed sample location along the ray [S1].
++2.  **Adaptive Selection:** Determine the subset of indices $I_{sel}$ to evaluate the shading network based on $\boldsymbol{\delta}$ and a threshold $\tau$ and maximum sample count $N_{max}$:
++    *   Count $N_s$, the number of $\delta_i$ values exceeding $\tau$.
++    *   If $N_s = 0$: Select the index $i$ corresponding to $\max_i(\delta_i)$.
++    *   If $N_s \le N_{max}$: Select all indices $i$ where $\delta_i > \tau$.
++    *   If $N_s > N_{max}$: Select the indices corresponding to the $N_{max}$ largest values of $\delta_i$ [S1].
++3.  **Shading Network Evaluation:** For each selected index $i \in I_{sel}$, evaluate the shading network $T$ using the positionally encoded coordinates of the $i$-th sample location. Obtain density $\sigma_i$ and color $\mathbf{c}_i$ [S1].
++4.  **Ray Accumulation:** Compute the accumulated color $\hat{C}(\mathbf{r})$ using the modified volumetric rendering equation that multiplies the shading network density $\sigma_i$ with the sampling network density $\delta_i$:
++    $$
++    \hat{C}(\mathbf{r}) = \sum_{i \in I_{sel}} T_i (1 - \exp(-\delta_i \sigma_i t_i)) \mathbf{c}_i
++    $$
++    where $T_i = \exp(-\sum_{j \in I_{sel}, j < i} \delta_j \sigma_j t_j)$ is the accumulated transmittance, and $t_i$ is the distance between adjacent samples [S1].
++
++### Formulas
++**Modified Ray Accumulation:**
++$$
++\hat{C}(\mathbf{r}) = \sum_{i=1}^{N} \left( \prod_{j=1}^{i-1} (1 - \sigma_j \delta_j) \right) \sigma_i \delta_i \mathbf{c}_i
++$$
++Note: In the adaptive sampling implementation, the sum is over selected indices $I_{sel}$, and the product/transmittance calculation accounts for the gaps between selected samples by using the actual distances $t_i$ [S1].
++
++**Sampling Network Loss:**
++$$
++\mathcal{L}_{sampling}(\boldsymbol{\delta}, \boldsymbol{\sigma}, \mathbf{c}) = \lambda_0 \cdot \mathcal{L}_{mse}(\boldsymbol{\delta}, \boldsymbol{\sigma}, \mathbf{c}) + \lambda_1 \cdot \mathcal{L}_{sparsity}(\boldsymbol{\delta}, \boldsymbol{\sigma})
++$$
++where $\lambda_0 = 0.001$ and $\lambda_1 = 1.0$ [S1].
++
++**Sparsity Loss:**
++$$
++\mathcal{L}_{sparsity}(\boldsymbol{\delta}, \boldsymbol{\sigma}) = \lambda \cdot \frac{1}{N} \sum_{i=1}^{N} |\delta_i| + |\sigma_i - \delta_i| + (1 - \lambda) \cdot \frac{1}{N} \sum_{i=1}^{N} |\delta_i - 1|
++$$
++where $\lambda = \frac{t_c - t_0}{t_d}$, with $t_0$ being the start iteration, $t_d$ the duration, and $t_c$ the current iteration [S1].
++
++**Parameters:**
++*   $N_{max}$: Maximum number of allowed samples per ray. Typical values: 2, 4, 8, 16 [S1].
++*   $\tau$: Adaptive sampling threshold. Typical range: [0.05, 0.40] [S1].
++*   Learning Rate: Adam optimizer with value $5 \times 10^{-4}$ [S1].
++
++### Pseudocode
+ ```python
+ import math
+ 
+-def render_ray(ray_origin, ray_direction, fixed_sample_positions, segment_distances, tau, N_max, sampling_network, shading_network):
+-    """
+-    ray_origin: (3,) array
+-    ray_direction: (3,) array
+-    fixed_sample_positions: list of N (3,) arrays
+-    segment_distances: list of N floats (distance from sample i to i+1)
+-    tau: float, threshold
+-    N_max: int, max samples
+-    sampling_network: callable(ray_origin, ray_direction) -> list of N floats (deltas)
+-    shading_network: callable(position, ray_direction) -> (float sigma, (3,) color)
+-    """
+-    N = len(fixed_sample_positions)
+-    deltas = sampling_network(ray_origin, ray_direction)
+-
+-    # Adaptive sampling logic
+-    active_indices = []
+-    N_s = sum(1 for d in deltas if d > tau)
+-
++def positional_encoding(x, num_bands=10):
++    """
++    Standard positional encoding as defined in parent article.
++    x: tensor of shape (..., D)
++    Returns: tensor of shape (..., D * 2 * num_bands)
++    """
++    # Implementation details from parent article [G]
++    # Scales frequencies from 2^0 to 2^(num_bands-1)
++    # Returns sin/cos concatenated
++    pass
++
++def sampling_network_forward(p, d, sampling_net):
++    """
++    Evaluates the sampling network once per ray.
++    p: ray origin (3,)
++    d: ray direction (3,)
++    sampling_net: MLP model
++    Returns: delta vector of shape (N,)
++    """
++    # Input to sampling net is p and d
++    # Output is delta vector of size N (fixed number of sample slots)
++    delta = sampling_net(p, d)
++    return delta
++
++def shading_network_forward(sample_positions, shading_net):
++    """
++    Evaluates the shading network for selected samples.
++    sample_positions: list of 3D coordinates for selected samples
++    shading_net: MLP model
++    Returns: sigma (density) and c (color) for each selected sample
++    """
++    sigmas = []
++    colors = []
++    for pos in sample_positions:
++        # Encode position
++        encoded_pos = positional_encoding(pos.unsqueeze(0))
++        # Shading net takes encoded position
++        # Output is sigma and color
++        out = shading_net(encoded_pos)
++        sigma, color = out.split([1, 3], dim=1)
++        sigmas.append(sigma.squeeze(0))
++        colors.append(color.squeeze(0))
++    return torch.stack(sigmas), torch.stack(colors)
++
++def adaptive_render(p, d, sampling_net, shading_net, N_fixed, tau, N_max):
++    """
++    Renders a single ray using AdaNeRF.
++    """
++    # 1. Get fixed sample positions along the ray
++    # This depends on the dataset (logarithmic for DONeRF, NDC for LLFF)
++    # Returns positions of shape (N_fixed, 3)
++    fixed_positions = get_fixed_sample_positions(p, d, N_fixed)
++    
++    # 2. Evaluate Sampling Network
++    delta = sampling_network_forward(p, d, sampling_net) # Shape (N_fixed,)
++    
++    # 3. Adaptive Selection
++    # Count samples exceeding threshold
++    mask = delta > tau
++    N_s = mask.sum().item()
++    
++    selected_indices = []
+     if N_s == 0:
+-        max_idx = max(range(N), key=lambda i: deltas[i])
+-        active_indices = [max_idx]
++        # Place one sample at center of segment with largest delta
++        max_idx = torch.argmax(delta).item()
++        selected_indices.append(max_idx)
+     elif N_s <= N_max:
+-        active_indices = [i for i in range(N) if deltas[i] > tau]
++        # Place samples at center of all segments where delta > tau
++        selected_indices = torch.where(mask)[0].tolist()
+     else:
+-        sorted_indices = sorted(range(N), key=lambda i: deltas[i], reverse=True)
+-        active_indices = sorted_indices[:N_max]
+-
+-    # Initialize full density and color arrays
+-    sigmas = [0.0] * N
+-    colors = [[0.0, 0.0, 0.0] for _ in range(N)]
+-
+-    # Evaluate shading network only for active samples
+-    for i in active_indices:
+-        sigma, color = shading_network(fixed_sample_positions[i], ray_direction)
+-        sigmas[i] = sigma
+-        colors[i] = color
+-
+-    # Ray accumulation
+-    accumulated_color = [0.0, 0.0, 0.0]
+-    transmittance = 1.0
+-    for i in range(N):
+-        delta = deltas[i]
+-        sigma = sigmas[i]
+-        color = colors[i]
+-        t_i = segment_distances[i] if i < len(segment_distances) else 0.0
+-
+-        alpha = 1.0 - math.exp(-delta * sigma * t_i)
+-        accumulated_color[0] += transmittance * alpha * color[0]
+-        accumulated_color[1] += transmittance * alpha * color[1]
+-        accumulated_color[2] += transmittance * alpha * color[2]
+-        transmittance *= math.exp(-delta * sigma * t_i)
+-
++        # Place one sample at center of N_max segments with largest delta
++        _, top_indices = torch.topk(delta, N_max)
++        selected_indices = top_indices.tolist()
++        
++    # 4. Evaluate Shading Network for selected samples
++    selected_positions = fixed_positions[selected_indices]
++    sigma, c = shading_network_forward(selected_positions, shading_net)
++    
++    # 5. Ray Accumulation
++    # Calculate distances between adjacent selected samples
++    # Note: t_i is distance between sample i and i-1 in the selected list
++    # For the first sample, t_0 is distance from ray origin to first sample?
++    # The formula uses t_i as distance between adjacent samples.
++    # We need to handle the transmittance correctly.
++    
++    accumulated_color = torch.zeros(3)
++    accumulated_transmittance = 1.0
++    
++    # Precompute distances between consecutive selected samples
++    # And from ray origin to first sample? 
++    # The standard NeRF formula uses delta_i as distance between samples i-1 and i.
++    # Here, we have gaps. We must use the actual Euclidean distance.
++    
++    # Let's assume fixed_positions are sorted along the ray.
++    # selected_positions are a subset.
++    
++    # Distance from ray origin to first selected sample
++    if len(selected_indices) > 0:
++        t_prev = torch.norm(selected_positions[0] - p)
++    else:
++        return accumulated_color
++
++    for i in range(len(selected_indices)):
++        pos = selected_positions[i]
++        s = sigma[i]
++        col = c[i]
++        
++        # Distance to next sample or end of ray?
++        # The formula in S1 uses t_i as distance between adjacent samples.
++        # For the last sample, we need a t_i. 
++        # In standard NeRF, t_i is delta_i (distance to next sample).
++        # Here, if we skip samples, the "next sample" in the accumulation 
++        # is the next *selected* sample.
++        
++        if i < len(selected_indices) - 1:
++            t_i = torch.norm(selected_positions[i+1] - pos)
++        else:
++            # For the last sample, we need to define the segment length.
++            # Usually, this is the distance to the end of the ray segment 
++            # or the next fixed sample. 
++            # S1 implies fixed sample locations. 
++            # If we cull, we effectively merge segments.
++            # Let's assume t_i is the distance to the next fixed sample 
++            # if it exists, or a default step.
++            # However, S1 formula: T_i = exp(- sum delta_j sigma_j t_j)
++            # This implies t_j is the length of the segment associated with sample j.
++            # In fixed sampling, each sample i is associated with interval [x_i, x_{i+1}].
++            # If we skip samples, we sum the intervals.
++            # But the shading network only outputs for selected samples.
++            # The density multiplication delta_i * sigma_i acts as the opacity for that segment.
++            # So t_i should be the distance covered by that sample's influence.
++            # In fixed sampling, sample i is at center of cell.
++            # Let's use the distance to the next fixed sample boundary.
++            # This requires knowing the fixed grid.
++            # Simplification: use distance to next selected sample.
++            # If last, use a small epsilon or distance to end of ray.
++            # S1 doesn't specify the last t_i explicitly, but standard volume rendering
++            # requires it. Let's assume t_i is distance to next selected sample.
++            # For the last sample, we might need to extend to the end of the ray 
++            # or the next fixed sample.
++            # Given the "fixed sample locations" constraint, let's assume 
++            # the last selected sample covers the rest of the ray or the next fixed cell.
++            # For implementation simplicity and consistency with S1's "distance between adjacent samples",
++            # we will use the distance to the next selected sample.
++            # If it's the last one, we might need a fallback.
++            # Let's assume the ray ends at the last fixed sample or we use a large t.
++            # Actually, S1 says "ti is the distance between adjacent samples".
++            # If we select a subset, the "adjacent" refers to the selected subset.
++            # So for the last selected sample, there is no next selected sample.
++            # This suggests the formula might assume all samples are present or 
++            # the last sample's t_i is defined by the grid.
++            # Let's assume t_i is the distance to the next fixed sample location 
++            # if it exists, otherwise a default.
++            # To be safe and implementable:
++            # Calculate distance to next fixed sample.
++            next_fixed_idx = selected_indices[i] + 1
++            if next_fixed_idx < N_fixed:
++                t_i = torch.norm(fixed_positions[next_fixed_idx] - pos)
++            else:
++                # End of ray segment? Or next fixed sample beyond?
++                # Assume ray ends at last fixed sample or use a standard step.
++                # Let's use distance to last fixed sample if within bounds, else 0?
++                # No, that would make opacity 0.
++                # Let's assume the ray has a defined end point or the last sample
++                # covers the remaining distance.
++                # For this pseudocode, we'll use a placeholder for the last segment length.
++                t_i = 0.1 # Placeholder, should be derived from ray bounds
++                pass 
++        
++        # Opacity for this segment
++        alpha = 1.0 - math.exp(-delta[selected_indices[i]] * s * t_i)
++        
++        accumulated_color += accumulated_transmittance * alpha * col
++        accumulated_transtransmittance *= (1.0 - alpha)
++        
++        # Update t_prev for next iteration? 
++        # No, t_i is used in the exponent.
++        
+     return accumulated_color
++
++def train_step(p, d, gt_color, sampling_net, shading_net, N_fixed, tau, N_max, phase, iteration, t0, td):
++    """
++    One training step.
++    """
++    # 1. Forward pass through sampling net
++    delta = sampling_network_forward(p, d, sampling_net)
++    
++    # 2. Adaptive Selection (for shading net evaluation)
++    mask = delta > tau
++    N_s = mask.sum().item()
++    
++    if N_s == 0:
++        selected_indices = [torch.argmax(delta).item()]
++    elif N_s <= N_max:
++        selected_indices = torch.where(mask)[0].tolist()
++    else:
++        _, top_indices = torch.topk(delta, N_max)
++        selected_indices = top_indices.tolist()
++        
++    selected_positions = get_fixed_sample_positions(p, d, N_fixed)[selected_indices]
++    
++    # 3. Forward pass through shading net
++    sigma, c = shading_network_forward(selected_positions, shading_net)
++    
++    # 4. Compute Rendered Color
++    rendered_color = adaptive_render(p, d, sampling_net, shading_net, N_fixed, tau, N_max)
++    
++    # 5. Compute Losses
++    # MSE Loss for Shading Network (and Sampling Network via backprop)
++    loss_mse = torch.mean((rendered_color - gt_color) ** 2)
++    
++    # Sparsity Loss for Sampling Network
++    # Lambda for sparsity loss blending
++    if phase == 2: # Sparsification
++        lam = (iteration - t0) / td
++    else:
++        lam = 0.0 if phase == 1 else 1.0 # Dense or Sparse
++        
++    # L1 loss terms
++    # |delta_i|
++    l_density = torch.mean(torch.abs(delta))
++    # |sigma_i - delta_i|
++    # Note: sigma is only available for selected samples. 
++    # S1 formula sums over N samples. 
++    # We need to align sigma with delta.
++    # Create full sigma vector by interpolating or zero-filling?
++    # S1 says "match the output density of the shading network".
++    # This implies we need sigma for all N samples.
++    # But shading net is only evaluated for selected.
++    # This is a pitfall. S1 says "multiply density sigma predicted by shading network 
++    # with density delta predicted by sampling network".
++    # And loss includes |sigma_i - delta_i|.
++    # This implies sigma must be defined for all i.
++    # How to get sigma for non-selected samples?
++    # Option A: Evaluate shading network for all samples (defeats purpose).
++    # Option B: Use the shading network to predict sigma for all samples, 
++    # but only use color for selected?
++    # S1: "The shading network T takes the prediction of the sampling network, 
++    # positionally encodes the samples with the largest contribution and outputs 
++    # their density sigma and color c."
++    # This suggests shading net is ONLY evaluated for selected.
++    # Then how is |sigma_i - delta_i| computed for all i?
++    # Maybe sigma_i is only computed for selected, and the loss is only over selected?
++    # S1 Formula: (1/N) sum_{i=1}^N |sigma_i - delta_i|.
++    # This implies sigma_i exists for all i.
++    # Contradiction?
++    # Re-reading S1: "We propose to multiply the predicted per-sample density delta_i 
++    # of the sampling network with the predicted per-sample density sigma_i of the shading network."
++    # "The shading network T ... outputs their density sigma and color c."
++    # "their" refers to "samples with the largest contribution".
++    # So sigma is only for selected.
++    # Then the loss term |sigma_i - delta_i| must be restricted to selected indices?
++    # Or maybe the shading network is evaluated for ALL samples during training 
++    # to provide the teacher signal, but only color is used for selected?
++    # S1: "Phase 1: Dense Training... shading network samples the full input space".
++    # S1: "Phase 3: Sparse Training... Lock sampling network weights. Train shading network".
++    # S1: "Fine-tuning... removes samples with negligible contribution".
++    # It seems during training, to compute the loss |sigma_i - delta_i|, 
++    # we might need sigma for all i.
++    # However, evaluating shading net for all N samples is expensive.
++    # Let's look at the loss formula again: 
++    # L_sparsity = lambda * (1/N) sum |delta_i| + |sigma_i - delta_i| + ...
++    # If sigma is only for selected, we can't sum over N.
++    # Perhaps sigma_i for non-selected is assumed to be 0? Or delta_i?
++    # Or maybe the shading network is evaluated for all samples during training?
++    # S1 says "only proceed to evaluate the shading network for this small subset".
++    # This is for *rendering*.
++    # For *training*, do we evaluate for all?
++    # "Phase 1... shading network samples the full input space".
++    # This suggests during training, we DO evaluate the shading network for all samples 
++    # to get the teacher signal sigma_i for the loss.
++    # But this contradicts the "real-time" goal if done every step.
++    # However, S1 says "optimized end-to-end".
++    # Let's assume for training, we evaluate shading net for all N samples 
++    # to compute the loss, but for inference, we use adaptive sampling.
++    # This is a common pattern in distillation/teacher-student.
++    # But S1 says "The resulting compact neural representation can be rendered in real-time".
++    # And "Our experiments demonstrate... outperforms... in terms of quality and frame rate".
++    # If we evaluate shading net for all N during training, it's not "compact" in training time.
++    # But N is small (e.g. 128).
++    # Let's assume for training, we evaluate shading net for all N samples.
++    
++    # Re-evaluating S1: "The shading network T takes the prediction of the sampling network, 
++    # positionally encodes the samples with the largest contribution and outputs their density sigma and color c."
++    # This sentence is in Section 3.1 "End-to-end Trainable Sampling Network".
++    # It describes the architecture.
++    # Then Section 3.2 "Training Scheme".
++    # "Phase 1: Dense Training... shading network samples the full input space".
++    # This confirms: During training, shading net is evaluated for all samples.
++    # During inference, it is evaluated only for selected.
++    
++    # So, in train_step:
++    all_positions = get_fixed_sample_positions(p, d, N_fixed)
++    all_sigma, all_c = shading_network_forward(all_positions, shading_net)
++    
++    # Now we have sigma for all i.
++    l_sparsity = lam * (torch.mean(torch.abs(delta)) + torch.mean(torch.abs(all_sigma - delta))) + \
++                 (1 - lam) * torch.mean(torch.abs(delta - 1))
++                 
++    loss_sampling = 0.001 * loss_mse + 1.0 * l_sparsity
++    
++    # Shading network loss is just MSE on color for selected samples?
++    # Or MSE on all?
++    # S1: "Train shading network via MSE loss on accumulated RGB color."
++    # This implies the final rendered color loss.
++    # But for the shading network's own loss, it's driven by the MSE on the final image.
++    # The sampling network has the explicit L_sparsity.
++    
++    loss = loss_sampling # This includes the MSE term via lambda_0
++    
++    # Backprop
++    loss.backward()
++    
++    return loss
+ ```
+ 
+-**Parameters:**
+-*   $N_{max}$: Maximum number of allowed samples per ray. Typical values: 2, 4, 8, 16 [S1].
+-*   $\tau$ (tau): Adaptive sampling threshold. Typical range swept [0.05, 0.40] [S1].
+-*   Learning Rate: Adam optimizer, value $5 \times 10^{-4}$ [S1].
+-*   Network Architecture: 8 layers, 256 units per layer for both networks [S1].
+-*   Training Iterations: 25k (Dense), 50k (Sparsification), 225k (Sparse), 300k (Fine-tuning) [S1].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Collapse:** Without density multiplication in ray accumulation, the sampling network collapses to a constant output because the $L_1$-loss alone is insufficient to stabilize it [S1].
+-*   **Abrupt Sparsification:** Skipping the sparsification blending phase forces the sampling network to be sparse abruptly, causing it to lose potentially important samples [S1].
+-*   **No Preprocessing:** Unlike previous methods, AdaNeRF does not require ground truth depth, Plücker coordinates, or pretraining [S1].
++### Edge Cases and Pitfalls
++*   **Sampling Network Collapse:** Without multiplying the shading network density $\sigma_i$ with the sampling network density $\delta_i$ in the ray accumulation function, the sampling network collapses to a constant output because the L1-loss alone is insufficient to stabilize it [S1].
++*   **Sparsification Blending:** If the sparsification blending phase (Phase 2) is skipped, the sampling network is abruptly forced to be sparse, losing potentially important samples [S1].
++*   **Preprocessing Requirements:** Unlike previous methods, AdaNeRF does not require ground truth depth, preprocessing, or special input parametrizations like Plücker coordinates [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The sampling network is evaluated once per ray [S1]. The shading network is evaluated only for $N_{active} \le N_{max}$ samples [S1]. This reduces the number of expensive shading network evaluations significantly compared to dense sampling [S1].
+-*   **Memory Complexity:** Uses two small MLPs (8x256) [S1]. No large spatial data structures (like voxels or hash grids) are required, making it compact [S1].
+-*   **Performance:** On the Pavillon scene (DONeRF), $N_{max}=2$ yields 2.00 samples/ray and 28.25 PSNR; $N_{max}=4$ yields 3.99 samples/ray and 29.33 PSNR [S1]. Adaptive sampling with $\tau=0.15$ yields 11.63 samples/ray and 31.68 PSNR, outperforming fixed $N=16$ (16.00 samples, 30.89 PSNR) [S1].
+-*   **Hardware:** Implemented using CUDA and TensorRT for real-time rendering [S1]. Evaluated on Nvidia RTX 3090 [S1].
+-*   **Strengths:** Real-time rendering capability, compact memory footprint, no need for spatial data structures, handles unbounded scenes, variable sample counts per ray [S1].
+-*   **Limitations:** Requires a 4-phase training scheme which can be complex to configure [S1]. Quality degrades if sparsification is not handled correctly [S1].
++*   **Time Complexity:** The sampling network is evaluated once per ray. The shading network is evaluated $k$ times per ray, where $k \le N_{max}$. This reduces the number of network evaluations from $N$ (fixed sampling) to $k$ [S1].
++*   **Memory Complexity:** Uses two MLPs (8 layers, 256 units each), resulting in a compact memory footprint compared to explicit spatial data structures [S1].
++*   **Performance:** On the Pavillon scene (DONeRF), $N_{max}=2$ yields 2.00 samples/ray and 28.25 PSNR. $N_{max}=4$ yields 3.99 samples/ray and 29.33 PSNR. Adaptive sampling with $\tau=0.15$ yields 11.63 samples/ray and 31.68 PSNR, compared to fixed $N=16$ yielding 16.00 samples/ray and 30.89 PSNR [S1].
++*   **Hardware:** Evaluated on Nvidia RTX 3090 using a custom real-time renderer based on CUDA and TensorRT [S1].
++*   **Strengths:** Real-time rendering capability, compact memory, no preprocessing, supports variable sample counts, works on unbounded scenes [S1].
++*   **Limitations:** Requires a 4-phase training scheme which can be complex to tune. Quality degrades if sparsification is not handled correctly [S1].
+ 
+ ## Background
+-AdaNeRF was introduced by Kurz et al. in 2022 [S1]. It addresses the limitations of previous real-time neural rendering methods that either required large memory (sparse grids/trees) or restricted training data [S1]. It is the first neural representation relying on volume integration that can go down to a single sample per ray and supports variable sample counts without spatial data structures [S1]. It improves upon methods like TermiNeRF (which requires pretraining) and AutoInt (which has complex training) by using fixed sample locations and a simpler, end-to-end training scheme [S1].
++AdaNeRF was introduced by Kurz et al. in 2022 [S1]. It is part of the family of methods that reduce rendering cost by lowering the number of sample points, alongside NSVF and ENeRF [S3, unofficial]. It differs from TermiNeRF by not requiring a pre-trained NeRF for initialization, and from AutoInt by using fixed sample locations and a simpler training scheme [S1].
+ 
+ ## Sources

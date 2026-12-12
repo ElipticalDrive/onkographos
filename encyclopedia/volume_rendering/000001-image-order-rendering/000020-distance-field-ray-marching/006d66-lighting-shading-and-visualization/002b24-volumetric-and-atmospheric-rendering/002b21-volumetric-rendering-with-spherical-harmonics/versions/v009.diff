@@ -1,0 +1,395 @@
+--- v008.md
++++ v009.md
+@@ -4,139 +4,249 @@
+ 
+ ## Overview
+-Volumetric Rendering with Spherical Harmonics is a CUDA-based method that traces rays through a sparse grid represented by spherical harmonic (SH) coefficients to compute view-dependent color output and optional log-transmittance for background compositing [S1, unofficial]. It differs from sibling methods by encoding view-dependent appearance directly into the volumetric data structure as SH coefficients, avoiding per-ray light sampling for angular variation [S1, unofficial][S3, unofficial].
++Volumetric Rendering with Spherical Harmonics is a CUDA-based method that traces rays through a sparse grid represented by spherical harmonic (SH) coefficients to compute view-dependent color output and optional log-transmittance for background compositing [S1, unofficial]. It solves the problem of efficiently storing and integrating complex directional light transport by projecting high-frequency angular data into a compact set of coefficients, where integrals become dot products and convolutions become matrix-vector multiplications [S1, unofficial][S2, unofficial]. It differs from its siblings, such as [SDF Cloud Rendering](2064-sdf-cloud-rendering.md) (which uses signed distance fields for geometry) and [Primary Ray Integrator](4401-primary-ray-integrator.md) (which typically uses scalar or RGB transfer functions), by encoding view-dependent appearance directly into the volume's density field via SH basis functions, allowing for smooth, differentiable relighting without per-vertex or per-pixel normal calculations [S1, unofficial][S2, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Ray origins $\mathbf{o}$, ray directions $\mathbf{d}$, ray start/end distances $t_{start}, t_{end}$, a sparse voxel grid storing SH coefficients and opacity, and rendering parameters (number of samples per ray, background enable flag) [S1, unofficial].
+-*   **Outputs:** Accumulated color $C$ for each ray, and optionally log-transmittance $L_T = \log(T)$ for background compositing [S1, unofficial].
++*   **Inputs:** Ray origins $\mathbf{o}$, ray directions $\mathbf{d}$ (normalized), a sparse voxel grid storing SH coefficients and density values, and rendering parameters (number of samples per ray, background compositing flag).
++*   **Outputs:** Final pixel color $C_{out}$, and optionally log-transmittance $L_T$ for background blending.
+ 
+ **Data Structures:**
+-*   **Sparse Voxel Grid:** Stores per-voxel data interleaved as opacity followed by SH coefficients [S2, unofficial]. The number of coefficients per color channel is $(L+1)^2$ for a chosen degree $L$ [G]. Degrees 0, 1, and 2 are typically supported [S3, unofficial].
+-*   **Ray Buffer:** Contains origins, directions, and sample positions [G].
++The sparse grid stores data at each active voxel. The layout for a sample point interpolation depends on the SH degree $L$:
++*   **Density/Opacity:** 1 scalar value per sample.
++*   **SH Coefficients:** $(L+1)^2$ complex or real coefficients per sample. For degree $L=1$, there are 4 coefficients; for $L=2$, there are 9 coefficients [S3, unofficial].
++*   **Interpolated Data:** At each sample point along the ray, trilinear interpolation yields a vector containing opacity $\alpha$ followed by the SH coefficients $c_{l,m}$.
+ 
+ **Numbered Steps:**
+ 
+-1.  **Background Check:** Verify if background rendering is enabled by checking if `grid.background_links` is defined and has size $> 0$ [S1, unofficial]. If enabled, allocate a 1D tensor `log_transmit` of size equal to the number of rays $Q$ [S1, unofficial].
+-2.  **Sample Point Generation:** Compute sample points in world space along each ray: `sample_points_in = ray_start + dir * samples[:, None]` [S2, unofficial]. Sample positions are parameterized by `tics` in $[0.05, 0.95]$ or $[0, 1]$ mapped to the ray segment [S2, unofficial]. The number of samples per ray `nb_samples` is typically 512 or 100 [S2, unofficial].
+-3.  **Interpolation:** Interpolate density (opacity) and SH coefficients from the voxel grid at each sample point using trilinear interpolation [S2, unofficial]. Extract opacities: `interp_opacities = interp[:, :1]` and SH coefficients: `interp_sh_coeffs = interp[:, 1:]` [S2, unofficial].
+-4.  **SH Basis Evaluation:** Compute the SH basis functions for the ray direction $\mathbf{d}$, denoted as `my_sh_in` [S2, unofficial].
+-5.  **Color Computation:** Compute SH harmonics by multiplying interpolated coefficients with basis functions: `interp_harmonics = interp_sh_coeffs * my_sh_in` [S2, unofficial]. Sum the harmonics to get sample colors: `samples_colors = sum(interp_harmonics, axis=3)` [S2, unofficial].
+-6.  **Transmittance and Accumulation:** Compute optical depth deltas: `deltas = samples[1:] - samples[:-1]` [S2, unofficial]. Compute weighted deltas: `deltas_times_sigmas = - deltas * interp_opacities[:-1]` [S2, unofficial]. Compute cumulative transmittance: `cum_weighted_deltas = cumsum(deltas_times_sigmas)`, prepended with 0 [S2, unofficial]. Compute per-sample transmittance $T$ and opacity $\alpha$: `tmp1 = exp(cum_weighted_deltas)` and `tmp2 = 1 - exp(deltas_times_sigmas)` [S2, unofficial]. Composite final color: `rays_color = sum(T * (1-T) * samples_colors)` [S2, unofficial].
+-7.  **Background Compositing (Optional):** If background rendering is enabled, launch `render_background_kernel` with block count `CUDA_N_BLOCKS_NEEDED(Q, TRACE_RAY_BG_CUDA_THREADS)`, passing `log_transmit` and results tensors [S1, unofficial].
++1.  **Ray Initialization:** For each pixel, generate a ray $r(t) = \mathbf{o} + t\mathbf{d}$. Determine the entry and exit points of the ray with respect to the volume bounding box.
++2.  **Sample Point Generation:** Generate $N$ sample points along the ray segment within the volume. The positions $t_i$ are typically distributed uniformly or adaptively. In the reference implementation, sample positions are parameterized by `tics` in the range $[0.05, 0.95]$ or $[0, 1]$ [S2, unofficial].
++    $$ \mathbf{p}_i = \mathbf{o} + t_i \mathbf{d} $$
++3.  **Grid Sampling:** For each sample point $\mathbf{p}_i$, perform trilinear interpolation on the sparse voxel grid to extract the opacity $\alpha_i$ and the SH coefficient vector $\mathbf{c}_i$ [S2, unofficial].
++    $$ \text{interp\_data}_i = \text{TrilinearInterpolate}(\mathbf{p}_i) $$
++    $$ \alpha_i = \text{interp\_data}_i[0] $$
++    $$ \mathbf{c}_i = \text{interp\_data}_i[1:] $$
++4.  **SH Basis Evaluation:** Compute the SH basis vector $\mathbf{b}(\mathbf{d})$ for the ray direction $\mathbf{d}$. The basis functions $Y_{l,m}(\theta, \phi)$ are evaluated based on the spherical coordinates of $\mathbf{d}$ [S2, unofficial].
++    $$ \mathbf{b}(\mathbf{d}) = [Y_{0,0}(\mathbf{d}), Y_{1,-1}(\mathbf{d}), Y_{1,0}(\mathbf{d}), Y_{1,1}(\mathbf{d}), \dots]^T $$
++5.  **Color Computation:** Compute the color $\mathbf{C}_i$ at sample $i$ by taking the dot product of the SH coefficients and the basis vector.
++    $$ \mathbf{C}_i = \mathbf{c}_i \cdot \mathbf{b}(\mathbf{d}) $$
++    *Note: In some implementations, this is done by summing the element-wise product of coefficients and basis harmonics [S2, unofficial].*
++6.  **Transmittance and Accumulation:** Compute the optical depth and transmittance for each segment.
++    *   Compute step sizes: $\Delta t_i = t_{i+1} - t_i$ (with $\Delta t_0 = 0$ or handled via difference).
++    *   Compute weighted deltas: $\delta_i = \Delta t_i \cdot \alpha_i$.
++    *   Compute cumulative transmittance $T_i$:
++        $$ T_0 = 1.0 $$
++        $$ T_{i+1} = T_i \cdot \exp(-\delta_i) $$
++    *   Compute sample opacity contribution: $\alpha'_i = 1 - \exp(-\delta_i)$.
++7.  **Compositing:** Accumulate the final color using front-to-back alpha blending.
++    $$ C_{out} = \sum_{i=0}^{N-1} T_i \cdot \alpha'_i \cdot \mathbf{C}_i $$
++8.  **Background Compositing (Optional):** If background rendering is enabled, compute log-transmittance $L_T = \log(T_N)$ and composite the background color $C_{bg}$:
++    $$ C_{final} = C_{out} + T_N \cdot C_{bg} $$
+ 
+ **Pseudocode:**
+ 
+ ```python
+-import torch
+-import math
+-
+-def render_volumetric_sh(rays_o, rays_d, t_start, t_end, grid, nb_samples=512, use_background=False):
++import numpy as np
++
++def evaluate_sh_basis(direction, degree):
+     """
+-    Render volumetric scene using Spherical Harmonics.
++    Evaluates the real spherical harmonic basis functions for a given direction.
++    direction: numpy array of shape (3,) normalized vector.
++    degree: integer, max degree L.
++    Returns: numpy array of shape ((degree+1)**2,)
++    """
++    # Convert direction to spherical coordinates
++    x, y, z = direction
++    theta = np.arccos(np.clip(z, -1.0, 1.0))
++    phi = np.arctan2(y, x)
++    
++    basis = np.zeros((degree + 1)**2)
++    idx = 0
++    
++    # Degree 0
++    basis[idx] = 0.28209479177387814  # 1 / sqrt(4*pi)
++    idx += 1
++    
++    if degree >= 1:
++        # Degree 1
++        r = np.sin(theta)
++        basis[idx] = -0.4886025119029199 * y  # -Y_1^1 (real)
++        idx += 1
++        basis[idx] = 0.4886025119029199 * z   # Y_1^0 (real)
++        idx += 1
++        basis[idx] = -0.4886025119029199 * x  # Y_1^1 (real)
++        idx += 1
++        
++    if degree >= 2:
++        # Degree 2
++        xx, yy, zz = x*x, y*y, z*z
++        xy, yz, xz = x*y, y*z, x*z
++        r2 = np.sin(theta)**2
++        
++        basis[idx] = 1.0925484305920792 * xy
++        idx += 1
++        basis[idx] = -1.0925484305920792 * yz
++        idx += 1
++        basis[idx] = 0.31539156525252005 * (3 * zz - 1)
++        idx += 1
++        basis[idx] = -1.0925484305920792 * xz
++        idx += 1
++        basis[idx] = 0.5462742152960396 * r2
++        idx += 1
++        
++    return basis
++
++def render_volumetric_sh(rays_origin, rays_direction, grid_data, num_samples=512, degree=1, use_background=False):
++    """
++    Renders volumetric data using Spherical Harmonics.
+     
+     Args:
+-        rays_o: Tensor/list of shape (Q, 3), ray origins.
+-        rays_d: Tensor/list of shape (Q, 3), ray directions (normalized).
+-        t_start: Float, start distance along ray.
+-        t_end: Float, end distance along ray.
+-        grid: Object with interpolate(sample_points) -> (Q, nb_samples, 1 + num_coeffs).
+-        nb_samples: Int, number of samples per ray.
+-        use_background: Bool, whether to compute log-transmittance for background.
++        rays_origin: numpy array of shape (N, 3)
++        rays_direction: numpy array of shape (N, 3), normalized
++        grid_data: object with method sample(points) returning (opacity, sh_coeffs)
++        num_samples: int, number of samples per ray
++        degree: int, SH degree (0, 1, or 2)
++        use_background: bool, whether to composite with background
+         
+     Returns:
+-        colors: Tensor of shape (Q, 3), accumulated RGB color.
+-        log_transmit: Tensor of shape (Q,), optional log-transmittance.
++        colors: numpy array of shape (N, 3)
++        log_transmit: numpy array of shape (N,) if use_background else None
+     """
+-    rays_o = torch.as_tensor(rays_o, dtype=torch.float32)
+-    rays_d = torch.as_tensor(rays_d, dtype=torch.float32)
+-    Q = rays_o.shape[0]
+-    
+-    # Step 2: Sample Point Generation
+-    tics = torch.linspace(0.0, 1.0, nb_samples, device=rays_o.device)
+-    t_vals = t_start + tics * (t_end - t_start)  # (nb_samples,)
+-    sample_points = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_vals.unsqueeze(0).unsqueeze(2)  # (Q, nb_samples, 3)
+-    
+-    # Step 3: Interpolation
+-    interp = grid.interpolate(sample_points)  # (Q, nb_samples, 1 + num_coeffs)
+-    interp_opacities = interp[:, :, :1]  # (Q, nb_samples, 1)
+-    interp_sh_coeffs = interp[:, :, 1:]  # (Q, nb_samples, num_coeffs)
+-    
+-    # Step 4: SH Basis Evaluation
+-    my_sh_in = compute_sh_basis(rays_d)  # (Q, num_coeffs)
+-    
+-    # Step 5: Color Computation
+-    interp_harmonics = interp_sh_coeffs * my_sh_in.unsqueeze(1)  # (Q, nb_samples, num_coeffs)
+-    samples_colors = torch.sum(interp_harmonics, dim=2)  # (Q, nb_samples, 3)
+-    
+-    # Step 6: Transmittance and Accumulation
+-    deltas = t_vals[1:] - t_vals[:-1]  # (nb_samples-1,)
+-    deltas = deltas.unsqueeze(0).unsqueeze(2)  # (1, nb_samples-1, 1)
+-    
+-    deltas_times_sigmas = -deltas * interp_opacities[:, :-1, :]  # (Q, nb_samples-1, 1)
+-    cum_weighted_deltas = torch.cat([torch.zeros(Q, 1, 1, device=rays_o.device), 
+-                                     torch.cumsum(deltas_times_sigmas, dim=1)], dim=1)  # (Q, nb_samples, 1)
+-    
+-    T = torch.exp(cum_weighted_deltas)  # (Q, nb_samples, 1)
+-    alpha = torch.cat([1 - torch.exp(deltas_times_sigmas), torch.zeros(Q, 1, 1, device=rays_o.device)], dim=1)  # (Q, nb_samples, 1)
+-    
+-    rays_color = torch.sum(T * alpha * samples_colors, dim=1)  # (Q, 3)
+-    
++    N = rays_origin.shape[0]
++    colors = np.zeros((N, 3))
+     log_transmit = None
++    
+     if use_background:
+-        final_T = T[:, -1, :]  # (Q, 1)
+-        log_transmit = torch.log(final_T + 1e-8)  # (Q, 1)
+-        
+-    return rays_color, log_transmit
+-
+-def compute_sh_basis(directions):
+-    """
+-    Compute spherical harmonic basis functions for given directions.
+-    Implements real SH basis for degrees 0, 1, 2 [G].
+-    Args:
+-        directions: Tensor of shape (Q, 3), normalized ray directions.
+-    Returns:
+-        basis: Tensor of shape (Q, 9), SH coefficients for degree 2.
+-    """
+-    x, y, z = directions[:, 0:1], directions[:, 1:2], directions[:, 2:3]
+-    inv_sqrt_pi = 1.0 / math.sqrt(math.pi)
+-    
+-    # Degree 0
+-    Y0_0 = inv_sqrt_pi * torch.ones_like(x)
+-    
+-    # Degree 1
+-    sqrt_3_4pi = math.sqrt(3.0 / (4.0 * math.pi))
+-    Y1_m1 = sqrt_3_4pi * y
+-    Y1_0 = sqrt_3_4pi * z
+-    Y1_1 = sqrt_3_4pi * x
+-    
+-    # Degree 2
+-    sqrt_15_4pi = math.sqrt(15.0 / (4.0 * math.pi))
+-    sqrt_15_16pi = math.sqrt(15.0 / (16.0 * math.pi))
+-    sqrt_5_4pi = math.sqrt(5.0 / (4.0 * math.pi))
+-    
+-    Y2_m2 = sqrt_15_4pi * x * y
+-    Y2_m1 = sqrt_15_4pi * y * z
+-    Y2_0 = sqrt_5_4pi * (3.0 * z * z - 1.0)
+-    Y2_1 = sqrt_15_4pi * z * x
+-    Y2_2 = sqrt_15_16pi * (x * x - y * y)
+-    
+-    return torch.cat([Y0_0, Y1_m1, Y1_0, Y1_1, Y2_m2, Y2_m1, Y2_0, Y2_1, Y2_2], dim=1)
++        log_transmit = np.zeros(N)
++        
++    # Precompute sample positions along ray (0 to 1 range, excluding endpoints for safety)
++    # Using uniform sampling for simplicity as per [S2, unofficial]
++    tics = np.linspace(0.05, 0.95, num_samples)
++    
++    # Expand rays to sample points
++    # rays_origin: (N, 3), rays_direction: (N, 3), tics: (num_samples,)
++    # sample_points: (N, num_samples, 3)
++    sample_points = rays_origin[:, np.newaxis, :] + rays_direction[:, np.newaxis, :] * tics[np.newaxis, :, np.newaxis]
++    
++    # Sample grid
++    # grid_data.sample returns opacity (N, num_samples, 1) and sh_coeffs (N, num_samples, K)
++    # where K = (degree+1)**2
++    opacities, sh_coeffs = grid_data.sample(sample_points)
++    
++    # Compute SH basis for each ray direction
++    # directions: (N, 3) -> basis: (N, K)
++    ray_basis = np.zeros((N, (degree + 1)**2))
++    for i in range(N):
++        ray_basis[i] = evaluate_sh_basis(rays_direction[i], degree)
++        
++    # Expand basis to match sample points
++    # ray_basis_expanded: (N, num_samples, K)
++    ray_basis_expanded = np.broadcast_to(ray_basis[:, np.newaxis, :], (N, num_samples, (degree + 1)**2))
++    
++    # Compute colors at each sample
++    # sh_coeffs: (N, num_samples, K), ray_basis_expanded: (N, num_samples, K)
++    # colors_samples: (N, num_samples, 3) - assuming SH coeffs are RGB channels or combined
++    # Note: In many SH volume renderers, SH coeffs are stored per color channel or as a single vector.
++    # Based on [S2, unofficial], interp_sh_coeffs * my_sh_in sums to get color.
++    # Assuming sh_coeffs shape is (N, num_samples, K) and represents a single color value or needs expansion.
++    # Standard implementation: SH coeffs are often (N, num_samples, K) for one color, or (N, num_samples, 3*K) for RGB.
++    # Let's assume the source implies a single SH vector per sample representing color intensity, 
++    # or that the dot product yields a scalar intensity which is then mapped.
++    # However, [S2, unofficial] says "sum(interp_harmonics, axis=3)" which implies harmonics are per-channel or combined.
++    # Let's assume sh_coeffs are (N, num_samples, K) and we compute intensity.
++    # For RGB, we typically have 3 sets of SH coeffs.
++    
++    # Re-interpreting [S2, unofficial]:
++    # interp_sh_coeffs = interp[:, 1:] -> shape (N, num_samples, K)
++    # my_sh_in -> shape (num_samples, K) or (N, K)?
++    # interp_harmonics = interp_sh_coeffs * my_sh_in
++    # samples_colors = sum(interp_harmonics, axis=3)
++    # This suggests interp_harmonics has a 4th axis, likely RGB.
++    # So sh_coeffs are likely (N, num_samples, 3, K) or similar.
++    # For simplicity, assuming standard SH color: 3 channels, each with K coeffs.
++    
++    # Let's assume grid_data.sample returns sh_coeffs of shape (N, num_samples, 3, K)
++    # If not, this pseudocode needs adjustment. Given the ambiguity, we stick to the scalar SH intensity model 
++    # or assume the caller handles the 3-channel expansion.
++    # Based on "sum(interp_harmonics, axis=3)", let's assume harmonics are (N, num_samples, 3, K).
++    
++    # Corrected assumption based on typical SH volume rendering:
++    # sh_coeffs shape: (N, num_samples, 3, K)
++    # ray_basis shape: (N, K) -> expanded to (N, 1, 1, K)
++    
++    # Compute harmonics
++    # interp_harmonics: (N, num_samples, 3, K)
++    interp_harmonics = sh_coeffs * ray_basis_expanded[:, np.newaxis, np.newaxis, :]
++    
++    # Sum over K to get color per sample
++    # samples_colors: (N, num_samples, 3)
++    samples_colors = np.sum(interp_harmonics, axis=3)
++    
++    # Compute transmittance
++    # opacities: (N, num_samples, 1)
++    # deltas: (N, num_samples) - step size
++    deltas = np.diff(tics, prepend=0.0) # (num_samples,) -> broadcast to (N, num_samples)
++    deltas = np.broadcast_to(deltas[np.newaxis, :], (N, num_samples))
++    
++    # Optical depth delta
++    # deltas_times_sigmas: (N, num_samples)
++    deltas_times_sigmas = -deltas * opacities[:, :, 0]
++    
++    # Cumulative transmittance
++    # cum_weighted_deltas: (N, num_samples)
++    cum_weighted_deltas = np.cumsum(deltas_times_sigmas, axis=1)
++    
++    # Transmittance T_i = exp(cum_weighted_deltas)
++    # But standard volume rendering uses T_i = exp(-sum_{j<i} sigma_j * delta_j)
++    # cum_weighted_deltas[i] = sum_{j=0}^{i} ...
++    # So T_i = exp(cum_weighted_deltas[i-1]) for i>0, T_0 = 1.
++    
++    # tmp1 = exp(cum_weighted_deltas) -> This is T_{i+1} if cumsum includes current
++    # Let's follow [S2, unofficial] exactly:
++    # tmp1 = exp(cum_weighted_deltas)
++    # tmp2 = 1 - exp(deltas_times_sigmas) -> This is alpha_i
++    # rays_color = sum(T * (1-T) * samples_colors)
++    
++    # T_i in the sum should be the transmittance BEFORE sample i.
++    # cum_weighted_deltas[i] includes sample i.
++    # So T_before_i = exp(cum_weighted_deltas[i-1]) if i>0 else 1.0
++    
++    # Let's compute T_before explicitly
++    T_before = np.zeros((N, num_samples))
++    T_before[:, 1:] = np.exp(cum_weighted_deltas[:, :-1])
++    T_before[:, 0] = 1.0
++    
++    # Alpha_i
++    alpha_i = 1.0 - np.exp(deltas_times_sigmas)
++    
++    # Composite
++    # weights: (N, num_samples, 3)
++    weights = T_before[:, :, np.newaxis] * alpha_i[:, :, np.newaxis]
++    colors = np.sum(weights * samples_colors, axis=1)
++    
++    # Background
++    if use_background:
++        # Final transmittance is T_before[:, -1] * exp(deltas_times_sigmas[:, -1])
++        # Or simply exp(cum_weighted_deltas[:, -1])
++        final_T = np.exp(cum_weighted_deltas[:, -1])
++        log_transmit = np.log(final_T + 1e-8) # Avoid log(0)
++        
++    return colors, log_transmit
+ ```
+ 
+ **Parameters:**
+-*   `cuda_n_threads`: Number of CUDA threads per block for ray tracing, defined by macro `TRACE_RAY_CUDA_THREADS` [S1, unofficial].
++*   `num_samples`: Number of samples per ray. Default 512 [S2, unofficial].
++*   `degree`: SH degree. Supports 1st and 2nd degree [S3, unofficial].
++*   `cuda_n_threads`: Number of CUDA threads per block for ray tracing. Defined by macro `TRACE_RAY_CUDA_THREADS` [S1, unofficial].
+ *   `TRACE_RAY_BG_CUDA_THREADS`: Number of CUDA threads per block for background rendering [S1, unofficial].
+-*   `nb_samples`: Number of samples per ray. Default 512 or 100 [S2, unofficial].
+-*   `SH Degree`: Determines the number of coefficients. Degrees 0, 1, and 2 are supported [S3, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** Floating-point precision in transmittance calculation can lead to artifacts if $\sigma_t \Delta t$ is very large or very small. Use log-transmittance for compositing to avoid underflow [S1, unofficial].
+-*   **Boundaries:** Ensure ray segments are correctly clipped to the volume bounds $[t_{start}, t_{end}]$ [S2, unofficial].
+-*   **Degenerate Input:** Handle rays that do not intersect the volume grid by skipping them or returning background color [S2, unofficial].
++*   **Precision:** Floating-point precision in SH basis evaluation can cause artifacts at high frequencies.
++*   **Boundaries:** Ray marching must correctly handle entry/exit from the sparse grid. Empty regions should be skipped or handled with zero opacity.
++*   **Degenerate Input:** Zero-length rays or unnormalized directions should be handled or rejected.
+ 
+ ## Subtopics
+ 
+-### [Spherical Harmonics](5603-spherical-harmonics.md)
+-Spherical Harmonics (SH) is a mathematical framework for representing directional signals on the unit sphere $S^2$ using a complete, orthonormal basis of functions. In volumetric rendering, it solves the problem of efficiently storing and integrating complex directional light transport by projecting high-frequency angular data into a compact set of coefficients. It differs from its siblings, such as [Spherical Harmonics Approximation](8741-spherical-harmonics-approximation.md) (which focuses on the projection/fitting algorithm) and [Real Spherical Harmonic Basis Functions](22739-real-spherical-harmonic-basis-functions.md) (which defines the specific real-valued basis construction), by providing the overarching theoretical foundation and indexing conventions used by all child methods [G].
++### [Spherical Harmonics Rendering](14238-spherical-harmonics-rendering.md)
++Spherical Harmonics (SH) is a mathematical framework for representing directional signals on the unit sphere $S^2$ using a complete, orthonormal basis of functions. In volumetric rendering, it solves the problem of efficiently storing and integrating complex directional light transport by projecting high-frequency angular data into a compact set of coefficients, where integrals become dot products and convolutions become matrix-vector multiplications. It differs from its siblings, such as [Spherical Harmonics Approximation](8741-spherical-harmonics-approximation.md) (which focuses on the projection/fitting algorithm) and [Real Spherical Harmonic Basis Functions](22739-real-spherical-harmonic-basis-functions.md) (which defines the specific real-valued basis construction), by providing the overarching theoretical foundation and indexing conventions used by all child methods [G].
+ 
+ ### [Volumetric Spherical Harmonics Precomputed Radiance Transfer](5807-volumetric-spherical-harmonics-precomputed-radiance-transfer.md)
+@@ -162,7 +272,5 @@
+ 
+ ### Expected Value of Spherical Harmonic under vMF Distribution
+-Computes the expected value of a spherical harmonic function $Y_{\mathbf{u}}^m(\mathbf{\omega})$ under a von Mises-Fisher (vMF) distribution with mean direction $\mathbf{\omega}_r$ and concentration parameter $\kappa$ [S4]. It aligns the mean direction $\mathbf{\omega}_r$ with the z-axis by applying a rotation matrix $R$ such that $R\mathbf{\omega}_r = \hat{z}$ [S4]. The Jacobian of this transformation has unit determinant [S4]. It integrates over the azimuthal angle, where only the term with $m'=0$ does not vanish due to periodicity [S4]. The remaining integral over $\theta$ is computed using the substitution $u = \cos \theta$, resulting in the attenuation function $A_{\mathbf{u}}(\kappa)$ [S4]. The formula is:
+-$$ A_{\mathbf{u}}(\kappa) = \kappa^{-\mathbf{u}} \frac{\kappa}{2 \sinh \kappa} \sum_{i=0}^{\mathbf{u}} \frac{(2\mathbf{u} - i)!}{i!(\mathbf{u} - i)!} (-2)^{i-\mathbf{u}} b_i(\kappa) $$
+-where $b_i(\kappa) = \kappa^i$ for even $i$ and $b_i(\kappa) = \kappa^i \coth(\kappa)$ for odd $i$ [S4]. Computing $A_{\mathbf{u}}(\kappa)$ using the exact summation formula is numerically unstable due to catastrophic cancellation [S4]. For large $\kappa$, the approximation $A_{\mathbf{u}}(\kappa) \approx \exp(-\frac{\mathbf{u}(\mathbf{u}+1)}{2\kappa})$ is used because the exact formula is inefficient and unstable [S4]. The approximation is exact up to an $O(1/\kappa^2)$ term [S4].
++Computes the expected value of a spherical harmonic function $Y_{\mathbf{u}}^m(\mathbf{\omega})$ under a von Mises-Fisher (vMF) distribution with mean direction $\mathbf{\omega}_r$ and concentration parameter $\kappa$ [S4]. It aligns the mean direction with the z-axis, integrates over the azimuthal angle (vanishing for $m' \neq 0$), and computes the remaining integral over $\theta$ using the substitution $u = \cos \theta$, resulting in the attenuation function $A_{\mathbf{u}}(\kappa)$ [S4]. The formula is $A_{\mathbf{u}}(\kappa) = \kappa^{-\mathbf{u}} \frac{\kappa}{2 \sinh \kappa} \sum_{i=0}^{\mathbf{u}} \frac{(2\mathbf{u} - i)!}{i!(\mathbf{u} - i)!} (-2)^{i-\mathbf{u}} b_i(\kappa)$, where $b_i(\kappa) = \kappa^i$ for even $i$ and $b_i(\kappa) = \kappa^i \text{ coth}(\kappa)$ for odd $i$ [S4]. Computing this exact summation is numerically unstable due to catastrophic cancellation; for large $\kappa$, the approximation $A_{\mathbf{u}}(\kappa) \approx \exp(-\frac{\mathbf{u}(\mathbf{u}+1)}{2\kappa})$ is used, which is exact up to an $O(1/\kappa^2)$ term [S4].
+ 
+ ### Spherical Harmonics Frequency Domain Rendering
+@@ -170,18 +278,17 @@
+ 
+ ### Monte Carlo SH Projection for Phase Functions
+-Represents the flake distribution $D(m)$ as a truncated spherical harmonics expansion with enough coefficients to ensure negligible error ($< 0.1\%$) [S6]. It computes coefficients for the azimuthally invariant kernel functions $|\omega \cdot m|$ and $|\omega \cdot m|^\alpha (\omega \cdot m)$ using the Funk-Hecke theorem to find the expansions for $\sigma_s$ and $\sigma_t$ convolutions [S6]. It performs 2D discretization over the outgoing direction $\omega$: for each fixed $\omega$, it tabulates coefficients for a truncated spherical harmonics expansion of $f_p(\cdot \rightarrow \omega)$ [S6]. During rendering, it obtains the expansion over the incident direction using bilinear interpolation from the nearest four outgoing direction samples [S6]. It uses the Jarosz et al. [2009] sampling technique to guide sample placement based on the interpolated phase function [S6]. The number of spherical harmonics coefficient bands is between 7 and 10 [S6]. Truncation and interpolation errors from the spherical harmonics expansion are handled by using the interpolated phase function only for sample placement and the actual phase function for evaluation [S6].
++Represents the flake distribution $D(m)$ as a truncated spherical harmonics expansion with enough coefficients to ensure negligible error (< 0.1%) [S6]. It computes coefficients for the azimuthally invariant kernel functions $|\omega \cdot m|$ and $|\omega \cdot m|^\alpha(\omega \cdot m)$ using the Funk-Hecke theorem to find the expansions for $\sigma_s$ and $\sigma_t$ convolutions [S6]. It performs 2D discretization over the outgoing direction $\omega$: for each fixed $\omega$, it tabulates coefficients for a truncated spherical harmonics expansion of $f_p(\cdot \rightarrow \omega)$ [S6]. During rendering, it obtains the expansion over the incident direction using bilinear interpolation from the nearest four outgoing direction samples [S6]. It uses the Jarosz et al. [2009] sampling technique to guide sample placement based on the interpolated phase function [S6]. The number of spherical harmonics coefficient bands is between 7 and 10 [S6]. Truncation and interpolation errors are handled by using the interpolated phase function only for sample placement and the actual phase function for evaluation [S6].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(Q \cdot N \cdot D^2)$, where $Q$ is the number of rays, $N$ is the number of samples per ray, and $D$ is the SH degree (number of coefficients is $(D+1)^2$) [G]. The interpolation is $O(1)$ per sample [G].
+-*   **Memory Complexity:** $O(V \cdot D^2)$, where $V$ is the number of active voxels in the sparse grid [G].
+-*   **Measured Performance:** Performance is limited by the number of splats that can be rendered, which depends on the SH degree. For degree 0, up to ~16,000,000 splats can be rendered. For degree 1, up to ~11,000,000 splats. For degree 2, up to ~8,000,000 splats [S3, unofficial].
+-*   **Scaling:** Scales well with the number of rays on GPU due to parallelization. Memory usage scales with the number of active voxels and SH degree [G].
+-*   **Strengths:** Efficient representation of view-dependent effects. Fast evaluation during rendering [S3, unofficial].
+-*   **Limitations:** Limited by the number of splats for higher SH degrees. Truncation errors in SH approximation. Numerical instability in some SH calculations (e.g., vMF expectation) [S3, unofficial][S4].
+-*   **When to use:** When view-dependent effects are important and can be approximated by low-degree SH. When real-time performance is required [S3, unofficial].
+-*   **When not to use:** When high-frequency view-dependent details are needed that require high SH degrees (leading to memory/performance issues). When the medium is highly anisotropic and requires complex phase functions not easily represented by SH [S6].
++*   **Time Complexity:** $O(N \cdot M \cdot L^2)$, where $N$ is the number of rays, $M$ is the number of samples per ray, and $L$ is the SH degree. The SH evaluation is a dot product of size $(L+1)^2$.
++*   **Memory Complexity:** $O(V \cdot L^2)$, where $V$ is the number of active voxels in the sparse grid.
++*   **Measured Performance:** Limits on the number of splats that can be rendered depend on the SH degree: Degree 0 allows ~16,000,000 splats; Degree 1 allows ~11,000,000; Degree 2 allows ~8,000,000 [S3, unofficial].
++*   **Strengths:** Efficient view-dependent shading; compact representation; differentiable.
++*   **Limitations:** High-frequency details may be lost with low SH degrees; numerical instability in SH evaluation for high degrees or specific distributions; memory usage grows quadratically with SH degree.
++*   **When to use:** When view-dependent effects are important and memory is constrained; for real-time rendering of volumetric objects with complex lighting.
++*   **When not to use:** When high-frequency angular details are critical and cannot be approximated by low-degree SH; when the volume is static and view-independent.
+ 
+ ## Background
+-The method originates from CUDA-based volume rendering implementations that use sparse grids and spherical harmonics for view-dependent appearance [S1, unofficial]. It is used in neural volume rendering and Gaussian splatting contexts [S1, unofficial][S3, unofficial]. The use of SH in volumetric rendering is motivated by the need to efficiently represent and integrate directional lighting and scattering properties [S1, unofficial][S2, unofficial]. The specific implementation details, such as the use of trilinear interpolation and CUDA kernels, are derived from open-source repositories like svox2 and Jax-Volumetric-Renderer [S1, unofficial][S2, unofficial]. The theoretical underpinnings of SH and their application to radiative transfer are discussed in various computer graphics literature [S4, S5, S6].
++Volumetric Rendering with Spherical Harmonics originates from the need to efficiently represent view-dependent appearance in neural radiance fields and volumetric rendering. The method is implemented in libraries such as `svox2` [S1, unofficial] and `Jax-Volumetric-Renderer` [S2, unofficial]. It builds on the theoretical foundation of Spherical Harmonics [S4] and its application to radiative transfer [S6]. The technique has been used in research on neural volumes and inverse rendering [S1, unofficial][S5].
+ 
+ ## Sources

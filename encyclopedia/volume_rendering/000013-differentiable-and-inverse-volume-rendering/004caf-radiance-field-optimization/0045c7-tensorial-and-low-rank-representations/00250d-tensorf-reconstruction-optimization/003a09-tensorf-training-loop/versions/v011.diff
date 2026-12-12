@@ -1,0 +1,195 @@
+--- v010.md
++++ v011.md
+@@ -48,5 +48,5 @@
+     # 1. Initialize data and model
+     aabb, near_far, white_bg, ndc_ray = dataset.get_metadata()
+-    tensorf = TensoRFModel(
++    model = TensoRFModel(
+         density_n_comp=args.density_n_comp,
+         appearance_n_comp=args.appearance_n_comp,
+@@ -70,23 +70,25 @@
+     # 3. Filter rays if not NDC
+     if not ndc_ray:
+-        allrays, allrgbs = tensorf.filtering_rays(dataset.allrays, dataset.allrgbs, bbox_only=True)
++        allrays, allrgbs = model.filtering_rays(dataset.allrays, dataset.allrgbs, bbox_only=True)
+     else:
+         allrays, allrgbs = dataset.allrays, dataset.allrgbs
+         
+-    sampler = SimpleSampler(allrays)
++    # 4. Initialize sampler
++    sampler = RayBatchSampler(allrays)
+     
+     for iteration in range(args.max_iters):
+-        # 6a. Get ray indices
++        # 5. Get ray indices
+         ray_idx = sampler.nextids()
+         
+-        # 6b. Fetch rays and RGBs
+-        rays_train = allrays[ray_idx].to(device)
+-        rgb_train = allrgbs[ray_idx].to(device)
+-        
+-        # 6c. Render
+-        rgb_map, alphas_map, depth_map, weights, uncertainty = renderer(
+-            rays_train, tensorf, 
++        # 6. Fetch rays and RGBs
++        rays_train = allrays[ray_idx]
++        rgb_train = allrgbs[ray_idx]
++        
++        # 7. Render
++        n_samples = min(args.nSamples, cal_n_samples(model.reso_cur, args.step_ratio))
++        rgb_map, alphas_map, depth_map, weights, uncertainty = volume_render(
++            rays_train, model, 
+             chunk=args.batch_size, 
+-            N_samples=min(args.nSamples, cal_n_samples(tensorf.reso_cur, args.step_ratio)),
++            N_samples=n_samples,
+             white_bg=white_bg, 
+             ndc_ray=ndc_ray, 
+@@ -95,48 +97,92 @@
+         )
+         
+-        # 6d. Compute MSE loss
+-        loss = torch.mean((rgb_map - rgb_train) ** 2)
++        # 8. Compute MSE loss
++        loss = sum((rgb_map - rgb_train) ** 2) / len(rgb_map)
+         total_loss = loss
+         
+-        # 6e. Orthogonal regularization
++        # 9. Orthogonal regularization
+         if args.Ortho_reg_weight > 0:
+-            loss_reg = tensorf.vector_comp_diffs()
++            loss_reg = model.vector_comp_diffs()
+             total_loss += args.Ortho_reg_weight * loss_reg
+             
+-        # 6f. L1 density regularization
++        # 10. L1 density regularization
+         if args.L1_reg_weight > 0:
+-            loss_reg_L1 = tensorf.density_L1()
++            loss_reg_L1 = model.density_L1()
+             total_loss += args.L1_reg_weight * loss_reg_L1
+             
+-        # 6g. TV density regularization
++        # 11. TV density regularization
+         if args.TV_weight_density > 0:
+             current_tv_weight = args.TV_weight_density * lr_factor
+-            loss_tv = tensorf.TV_loss_density(tvreg) * current_tv_weight
++            tvreg = TVLoss(TVLoss_weight=current_tv_weight)
++            loss_tv = model.TV_loss_density(tvreg)
+             total_loss += loss_tv
+             
+-        # 6h. TV appearance regularization
++        # 12. TV appearance regularization
+         if args.TV_weight_app > 0:
+             current_tv_weight = args.TV_weight_app * lr_factor
+-            loss_tv = tensorf.TV_loss_app(tvreg) * current_tv_weight
++            tvreg = TVLoss(TVLoss_weight=current_tv_weight)
++            loss_tv = model.TV_loss_app(tvreg)
+             total_loss += loss_tv
+             
+-        # 6i. Backpropagate and step
++        # 13. Backpropagate and step
+         optimizer.zero_grad()
+         total_loss.backward()
+         optimizer.step()
+         
+-        # 6j. Update learning rate
++        # 14. Update learning rate
+         for param_group in optimizer.param_groups:
+             param_group['lr'] = param_group['lr'] * lr_factor
+             
+-        # 7. Evaluate and log
++        # 15. Evaluate and log
+         if iteration % args.eval_interval == 0:
+-            evaluate_test_set(tensorf, dataset, iteration)
++            evaluate_test_set(model, dataset, iteration)
+             log_metrics(iteration, total_loss.item())
+             
+-        # 8. Update Alpha Mask
++        # 16. Update Alpha Mask
+         if iteration in args.update_AlphaMask_list:
+-            if tensorf.get_voxel_count() < 256**3:
+-                tensorf.update_volume_resolution()
++            if model.get_voxel_count() < 256**3:
++                model.update_volume_resolution()
++
++class TVLoss(nn.Module):
++    def __init__(self, TVLoss_weight=1):
++        super(TVLoss, self).__init__()
++        self.TVLoss_weight = TVLoss_weight
++
++    def forward(self, x):
++        batch_size = x.size()[0]
++        h_x = x.size()[2]
++        w_x = x.size()[3]
++        count_h = self._tensor_size(x[:, :, 1:, :])
++        count_w = max(self._tensor_size(x[:, :, :, 1:]), 1)
++        h_tv = torch.pow((x[:, :, 1:, :] - x[:, :, :h_x-1, :]), 2).sum()
++        w_tv = torch.pow((x[:, :, :, 1:] - x[:, :, :, :w_x-1]), 2).sum()
++        return self.TVLoss_weight * 2 * (h_tv / count_h + w_tv / count_w) / batch_size
++
++    def _tensor_size(self, t):
++        return t.size()[1] * t.size()[2] * t.size()[3]
++
++class RayBatchSampler:
++    def __init__(self, rays):
++        self.rays = rays
++        self.idx = 0
++    def nextids(self):
++        # Returns a batch of ray indices
++        return [i for i in range(self.idx, min(self.idx + args.batch_size, len(self.rays)))]
++
++def volume_render(rays, model, chunk, N_samples, white_bg, ndc_ray, device, is_train):
++    # Performs volume rendering along rays using the tensorf model
++    return model.render(rays, N_samples, white_bg, ndc_ray, device, is_train)
++
++def cal_n_samples(reso_cur, step_ratio):
++    # Calculates samples based on resolution and step ratio
++    return int(reso_cur * step_ratio)
++
++def evaluate_test_set(model, dataset, iteration):
++    # Computes test PSNR and logs to TensorBoard
++    pass
++
++def log_metrics(iteration, loss):
++    # Logs metrics to TensorBoard
++    pass
+ ```
+ 
+@@ -153,29 +199,29 @@
+ 
+ ### [NeuManifold](9771-neumanifold.md)
+-NeuManifold is a three-stage pipeline for reconstructing neural watertight manifolds with efficient, high-quality rendering support. It solves the problem of generating high-fidelity 3D meshes from 2D images by combining the robust initialization of volume rendering with the geometric precision of differentiable rasterization. Unlike pure volumetric methods, it produces explicit triangle meshes; unlike pure mesh-based methods, it avoids the artifacts caused by linear interpolation in non-linear density fields by using a differentiable marching cubes algorithm. [See [NeuManifold](9771-neumanifold.md)]
++NeuManifold is a three-stage pipeline for reconstructing neural watertight manifolds with efficient, high-quality rendering support. It solves the problem of generating high-fidelity 3D meshes from 2D images by combining the robust initialization of volume rendering with the geometric precision of differentiable rasterization. Unlike pure volumetric methods, it produces explicit triangle meshes; unlike pure mesh-based methods, it avoids the artifacts caused by linear interpolation in non-linear density fields by using a differentiable marching cubes algorithm.
+ 
+ ### [Separable Component-Wise Convolution for Joint Pose Optimization](10576-separable-component-wise-convolution-for-joint-pose-optimiza.md)
+-This method enables robust joint optimization of camera poses and decomposed low-rank tensorial radiance fields by controlling the frequency spectrum of the scene representation. It prevents premature high-frequency signals in the voxel volume from causing camera poses to get stuck in local minima, a failure mode common in naive joint optimization. It sets itself apart from hash-encoding-based methods by specifically leveraging the separability of the input low-rank tensor signal, making it more efficient than traditional separable convolution kernels. [See [Separable Component-Wise Convolution](10576-separable-component-wise-convolution-for-joint-pose-optimiza.md)]
++This method enables robust joint optimization of camera poses and decomposed low-rank tensorial radiance fields by controlling the frequency spectrum of the scene representation. It prevents premature high-frequency signals in the voxel volume from causing camera poses to get stuck in local minima, a failure mode common in naive joint optimization. It sets itself apart from hash-encoding-based methods by specifically leveraging the separability of the input low-rank tensor signal, making it more efficient than traditional separable convolution kernels.
+ 
+ ### StyleTRF
+-StyleTRF is a method for stylized view generation that decouples style adaptation from view capture by fine-tuning the appearance component of a pre-optimized Tensorial Radiance Field (TensoRF) using sparse stylized priors [S1, unofficial]. It sets itself apart from joint optimization methods like SNeRF by freezing the geometric density parameters of the scene representation, thereby preserving crisp geometry while adapting appearance, and by using a deterministic CNN-based stylization module (Johnson et al.) to ensure 3D consistency across viewpoints [S1, unofficial]. [See [StyleTRF](11815-styletrf.md)]
++StyleTRF is a method for stylized view generation that decouples style adaptation from view capture by fine-tuning the appearance component of a pre-optimized Tensorial Radiance Field (TensoRF) using sparse stylized priors [S1, unofficial]. It sets itself apart from joint optimization methods like SNeRF by freezing the geometric density parameters of the scene representation, thereby preserving crisp geometry while adapting appearance, and by using a deterministic CNN-based stylization module (Johnson et al.) to ensure 3D consistency across viewpoints [S1, unofficial].
+ 
+ ### [TensoRF Decomposition Models](13296-tensorf-decomposition-models.md)
+-This family defines the tensor decomposition strategies used to factorize the radiance field density and color fields in TensoRF, balancing storage efficiency against rendering quality. It differs from sibling methods like [NeuManifold](9771-neumanifold.md) or [StyleTRF](11815-styletrf.md) by explicitly structuring the low-rank approximation into discrete rank groups (rank-residual learning) and offering specific variants (CP, HY, HY-S) to control the ratio of vector- to matrix-based components. [See [TensoRF Decomposition Models](13296-tensorf-decomposition-models.md)]
++This family defines the tensor decomposition strategies used to factorize the radiance field density and color fields in TensoRF, balancing storage efficiency against rendering quality. It differs from sibling methods like [NeuManifold](9771-neumanifold.md) or [StyleTRF](11815-styletrf.md) by explicitly structuring the low-rank approximation into discrete rank groups (rank-residual learning) and offering specific variants (CP, HY, HY-S) to control the ratio of vector- to matrix-based components.
+ 
+ ### [Coarse-to-fine feature grid](15277-coarse-to-fine-feature-grid.md)
+-A training optimization scheme that reduces initial training cost and regularizes feature matrices and vectors by initializing a 3D feature grid at a coarse resolution and progressively upscaling it to higher resolutions. It improves model convergence and makes camera refinement more effective compared to training at full resolution from the start. Unlike static grid methods, this approach dynamically adapts the spatial detail of the feature representation during the optimization process. [See [Coarse-to-fine feature grid](15277-coarse-to-fine-feature-grid.md)]
++A training optimization scheme that reduces initial training cost and regularizes feature matrices and vectors by initializing a 3D feature grid at a coarse resolution and progressively upscaling it to higher resolutions. It improves model convergence and makes camera refinement more effective compared to training at full resolution from the start. Unlike static grid methods, this approach dynamically adapts the spatial detail of the feature representation during the optimization process.
+ 
+ ### [Codec-Adaptive TriPlane Radiance Fields](17898-codec-adaptive-triplane-radiance-fields.md)
+-Codec-Adaptive TriPlane Radiance Fields (CATRF) is a compression framework for plane-factorized radiance fields that optimizes neural features directly in the decoded space of a standard video or image codec. It solves the problem of severe rendering degradation at low bitrates by integrating a real codec round-trip (JPEG, VP9, HEVC, or AV1) into the training loop via a Straight-Through Estimator (STE). Unlike Codec-Agnostic (CA) methods that compress features after training, or Learned-Codec-in-the-Loop (LCL) methods that require shipping scene-specific neural decoder parameters, CATRF adapts features to real codec distortions without introducing any learned codec parameters or entropy models. [See [Codec-Adaptive TriPlane Radiance Fields](17898-codec-adaptive-triplane-radiance-fields.md)]
++Codec-Adaptive TriPlane Radiance Fields (CATRF) is a compression framework for plane-factorized radiance fields that optimizes neural features directly in the decoded space of a standard video or image codec. It solves the problem of severe rendering degradation at low bitrates by integrating a real codec round-trip (JPEG, VP9, HEVC, or AV1) into the training loop via a Straight-Through Estimator (STE). Unlike Codec-Agnostic (CA) methods that compress features after training, or Learned-Codec-in-the-Loop (LCL) methods that require shipping scene-specific neural decoder parameters, CATRF adapts features to real codec distortions without introducing any learned codec parameters or entropy models.
+ 
+ ### [TensoRF with Density-Shift Fix](18750-tensorf-with-density-shift-fix.md)
+-TensoRF with Density-Shift Fix is a parameter correction for the TensoRF [13296-tensorf-decomposition-models.md] density parameterization that prevents the density field from collapsing to zero during training. It replaces the default configuration ($\Delta = -10, s = 25$) which causes degenerate attenuation geometry and zero gradient flow, with a corrected configuration ($\Delta = 0, s = 1$) that stabilizes volumetric reconstruction and thresholding. Unlike the default TensoRF which may achieve high photometric fidelity (PSNR 32.0 dB) but unstable geometry, this fix yields stable volumetric errors across adjacent percentiles. [See [TensoRF with Density-Shift Fix](18750-tensorf-with-density-shift-fix.md)]
++TensoRF with Density-Shift Fix is a parameter correction for the TensoRF [13296-tensorf-decomposition-models.md] density parameterization that prevents the density field from collapsing to zero during training. It replaces the default configuration ($\Delta = -10, s = 25$) which causes degenerate attenuation geometry and zero gradient flow, with a corrected configuration ($\Delta = 0, s = 1$) that stabilizes volumetric reconstruction and thresholding. Unlike the default TensoRF which may achieve high photometric fidelity (PSNR 32.0 dB) but unstable geometry, this fix yields stable volumetric errors across adjacent percentiles.
+ 
+ ### TensoIR
+-TensoIR is a differentiable inverse rendering method that reconstructs geometry, material properties (albedo, roughness), and lighting from multi-view images by combining radiance field rendering with physically-based shading [S1, unofficial]. It solves the problem of jointly optimizing scene appearance and illumination without explicit geometry inputs, leveraging the efficiency of tensor factorization [S1, unofficial]. It differs from its parent [TensoRF Training Loop](8644-tensorf-training-loop.md) by introducing a physically-based rendering path that estimates surface points from volume density and computes indirect lighting via secondary ray sampling, while maintaining the low-rank tensor structure for memory efficiency [S1, unofficial]. [See [TensoIR](22896-tensoir.md)]
++TensoIR is a differentiable inverse rendering method that reconstructs geometry, material properties (albedo, roughness), and lighting from multi-view images by combining radiance field rendering with physically-based shading [S1, unofficial]. It solves the problem of jointly optimizing scene appearance and illumination without explicit geometry inputs, leveraging the efficiency of tensor factorization [S1, unofficial]. It differs from its parent [TensoRF Training Loop](8644-tensorf-training-loop.md) by introducing a physically-based rendering path that estimates surface points from volume density and computes indirect lighting via secondary ray sampling, while maintaining the low-rank tensor structure for memory efficiency [S1, unofficial].
+ 
+ ### ZeroRF
+-ZeroRF is a per-scene optimization method for sparse-view 360° reconstruction that integrates a tailored Deep Image Prior into a factorized NeRF representation, specifically TensoRF-VM [S1, unofficial]. It parametrizes spatial feature grids using untrained deep generator networks driven by frozen standard Gaussian noise, eliminating the need for pretraining, handcrafted regularization, or progressive upsampling [S1, unofficial]. Unlike generalizable NeRFs or methods relying on pretrained priors (e.g., RegNeRF, DietNeRF), ZeroRF avoids data bias and resolution limits, while outperforming non-pretrained priors (e.g., InfoNeRF, FlipNeRF) in robustness and quality on both synthetic and real-world data [S1, unofficial]. [See [ZeroRF](23814-zerorf.md)]
++ZeroRF is a per-scene optimization method for sparse-view 360° reconstruction that integrates a tailored Deep Image Prior into a factorized NeRF representation, specifically TensoRF-VM [S1, unofficial]. It parametrizes spatial feature grids using untrained deep generator networks driven by frozen standard Gaussian noise, eliminating the need for pretraining, handcrafted regularization, or progressive upsampling [S1, unofficial]. Unlike generalizable NeRFs or methods relying on pretrained priors (e.g., RegNeRF, DietNeRF), ZeroRF avoids data bias and resolution limits, while outperforming non-pretrained priors (e.g., InfoNeRF, FlipNeRF) in robustness and quality on both synthetic and real-world data [S1, unofficial].
+ 
+ ### TensoRF Downsampling

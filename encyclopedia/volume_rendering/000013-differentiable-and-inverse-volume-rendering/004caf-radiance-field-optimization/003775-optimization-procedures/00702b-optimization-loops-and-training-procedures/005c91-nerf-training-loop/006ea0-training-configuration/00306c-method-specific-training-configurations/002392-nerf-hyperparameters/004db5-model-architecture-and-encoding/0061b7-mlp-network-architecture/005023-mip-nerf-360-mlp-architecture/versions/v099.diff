@@ -1,0 +1,126 @@
+--- v098.md
++++ v099.md
+@@ -10,15 +10,15 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   `means`: Array of shape $(..., 3)$ representing the mean positions of the conical frustums.
+-*   `covs`: Array of shape $(..., 3, 3)$ representing the covariance matrices of the conical frustums.
+-*   `viewdirs` or `refdirs`: Array of shape $(..., 3)$ representing view or reflection directions.
+-*   `normals`: Optional array of shape $(..., 3)$ for specular tinting or dot-product features.
+-*   `glo_vec`: Optional global vector for scene-level features.
+-*   Configuration parameters (see Parameters).
++*   `means`: Array of shape $(..., 3)$ representing the mean positions of the conical frustums [S1, unofficial].
++*   `covs`: Array of shape $(..., 3, 3)$ representing the covariance matrices of the conical frustums [S1, unofficial].
++*   `viewdirs` or `refdirs`: Array of shape $(..., 3)$ representing view or reflection directions [S1, unofficial].
++*   `normals`: Optional array of shape $(..., 3)$ for specular tinting or dot-product features [S1, unofficial].
++*   `glo_vec`: Optional global vector for scene-level features [S1, unofficial].
++*   Configuration parameters (see Parameters) [S1, unofficial].
+ 
+ **Outputs:**
+-*   `rgb`: Array of shape $(..., 3)$ representing the final rendered color.
+-*   `raw_density`: Scalar or array of raw density values (used for gradient-based normal computation).
+-*   `normals`: Optional array of shape $(..., 3)$ representing surface normals derived from density gradients.
++*   `rgb`: Array of shape $(..., 3)$ representing the final rendered color [S1, unofficial].
++*   `raw_density`: Scalar or array of raw density values (used for gradient-based normal computation) [S1, unofficial].
++*   `normals`: Optional array of shape $(..., 3)$ representing surface normals derived from density gradients [S1, unofficial].
+ 
+ ### Data Structures
+@@ -88,24 +88,28 @@
+ from jax import random
+ 
+-def mipnerf_360_forward(
+-    means, covs, viewdirs, normals=None, glo_vec=None,
+-    pos_basis_t=None, dir_enc_fn=None, config=None, key=None
+-):
++def mipnerf_360_forward(means, covs, viewdirs, normals=None, glo_vec=None,
++                        pos_basis_t=None, config=None, key=None, density_key=None):
+     # 1. Setup & Validation
+     if config.use_reflections and not config.enable_pred_normals and config.disable_density_normals:
+         raise ValueError("Reflections require normals to be computed.")
+ 
++    # Precompute basis transpose (external helper)
++    # pos_basis_t = geopoly.generate_basis(config.basis_shape, config.basis_subdivisions).T
++
++    # Generate directional encoding function
++    if config.use_directional_enc:
++        dir_enc_fn = ref_utils.generate_ide_fn(config.deg_view)
++    else:
++        dir_enc_fn = lambda d: coord.pos_enc(d, min_deg=0, max_deg=config.deg_view, append_identity=True)
++
+     # 2. Density Prediction
+     if config.warp_fn is not None:
+-        # Source does not specify warp_fn implementation [S1, unofficial]
+-        means, covs = config.warp_fn(means, covs)
+-
+-    # Lift and diagonalize means and covs using the basis matrix transpose
+-    # Source does not specify lift_and_diagonalize implementation [S1, unofficial]
+-    lifted_means, lifted_vars = lift_and_diagonalize(means, covs, pos_basis_t)
+-
+-    # Compute integrated positional encoding over the Gaussian distribution
+-    # Source does not specify integrated_pos_enc implementation [S1, unofficial]
+-    x = integrated_pos_enc(lifted_means, lifted_vars, config.min_deg_point, config.max_deg_point)
++        means, covs = coord.track_linearize(config.warp_fn, means, covs)
++
++    # Lift and diagonalize means/covs (external helper)
++    lifted_means, lifted_vars = coord.lift_and_diagonalize(means, covs, pos_basis_t)
++
++    # Compute integrated positional encoding (external helper)
++    x = coord.integrated_pos_enc(lifted_means, lifted_vars, config.min_deg_point, config.max_deg_point)
+ 
+     x_orig = x
+@@ -119,7 +123,5 @@
+ 
+     if config.density_noise > 0:
+-        raw_density += config.density_noise * random.normal(key, raw_density.shape)
+-
+-    final_density = config.density_activation(raw_density + config.density_bias)
++        raw_density += config.density_noise * random.normal(density_key, raw_density.shape)
+ 
+     # 3. Normal Computation
+@@ -127,13 +129,15 @@
+     if not config.disable_density_normals:
+         # Compute gradient of raw_density w.r.t. means for numerical stability
+-        # Source uses jax.vmap(jax.value_and_grad(...)) [S1, unofficial]
++        # Source uses jax.vmap(jax.value_and_grad(predict_density, has_aux=True))
+         raw_grad_density = jax.grad(lambda m: jnp.sum(raw_density))(means)
+         normals_out = -raw_grad_density / jnp.linalg.norm(raw_grad_density, axis=-1, keepdims=True)
+ 
+-    # 4. Directional Encoding & Color Input
++    # 4. Density Activation
++    final_density = config.density_activation(raw_density + config.density_bias)
++
++    # 5. Directional Encoding & Color Input
+     if config.use_reflections:
+         refdirs = -viewdirs
+-        # Source does not specify reflect implementation [S1, unofficial]
+-        # refdirs = reflect(refdirs, normals_out)
++        # refdirs = ref_utils.reflect(refdirs, normals_out)
+         dir_input = refdirs
+     else:
+@@ -141,4 +145,5 @@
+ 
+     dir_enc = dir_enc_fn(dir_input)
++    # Broadcast dir_enc to match bottleneck shape dimensions
+     dir_enc = jnp.broadcast_to(
+         dir_enc[..., None, :],
+@@ -167,15 +172,15 @@
+     rgb = config.rgb_activation(config.rgb_premultiplier * raw_rgb + config.rgb_bias)
+ 
+-    # 5. Post-processing
++    # 6. Specular/Diffuse Split
+     if config.use_diffuse_color:
+-        diffuse_linear = 1 / (1 + jnp.exp(-(raw_rgb[..., 0] - jnp.log(3.0))))
++        diffuse_linear = jnp.sigmoid(raw_rgb[..., 0] - jnp.log(3.0))
+         if config.use_specular_tint:
+             specular_linear = config.tint_vector * rgb
+         else:
+             specular_linear = 0.5 * rgb
+-        # Standard sRGB gamma correction
++        rgb = jnp.clip(specular_linear + diffuse_linear, 0.0, 1.0)
+         rgb = jnp.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * jnp.power(rgb, 1/2.4) - 0.055)
+-        rgb = jnp.clip(specular_linear + diffuse_linear, 0.0, 1.0)
+-
++
++    # 7. RGB Padding
+     rgb = rgb * (1 + 2 * config.rgb_padding) - config.rgb_padding
+     return rgb, raw_density, normals_out

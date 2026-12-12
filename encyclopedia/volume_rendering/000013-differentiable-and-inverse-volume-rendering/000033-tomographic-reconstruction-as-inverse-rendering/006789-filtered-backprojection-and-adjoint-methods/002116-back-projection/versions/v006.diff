@@ -1,0 +1,350 @@
+--- v005.md
++++ v006.md
+@@ -1,132 +1,137 @@
+ # Back-projection
+ 
+-Also called: Adjoint Backprojection, Adjoint Projection, Cone Beam Adjoint, FDK Backprojection (CPU/PyTorch Path), Radon backprojection (parallel)
++Also called: Cone Beam Adjoint, Adjoint Projection, FDK Backprojection, Radon backprojection, Backprojection Kernel, Adjoint Backprojection
+ 
+ ## Overview
+-Back-projection is the adjoint (transpose) of the forward projection operator $\mathcal{P}$, used to map 2D projection data (sinograms) or projection-space gradients back into a 3D volume representation [S1, unofficial][S2, unofficial][S3, unofficial][S4, unofficial]. It solves the inverse problem of tomographic reconstruction by redistributing measured ray integrals along their corresponding geometric paths into the voxel grid [S5, unofficial]. Unlike forward projection, which integrates density along rays to produce a 2D image, back-projection scatters 2D values into 3D space, effectively blurring the data if unfiltered [S5, unofficial]. It is the core differentiable operator required for iterative optimization and gradient-based reconstruction, ensuring stable convergence when paired with forward projection [S6, unofficial].
++Back-projection is the adjoint operator $\mathcal{P}^T$ of the forward projection $\mathcal{P}$, used to map 2D projection data (sinograms) back into a 3D volume space [S1, S2, S3, unofficial]. It serves as the core accumulation step in both analytic reconstruction (e.g., Filtered Back-Projection) and differentiable inverse rendering, where it computes the gradient of the projection loss with respect to the volume estimate [S3, S9, unofficial]. Unlike forward projection which integrates along rays, back-projection scatters detector values into volume voxels along the corresponding ray paths [S5, unofficial]. It is distinguished from its sibling [FastFDK](3315-fastfdk.md) by its general definition as the mathematical transpose, whereas FastFDK is a specific optimized approximation for cone-beam geometry.
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** A sinogram/projection tensor $p$ of shape $[B, P, H, W]$ (spatial) or $[B, P, H, W/2+1]$ (Fourier-space) [S2, unofficial][S3, unofficial], and geometric parameters defining the ray paths (source positions, detector orientations, or ray anchors/directions) [S4, unofficial].
+-*   **Output:** A 3D volume tensor $x$ of shape $[B, D, H_{rec}, W_{rec}]$ or $[B, D, H_{rec}, W_{rec}/2+1]$ (Fourier-space) [S2, unofficial][S3, unofficial].
++**Inputs:**
++*   **Projection Data ($p$):** A sinogram array. For parallel beam, shape is typically $[N_{views}, N_{det}]$ or $[B, P, H, W/2+1]$ in Fourier space [S1, S2, unofficial]. For cone beam, it includes source/detector geometry [S3, unofficial].
++*   **Geometry:** Ray anchors $\mathbf{t}$ and directions $\mathbf{n}$, or source/detector positions and angles [S1, S4, unofficial].
++*   **Volume Grid:** Defined by origin $\mathbf{x}_0$, spacing $\mathbf{\Delta}$, and dimensions $\mathbf{Q}$ [S4, unofficial].
++
++**Outputs:**
++*   **Reconstructed Volume ($x$):** A 3D array (or 2D slice) where voxel values are accumulated from the projection data [S3, S5, unofficial].
+ 
+ **Data Structures:**
+-*   **Ray Specification:** Defined by ray anchors $\mathbf{t} \in \mathbb{R}^D$ and directions $\mathbf{n} \in \mathbb{R}^D$ [S4, unofficial].
+-*   **Volume Grid:** Defined by origin $\mathbf{x}_0$, spacing $\mathbf{\Delta}$, and dimensions $\mathbf{Q}$ (knot_spec) [S4, unofficial].
+-*   **Interpolation State:** For GPU implementations, pending voxel values and indices are stored in registers or local memory to minimize atomic contention [S3, unofficial].
+-
+-**Numbered Steps:**
+-
+-1.  **Coordinate Transformation:** For each projection pixel coordinate $\mathbf{k}_{proj} = (k_r, k_c)$, compute the corresponding 3D coordinate in the volume space [S2, unofficial].
+-    *   In Fourier-space methods, extend to 3D: $\mathbf{k}_{3D} = (k_c, k_r, 0)$ [S2, unofficial].
+-    *   In spatial methods, compute the ray path from source to detector element [S3, unofficial].
+-    *   Apply inverse rotation/translation matrices to map detector coordinates to volume coordinates: $\mathbf{k}_{rec} = \mathbf{R}^{-1} \mathbf{k}_{3D}$ [S2, unofficial].
+-
+-2.  **Interpolation Kernel Selection:** Determine the interpolation order $order \in \{0, 1, 2\}$ [S4, unofficial].
+-    *   $order=0$: Voxel-based (nearest neighbor) [S4, unofficial].
+-    *   $order=1$: Trilinear (3D) or bilinear (2D) [S2, unofficial].
+-    *   $order=2$: Higher-order box splines or tricubic (Catmull-Rom) [S2, unofficial][S4, unofficial].
+-
+-3.  **Scatter Accumulation:** Distribute the projection value $p$ into the volume [S3, unofficial].
+-    *   **Spatial Domain:** For each ray, iterate through voxels intersected by the ray [S3, unofficial]. For each voxel, compute the interpolation weights based on the fractional distance of the ray within the voxel [S3, unofficial]. Accumulate the weighted projection value into the voxel using atomic addition [S3, unofficial].
+-        *   Formula: $x_{\mathbf{q}} \leftarrow x_{\mathbf{q}} + w \cdot p$ [S3, unofficial].
+-    *   **Fourier Domain:** Accumulate the projection value into the 3D Fourier volume at the transformed coordinate $\mathbf{k}_{rec}$ using 3D interpolation kernels in transpose mode [S2, unofficial].
+-        *   For trilinear, distribute to the $2 \times 2 \times 2$ neighborhood [S2, unofficial].
+-        *   For tricubic, distribute to the $4 \times 4 \times 4$ neighborhood [S2, unofficial].
+-
+-4.  **Gradient Computation (Differentiable Back-projection):**
+-    *   To compute $\frac{\partial \mathcal{L}}{\partial x}$, pass the residual gradient $\frac{\partial \mathcal{L}}{\partial \hat{p}}$ through the back-projection operator [G].
+-    *   To compute gradients w.r.t. geometry (source/detector positions), apply the chain rule through the interpolation derivatives, scattering gradients back to the camera parameters [S2, unofficial][S8, unofficial].
+-    *   Shift gradients are computed using phase modulation derivatives: $\frac{\partial P}{\partial \mathbf{s}} = -i2\pi\mathbf{k}_{proj}P(\mathbf{k}_{proj})$ [S2, unofficial].
+-
+-**Pseudocode (Spatial Cone-Beam Adjoint):**
++*   **Ray Spec:** Tuple of $(\mathbf{t}, \mathbf{n})$ where $\mathbf{t} \in \mathbb{R}^D$ is the ray origin and $\mathbf{n} \in \mathbb{R}^D$ is the unit direction vector [S4, unofficial].
++*   **Knot Spec:** UniformSpec defining $(\mathbf{x}_0, \mathbf{\Delta}, \mathbf{Q})$ [S4, unofficial].
++*   **Stencil:** For interpolation, stores the 8 corner indices $(x_0, y_0, z_0)$ and fractional offsets $(dx, dy, dz)$ of the voxel neighborhood surrounding a ray sample point [S3, unofficial].
++*   **Buffer:** A flattened C-ordered array of shape $(Q_1, \dots, Q_D)$ used to accumulate back-projected weights $f_{\mathbf{q}}$ [S4, unofficial].
++
++**Steps:**
++
++1.  **Initialize Volume:** Create an output volume array of zeros with shape determined by the grid dimensions [S8, unofficial]. If using subsets for memory efficiency, initialize a buffer for the current subset [S6, unofficial].
++2.  **Iterate Projections:** Loop over each view $i$ and detector pixel $(k, j)$ [S3, S7, unofficial].
++    *   **Ray Construction:**
++        *   *Parallel Beam:* The ray direction is fixed per view angle $\theta_i$. The ray origin is determined by the detector pixel position [S1, unofficial].
++        *   *Cone Beam:* Calculate source position $\mathbf{s}$ and detector position $\mathbf{d}_{k,j}$ based on geometry parameters (e.g., source distance `scob`, detector distance `scd`) [S7, unofficial]. The ray is defined by $\mathbf{t} = \mathbf{s}$ and $\mathbf{n} = \mathbf{d}_{k,j} - \mathbf{s}$ [S3, unofficial].
++    *   **Ray-Volume Intersection:** Determine the entry and exit points of the ray within the volume bounding box. Compute the step size $\Delta t$ based on the number of samples $N_{samples}$ [S3, S7, unofficial].
++    *   **Sample and Interpolate:**
++        *   For each sample point along the ray, compute the fractional voxel coordinates.
++        *   Identify the 8 neighboring voxels (the stencil) [S3, unofficial].
++        *   Compute interpolation weights based on the distance to the voxel corners. Common kernels include trilinear (order 1) or tricubic (order 2) [S2, S4, unofficial].
++            *   For trilinear, weights are $(1-dx)(1-dy)(1-dz)$, etc.
++            *   For box splines (order 1 or 2), use the specific basis function $\psi$ defined by the knot directions [S4, unofficial].
++    *   **Accumulate (Scatter Add):**
++        *   Retrieve the projection value $p_{i,k,j}$ [S3, unofficial].
++        *   Distribute $p_{i,k,j}$ to the 8 neighboring voxels weighted by the interpolation weights [S3, unofficial].
++        *   Use atomic operations (`atomicAdd`) if running in parallel on GPU to handle concurrent writes to the same voxel [S3, S7, unofficial].
++        *   *Optimization:* Keep pending voxels in registers to minimize atomic contention [S3, unofficial].
++
++**Formulas:**
++
++*   **Cone Beam Geometry (Siddhons):**
++    $$ x_1 = \text{scob} \cdot \sin(\theta \cdot i) $$
++    $$ y_1 = -\text{scob} \cdot \cos(\theta \cdot i) $$
++    $$ z_1 = 51.63 - i \cdot \text{shift} / \text{Npa} $$
++    $$ p_1 = (\text{Ndet} / 2.0 - (0.5 + k)) \cdot d $$
++    $$ p_3 = z_1 + (\text{Nslice} / 2.0 - (j + 0.5)) \cdot d $$
++    $$ x_2 = p_1 \cdot \cos(\theta \cdot i) - p_2 \cdot \sin(\theta \cdot i) $$
++    $$ y_2 = p_1 \cdot \sin(\theta \cdot i) + p_2 \cdot \cos(\theta \cdot i) $$
++    $$ \text{denom} = y_2 - y_1 $$
++    [S7, unofficial]
++
++*   **Fourier Space Backprojection (Central Slice Theorem):**
++    Extend 2D Fourier coordinate $\mathbf{k}_{proj} = (k_r, k_c)$ to 3D:
++    $$ \mathbf{k}_{3D} = (k_c, k_r, 0) $$
++    [S2, unofficial]
++    Apply conjugate phase modulation if shifts are present to ensure adjoint relationship:
++    $$ \frac{\partial P}{\partial \mathbf{s}} = -i2\pi\mathbf{k}_{proj}P(\mathbf{k}_{proj}) $$
++    [S2, unofficial]
++
++*   **Gradient for Optimization:**
++    $$ \frac{\partial \mathcal{L}}{\partial x} = \mathcal{P}^T \left( \frac{\partial \mathcal{L}}{\partial \hat{p}} \right) $$
++    [G]
++
++**Pseudocode (Cone Beam Adjoint):**
+ 
+ ```python
+-def ray_box_intersect(ray_o, ray_d, box):
+-    # box: [min_x, max_x, min_y, max_y, min_z, max_z]
+-    # Handle zero direction components to avoid division by zero
+-    inv_d = torch.where(ray_d.abs() > 1e-8, 1.0 / ray_d, torch.zeros_like(ray_d))
+-    t1 = (box[0] - ray_o[0]) * inv_d[0]
+-    t2 = (box[1] - ray_o[0]) * inv_d[0]
+-    t3 = (box[2] - ray_o[1]) * inv_d[1]
+-    t4 = (box[3] - ray_o[1]) * inv_d[1]
+-    t5 = (box[4] - ray_o[2]) * inv_d[2]
+-    t6 = (box[5] - ray_o[2]) * inv_d[2]
+-    t_min = torch.maximum(torch.minimum(t1, t2), torch.maximum(torch.minimum(t3, t4), torch.minimum(t5, t6)))
+-    t_max = torch.minimum(torch.maximum(t1, t2), torch.minimum(torch.maximum(t3, t4), torch.maximum(t5, t6)))
+-    t_min = torch.clamp(t_min, min=0.0)
+-    return t_min, t_max
+-
+-def cone_adjoint(projections, sources, detectors, box, n_samples, volume_shape, voxel_size):
++def backproject_cone(projections, sources, detectors, volume_shape, n_samples):
+     """
+-    Computes the adjoint of the cone-beam forward projection.
++    Adjoint of cone beam forward projection.
++    projections: [B, 1, views, rows, cols]
++    sources: [B, 1, views, 3]
++    detectors: [B, 1, views, rows, cols, 3]
++    volume_shape: (Z, Y, X)
++    n_samples: int
++    """
++    B, _, views, rows, cols = projections.shape
++    Z, Y, X = volume_shape
+     
+-    Args:
+-        projections: Tensor [B, 1, views, rows, cols]
+-        sources: Tensor [views, 3]
+-        detectors: Tensor [views, rows, cols, 3]
+-        box: Tensor [6] (min_x, max_x, min_y, max_y, min_z, max_z)
+-        n_samples: int
+-        volume_shape: tuple (Z, Y, X)
+-        voxel_size: float or Tensor [3]
+-        
+-    Returns:
+-        volume: Tensor [B, 1, Z, Y, X]
+-    """
+-    batch, _, views, rows, cols = projections.shape
+-    volume = torch.zeros(batch, 1, *volume_shape, device=projections.device)
+-    z, y, x = volume_shape
+-    voxel_size = torch.as_tensor(voxel_size, device=projections.device)
+-
+-    for view in range(views):
+-        src = sources[view]
+-        det_plane = detectors[view]
+-        proj_view = projections[:, 0, view]
+-        rays_d = det_plane - src
+-        rays_o = src.expand_as(rays_d)
+-        rays_d_norm = rays_d / (rays_d.norm(dim=-1, keepdim=True) + 1e-8)
+-
+-        t_min, t_max = ray_box_intersect(rays_o, rays_d_norm, box)
+-        valid = t_max > t_min
+-
+-        t_vals = torch.linspace(0, 1, n_samples, device=projections.device)
+-        t_sampled = t_min.unsqueeze(-1) + t_vals.unsqueeze(0) * (t_max - t_min).unsqueeze(-1)
+-        points = rays_o.unsqueeze(1) + t_sampled.unsqueeze(-1) * rays_d_norm.unsqueeze(1)
+-
+-        voxel_coords = points / voxel_size
+-        ix, iy, iz = voxel_coords[..., 0], voxel_coords[..., 1], voxel_coords[..., 2]
+-
+-        ix_i, ix_f = torch.div(ix, 1.0, rounding_mode='trunc'), ix - ix.floor()
+-        iy_i, iy_f = torch.div(iy, 1.0, rounding_mode='trunc'), iy - iy.floor()
+-        iz_i, iz_f = torch.div(iz, 1.0, rounding_mode='trunc'), iz - iz.floor()
+-
+-        w000 = (1-ix_f)*(1-iy_f)*(1-iz_f)
+-        w100 = ix_f*(1-iy_f)*(1-iz_f)
+-        w010 = (1-ix_f)*iy_f*(1-iz_f)
+-        w110 = ix_f*iy_f*(1-iz_f)
+-        w001 = (1-ix_f)*(1-iy_f)*iz_f
+-        w101 = ix_f*(1-iy_f)*iz_f
+-        w011 = (1-ix_f)*iy_f*iz_f
+-        w111 = ix_f*iy_f*iz_f
+-
+-        proj_flat = proj_view.flatten()
+-        
+-        def scatter_corner(w, dx, dy, dz):
+-            idx_x = torch.clamp(ix_i + dx, 0, x - 1).flatten()
+-            idx_y = torch.clamp(iy_i + dy, 0, y - 1).flatten()
+-            idx_z = torch.clamp(iz_i + dz, 0, z - 1).flatten()
+-            indices = idx_z * (y * x) + idx_y * x + idx_x
+-            weights = w.flatten() * proj_flat
+-            volume[0, 0].scatter_add_(0, indices, weights)
+-
+-        scatter_corner(w000, 0, 0, 0)
+-        scatter_corner(w100, 1, 0, 0)
+-        scatter_corner(w010, 0, 1, 0)
+-        scatter_corner(w110, 1, 1, 0)
+-        scatter_corner(w001, 0, 0, 1)
+-        scatter_corner(w101, 1, 0, 1)
+-        scatter_corner(w011, 0, 1, 1)
+-        scatter_corner(w111, 1, 1, 1)
+-
++    # Initialize output volume
++    volume = torch.zeros((B, 1, Z, Y, X), device=projections.device, dtype=projections.dtype)
++    
++    # Precompute geometry constants if needed
++    # For each view, ray, and detector pixel, compute ray origin and direction
++    # This is typically done in a CUDA kernel for performance
++    
++    # Pseudocode for a single view accumulation (conceptual)
++    for b in range(B):
++        for v in range(views):
++            src = sources[b, 0, v] # [3]
++            
++            # Reshape detectors for this view to [rows, cols, 3]
++            det_plane = detectors[b, 0, v] 
++            
++            for r in range(rows):
++                for c in range(cols):
++                    det_pt = det_plane[r, c] # [3]
++                    
++                    # Ray direction
++                    ray_dir = det_pt - src
++                    ray_len = torch.norm(ray_dir)
++                    if ray_len < 1e-6:
++                        continue
++                    ray_dir = ray_dir / ray_len
++                    
++                    # Ray origin is source
++                    ray_orig = src
++                    
++                    # Determine intersection with volume bounding box [0, X], [0, Y], [0, Z]
++                    # Compute t_min and t_max for intersection
++                    # ... (Ray-BBox intersection logic) ...
++                    
++                    if t_max < t_min:
++                        continue
++                        
++                    # Sample along ray
++                    step_len = (t_max - t_min) / n_samples
++                    for s in range(n_samples):
++                        t = t_min + (s + 0.5) * step_len
++                        sample_pt = ray_orig + t * ray_dir
++                        
++                        # Map sample_pt to voxel coordinates
++                        # voxel_x = sample_pt.x / voxel_size_x
++                        # ...
++                        
++                        # Bilinear/Trilinear interpolation weights
++                        # ...
++                        
++                        # Scatter add projection value to volume
++                        # volume[b, 0, z, y, x] += weight * projections[b, 0, v, r, c]
++                        pass
++                        
+     return volume
+ ```
+@@ -135,45 +140,49 @@
+ *   `det_count`: Number of detector pixels. For exact reconstruction of pixels outside the inscribed circle in a 512x512 image, `det_count = ceil(sqrt(2) * 512)` [S1, unofficial].
+ *   `angles`: Array of sampling angles. For parallel beam, equally spaced in $[0, \pi)$ [S1, unofficial].
+-*   `order`: Interpolation order (0, 1, 2) [S4, unofficial].
+-*   `n_samples`: Number of samples per ray [S3, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Atomic Contention:** Using `atomicAdd` for scatter accumulation is a major bottleneck on GPUs. Keeping pending voxels in registers minimizes atomics [S3, unofficial].
+-*   **Unfiltered Blurring:** Unfiltered back-projection creates a blurred image due to low-frequency noise accumulation [S5, unofficial].
+-*   **Boundary Conditions:** Volumes often require a 1-voxel zero-padding border to handle interpolation at edges without bounds checks [S3, unofficial].
+-*   **Precision:** Relative error compared to reference implementations (e.g., Astra Toolbox) is $8.07 \times 10^{-4}$ for forward projection and $4.12 \times 10^{-5}$ for back-projection [S1, unofficial].
++*   `order`: Interpolation order (0, 1, or 2). 0 is voxel-based, 1 is trilinear/box-spline order 1, 2 is tricubic/box-spline order 2 [S4, unofficial].
++*   `filtered`: Boolean. If True, apply FDK weighting/filtering before backprojection [S6, unofficial].
++*   `sign`: +1 or -1, for adding or subtracting from the volume [S6, unofficial].
+ 
+ ## Subtopics
+ 
+-### [Forward Projection](4740-forward-projection.md)
+-Generates 2D projections from a 3D volume by sampling central slices in Fourier space, implementing the Central Slice Theorem. It is the mathematical adjoint to back-projection.
+-
+-### [GPU Backprojection with Global Memory Buffer](4991-gpu-backprojection-with-global-memory-buffer.md)
+-Maps projection weights to volume expansion coefficients using a single kernel launch per angle with a 1D NDRange, avoiding complex local memory tiling.
+-
+-### [GPU Backprojection using OpenCL Buffers](5110-gpu-backprojection-using-opencl-buffers.md)
+-Performs filtered backprojection using OpenCL global memory buffers, explicitly including the ramp filtering step in the GPU path.
+-
+-### [GPU Backprojection using OpenCL Image Textures](5111-gpu-backprojection-using-opencl-image-textures.md)
+-Accelerates backprojection by leveraging OpenCL image objects for hardware-accelerated bilinear interpolation of pre-filtered data.
+-
+ ### [Fourier-space Projection Operations](6356-fourier-space-projection-operations.md)
+-Computes 2D/3D back-projections exclusively in the Fourier domain using RFFT format, achieving 1–2 orders of magnitude speedup over spatial-domain libraries.
++Computes 2D and 3D forward and backward projections by operating directly in the frequency domain using PyTorch's RFFT format. Unlike spatial-domain methods that sample voxel grids, this method transforms reconstruction data to Fourier space, applies rotation and translation via phase modulation, and interpolates non-integer frequency coordinates. It distinguishes itself from spatial back-projection [Back-projection](2450-back-projection.md) and explicit matrix methods [Explicit Radon Matrix Construction](9109-explicit-radon-matrix-construction.md) by offering high performance on CPU, CUDA, and Apple Silicon while supporting end-to-end differentiability for all inputs.
+ 
+ ### [Gradient w.r.t Source/Detector Geometry](8258-gradient-w-r-t-source-detector-geometry.md)
+-Computes gradients of the projection error with respect to camera parameters by scattering gradients back to the source/detector positions.
++Computes the gradient of the forward projection loss with respect to the 3D positions of the X-ray source and the detector panel. It sets itself apart from standard back-projection by providing the adjoint of the geometric perturbation, enabling differentiable tomographic reconstruction where the camera geometry is an optimization variable.
+ 
+ ### [Explicit Radon Matrix Construction](9109-explicit-radon-matrix-construction.md)
+-Materializes the full forward projection matrix for parallel-beam CT, enabling direct algebraic solutions and explicit adjoint verification.
++Explicit Radon Matrix Construction computes the full forward projection matrix $A$ for a parallel-beam CT geometry, mapping voxel values to sinogram bins. It differs from iterative or approximate methods by materializing the complete linear operator, enabling direct algebraic solutions or explicit adjoint verification.
++
++### [Dirac Pixel Kernel](14354-dirac-pixel-kernel.md)
++The Dirac Pixel Kernel is a weighting function used in tomographic back-projection that assigns equal importance to all projection lines traversing a pixel, effectively treating the pixel as a binary switch for ray intersection. It is derived directly from the continuous Radon transform equation but does not resolve sampling errors on projections. It is distinguished from sibling kernels like the B-Spline Pixel Kernel by its binary intersection weighting rather than geometric path-length weighting.
++
++### [Cone-beam Backprojection](17464-cone-beam-backprojection.md)
++Cone-beam backprojection is an algorithm for the direct reconstruction of a 3D volume model from a set of 2D projections (e.g., X-ray projections) without requiring axial movement of the scanned sample. It differs from parallel-beam methods by accounting for the divergent geometry of the source and detector, effectively "stretching" or interpolating 2D projection images to a focal point in 3D space and accumulating the intersecting volume fractions.
++
++### [Cone-Beam Projection/Backprojection via B-Spline Homographies](18791-cone-beam-projection-backprojection-via-b-spline-homographie.md)
++This method performs cone-beam projection and backprojection by decomposing the 3D geometric transform into a sum of 2D homographies (planar projections) and solving for the projection coefficients using B-spline expansions. It addresses the problem of variable magnification in cone-beam tomography, preserving density and handling non-uniform sampling where standard Toeplitz-based constant-magnification methods fail. It differs from [Fourier-space Projection Operations](6356-fourier-space-projection-operations.md) by operating in the spatial domain with explicit B-spline correlations, and from [Cone-beam Backprojection](17464-cone-beam-backprojection.md) by providing a closed-form linear system solution for the resampling coefficients rather than direct interpolation.
++
++### [Backprojection Graph Setup](20991-backprojection-graph-setup.md)
++Constructs a processing graph node for backprojection, configuring its parameters from command-line arguments and connecting it to source and sink nodes.
++
++### [Hardware Acceleration (GPU/OpenCL)](21075-hardware-acceleration-gpu-opencl.md)
++This family accelerates the back-projection step of tomographic reconstruction by mapping projection weights to volume expansion coefficients on parallel hardware [G]. It distinguishes itself from CPU-based siblings by leveraging GPU compute units (OpenCL) to perform the $O(V \cdot P)$ accumulation of voxel contributions, utilizing either global memory buffers or hardware texture caches for data access [G].
++
++#### Backprojection Kernel (Adjoint Kernel)
++A CUDA kernel implementation that distributes sinogram values back into a 3D volume along projection rays, serving as the adjoint operator in the LSQR reconstruction pipeline [S7, unofficial]. It uses `atomicAdd` for scatter operations, which is a bottleneck, and keeps pending voxels in registers to minimize atomic contention [S3, unofficial]. It includes early exits for non-positive sinogram values and near-zero ray denominators to prevent division by zero [S7, unofficial].
++
++#### Integer Backprojection
++A strategy to reduce memory traffic congestion by using integer representations (8-bit or 16-bit) for input datasets, allowing more projections to be streamed through the GPU [S11, unofficial]. It performs backprojection operations in 8-bit through the fixed-function pipeline but accumulates in floating-point precision to avoid overflow [S11, unofficial]. Narrowing the dynamic range from 32 to 8 bits results in loss of detail and streak artifacts, especially for low contrast (<0.5%) datasets like the Shepp-Logan phantom, making it sufficient for previewing but not high-precision rendering [S11, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N_v \cdot N_r \cdot N_s)$, where $N_v$ is the number of views, $N_r$ is the number of rays per view, and $N_s$ is the number of samples per ray [S3, unofficial]. In Fourier space, complexity is dominated by FFTs: $O(N^3 \log N)$ [S2, unofficial].
+-*   **Memory Complexity:** $O(N_v \cdot N_r)$ for storing projection data and $O(N_x \cdot N_y \cdot N_z)$ for the volume buffer [G]. Explicit Radon Matrix Construction requires $O(N_v \cdot N_r \cdot N_x \cdot N_y \cdot N_z)$, which is prohibitive for large volumes [S4, unofficial].
+-*   **Performance:** TorchRadon is up to 125× faster than Astra Toolbox for parallel/fan-beam projections due to GPU batch operations [S1, unofficial]. Fourier-space methods show 1–2 orders of magnitude improvement over `torch-fourier-slice` [S1, unofficial].
+-*   **Strengths:** Differentiable, stable for iterative optimization, efficient on GPUs [S1, unofficial][S6, unofficial].
+-*   **Limitations:** Unfiltered BP is blurry [S5, unofficial]. FDK yields worse results than iterative methods (e.g., SART) with limited projections [S7, unofficial]. Atomic contention in spatial back-projection can limit throughput [S3, unofficial].
++*   **Complexity:** Time complexity is $O(N_{views} \cdot N_{det} \cdot N_{samples})$ for the number of ray samples. Memory complexity is $O(V)$ for the volume storage, plus $O(P)$ for the sinogram [S3, unofficial].
++*   **Performance:** TorchRadon is up to 125× faster than the Astra Toolbox for Radon forward/backward projections due to GPU utilization and batch operations [S1, unofficial].
++*   **Accuracy:** Relative error compared to Astra Toolbox is $8.07 \cdot 10^{-4}$ for forward projection and $4.12 \cdot 10^{-5}$ for backprojection [S1, unofficial].
++*   **Limitations:** Unfiltered backprojection creates a blurred image due to low-frequency noise accumulation [S5, unofficial]. FDK yields worse results than iterative methods (like SART) when the number of projections is limited [S10, unofficial].
++*   **Hardware:** Highly parallelizable; best suited for GPU acceleration using atomic operations [S3, S7, unofficial].
+ 
+ ## Background
+-Back-projection is the inverse of the Radon transform, forming the basis of analytical tomographic reconstruction methods like Filtered Back-Projection (FBP) [S5, unofficial][S7, unofficial]. It was historically implemented on CPUs and later optimized for GPUs using CUDA and OpenCL [S1, unofficial][S3, unofficial]. Recent developments focus on making back-projection fully differentiable for integration into deep learning pipelines, enabling end-to-end optimization of volume representations and camera parameters [S1, unofficial][S2, unofficial][S4, unofficial].
++Back-projection is the inverse process of the Radon transform, reconstructing an image from a sinogram by redistributing data along projection paths [S5, unofficial]. It is a direct method for CT reconstruction, contrasted with iterative methods in terms of memory usage and handling of limited projections [S10, unofficial]. The mathematical adjoint of the 3D→2D forward projection operation accumulates 2D Fourier-space projections into 3D reconstructions [S2, unofficial]. It is a core component of Filtered Back-Projection (FBP), where filtering is applied to emphasize edges and suppress artifacts before or during back-projection [S5, unofficial].
+ 
+ ## Sources
+@@ -183,5 +192,10 @@
+ [S4] HaouchatY/differentiable_xrt, https://github.com/HaouchatY/differentiable_xrt, fetched 2026-10-27 (unofficial)
+ [S5] imanfs/inverse-problems-CT-scans - GitHub, https://github.com/imanfs/inverse-problems-CT-scans, fetched 2026-10-27 (unofficial)
+-[S6] PDF Differentiable Forward Projector for X-ray Computed Tomography, https://differentiable.xyz/papers-2023/paper_48.pdf, fetched 2026-10-29 (unofficial)
+-[S7] Space-Time Tomographic Reconstruction of Deforming Objects, https://vccimaging.org/Publications/Zang2020Thesis/Zang2020Thesis.pdf, fetched 2026-10-30 (unofficial)
+-[S8] Gradient w.r.t Source/Detector Geometry, https://github.com/itu-biai/torchtomo, fetched 2026-10-27 (unofficial)+[S6] cicwi/flexTOMO, https://github.com/cicwi/flexTOMO, fetched 2026-10-27 (unofficial)
++[S7] Siddharthpo03/3D-Helical-CT-LSQR-Reconstruction, https://github.com/Siddharthpo03/3D-Helical-CT-LSQR-Reconstruction, fetched 2026-10-27 (unofficial)
++[S8] ayush-chauhan-1202/physics-aware-ct-reconstruction, https://github.com/ayush-chauhan-1202/physics-aware-ct-reconstruction, fetched 2026-10-27 (unofficial)
++[S9] PDF Differentiable Forward Projector for X-ray Computed Tomography, https://differentiable.xyz/papers-2023/paper_48.pdf, fetched 2026-10-29 (unofficial)
++[S10] Space-Time Tomographic Reconstruction of Deforming Objects, https://vccimaging.org/Publications/Zang2020Thesis/Zang2020Thesis.pdf, fetched 2026-10-30 (unofficial)
++[S11] GPU-Accelerated D2VR, https://doi.org/10.2312/vg/vg06/023-030, fetched 2026-10-26 (unofficial)
++[S12] ufo-kit/tofu, https://github.com/ufo-kit/tofu, fetched 2026-10-26 (unofficial)
++[S13] Inverse Rendering for Tomographic Volumetric Additive Manufacturing, https://zenodo.org/records/15737945, fetched 2026-10-26

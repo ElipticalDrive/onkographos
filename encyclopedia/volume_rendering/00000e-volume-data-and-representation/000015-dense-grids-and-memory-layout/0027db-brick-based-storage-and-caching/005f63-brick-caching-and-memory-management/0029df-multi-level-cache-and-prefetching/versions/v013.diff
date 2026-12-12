@@ -1,0 +1,215 @@
+--- v012.md
++++ v013.md
+@@ -4,107 +4,86 @@
+ 
+ ## Overview
+-Multi-Level Cache and Prefetching is a memory management strategy for interactive volume rendering that decouples data retrieval from the rendering loop using a hierarchical cache structure and background prefetching [S1, unofficial]. It solves the problem of high-latency remote data fetching (order of 100 ms) by ensuring that decompressed geometry and compressed chunks are available in local memory before they are needed [S1, unofficial]. It differs from sibling methods like [Brick Caching with LRU Replacement](879-brick-caching-with-lru-replacement.md) by explicitly managing four distinct tiers of storage (disk, compressed memory, decompressed memory, and slice ladders) with heap-aware dynamic sizing, rather than a single fixed pool [S1, unofficial]. It also differs from [Raymarching with LOD-based Brick Caching](5776-raymarching-with-lod-based-brick-caching.md) by focusing on chunk-level and slice-level locality for splat-based rendering rather than voxel block LODs [S1, unofficial].
++Multi-Level Cache and Prefetching is a memory management strategy for dense volume data that organizes cached resources into distinct tiers (compressed, decompressed, and fully decoded) to minimize remote fetch latency and disk I/O overhead. It distinguishes itself from sibling methods like [Brick Caching with LRU Replacement](879-brick-caching-with-lru-replacement.md) by explicitly separating storage formats (compressed vs. decompressed) and managing heap-aware dynamic resizing, while differing from [Raymarching with LOD-based Brick Caching](5776-raymarching-with-lod-based-brick-caching.md) by focusing on data loading efficiency rather than geometric simplification.
+ 
+ ## How it works
+-The method operates on a four-level cache hierarchy that stores data fetched via HTTP range requests from Zarr archives or similar chunked storage formats [S1, unofficial]. The system employs a background idle-time prefetcher to hide remote-fetch latency [S1, unofficial].
++**Inputs and Outputs:**
++*   **Input:** A sequence of volume data chunks (e.g., Zarr archives), user navigation events (orbit, slider playback), and system memory status.
++*   **Output:** Populated cache tiers (L0, L1, L2, S-cache) and prefetched data ready for rendering.
+ 
+-**Inputs and Outputs:**
+-*   **Input:** A sequence of view rays or slice planes requested by the user (orbit, slider playback) [S1, unofficial].
+-*   **Output:** Rendered pixels or updated slice views, with cache state updated to reflect accessed data [S1, unofficial].
++**Data Structures and Layout:**
++The method employs a four-level cache hierarchy [S1, unofficial]:
++1.  **L2 (Browser OPFS):** Persistent storage in the browser’s Origin Private File System. Fixed size of 2 GB. Stores compressed chunks.
++2.  **L1 (Compressed In-Memory):** In-memory storage for compressed chunks. Ceiling of 100 MB.
++3.  **L0 (Decompressed In-Memory):** In-memory storage for decompressed chunks. Ceiling of 200 MB.
++4.  **S-cache (Fully Decoded Slice Ladders):** Stores fully decoded slice data. Default size 128 MB, scalable up to 2 GB. Allows revisited slices to skip the chunk decoding path entirely.
+ 
+-**Data Structures:**
+-The cache consists of four tiers [S1, unofficial]: L2 (Disk Cache) is stored in the browser’s Origin Private File System (OPFS), has a fixed size of 2 GB, stores compressed chunks, and survives browser restarts [S1, unofficial]. L1 (Compressed Memory) stores compressed chunks in RAM with a 100 MB ceiling [S1, unofficial]. L0 (Decompressed Memory) stores decompressed chunks in RAM with a 200 MB ceiling [S1, unofficial]. S-cache (Slice Cache) stores fully decoded slice ladders, has a 128 MB default size that grows up to 2 GB, and allows revisited slices to skip the chunk path entirely [S1, unofficial].
+-
+-**Heap Awareness:**
+-The in-memory tiers (L0, L1, S-cache) are heap-aware [S1, unofficial]. When the available heap memory is tight, L0 and L1 shrink from their configured ceilings, while the S-cache grows with the heap from its 128 MB default up to 2 GB [S1, unofficial].
++**Heap-Aware Management:**
++The three in-memory tiers (L0, L1, S-cache) are heap-aware [S1, unofficial]:
++*   L0 and L1 shrink from their configured ceilings when system heap memory is tight.
++*   S-cache grows with available heap memory from its 128 MB default up to 2 GB.
+ 
+ **Numbered Steps:**
+-1.  **Request:** The renderer requests a data chunk or slice [S1, unofficial].
+-2.  **L0 Check:** Check if the decompressed chunk is in L0; if yes, use it [S1, unofficial].
+-3.  **L1 Check:** If not in L0, check if the compressed chunk is in L1; if yes, decompress it using WASM-accelerated Blosc/zstd codecs and place in L0, evicting from L1 if necessary [S1, unofficial].
+-4.  **L2 Check:** If not in L1, check if the compressed chunk is in L2 (OPFS); if yes, load into L1, then decompress to L0 [S1, unofficial].
+-5.  **Remote Fetch:** If not in L2, issue an HTTP range request to fetch the chunk; upon arrival, store in L2, then L1, then L0 [S1, unofficial].
+-6.  **S-cache Optimization:** If the request is for a full slice, check the S-cache; if the fully decoded slice ladder is present, use it directly, bypassing chunk-level fetching [S1, unofficial].
+-7.  **Prefetching:** Immediate prefetching requests the chunk on either side in the ordering after an on-disk hit or remote fetch [S1, unofficial]. Idle-time prefetching warms the adjacent slice to hide remote-fetch latency (order of 100 ms) during user orbit or slider playback [S1, unofficial].
++1.  **Fetch Request:** When a volume region is requested, the system checks the cache hierarchy.
++2.  **L2 Hit:** If the compressed chunk exists in L2 (OPFS), it is loaded into L1.
++3.  **L1 Hit:** If the compressed chunk exists in L1, it is decompressed (using Blosc/zstd in WebAssembly) and stored in L0.
++4.  **L0 Hit:** If the decompressed chunk exists in L0, it is used for rendering.
++5.  **S-cache Optimization:** If the requested data corresponds to a fully decoded slice ladder present in the S-cache, the chunk decoding path is skipped entirely.
++6.  **Remote Fetch:** If the data is not in L2, an HTTP range request is issued to fetch the chunk. The fetched data is stored in L2, then L1, then L0.
++7.  **Prefetching (On-Disk/Remote Hit):** After an on-disk hit or a remote fetch, a prefetcher requests the chunk on either side in the data ordering [S1, unofficial].
++8.  **Idle-Time Prefetching:** During user orbit or slider playback, an idle-time prefetcher warms the adjacent slice to hide remote-fetch latency (order of 100 ms) [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-# Cache tiers: L0 (decompressed), L1 (compressed), L2 (disk/OPFS), S_CACHE (slice ladders)
+-L0 = {}  # max 200 MB
+-L1 = {}  # max 100 MB
+-L2 = {}  # fixed 2 GB
+-S_CACHE = {} # max 2 GB, default 128 MB
++def get_volume_data(chunk_id, heap_status):
++    # Check S-cache first for fully decoded slice ladders
++    if chunk_id in S_cache:
++        return S_cache[chunk_id]
+ 
+-def decompress_chunk(compressed_bytes):
+-    # Uses WASM-accelerated Blosc/zstd codecs [S1, unofficial]
+-    # Exact codec parameters not given in sources [G]
+-    return decompress_blosc_zstd(compressed_bytes)
+-
+-def load_from_opfs(chunk_id):
+-    # Reads compressed chunk from browser's Origin Private File System [S1, unofficial]
+-    return read_file_from_opfs(chunk_id)
+-
+-def fetch_remote(chunk_id):
+-    # Issues HTTP range request to fetch chunk [S1, unofficial]
+-    return http_get_range_request(chunk_id)
+-
+-def async_fetch(chunk_id):
+-    # Background thread fetches chunk without blocking renderer [S1, unofficial]
+-    threading.Thread(target=fetch_and_cache, args=(chunk_id,)).start()
+-
+-def get_data(request):
+-    chunk_id = request.chunk_id
+-    slice_id = request.slice_id
+-
+-    # 6. S-cache Optimization: If request is for a full slice, check S-cache
+-    if slice_id is not None and slice_id in S_CACHE:
+-        return S_CACHE[slice_id]
+-
+-    # 1. Check L0 (Decompressed)
++    # Check L0 (Decompressed In-Memory)
+     if chunk_id in L0:
+         return L0[chunk_id]
+ 
+-    # 2. Check L1 (Compressed)
++    # Check L1 (Compressed In-Memory)
+     if chunk_id in L1:
+-        decompressed = decompress_chunk(L1[chunk_id])
+-        L0[chunk_id] = decompressed
+-        manage_heap_pressure()
+-        return decompressed
++        decompressed_data = decompress(L1[chunk_id])
++        L0[chunk_id] = decompressed_data
++        manage_heap_limits(L0, L1, S_cache, heap_status)
++        return decompressed_data
+ 
+-    # 3. Check L2 (Disk/OPFS)
++    # Check L2 (Browser OPFS)
+     if chunk_id in L2:
+-        compressed = load_from_opfs(chunk_id)
+-        L1[chunk_id] = compressed
+-        return get_data(request) # Retry to L1 -> L0
++        compressed_data = load_from_opfs(chunk_id)
++        L1[chunk_id] = compressed_data
++        manage_heap_limits(L0, L1, S_cache, heap_status)
++        # Proceed to decompress step
++        decompressed_data = decompress(compressed_data)
++        L0[chunk_id] = decompressed_data
++        return decompressed_data
+ 
+-    # 4. Remote Fetch
+-    compressed = fetch_remote(chunk_id)
+-    L2[chunk_id] = compressed
+-    L1[chunk_id] = compressed
+-    decompressed = decompress_chunk(compressed)
+-    L0[chunk_id] = decompressed
++    # Remote Fetch
++    compressed_data = fetch_remote(chunk_id)
++    L2[chunk_id] = compressed_data
++    L1[chunk_id] = compressed_data
++    decompressed_data = decompress(compressed_data)
++    L0[chunk_id] = decompressed_data
++    
++    # Trigger prefetching
++    prefetch_adjacent_chunks(chunk_id)
++    
++    return decompressed_data
+ 
+-    # 7. Prefetching: Immediate
+-    prefetch_neighbors(chunk_id)
++def manage_heap_limits(L0, L1, S_cache, heap_status):
++    if heap_status == "tight":
++        # Shrink L0 and L1 from their ceilings
++        L0.shrink_to_fit()
++        L1.shrink_to_fit()
++    else:
++        # Grow S-cache with heap
++        S_cache.grow_with_heap()
+ 
+-    return decompressed
+-
+-def prefetch_neighbors(chunk_id):
+-    # After on-disk hit or remote fetch, requests chunk on either side in ordering [S1, unofficial]
+-    left_id = get_neighbor_chunk_id(chunk_id, direction=-1)
+-    right_id = get_neighbor_chunk_id(chunk_id, direction=1)
+-    async_fetch(left_id)
+-    async_fetch(right_id)
+-
+-def idle_prefetch():
+-    # Warms adjacent slice during orbit/slider playback to hide ~100 ms latency [S1, unofficial]
+-    current_slice = get_current_slice_id()
+-    next_slice = get_adjacent_slice_id(current_slice, direction=1)
+-    async_fetch(next_slice)
+-
+-def manage_heap_pressure():
+-    # Shrinks L0 and L1 ceilings when heap is tight, grows S-cache up to 2 GB [S1, unofficial]
+-    # Exact eviction policy not given in sources [G]
+-    pass
++def prefetch_adjacent_chunks(current_chunk_id):
++    # Request chunk on either side in the ordering
++    prefetch_chunk(current_chunk_id - 1)
++    prefetch_chunk(current_chunk_id + 1)
+ ```
+ 
+@@ -117,7 +96,8 @@
+ *   **Remote Fetch Latency:** Order of 100 ms [S1, unofficial].
+ 
+-**Edge Cases:**
+-*   **Heap Pressure:** If heap memory is insufficient, L0 and L1 ceilings shrink dynamically, potentially causing more frequent recompression or re-fetching [S1, unofficial].
+-*   **Mobile Memory:** Rendering budgets are clamped to mobile memory limits, which may affect cache sizes or prefetch aggressiveness [S1, unofficial].
++**Edge Cases and Pitfalls:**
++*   **Heap Pressure:** If system heap memory is tight, L0 and L1 must shrink, potentially causing cache misses for previously decompressed data. The implementation must handle eviction gracefully.
++*   **Latency Hiding:** Remote fetch latency is significant (~100 ms). Idle-time prefetching is critical to hide this latency during user interaction.
++*   **Data Encoding:** Data is encoded using Zarr archives with semantic encoding (8 semantic types) and a width-aware Blosc-zstd level9 policy. Byte shuffle is used for multi-byte integer codes, and no shuffle for single-byte codes and floating-point arrays [S1, unofficial].
+ 
+ ## Subtopics
+@@ -130,20 +110,20 @@
+ 
+ ### [Dataset Prefetching](14225-dataset-prefetching.md)
+-Dataset Prefetching is a technique that decouples data retrieval from the rendering loop by running a background thread to prefetch batches into a queue. It solves the problem of CPU-bound data loading stalling the GPU by ensuring that volume data is available in memory before it is needed for rendering. Unlike sibling methods that focus on spatial caching hierarchies (e.g., [VxlSlabColumn Priority Cache](4742-vxlslabcolumn-priority-cache.md) or [Rolling 3-Row Slab Cache](4747-rolling-3-row-slab-cache.md)), this method focuses on temporal overlap of I/O and computation.
++Dataset Prefetching runs a background thread to prefetch batches into a queue for asynchronous data loading. It decouples data retrieval from the rendering loop, differing from sibling methods that focus on spatial caching hierarchies (e.g., [VxlSlabColumn Priority Cache](4742-vxlslabcolumn-priority-cache.md) or [Rolling 3-Row Slab Cache](4747-rolling-3-row-slab-cache.md)) by focusing on temporal overlap of I/O and computation.
+ 
+ ### Page Table and Cache Management
+-This variant manages the multi-resolution page directory, page table cache, and block cache using LRU/MRU schemes, where updates are initiated by cache misses reported by the ray-caster [S2]. On a cache miss, the CPU first checks if the required block is resident in the CPU block cache (a larger version in CPU memory of the GPU block cache) [S2]. If the block is in the CPU block cache, it is downloaded into the GPU block cache, and the page directory and page table cache are updated accordingly [S2]. If the block is not in the CPU block cache, a request for the 3D volume data block is issued asynchronously to the volume data construction stage [S2]. The download of block data and page table updates are deferred until the constructed block arrives [S2].
++Management of the multi-resolution page directory, page table cache, and block cache using LRU/MRU schemes, where updates are initiated by cache misses reported by the ray-caster [S2]. On a cache miss, the CPU first checks if the required block is resident in the CPU block cache (a larger version in CPU memory of the GPU block cache). If the block is in the CPU block cache, it is downloaded into the GPU block cache, and the page directory and page table cache are updated accordingly. If the block is not in the CPU block cache, a request for the 3D volume data block is issued asynchronously to the volume data construction stage. The download of block data and page table updates are deferred until the constructed block arrives [S2].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Cache hit time is O(1) for memory tiers (L0/L1) [S1, unofficial]. Disk hit (L2) is O(1) for access but involves I/O latency [S1, unofficial]. Remote fetch is O(Latency), where latency is ~100 ms [S1, unofficial]. Prefetching overlaps I/O with computation, effectively hiding latency during interactive navigation [S1, unofficial].
+-*   **Memory Complexity:** Total memory usage is bounded by the sum of cache ceilings (L0 + L1 + S-cache) plus OPFS usage (L2) [S1, unofficial]. Max in-memory usage is approximately 400 MB (L0+L1) + 2 GB (S-cache) = 2.4 GB, plus 2 GB on disk [S1, unofficial].
++*   **Time Complexity:** Cache hits are O(1). Remote fetches are O(1) but with high constant latency (~100 ms). Prefetching aims to hide this latency.
++*   **Memory Complexity:** Total cache size is bounded by L2 (2 GB) + L1 (100 MB) + L0 (200 MB) + S-cache (up to 2 GB). The in-memory tiers (L0, L1, S-cache) are dynamic based on heap availability.
+ *   **Measured Performance:** The architecture is designed to hide remote-fetch latency (order of 100 ms) during user orbit or slider playback [S1, unofficial].
+-*   **Strengths:** High responsiveness for interactive web-based visualization; efficient use of browser storage (OPFS); adaptive to memory constraints [S1, unofficial].
+-*   **Limitations:** Dependent on HTTP range request support; performance degrades if heap memory is severely constrained; complex cache coherence management between tiers [S1, unofficial].
+-*   **When to Use:** Interactive web visualization of large, chunked scientific datasets (e.g., microscopy, Gaussian splats) [S1, unofficial].
+-*   **When Not to Use:** Offline batch rendering where data is already in memory; environments without HTTP range request support; systems with extremely low memory where even the minimum cache footprint is prohibitive [S1, unofficial].
++*   **Strengths:** Efficient use of persistent storage (OPFS), dynamic memory management, and effective latency hiding through prefetching.
++*   **Limitations:** Complexity of managing multiple cache tiers and heap-aware resizing. Dependency on browser capabilities (OPFS, WebAssembly).
++*   **When to Use:** Interactive web-based visualization of large multidimensional scientific data where network latency is a bottleneck.
++*   **When Not to Use:** Applications with strict memory constraints that cannot accommodate the multi-tier cache overhead, or environments without WebAssembly support.
+ 
+ ## Background
+-The Multi-Level Cache and Prefetching architecture was introduced in the Luxar viewer for interactive web visualization of multidimensional scientific data, specifically Gaussian splatting for microscopy [S1, unofficial]. It leverages browser-native storage (OPFS) and WebAssembly for decompression to enable scalable interactive viewing of large datasets in the browser [S1, unofficial]. The approach was developed to address the challenges of loading and rendering massive volumetric datasets over the web with low latency [S1, unofficial].
++The Multi-Level Cache and Prefetching method was introduced in the Luxar viewer for Gaussian splatting and scalable interactive web visualization of multidimensional scientific data [S1, unofficial]. It addresses the challenges of loading and rendering large volumes of splat data in a web browser environment, leveraging HTTP range requests and browser-native storage APIs.
+ 
+ ## Sources

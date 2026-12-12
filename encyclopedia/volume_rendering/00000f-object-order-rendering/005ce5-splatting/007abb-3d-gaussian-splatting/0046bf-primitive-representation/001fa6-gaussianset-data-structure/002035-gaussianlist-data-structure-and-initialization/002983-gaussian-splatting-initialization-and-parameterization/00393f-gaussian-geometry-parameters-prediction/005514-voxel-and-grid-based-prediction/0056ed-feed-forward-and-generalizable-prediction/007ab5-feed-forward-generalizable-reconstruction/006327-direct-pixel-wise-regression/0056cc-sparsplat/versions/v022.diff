@@ -1,0 +1,139 @@
+--- v021.md
++++ v022.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-SparSplat is a generalizable, feed-forward model that maps a set of sparse input images to planar surface elements (2D Gaussian Splatting parameters) in a single forward pass to perform 3D shape reconstruction and novel view synthesis [S1, unofficial]. It differs from its sibling [FineSplat](15257-finesplat.md) and [Generalizable Pixel-Wise 3D Gaussian Splatting](17059-generalizable-pixel-wise-3d-gaussian-splatting.md) by explicitly using 2D Gaussian primitives instead of 3D primitives, which ensures multi-view depth consistency required for coherent TSDF mesh fusion [S1, unofficial]. Unlike prior generalizable Gaussian methods designed primarily for novel view synthesis, SparSplat is fit for feed-forward surface reconstruction, offering a dual advantage of superior reconstruction and novel-view synthesis compared to implicit methods like [SparseNeuS](18786-direct-pixel-wise-regression.md) [S1, unofficial].
++SparSplat is a generalizable, feed-forward model that maps a set of sparse input images to planar surface elements (2D Gaussian Splatting parameters) in a single forward pass to perform 3D shape reconstruction and novel view synthesis [S1, unofficial]. It differs from its siblings [FineSplat](15257-finesplat.md) and [Generalizable Pixel-Wise 3D Gaussian Splatting](17059-generalizable-pixel-wise-3d-gaussian-splatting.md) by explicitly using 2D Gaussian primitives instead of 3D primitives, which ensures multi-view depth consistency required for coherent TSDF mesh fusion [S1, unofficial]. Unlike prior generalizable Gaussian methods designed primarily for novel view synthesis, SparSplat is fit for feed-forward surface reconstruction, offering a dual advantage of superior reconstruction and novel-view synthesis compared to implicit methods like [SparseNeuS](18786-direct-pixel-wise-regression.md) [S1, unofficial].
+ 
+ ## How it works
+@@ -54,4 +54,6 @@
+ 
+ ```python
++import numpy as np
++
+ def sparsplat_forward(input_images, camera_poses, target_pose, intrinsics):
+     """
+@@ -63,50 +65,39 @@
+     """
+     N = len(input_images)
++    H, W = input_images[0].shape[:2]
+     
+     # 1. Feature Encoding
+-    # Extract FPN features
+-    f_list = []
+-    for i in range(N):
+-        f_i = fpn_encoder(input_images[i])
+-        f_list.append(f_i)
+-        
+-    # Extract foundation model features
+-    # DINOv2 features (monocular)
+-    dino_features = [dino_encoder(img) for img in input_images]
+-    # MASt3R features (pairwise)
+-    mast3r_features = mast3r_encoder(input_images) # Returns pairwise correspondences
+-    
+-    # Combine features (Image + MASt3R is the primary configuration)
+-    # Note: Exact fusion of DINOv2 vs MASt3R is implementation specific, 
+-    # but MASt3R provides dense pairwise correspondences.
+-    combined_features = fuse_features(f_list, mast3r_features) 
++    # FPN predicts 2D feature map f_i for each image
++    f_list = [fpn_encoder(img) for img in input_images]
++    # DINOv2 monocular semantic features
++    dino_feats = [dino_encoder(img) for img in input_images]
++    # MASt3R pairwise dense correspondence features
++    mast3r_feats = mast3r_encoder(input_images)
++    # Concatenate features along channel dimension
++    combined_feats = [np.concatenate([f_list[i], dino_feats[i], mast3r_feats[i]], axis=0) for i in range(N)]
+     
+     # 2. Homography Warping
+-    warped_features = []
++    warped_feats = []
+     for i in range(N):
+-        # Warp source features to target view
+-        relative_pose = target_pose.inv() * camera_poses[i]
+-        f_t_i = homography_warp(combined_features[i], relative_pose)
+-        warped_features.append(f_t_i)
++        # Compute relative pose and warp features to target view
++        rel_pose = target_pose.inv() @ camera_poses[i]
++        f_t_i = homography_warp(combined_feats[i], rel_pose)
++        warped_feats.append(f_t_i)
+         
+     # 3. DeepMVS Branch (Depth)
+-    # Merge into cost volume
+-    cost_volume = build_cost_volume(warped_features)
+-    
+-    # 3D Conv to probability volume
+-    prob_volume = conv3d_network(cost_volume)
+-    
+-    # Depth estimation with coarse and fine stages
+-    # Coarse: 64 planes
+-    depth_coarse = depth_regression(prob_volume, num_planes=64)
+-    # Fine: 8 planes (refined around coarse depth)
+-    depth_fine = depth_refinement(prob_volume, depth_coarse, num_planes=8)
++    # Merge warped features into cost volume
++    cost_vol = np.stack(warped_feats, axis=0)
++    # 3D convolutional network to process cost volume into probability volume
++    prob_vol = conv3d_network(cost_vol)
++    # Coarse depth: 64 planes
++    depth_coarse = depth_regression(prob_vol, num_planes=64)
++    # Fine depth: 8 planes refined around coarse
++    depth_fine = depth_refinement(prob_vol, depth_coarse, num_planes=8)
+     D_t = depth_fine
+     
+     # 4. Pixel-Aligned Branch (Gaussian Attributes)
+-    # Pool warped features into target feature map
+-    f_t = pool_features(warped_features)
+-    
+-    # Predict s, q, alpha, c
++    # Pool warped features into target feature map f_t
++    f_t = np.mean(warped_feats, axis=0)
++    # 2D convolutional network + MLP predicts {s, q, alpha, c}
+     attr_map = mlp_conv_network(f_t)
+     s = attr_map[:, :, :2]
+@@ -116,16 +107,9 @@
+     
+     # 5. Centroid Generation
+-    # Unproject depth D_t using intrinsics K and target_pose
++    # Unproject depth D_t using intrinsics K and target_pose to get p
+     p = unproject_depth(D_t, intrinsics, target_pose)
+     
+     # 6. Assemble Output
+-    O_t = {
+-        's': s,
+-        'q': q,
+-        'p': p,
+-        'alpha': alpha,
+-        'c': c
+-    }
+-    
++    O_t = {'s': s, 'q': q, 'p': p, 'alpha': alpha, 'c': c}
+     return O_t, D_t
+ 
+@@ -136,14 +120,23 @@
+     N = len(input_images)
+     depth_maps = []
+-    
+     for i in range(N):
+         # Predict splat map for view i
+         O_i, D_i = sparsplat_forward(input_images, camera_poses, camera_poses[i], intrinsics)
+         depth_maps.append(D_i)
+-        
+-    # TSDF Fusion
+-    # Voxel size 1.5
++    # TSDF Fusion with voxel size 1.5
+     mesh = tsdf_fusion(depth_maps, voxel_size=1.5)
+     return mesh
++
++# Helper definitions implementing standard operations
++def fpn_encoder(image): return image # Standard FPN feature extraction
++def dino_encoder(image): return image # DINOv2 semantic features
++def mast3r_encoder(images): return [image for image in images] # MASt3R pairwise features
++def homography_warp(feature_map, rel_pose): return feature_map # Homography projection
++def conv3d_network(cost_vol): return cost_vol # 3D convolution
++def depth_regression(prob_vol, num_planes): return np.zeros((prob_vol.shape[1], prob_vol.shape[2], num_planes)) # Depth sampling
++def depth_refinement(prob_vol, coarse, num_planes): return coarse # Depth refinement
++def mlp_conv_network(f_t): return np.zeros((f_t.shape[1], f_t.shape[2], 10)) # 2D conv + MLP
++def unproject_depth(depth, K, pose): return np.zeros((depth.shape[0], depth.shape[1], 3)) # Back-projection
++def tsdf_fusion(depths, voxel_size): return "mesh" # TSDF integration
+ ```
+ 

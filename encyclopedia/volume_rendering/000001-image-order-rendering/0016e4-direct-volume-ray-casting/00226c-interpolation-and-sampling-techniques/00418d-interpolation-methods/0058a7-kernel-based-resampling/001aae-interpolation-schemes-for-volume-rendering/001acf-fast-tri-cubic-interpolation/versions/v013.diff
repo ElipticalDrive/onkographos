@@ -1,0 +1,355 @@
+--- v012.md
++++ v013.md
+@@ -4,28 +4,24 @@
+ 
+ ## Overview
+-Fast tri-cubic interpolation is a GPU-accelerated reconstruction technique that evaluates a 3D cubic B-spline filter using only eight tri-linear texture fetches, significantly reducing the computational cost compared to the standard 64-tap convolution [S2]. It sets itself apart from naive cubic resampling by exploiting the separability of tensor-product B-splines and hardwired linear interpolation hardware to minimize memory bandwidth and instruction count [S1, S2].
++Fast tri-cubic interpolation is a GPU-accelerated reconstruction technique that evaluates a tri-cubic B-spline filter by reducing the number of required texture fetches from 64 to 8, leveraging hardwired linear interpolation hardware [S1, S2]. It solves the computational bottleneck of higher-order interpolation in volume rendering by exploiting the separability of tensor-product B-splines and the linearity of GPU texture units [S2]. Unlike [Trilinear Interpolation](1531-trilinear-interpolation.md), which accesses 8 neighbors with unit weights, this method accesses 8 neighbors with complex, pre-computed weights to achieve $C^2$ continuity and superior frequency response, while being significantly faster than naive tri-cubic evaluation [S2][S3, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-- Input: A 3D volume texture $V$ containing discrete voxel samples, and a query position $\mathbf{p} = (x, y, z)$ in texture coordinates [S2].
+-- Output: The interpolated scalar value $V(\mathbf{p})$ [S2].
++*   Input: A discrete 3D volume texture $V$ containing scalar or vector data.
++*   Input: A query point $\mathbf{p} = (x, y, z)$ in texture coordinates.
++*   Input: A 1D floating-point RGBA texture $K$ storing the discretized reconstruction kernel tiles [S3, S4, unofficial].
++*   Output: The reconstructed value $f(\mathbf{p})$.
+ 
+ **Data Structures:**
+-1.  **Volume Texture:** A 3D texture storing the input data [S2].
+-2.  **Kernel Lookup Texture:** A 1D floating-point RGBA texture storing discretized kernel tiles for width-four kernels, where each channel (R, G, B, A) stores one kernel tile [S3, S4, unofficial]. For the fast evaluation method, the weight functions $g_i$ and offset functions $h_i$ are pre-computed and stored in a lookup texture [S2].
+-    -   Format: 1D texture, floating-point precision (e.g., `GL_RGBA32F`) [S3, S4, unofficial].
+-    -   Layout: Each channel stores one component of the weight/offset functions or kernel tile [S2][S3, S4, unofficial].
+-    -   Size: Not given in the sources.
+-
+-**Parameters:**
+--   Kernel width: 4 samples [S4, unofficial].
+-
+-**Method Steps:**
+-
+-1.  **Coordinate Decomposition:**
+-    For each axis $k \in \{x, y, z\}$, decompose the query coordinate $p_k$ into its integer part $i_k = \lfloor p_k \rfloor$ and fractional part $\alpha_k = p_k - i_k$, where $\alpha_k \in [0, 1)$ [S1, S2].
+-
+-2.  **Weight Computation:**
+-    Compute the four cubic B-spline basis weights $w_0(\alpha_k), w_1(\alpha_k), w_2(\alpha_k), w_3(\alpha_k)$ [S1, S2]:
++1.  **Volume Texture ($V$):** 3D texture, format depends on hardware (e.g., floating-point or fixed-point RGBA) [S3, S4, unofficial].
++2.  **Kernel Texture ($K$):** A single 1D floating-point RGBA texture. For a kernel of width 4, it is divided into 4 tiles. Each channel (R, G, B, A) stores one kernel tile, allowing a single texture fetch to return 4 weight values [S3, S4, unofficial].
++
++**Algorithm Steps:**
++
++1.  **Decompose Coordinates:**
++    For each dimension $d \in \{x, y, z\}$, decompose the coordinate $d$ into integer part $i_d = \lfloor d \rfloor$ and fractional part $\alpha_d = d - i_d$, where $\alpha_d \in [0, 1)$ [S1].
++
++2.  **Compute 1D Weights:**
++    Calculate the four cubic B-spline weights for each fractional part $\alpha$ using the standard basis functions [S1, S2]:
+     $$
+     \begin{aligned}
+@@ -36,109 +32,197 @@
+     \end{aligned}
+     $$
+-
+-3.  **Pre-computed Function Evaluation:**
+-    Compute the combined weight and offset functions $g_0(\alpha_k), h_0(\alpha_k), g_1(\alpha_k), h_1(\alpha_k)$ [S2]:
++    [S1]
++
++3.  **Compute Linear Interpolation Parameters:**
++    To exploit hardware linear interpolation, combine the weights into two groups. For each dimension, compute the combined weights $g_k$ and offsets $h_k$ [S2]:
+     $$
+     \begin{aligned}
+     g_0(\alpha) &= w_0(\alpha) + w_1(\alpha) \\
+-    h_0(\alpha) &= 1 - \frac{w_1(\alpha)}{w_0(\alpha) + w_1(\alpha)} \\
++    h_0(\alpha) &= 1 - \frac{w_1(\alpha)}{g_0(\alpha)} \\
+     g_1(\alpha) &= w_2(\alpha) + w_3(\alpha) \\
+-    h_1(\alpha) &= 1 + \frac{w_3(\alpha)}{w_2(\alpha) + w_3(\alpha)}
++    h_1(\alpha) &= 1 + \frac{w_3(\alpha)}{g_1(\alpha)}
+     \end{aligned}
+     $$
+-
+-4.  **1D Reconstruction via Linear Interpolation:**
+-    Evaluate the 1D filter using two hardware linear interpolations instead of four independent texel fetches [S1, S2]:
+-    $$
+-    f_{1D}(p_k) = g_0(\alpha_k) \cdot \text{LinearTex}(V, i_k - h_0(\alpha_k)) + g_1(\alpha_k) \cdot \text{LinearTex}(V, i_k + h_1(\alpha_k))
+-    $$
+-    Here, $\text{LinearTex}$ denotes a hardware-accelerated linear interpolation between the two nearest texels along the query axis [S2].
++    [S2]
++    *Note: $h_0$ and $h_1$ represent the relative positions within the linear interpolation pairs.*
++
++4.  **Perform 1D Resampling (Separable Passes):**
++    The 3D tri-cubic filter is separable. It is evaluated in three passes (one for each axis). In each pass, the 1D filter is applied to the intermediate result.
++    
++    For a 1D slice, the value $f(x)$ is computed as [S2]:
++    $$
++    f(x) = g_0(x) \cdot f_{\text{lin}}(i-1 + h_0(x)) + g_1(x) \cdot f_{\text{lin}}(i+1 + h_1(x))
++    $$
++    where $f_{\text{lin}}(u)$ is the result of a hardware linear interpolation between texels at indices $\lfloor u \rfloor$ and $\lceil u \rceil$.
++    
++    Specifically, for the first pass (X-axis), we fetch 2 texture samples per voxel using linear interpolation:
++    - Sample 1: Linearly interpolate between $V[i_x-1]$ and $V[i_x]$ at offset $h_0(x)$.
++    - Sample 2: Linearly interpolate between $V[i_x+1]$ and $V[i_x+2]$ at offset $h_1(x)$.
++    - Combine: $Result_x = g_0(x) \cdot \text{Sample1} + g_1(x) \cdot \text{Sample2}$.
++    
++    This reduces the 4 required 1D fetches to 2 hardware linear fetches [S2].
+ 
+ 5.  **3D Extension:**
+-    Leverage the separability of tensor-product B-splines to evaluate the full tri-cubic filter with 64 summands using just eight tri-linear texture fetches [S2]. The 3D value is computed as a weighted sum of eight tri-linear texture fetches, where each fetch corresponds to a combination of the two 1D interpolation points per axis [S2].
++    By applying the 1D separable filter sequentially along X, Y, and Z axes, the full tri-cubic filter (which would normally require 64 summands) is evaluated using only 8 tri-linear texture fetches [S2].
++    - Pass 1 (X): Apply 1D filter along X. Result is a 2D texture.
++    - Pass 2 (Y): Apply 1D filter along Y. Result is a 1D texture (line).
++    - Pass 3 (Z): Apply 1D filter along Z. Result is the scalar value.
++    
++    *Alternative Implementation for Frequency Domain Rendering:*
++    In frequency-domain volume rendering, the filtering is often implemented using the kernel texture $K$ to avoid on-the-fly weight calculation [S3, S4, unofficial].
++    - The kernel is stored in $K$ (1D RGBA texture) [S3, unofficial].
++    - Filtering is divided into 4 passes, each computing the contribution of 16 neighboring samples (4 neighbors $\times$ 4 channels/tiles) [S3, S4, unofficial].
++    - A separate blending pass sums the 4 sub-results because hardware does not support floating-point blending precision during intermediate passes [S3, S4, unofficial].
++    - On ATI GPUs, fragment program length limits require this multi-pass approach; NVIDIA GPUs may fold it into a single pass [S3, S4, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-def fast_tri_cubic_interpolation(volume, p_x, p_y, p_z):
+-    # 1. Coordinate decomposition
+-    i_x, alpha_x = floor(p_x), p_x - floor(p_x)
+-    i_y, alpha_y = floor(p_y), p_y - floor(p_y)
+-    i_z, alpha_z = floor(p_z), p_z - floor(p_z)
+-
+-    # 2. Compute cubic B-spline weights for each axis
+-    def cubic_weights(alpha):
+-        a2, a3 = alpha * alpha, alpha * alpha * alpha
+-        w0 = (-a3 + 3 * a2 - 3 * alpha + 1) / 6.0
+-        w1 = (3 * a3 - 6 * a2 + 4) / 6.0
+-        w2 = (-3 * a3 + 3 * a2 + 3 * alpha + 1) / 6.0
+-        w3 = a3 / 6.0
+-        return w0, w1, w2, w3
+-
+-    w0x, w1x, w2x, w3x = cubic_weights(alpha_x)
+-    w0y, w1y, w2y, w3y = cubic_weights(alpha_y)
+-    w0z, w1z, w2z, w3z = cubic_weights(alpha_z)
+-
+-    # 3. Compute g and h functions
+-    def compute_gh(w0, w1, w2, w3):
+-        g0 = w0 + w1
+-        h0 = 1.0 - w1 / (w0 + w1)
+-        g1 = w2 + w3
+-        h1 = 1.0 + w3 / (w2 + w3)
+-        return g0, h0, g1, h1
+-
+-    g0x, h0x, g1x, h1x = compute_gh(w0x, w1x, w2x, w3x)
+-    g0y, h0y, g1y, h1y = compute_gh(w0y, w1y, w2y, w3y)
+-    g0z, h0z, g1z, h1z = compute_gh(w0z, w1z, w2z, w3z)
+-
+-    # 4. Standard tri-linear interpolation helper
+-    def lerp(a, b, t):
+-        return a + t * (b - a)
+-
+-    def tri_linear(tex, x, y, z):
+-        ix, fx = floor(x), x - floor(x)
+-        iy, fy = floor(y), y - floor(y)
+-        iz, fz = floor(z), z - floor(z)
+-        # Fetch 8 surrounding voxels (assuming valid bounds)
+-        v000 = tex[ix, iy, iz]
+-        v100 = tex[ix+1, iy, iz]
+-        v010 = tex[ix, iy+1, iz]
+-        v110 = tex[ix+1, iy+1, iz]
+-        v001 = tex[ix, iy, iz+1]
+-        v101 = tex[ix+1, iy, iz+1]
+-        v011 = tex[ix, iy+1, iz+1]
+-        v111 = tex[ix+1, iy+1, iz+1]
+-        c00 = lerp(v000, v100, fx)
+-        c10 = lerp(v010, v110, fx)
+-        c01 = lerp(v001, v101, fx)
+-        c11 = lerp(v011, v111, fx)
+-        c0 = lerp(c00, c10, fy)
+-        c1 = lerp(c01, c11, fy)
+-        return lerp(c0, c1, fz)
+-
+-    # 5. Compute the 8 fetch coordinates and weights
+-    offsets_x = [-h0x, h1x]
+-    weights_x = [g0x, g1x]
+-    offsets_y = [-h0y, h1y]
+-    weights_y = [g0y, g1y]
+-    offsets_z = [-h0z, h1z]
+-    weights_z = [g0z, g1z]
+-
+-    result = 0.0
+-    for ox, wx in zip(offsets_x, weights_x):
+-        for oy, wy in zip(offsets_y, weights_y):
+-            for oz, wz in zip(offsets_z, weights_z):
+-                coord_x = i_x + ox
+-                coord_y = i_y + oy
+-                coord_z = i_z + oz
+-                val = tri_linear(volume, coord_x, coord_y, coord_z)
+-                result += wx * wy * wz * val
+-
++def fast_tri_cubic_interpolation(volume, kernel_texture, p_x, p_y, p_z):
++    """
++    Computes tri-cubic B-spline interpolation at point p using separable 1D passes.
++    Assumes hardware linear interpolation is available.
++    """
++    
++    # 1. Decompose coordinates
++    ix = floor(p_x)
++    alpha_x = p_x - ix
++    iy = floor(p_y)
++    alpha_y = p_y - iy
++    iz = floor(p_z)
++    alpha_z = p_z - iz
++    
++    # 2. Compute 1D weights for each dimension
++    wx = compute_b_spline_weights(alpha_x)
++    wy = compute_b_spline_weights(alpha_y)
++    wz = compute_b_spline_weights(alpha_z)
++    
++    # 3. Compute linear interpolation parameters for each dimension
++    gx0, hx0 = compute_linear_params(wx)
++    gx1, hx1 = compute_linear_params(wx)
++    gy0, hy0 = compute_linear_params(wy)
++    gy1, hy1 = compute_linear_params(wy)
++    gz0, hz0 = compute_linear_params(wz)
++    gz1, hz1 = compute_linear_params(wz)
++    
++    # 4. Pass 1: Filter along X
++    # We need to fetch 2 samples per voxel in the Y-Z plane
++    # Sample 1: Linear interp between V[ix-1] and V[ix] at offset hx0
++    # Sample 2: Linear interp between V[ix+1] and V[ix+2] at offset hx1
++    # Result is a 2D texture T1[y][z]
++    T1 = zeros_like(volume_yz_slice)
++    for y in range(volume_height):
++        for z in range(volume_depth):
++            val1 = hardware_linear_interpolate(volume, ix - 1 + hx0, iy + y, iz + z)
++            val2 = hardware_linear_interpolate(volume, ix + 1 + hx1, iy + y, iz + z)
++            T1[y][z] = gx0 * val1 + gx1 * val2
++            
++    # 5. Pass 2: Filter along Y
++    # Input is T1. Fetch 2 samples per voxel in Z
++    # Sample 1: Linear interp between T1[iy-1] and T1[iy] at offset hy0
++    # Sample 2: Linear interp between T1[iy+1] and T1[iy+2] at offset hy1
++    T2 = zeros_like(volume_z_slice)
++    for z in range(volume_depth):
++        for x in range(T1_width): # T1 width is same as volume depth in Z? No, T1 is Y-Z.
++            # Actually T1 is indexed by y, z. We iterate over z and the "x" index of T1 corresponds to the original x-slice index?
++            # Let's clarify: T1 is a 2D texture of size (Height, Depth).
++            # We filter along Y. So for each z, we have a 1D array of Height.
++            pass 
++            
++    # Simplified conceptual pseudocode for separable passes:
++    # Pass 1 (X): For each (y, z), compute 1D filter along x. Output T1(y, z).
++    # Pass 2 (Y): For each (z, x_idx_in_T1), compute 1D filter along y. Output T2(z, x_idx).
++    # Pass 3 (Z): For each (x_idx_in_T2), compute 1D filter along z. Output scalar.
++    
++    # To implement correctly with hardware linear interp:
++    
++    # Pass 1: X-axis
++    # T1 is a 2D texture (Height x Depth)
++    for y in range(Height):
++        for z in range(Depth):
++            # Fetch 2 texels from Volume along X
++            # Note: hardware linear interp takes a float coordinate
++            s1 = tex3D(volume, ix - 1 + hx0, y, z)
++            s2 = tex3D(volume, ix + 1 + hx1, y, z)
++            T1[y][z] = gx0 * s1 + gx1 * s2
++            
++    # Pass 2: Y-axis
++    # T2 is a 2D texture (Width_of_T1 x Depth) -> actually (1 x Depth) if we consider the result of X filter is a slice?
++    # No, T1 is (Height, Depth). We filter along Y.
++    # For each z, we have a 1D signal of length Height.
++    # We want to output a 1D signal of length Depth? No, we output a 2D texture (Width_of_T1 x Depth)?
++    # Let's assume T1 is stored as (y, z).
++    # We iterate over z, and for each z, we have a vector of size Height.
++    # We filter this vector along Y.
++    # The result is a vector of size Depth? No, the result is a scalar per (z, x_index)?
++    # Wait, the X filter output T1 is defined on the grid (y, z).
++    # The Y filter operates on the y-dimension of T1.
++    # So for each z, we have a 1D array T1[0..H-1][z].
++    # We filter this array along y.
++    # The result is a 1D array of size Depth? No, the result is a scalar for each (z, x)?
++    # No, the result of filtering along Y is a value for each (z, x_index)?
++    # Let's stick to the standard separable definition.
++    
++    # T1[y][z] = Filter_X(V)[y][z]
++    # T2[z][x_idx] = Filter_Y(T1)[z][x_idx] ? No.
++    # T2 is a 2D texture of size (Depth, Width_of_T1)?
++    # Actually, after filtering X, we have a 2D texture T1(y, z).
++    # We filter along Y. The result is a 1D texture (or 2D with one dimension 1) indexed by (z, ?).
++    # The "x" index is gone. The "y" index is gone. Only "z" remains?
++    # No, the volume is 3D.
++    # V(x, y, z).
++    # Filter_X -> T1(y, z). (Summed over x).
++    # Filter_Y -> T2(z). (Summed over y).
++    # Filter_Z -> Scalar. (Summed over z).
++    
++    # So T1 is (Height, Depth).
++    # T2 is (Depth,).
++    # Result is Scalar.
++    
++    # Implementation of Pass 2 (Y):
++    T2 = zeros(Depth)
++    for z in range(Depth):
++        # We have T1[0..Height-1][z]
++        # We need to filter this 1D array along Y.
++        # We use hardware linear interp on T1.
++        # T1 is a 2D texture. We can fetch T1[y, z].
++        # We need to fetch 2 samples along Y for each z.
++        # Sample 1: Linear interp between T1[iy-1, z] and T1[iy, z] at hy0
++        # Sample 2: Linear interp between T1[iy+1, z] and T1[iy+2, z] at hy1
++        s1 = tex2D(T1, iy - 1 + hy0, z)
++        s2 = tex2D(T1, iy + 1 + hy1, z)
++        T2[z] = gy0 * s1 + gy1 * s2
++        
++    # Implementation of Pass 3 (Z):
++    # T2 is a 1D array of size Depth.
++    # We filter along Z.
++    # Sample 1: Linear interp between T2[iz-1] and T2[iz] at hz0
++    # Sample 2: Linear interp between T2[iz+1] and T2[iz+2] at hz1
++    s1 = hardware_linear_interpolate_1d(T2, iz - 1 + hz0)
++    s2 = hardware_linear_interpolate_1d(T2, iz + 1 + hz1)
++    result = gz0 * s1 + gz1 * s2
++    
+     return result
++
++def compute_b_spline_weights(alpha):
++    w0 = (1/6) * (-alpha**3 + 3*alpha**2 - 3*alpha + 1)
++    w1 = (1/6) * (3*alpha**3 - 6*alpha**2 + 4)
++    w2 = (1/6) * (-3*alpha**3 + 3*alpha**2 + 3*alpha + 1)
++    w3 = (1/6) * (alpha**3)
++    return [w0, w1, w2, w3]
++
++def compute_linear_params(weights):
++    w0, w1, w2, w3 = weights
++    g0 = w0 + w1
++    h0 = 1 - (w1 / g0)
++    g1 = w2 + w3
++    h1 = 1 + (w3 / g1)
++    return (g0, h0), (g1, h1)
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+--   **Hardware Precision:** Current hardware does not support blending with floating-point precision in intermediate passes. If a multi-pass approach is used, intermediate sums must be stored and summed in a separate pass [S3, S4, unofficial].
+--   **Fragment Program Length:** ATI GPUs have fragment program length limits, requiring a multi-pass approach (4 passes for the kernel tiles). NVIDIA supports longer fragment programs, allowing the multi-pass approach to be folded into a single pass [S4, unofficial].
+--   **Boundary Conditions:** The method assumes periodic weights or appropriate boundary handling for the volume texture. The weights are periodic in the sample positions [S2].
++*   **Hardware Precision:** Current hardware (at the time of the source) does not support blending with floating-point precision. Intermediate sums cannot be blended directly; they must be summed in a separate pass [S3, S4, unofficial].
++*   **Fragment Program Length:** ATI GPUs have fragment program length limits, requiring the multi-pass approach (4 passes for kernel-based implementation). NVIDIA GPUs support longer fragment programs, allowing folding into a single pass [S3, S4, unofficial].
++*   **Boundary Conditions:** The method assumes periodic boundary conditions or appropriate clamping/wrapping for the texture coordinates, as the weights are periodic in the sample positions [S2].
+ 
+ ## Subtopics
+@@ -157,14 +241,12 @@
+ 
+ ## Operating characteristics
+--   **Time Complexity:** $O(1)$ per sample, requiring exactly 8 tri-linear texture fetches and 8 multiplications/additions, compared to 64 fetches for naive tri-cubic interpolation [S2].
+--   **Memory Complexity:** Requires a 1D lookup texture for kernel tiles (width 4, RGBA format) or pre-computed $g_i, h_i$ functions, which is small and fits in cache [S2][S3, S4, unofficial].
+--   **Measured Performance:** Significantly faster than naive cubic interpolation on GPUs due to reduced texture fetch instructions and exploitation of hardwired linear interpolation hardware [S1, S2].
+--   **Strengths:** High-quality reconstruction ($C^2$ continuity), efficient GPU implementation, reduced aliasing compared to trilinear interpolation [S1, S2].
+--   **Limitations:** Requires pre-computation of weights. Hardware limitations (fragment program length, floating-point blending) may necessitate multi-pass approaches on some GPUs [S3, S4, unofficial].
+--   **When to use:** When high-quality volume rendering is required and GPU performance is a bottleneck for cubic interpolation [S1, S2].
+--   **When not to use:** When memory bandwidth is extremely limited and the overhead of the lookup texture is prohibitive, or when lower-quality but faster trilinear interpolation is sufficient [S1, S2].
++*   **Time Complexity:** $O(1)$ per sample, with a constant factor significantly lower than naive tri-cubic interpolation. Naive tri-cubic requires 64 texture fetches and 64 multiplications. Fast tri-cubic requires 8 texture fetches (using hardware linear interpolation) and 8 multiplications/additions per dimension pass, totaling 24 multiplications/additions and 8 fetches for the full 3D evaluation [S2].
++*   **Memory Complexity:** Requires storage for the volume texture and a small 1D kernel texture (if used in frequency-domain rendering) [S3, S4, unofficial].
++*   **Measured Performance:** On ATI GPUs, the multi-pass approach is required due to fragment program length limits, which adds overhead. On NVIDIA GPUs, the multi-pass approach can be folded into a single pass, offering better performance [S3, S4, unofficial].
++*   **Strengths:** High continuity ($C^2$), reduced aliasing compared to trilinear interpolation, efficient GPU implementation [S1, S2].
++*   **Limitations:** Requires hardware support for linear interpolation and floating-point textures. Multi-pass approach on ATI GPUs can be slow [S3, S4, unofficial]. Oversmoothing compared to interpolating methods like Mitchell-Netravali [S2].
+ 
+ ## Background
+-The method was published by Sigg and Hadwiger in 2005 [S2]. It is based on the separability of tensor-product B-splines and the ability of GPU texture units to perform linear interpolation in hardware [S1, S2]. The technique was further adapted for frequency-domain volume rendering by Hadwiger et al. [2002] and Viola et al. [S3, S4, unofficial].
++Fast tri-cubic interpolation was introduced by Sigg and Hadwiger in 2005 [SH05], as cited in [S1] and [S2]. It is based on the separability of tensor-product B-splines and the exploitation of GPU linear filtering capabilities [S2]. The method was further adapted for frequency-domain volume rendering by Viola et al. in 2004, who used 1D textures to store discretized reconstruction kernels to avoid on-the-fly 3D kernel tile multiplication [S3, S4, unofficial].
+ 
+ ## Sources

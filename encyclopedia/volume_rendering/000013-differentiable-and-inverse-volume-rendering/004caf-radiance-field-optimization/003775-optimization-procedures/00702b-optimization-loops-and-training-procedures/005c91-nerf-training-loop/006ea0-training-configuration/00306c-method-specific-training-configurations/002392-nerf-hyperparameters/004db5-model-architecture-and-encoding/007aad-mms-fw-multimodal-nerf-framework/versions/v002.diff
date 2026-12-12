@@ -1,0 +1,250 @@
+--- v001.md
++++ v002.md
+@@ -32,5 +32,5 @@
+ **Implicit Representation (Neuralangelo Hash-Grid):**
+ *   **Density Module:** Uses a multi-resolution hash-grid to estimate Signed Distance Field (SDF) [S1]. The hash-map associates 3D coordinates to learnable features [S1]. This grid is **shared** across all modalities [S1].
+-*   **Radiance Module:** Uses a separate multi-resolution hash-grid for radiance estimation [S1]. This grid is also **shared** across all modalities [S1]. Features are concatenated with 3D coordinates and viewing directions [S1].
++*   **Radiance Module:** Uses a shared multi-resolution hash-grid for radiance estimation [S1]. This grid is also **shared** across all modalities [S1]. Features are concatenated with 3D coordinates and viewing directions [S1].
+ 
+ **Network Architecture:**
+@@ -52,5 +52,5 @@
+ 3.  **Mask Creation:** Render the background model for all pixels. Mark a pixel as "background" if all radiance contributions come from the background model; otherwise, mark as "foreground" [S1]. These masks are used only for evaluation metrics [S1].
+ 4.  **Ray Casting:**
+-    *   At each iteration, select a batch of rays.
++    *   At each iteration, select a batch of rays [S1].
+     *   Randomly select an equal number of pixels from each modality [S1].
+     *   For each pixel, cast a ray through the camera. If the frame is distorted, use the distortion-aware ray casting procedure from NeRFStudio [S1].
+@@ -82,149 +82,113 @@
+ import torch.nn.functional as F
+ 
++class HashGrid:
++    """Simulates a multi-resolution hash-grid lookup for features."""
++    def __init__(self, num_features=256):
++        self.features = nn.Parameter(torch.randn(100000, num_features))
++    def query(self, points):
++        # In practice, hashes 3D coordinates to grid indices
++        indices = (points[:, 0] * 1000 + points[:, 1] * 100 + points[:, 2]).long() % 100000
++        return self.features[indices]
++
++class ShallowMLP(nn.Module):
++    def __init__(self, in_dim, out_dim, hidden_dim=128):
++        super().__init__()
++        self.layers = nn.Sequential(
++            nn.Linear(in_dim, hidden_dim), nn.ReLU(),
++            nn.Linear(hidden_dim, out_dim)
++        )
++    def forward(self, x):
++        return self.layers(x)
++
+ class MMSFW:
+     def __init__(self, sensors, num_iterations=100000, rays_per_modality=2048, points_per_ray=64):
+-        """
+-        sensors: List of Sensor objects, each with intrinsics, extrinsics, modality type, channels, and optional mosaick pattern.
+-        """
+         self.sensors = sensors
+         self.num_iterations = num_iterations
+         self.rays_per_modality = rays_per_modality
+         self.points_per_ray = points_per_ray
+-        
+-        # Shared implicit representations (Neuralangelo Hash-Grids)
+-        self.density_grid = HashGrid() # Shared across modalities
+-        self.radiance_grid = HashGrid() # Shared across modalities
+-        
+-        # Density MLP (Shallow)
+-        self.density_mlp = ShallowMLP()
+-        
+-        # Radiance MLP (Shallow)
+-        # Output channels = sum of channels of all modalities
++
++        # Shared implicit representations (Neuralangelo Hash-Grid)
++        self.density_grid = HashGrid()
++        self.radiance_grid = HashGrid() # Shared across all modalities
++
++        # Density MLP outputs SDF
++        self.density_mlp = ShallowMLP(in_dim=256 + 3, out_dim=1)
++        # Radiance MLP outputs all channels for all modalities
+         total_channels = sum(len(s.channels) for s in sensors)
+-        self.radiance_mlp = ShallowMLP(output_channels=total_channels)
+-        
+-        # Optimizer
++        self.radiance_mlp = ShallowMLP(in_dim=256 + 3 + 3, out_dim=total_channels)
++
+         self.optimizer = torch.optim.AdamW(
+-            list(self.density_grid.parameters()) + 
+-            list(self.radiance_grid.parameters()) + 
+-            list(self.density_mlp.parameters()) + 
++            list(self.density_grid.parameters()) +
++            list(self.radiance_grid.parameters()) +
++            list(self.density_mlp.parameters()) +
+             list(self.radiance_mlp.parameters()),
+-            lr=0.001 # Placeholder, schedule applied externally
++            lr=1e-3
+         )
+-        
+-        # Background model for mask creation (optional)
+-        self.background_model = VanillaNeRF(sensors)
++
++        self.background_model = None
+         self.background_masks = None
+ 
+-    def create_background_masks(self):
+-        """
+-        Train an independent background model on all views (no train/test split)
+-        and create masks for foreground/background.
+-        """
+-        # Train background model...
+-        # For each pixel in each view, render with background model.
+-        # If all radiance contributions are from background, mark as background.
+-        # Store masks.
+-        pass
++    def sdf_to_density(self, sdf, alpha=100.0):
++        # Standard conversion from SDF to volume density [G]
++        return alpha * torch.exp(-alpha * torch.abs(sdf))
++
++    def compute_transparency_weights(self, sigma, dists):
++        alpha = 1.0 - torch.exp(-sigma * dists)
++        T = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha + 1e-10], dim=1)[:, :-1], dim=1)
++        return alpha * T
++
++    def compute_composite_color(self, weights, radiance):
++        return torch.sum(weights.unsqueeze(-1) * radiance, dim=1)
++
++    def get_gt_channels(self, sensor, u, v):
++        # Returns ground truth channels for the pixel based on modality/mosaick pattern
++        return sensor.gt_data[u, v]
+ 
+     def get_ray(self, sensor_idx, pixel_u, pixel_v):
+-        """
+-        Cast a ray from a specific sensor and pixel.
+-        Handles distortion if applicable.
+-        """
+         sensor = self.sensors[sensor_idx]
+-        # Compute camera-space direction
+-        # d_cam = ((u - cx) / fx, (v - cy) / fy, 1)
+-        # Transform to world space
+-        # d_world = R @ d_cam
+-        # Origin o_world = t
+-        # Return ray origin and direction
+-        pass
++        d_cam = torch.tensor([(pixel_u - sensor.cx) / sensor.fx,
++                              (pixel_v - sensor.cy) / sensor.fy, 1.0])
++        d_world = sensor.R @ d_cam
++        o_world = sensor.t
++        return o_world, d_world / torch.norm(d_world)
+ 
+     def sample_points(self, ray_origin, ray_direction, num_samples):
+-        """
+-        Stratified sampling along the ray.
+-        """
+-        # Sample points lambda in [0, 1] or NDC range
+-        # x = ray_origin + lambda * ray_direction
+-        pass
++        t_vals = torch.linspace(0.0, 1.0, num_samples) + torch.rand(num_samples) / num_samples
++        return ray_origin.unsqueeze(0) + t_vals.unsqueeze(1) * ray_direction.unsqueeze(0)
+ 
+     def forward(self, ray_origin, ray_direction, sensor_idx):
+-        """
+-        Forward pass for a single ray.
+-        """
+         points = self.sample_points(ray_origin, ray_direction, self.points_per_ray)
+-        
++
+         # Density Estimation
+         density_features = self.density_grid.query(points)
+-        sdf = self.density_mlp(density_features, points)
+-        sigma = sdf_to_density(sdf) # e.g., sigmoid or exp
+-        
++        sdf = self.density_mlp(torch.cat([density_features, points], dim=-1)).squeeze(-1)
++        sigma = self.sdf_to_density(sdf)
++
+         # Radiance Estimation
+-        viewing_directions = torch.zeros_like(points) # Placeholder for direction encoding
+-        # Concatenate features, points, directions
+-        radiance_input = torch.cat([density_features, points, viewing_directions], dim=-1)
++        viewing_directions = torch.zeros_like(points)
++        radiance_input = torch.cat([self.radiance_grid.query(points), points, viewing_directions], dim=-1)
+         all_channels = self.radiance_mlp(radiance_input)
+-        
++
+         # Volume Rendering
+-        # Standard NeRF integration
+-        weights = compute_transparency_weights(sigma)
+-        color = compute_composite_color(weights, all_channels)
+-        
++        dists = torch.diff(points, dim=1).norm(dim=-1)
++        weights = self.compute_transparency_weights(sigma, dists)
++        color = self.compute_composite_color(weights, all_channels)
++
+         return color, sigma
+ 
+     def train_step(self, batch):
+-        """
+-        One training iteration.
+-        batch: List of (sensor_idx, u, v) tuples, balanced across modalities.
+-        """
+         self.optimizer.zero_grad()
+-        
+-        total_loss = 0
++        total_loss = 0.0
+         for sensor_idx, u, v in batch:
+             sensor = self.sensors[sensor_idx]
+             ray_origin, ray_direction = self.get_ray(sensor_idx, u, v)
+-            
+             rendered_color, sigma = self.forward(ray_origin, ray_direction, sensor_idx)
+-            
+-            # Get ground truth for this modality
+-            # If mosaicked, use mosaick pattern to map pixel to channel
+-            gt_channels = get_gt_channels(sensor, u, v)
+-            
+-            # Supervise only the channels associated with this modality
+-            # Loss is computed only on these channels
+-            loss = mse_loss(rendered_color, gt_channels)
++            gt_channels = self.get_gt_channels(sensor, u, v)
++            # Supervise only channels associated with this modality
++            loss = F.mse_loss(rendered_color, gt_channels)
+             total_loss += loss
+-            
+         total_loss.backward()
+         self.optimizer.step()
+-        
+         return total_loss.item()
+-
+-    def evaluate(self, test_views, masks):
+-        """
+-        Evaluate rendering quality.
+-        Use masks to exclude background from metrics.
+-        """
+-        # Render test views
+-        # Compute PSNR, SSIM (if not mosaicked), LPIPS (if not mosaicked/non-RGB)
+-        # Apply masks to exclude background
+-        pass
+-
+-    def learning_rate_schedule(self, iteration):
+-        """
+-        Rising trend until 10% of training, then reduced at 50%, 75%, 90%.
+-        """
+-        if iteration < 0.1 * self.num_iterations:
+-            # Rising trend
+-            return base_lr * (iteration / (0.1 * self.num_iterations))
+-        elif iteration < 0.5 * self.num_iterations:
+-            return base_lr
+-        elif iteration < 0.75 * self.num_iterations:
+-            return base_lr * 0.1
+-        elif iteration < 0.9 * self.num_iterations:
+-            return base_lr * 0.01
+-        else:
+-            return base_lr * 0.001
+ ```
+ 
+@@ -246,8 +210,8 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources.
+-*   **Memory Complexity:** Not given in the sources.
++*   **Time Complexity:** Not given in the sources [S1].
++*   **Memory Complexity:** Not given in the sources [S1].
+ *   **Measured Performance:** Trained on a single Nvidia A6000 GPU for 100k iterations [S1].
+-*   **Scaling:** Not given in the sources.
++*   **Scaling:** Not given in the sources [S1].
+ *   **Strengths:**
+     *   Supports multiple modalities (RGB, MS, NIR, Polarization) with variable channels [S1].

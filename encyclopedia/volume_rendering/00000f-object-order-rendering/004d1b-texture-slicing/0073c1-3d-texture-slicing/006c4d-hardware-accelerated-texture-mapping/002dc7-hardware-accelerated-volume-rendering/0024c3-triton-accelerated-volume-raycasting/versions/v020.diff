@@ -1,0 +1,144 @@
+--- v019.md
++++ v020.md
+@@ -7,11 +7,11 @@
+ 
+ ## How it works
+-The method integrates into a standard volume raycasting pipeline (as defined in [Hardware-Accelerated Volume Rendering](5616-hardware-accelerated-volume-rendering.md)) by replacing the standard PyTorch-based ray marching loop with a Triton-compiled kernel. The core innovation is the fusion of the ray-sampling and compositing steps into a single kernel launch, where accumulation occurs in per-thread registers rather than global memory [S1, unofficial].
++The method integrates into a standard volume raycasting pipeline (as defined in [Hardware-Accelerated Volume Rendering](5616-hardware-accelerated-volume-rendering.md)) by replacing the standard PyTorch-based ray marching loop with a Triton-compiled kernel [S1, unofficial]. The core innovation is the fusion of the ray-sampling and compositing steps into a single kernel launch, where accumulation occurs in per-thread registers rather than global memory [S1, unofficial].
+ 
+ **Inputs and Outputs:**
+ *   **Inputs:**
+     *   `volume_data`: A 5D tensor `(B, C, D, H, W)` representing the volume grid, where `B` is batch size, `C` is channels (e.g., density, color), and `D, H, W` are spatial dimensions [S1, unofficial].
+-    *   `view_mat`: A `(B, 4, 4)` transformation matrix mapping world coordinates to view coordinates [S1, unofficial].
+-    *   `ras2ijk`: A `(B, 4, 4)` matrix mapping world coordinates to voxel indices [S1, unofficial].
++    *   `view_mat`: A transformation matrix passed to the `VolumeRaycaster` forward pass [S1, unofficial].
++    *   `ras2ijk`: A transformation matrix passed to the `VolumeRaycaster` forward pass [S1, unofficial].
+     *   `triton`: A boolean flag. If `True`, the fused Triton kernel is used; if `False`, the standard PyTorch implementation is used [S1, unofficial].
+     *   `ray_samples`: Integer specifying the number of samples per ray (e.g., 384 or 512) [S1, unofficial].
+@@ -20,11 +20,11 @@
+ 
+ **Data Structures:**
+-*   The kernel operates on tiles of the output image. For each tile, it computes the ray origins and directions.
+-*   Intermediate values (opacity $\alpha$, color $C$, depth $d$) are stored in thread-local registers during the ray marching loop.
++*   The kernel operates on tiles of the output image [S1, unofficial].
++*   Intermediate values (opacity $\alpha$, color $C$, depth $d$) are stored in thread-local registers during the ray marching loop [G].
+ *   Global memory is accessed only for reading the volume texture (via interpolation) and writing the final accumulated result per ray [S1, unofficial].
+ 
+ **Algorithm Steps:**
+ 1.  **Initialization:** The `VolumeRaycaster` class checks the `triton` flag. If `True`, it invokes the Triton kernel; otherwise, it falls back to the standard PyTorch loop [S1, unofficial].
+-2.  **Ray Generation:** For each pixel in the output image tile, compute the ray origin and direction using `view_mat` and `ras2ijk` [S1, unofficial].
++2.  **Ray Generation:** For each pixel in the output image tile, compute the ray origin and direction using the provided view and coordinate transformation matrices [G].
+ 3.  **Ray Marching (Fused):**
+     *   Initialize accumulators: $C_{acc} = 0$, $\alpha_{acc} = 0$, $d_{acc} = 0$.
+@@ -53,41 +53,37 @@
+     view_mat_ptr,    # Pointer to view matrix
+     ras2ijk_ptr,     # Pointer to ras2ijk matrix
++    ray_origin_ptr,  # Pointer to ray origins
++    ray_dir_ptr,     # Pointer to ray directions
+     output_ptr,      # Pointer to output buffer
+     ray_samples,     # Number of samples per ray
+-    stride,          # Stride for batch processing
+     num_rays,        # Total number of rays in the tile
+     BLOCK_SIZE: tl.constexpr, # Block size for tiling
+ ):
+-    # 1. Identify the ray index for this thread
+     pid = tl.program_id(0)
+     if pid >= num_rays:
+         return
+ 
+-    # 2. Load view and ras2ijk matrices for the current batch item
+-    # Assuming batch size 1 for simplicity in this kernel snippet
+     view_mat = tl.load(view_mat_ptr)
+     ras2ijk = tl.load(ras2ijk_ptr)
+-
+-    # 3. Compute ray origin and direction from pixel coordinates
+-    # Pixel coordinates are derived from pid and tile dimensions
+-    # This step involves matrix multiplication to transform pixel to world, then to ray space
+-    # [G] Implementation details for pixel-to-ray transformation depend on the specific rasterization setup
+-    # For a standard pinhole camera:
+-    # u, v = pixel_coords
+-    # ray_origin = view_mat.inverse() * [u, v, 0, 1].T
+-    # ray_direction = view_mat.inverse() * [u, v, 1, 1].T - ray_origin
+-    # ray_direction = normalize(ray_direction)
+     
+-    # 4. Initialize accumulators in registers
++    # Load precomputed ray origin and direction for this ray
++    ray_origin = tl.load(ray_origin_ptr + pid * 3)
++    ray_direction = tl.load(ray_dir_ptr + pid * 3)
++    
++    # Initialize accumulators in registers
+     acc_color = tl.zeros((3,), dtype=tl.float32)
+     acc_alpha = tl.float32(0.0)
+     acc_depth = tl.float32(0.0)
+     
+-    # Step size (constant for uniform sampling)
+-    step_size = 1.0 / ray_samples # Normalized step size, actual distance depends on volume bounds
++    step_size = 1.0 / ray_samples
+ 
+-    # 5. Ray marching loop
+-    for i in tl.range(ray_samples):
+-        # Compute sample position along the ray
++    # Helper for trilinear sampling [G]
++    @triton.jit
++    def sample_volume(volume_ptr, pos):
++        # [G] Standard trilinear interpolation: fetch 8 surrounding voxels, compute weights, return density and color
++        # Implementation omitted for brevity; assumes volume_ptr contains interleaved density/color channels
++        return 0.5, tl.float32(0.5) # Placeholder for actual sampling logic
++
++    for i in range(ray_samples):
+         t = (i + 0.5) * step_size
+         sample_pos = ray_origin + t * ray_direction
+@@ -96,27 +92,16 @@
+         voxel_pos = ras2ijk * sample_pos
+         
+-        # Sample volume texture (trilinear interpolation)
+-        # [G] Triton does not have a built-in trilinear sampler, so this must be implemented manually
+-        # or via a helper function that performs 8 texel fetches and weights them
+-        density, color = sample_volume_texture(volume_ptr, voxel_pos)
++        density, color = sample_volume(volume_ptr, voxel_pos)
+         
+-        # Compute opacity and transmittance
+         alpha = 1.0 - tl.exp(-density * step_size)
+-        transmittance = 1.0 - alpha
+         
+-        # Update accumulators
+-        # C_out = C_in + C_sample * alpha_sample * (1 - alpha_in)
+-        # alpha_out = alpha_in + alpha_sample * (1 - alpha_in)
+         acc_color = acc_color + color * alpha * (1.0 - acc_alpha)
+         acc_alpha = acc_alpha + alpha * (1.0 - acc_alpha)
+         acc_depth = acc_depth + step_size * (1.0 - acc_alpha)
+         
+-        # Early Ray Termination (optional optimization)
+         if acc_alpha > 0.99:
+             break
+ 
+-    # 6. Write result to global memory
+-    # Use atomic add to handle concurrent writes from different threads/tiles
+-    # [S1, unofficial] The kernel uses tl.atomic_add which is order-nondeterministic
++    # Write result to global memory using atomic add [S1, unofficial]
+     tl.atomic_add(output_ptr + pid * 5, acc_color[0])
+     tl.atomic_add(output_ptr + pid * 5 + 1, acc_color[1])
+@@ -133,5 +118,5 @@
+ **Edge Cases and Pitfalls:**
+ *   **Nondeterminism:** The use of `tl.atomic_add` for accumulation makes the result order-nondeterministic. Gradient checks must use looser tolerances (`atol=1e-4`, `rtol=1e-3`) and `nondet_tol=1e-6` [S1, unofficial].
+-*   **Precision:** The kernel supports both `fp32` and `bf16`. Results in `bf16` should be validated against `fp32` using `torch.allclose` with `atol=1e-4` [S1, unofficial].
++*   **Precision:** The kernel supports both `fp32` and `bf16` [S1, unofficial].
+ *   **Memory Limits:** Standard PyTorch implementations degrade super-linearly beyond 1024x1024 resolution due to memory bandwidth limits and cache thrashing [S1, unofficial].
+ 
+@@ -153,12 +138,12 @@
+ **Strengths and Limitations:**
+ *   **Strengths:** Massive memory efficiency, high performance at high resolutions, linear scaling.
+-*   **Limitations:** Nondeterministic gradients require careful tolerance settings. Implementation complexity is higher due to the need for custom Triton kernels.
++*   **Limitations:** Nondeterministic gradients require careful tolerance settings. Implementation complexity is higher due to the need for custom Triton kernels [G].
+ 
+ **When to Use:**
+-*   Use when rendering high-resolution volumes (e.g., 2048x2048 or larger) where memory bandwidth is a bottleneck.
+-*   Use when training differentiable volume rendering models, as the memory savings allow for larger batch sizes or higher resolutions.
++*   Use when rendering high-resolution volumes (e.g., 2048x2048 or larger) where memory bandwidth is a bottleneck [G].
++*   Use when training differentiable volume rendering models, as the memory savings allow for larger batch sizes or higher resolutions [S1, unofficial].
+ 
+ **When Not to Use:**
+-*   Use standard PyTorch for low-resolution rendering or debugging, where the overhead of kernel compilation and the nondeterminism of atomic operations may outweigh the benefits.
++*   Use standard PyTorch for low-resolution rendering or debugging, where the overhead of kernel compilation and the nondeterminism of atomic operations may outweigh the benefits [S1, unofficial].
+ 
+ ## Background
