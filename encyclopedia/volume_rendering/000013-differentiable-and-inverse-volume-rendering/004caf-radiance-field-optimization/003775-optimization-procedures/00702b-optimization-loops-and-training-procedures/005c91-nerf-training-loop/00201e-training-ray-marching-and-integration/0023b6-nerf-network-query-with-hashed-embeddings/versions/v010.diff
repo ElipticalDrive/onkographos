@@ -1,0 +1,471 @@
+--- v009.md
++++ v010.md
+@@ -1,225 +1,293 @@
+ # NeRF Network Query with Hashed Embeddings
+ 
+-Also called: HashNeRF query, Instant-NGP NeRF, NeRF with Hash Encoding, NeRF with Multiresolution Hash Encoding, Neural Radiance and Density Fields (NeRF) with Multiresolution Hash Encoding
++Also called: NeRF with Multiresolution Hash Encoding, NeRF with Hash Encoding, Instant-NGP NeRF, HashNeRF query
+ 
+ ## Overview
+-This method queries a neural radiance field by mapping 3D spatial coordinates and 2D view directions into high-dimensional feature vectors using a multiresolution hash encoding, which are then processed by concatenated Multi-Layer Perceptrons (MLPs) to predict volume density and view-dependent color [S4]. It sets itself apart from standard NeRF [Mildenhall et al. 2020] by replacing expensive positional encoding with a learnable, sparse hash grid that enables significantly faster training convergence and real-time rendering performance on consumer hardware [S4].
++This method accelerates Neural Radiance Field (NeRF) training and rendering by replacing expensive positional encoding with a learnable multiresolution hash encoding, mapping 3D coordinates to feature vectors via a hash table [S4]. It solves the bottleneck of evaluating deep Multi-Layer Perceptrons (MLPs) for every sample point by enabling cache-friendly, parallel lookups of spatial features, allowing for real-time training and rendering on consumer hardware [S4]. It sets itself apart from standard NeRF [Mildenhall et al. 2020] by using a sparse, learnable grid structure instead of fixed Fourier features, and from [Instant NGP-based Surface Rendering](22798-instant-ngp-based-surface-rendering.md) by retaining the volumetric radiance field formulation rather than repurposing the infrastructure for explicit surface reconstruction.
+ 
+ ## How it works
+-**Inputs and Outputs**
+-*   **Inputs:** A batch of 3D positions $\mathbf{x} \in \mathbb{R}^{N \times 3}$ and view directions $\mathbf{d} \in \mathbb{R}^{N \times 3}$ [S4].
+-*   **Outputs:** Volume density $\sigma \in \mathbb{R}^{N}$ and RGB color $\mathbf{c} \in \mathbb{R}^{N \times 3}$ [S4].
+-
+-**Data Structures**
+-*   **Hash Grid:** A collection of $L$ resolution levels [G]. Each level $l$ consists of a hash table mapping integer coordinates to feature vectors [G].
+-    *   **Hash Table:** A flat array of size $2^{22}$ (or similar capacity) storing $F$-dimensional feature vectors [S4]. The hash function maps 3D grid coordinates to table indices [G].
+-    *   **Feature Vector:** A vector of size $F$ (typically $F=2$) stored in the hash table [S4].
+-*   **MLP Weights:**
+-    *   **Density MLP:** 1 hidden layer, 64 neurons [S4].
+-    *   **Color MLP:** 2 hidden layers, 64 neurons [S4].
+-
+-**Numbered Steps**
+-1.  **Reshape Inputs:** Flatten the input positions to shape $[-1, 3]$ [S1, unofficial].
+-2.  **Position Embedding:** Apply the multiresolution hash encoding function `embed_fn` to the positions. This involves: For each resolution level $l$, discretizing the position into grid coordinates [G]. Hashing these coordinates to find indices in the level-$l$ hash table [G]. Trilinearly interpolating the $F$-dimensional features from the eight nearest neighbors in the hash table [G]. Concatenating the interpolated features from all $L$ levels along the last dimension to form the position embedding $\mathbf{y}$ [S4]. Generate a validity mask `keep_mask` to identify valid points (e.g., within bounds) [S1, unofficial].
+-3.  **Direction Embedding:** If view directions are provided: Expand directions to match the input batch shape and reshape to flat $[-1, 3]$ [S1, unofficial]. Project the view direction onto the first 16 coefficients of the spherical harmonics basis (up to degree 4) [S4]. Apply direction embedding `embeddirs_fn` [S1, unofficial].
+-4.  **Concatenate Embeddings:** Concatenate the position embedding $\mathbf{y}$ and the direction embedding along the last dimension to form the full input vector for the network [S1, unofficial].
+-5.  **Batched Network Evaluation:** Apply the network function `fn` in batches of size `netchunk` (default 1024*64) to avoid Out-Of-Memory (OOM) errors [S1, unofficial].
+-    *   **Density MLP:** Input is $\mathbf{y}$. Output is 16 values. The first value is treated as log-space density $\log(\sigma)$ [S4].
+-    *   **Color MLP:** Input is the concatenation of the 16 density MLP outputs and the spherical harmonics projected view direction [S4].
+-    *   **Color Output:** Apply Sigmoid activation for low dynamic-range (sRGB) data or Exponential activation for high dynamic range (linear HDR) data [S4].
+-6.  **Mask Invalid Points:** Set density $\sigma$ to 0 for points where `~keep_mask` is true [S1, unofficial].
+-
+-**Pseudocode**
++**Inputs:**
++- Camera rays defined by origin $o$ and direction $d$.
++- Ground truth RGB images $C_i$ and camera poses.
++- Hash table parameters: number of resolutions $L$, base table size $T$, and feature dimension $F$ per resolution [S4].
++
++**Outputs:**
++- Rendered RGB pixel color $\hat{C}_i$.
++- Gradients for hash table entries and MLP weights.
++
++**Data Structures:**
++- **Hash Table:** A flat array of size $T \times F$ (or $T \times L \times F$ if not interleaved, but Instant-NGP uses interleaved or separate tables per resolution). Each entry stores a feature vector of dimension $F$ [S4].
++- **MLP:** Two concatenated networks:
++  1. **Density MLP:** 1 hidden layer, 64 neurons. Input: concatenated hash features. Output: 16 values (first is log-density) [S4].
++  2. **Color MLP:** 2 hidden layers, 64 neurons. Input: Density MLP output + view direction encoding. Output: RGB color [S4].
++
++**Steps:**
++
++1. **Ray Sampling:**
++   Generate coarse sampling points $x_i$ along each ray $r(t) = o + td$ using uniform or stratified sampling [S1, unofficial][S9]. For accelerated marching, use an occupancy grid to concentrate samples near surfaces [S4].
++
++2. **Hash Encoding:**
++   For each sample point $x$, compute its hash index for each resolution $l \in \{0, \dots, L-1\}$:
++   $$ h_l(x) = (x \cdot 2654435761) \mod T $$
++   Retrieve the feature vector $v_l$ from the hash table at index $h_l(x)$ [S4]. Concatenate the $L$ feature vectors to form the input embedding $y = [v_0; v_1; \dots; v_{L-1}]$ [S4].
++
++3. **Density Prediction:**
++   Pass $y$ through the Density MLP to get 16 values. The first value is treated as log-space density $\log(\sigma)$ [S4].
++
++4. **View Direction Encoding:**
++   Project the view direction $d$ onto the first 16 coefficients of the spherical harmonics basis (up to degree 4) [S4].
++
++5. **Color Prediction:**
++   Concatenate the 16 Density MLP outputs with the 16 spherical harmonic coefficients. Pass this through the Color MLP to get an RGB triplet [S4]. Apply Sigmoid activation for sRGB data or Exponential for HDR data [S4].
++
++6. **Volume Rendering:**
++   Compute transmittance $T_j$ and opacity $\alpha_j$ for each sample $j$:
++   $$ \alpha_j = 1 - \exp(-\sigma_j \delta_j) $$
++   $$ T_j = \exp\left(-\sum_{q=1}^{j-1} \sigma_q \delta_q\right) $$
++   Compute pixel color:
++   $$ \hat{C} = \sum_{j=1}^N T_j \alpha_j c_j $$
++   where $c_j$ is the predicted color [S2].
++
++7. **Loss and Update:**
++   Compute per-pixel loss $L_c = \sum |C_i - \hat{C}_i|^2$ [S1, unofficial]. Backpropagate through the differentiable ray marcher and hash lookups to update hash table entries and MLP weights [S4].
++
++**Pseudocode:**
++
+ ```python
+-import torch
+-import torch.nn as nn
+-
+-def get_grid_coords(x, level):
+-    """Discretize continuous positions to integer grid coordinates for a given resolution level."""
+-    # Scale by 2^level and floor to get integer grid indices
+-    res = 2 ** level
+-    return torch.floor(x * res + 0.5).long()
+-
+-def hash_function(coords, table_size):
+-    """Map 3D integer coordinates to hash table indices using a polynomial hash."""
+-    idx = (coords[..., 0] * 73856093 ^ coords[..., 1] * 19349663 ^ coords[..., 2] * 83492791) % table_size
+-    return idx
+-
+-def compute_spherical_harmonics(d, degree=4):
+-    """Compute the first 16 coefficients of the spherical harmonics basis for unit vectors."""
+-    # Standard SH basis computation for degree 0 to 4 (16 coefficients)
+-    # d shape: [N, 3], normalized to unit length
+-    d = d / (torch.norm(d, dim=-1, keepdim=True) + 1e-8)
+-    x, y, z = d[..., 0], d[..., 1], d[..., 2]
+-    # Simplified SH basis evaluation (degree 0-4)
+-    sh = torch.zeros(d.shape[0], 16, device=d.device)
+-    sh[:, 0] = 0.282095
+-    sh[:, 1] = -0.488603 * y
+-    sh[:, 2] = 0.488603 * z
+-    sh[:, 3] = -0.488603 * x
+-    sh[:, 4] = 1.092548 * x * y
+-    sh[:, 5] = -1.092548 * y * z
+-    sh[:, 6] = 0.315392 * (3 * z**2 - 1)
+-    sh[:, 7] = -1.092548 * x * z
+-    sh[:, 8] = 0.546274 * (x**2 - y**2)
+-    sh[:, 9] = 0.590592 * y * (3 * x**2 - y**2)
+-    sh[:, 10] = -2.890611 * x * y * z
+-    sh[:, 11] = 0.457045 * y * (5 * z**2 - 1)
+-    sh[:, 12] = 3.731763 * z * (5 * z**2 - 3)
+-    sh[:, 13] = -0.457045 * x * (5 * z**2 - 1)
+-    sh[:, 14] = 1.445306 * x * z * (x**2 - 3 * y**2)
+-    sh[:, 15] = -0.590592 * y * (x**2 - 3 * y**2)
+-    return sh
+-
+-class HashNeRFQuery:
+-    def __init__(self, hash_table_size, num_levels, level_dim, hidden_dim=64):
+-        self.num_levels = num_levels
+-        self.level_dim = level_dim
+-        self.hash_table_size = hash_table_size
++import math
++
++def hash_encode(positions, hash_table, table_size, num_resolutions, feature_dim):
++    """
++    Encodes 3D positions using multiresolution hash encoding.
++    positions: Tensor of shape [N, 3]
++    hash_table: Tensor of shape [num_resolutions, table_size, feature_dim]
++    table_size: int
++    num_resolutions: int
++    feature_dim: int
++    Returns: Tensor of shape [N, num_resolutions * feature_dim]
++    """
++    N = positions.shape[0]
++    encoded_features = []
++    
++    for l in range(num_resolutions):
++        # Compute hash indices for this resolution
++        # Using a simple prime multiplication hash as per Instant-NGP
++        # x * 2654435761 mod table_size
++        # Note: In practice, this is done efficiently on GPU
++        indices = (positions * 2654435761).sum(dim=1) % table_size
+         
+-        # Initialize hash tables for each level
+-        self.embeddings = nn.ModuleList([
+-            nn.Embedding(hash_table_size, level_dim) for _ in range(num_levels)
+-        ])
++        # Gather features from the hash table
++        # hash_table[l] is [table_size, feature_dim]
++        features = hash_table[l][indices] # Shape: [N, feature_dim]
++        encoded_features.append(features)
+         
+-        # Density MLP: 1 hidden layer, 64 neurons
+-        input_dim = num_levels * level_dim
+-        self.density_mlp = nn.Sequential(
+-            nn.Linear(input_dim, hidden_dim),
+-            nn.ReLU(),
+-            nn.Linear(hidden_dim, 16)
+-        )
+-        
+-        # Color MLP: 2 hidden layers, 64 neurons
+-        self.color_mlp = nn.Sequential(
+-            nn.Linear(16 + 16, hidden_dim),
+-            nn.ReLU(),
+-            nn.Linear(hidden_dim, hidden_dim),
+-            nn.ReLU(),
+-            nn.Linear(hidden_dim, 3)
+-        )
+-        
+-        # Activation for HDR or LDR
+-        self.color_activation = nn.Sigmoid()
+-
+-    def hash_encode(self, x):
+-        features = []
+-        for l in range(self.num_levels):
+-            grid_coords = get_grid_coords(x, level=l)
+-            indices = hash_function(grid_coords, self.hash_table_size)
+-            # Gather features from hash table
+-            feat = self.embeddings[l](indices)
+-            features.append(feat)
+-        return torch.cat(features, dim=-1)
+-
+-    def directional_encoding(self, d):
+-        sh_coeffs = compute_spherical_harmonics(d, degree=4)
+-        return sh_coeffs[:, :16]
+-
+-    def forward(self, x, d):
+-        # 1. Position Embedding
+-        pos_feat = self.hash_encode(x)
+-        
+-        # 2. Direction Embedding
+-        dir_feat = self.directional_encoding(d)
+-        
+-        # 3. Concatenate
+-        input_feat = torch.cat([pos_feat, dir_feat], dim=-1)
+-        
+-        # 4. Density MLP
+-        density_out = self.density_mlp(input_feat)
+-        log_density = density_out[:, 0]
+-        density = torch.exp(log_density)
+-        
+-        # 5. Color MLP
+-        color_input = torch.cat([density_out, dir_feat], dim=-1)
+-        color_out = self.color_mlp(color_input)
+-        color = self.color_activation(color_out)
+-        
+-        return density, color
++    # Concatenate features from all resolutions
++    # Shape: [N, num_resolutions * feature_dim]
++    return torch.cat(encoded_features, dim=1)
++
++def density_mlp(x, weights, biases):
++    """
++    Density MLP: 1 hidden layer, 64 neurons.
++    x: [N, D_in]
++    weights: [2, 64, D_in] (w1, w2)
++    biases: [2, 64] (b1, b2)
++    Returns: [N, 16]
++    """
++    # Layer 1
++    h = torch.relu(torch.matmul(x, weights[0].T) + biases[0])
++    # Layer 2
++    out = torch.matmul(h, weights[1].T) + biases[1]
++    return out
++
++def color_mlp(x, weights, biases):
++    """
++    Color MLP: 2 hidden layers, 64 neurons.
++    x: [N, D_in]
++    weights: [3, 64, D_in] (w1, w2, w3)
++    biases: [3, 64] (b1, b2, b3)
++    Returns: [N, 3]
++    """
++    # Layer 1
++    h1 = torch.relu(torch.matmul(x, weights[0].T) + biases[0])
++    # Layer 2
++    h2 = torch.relu(torch.matmul(h1, weights[1].T) + biases[1])
++    # Layer 3
++    out = torch.matmul(h2, weights[2].T) + biases[2]
++    return out
++
++def spherical_harmonic_encode(direction, degree=4):
++    """
++    Encodes view direction using spherical harmonics up to degree 4.
++    Returns 16 coefficients.
++    """
++    # Implementation of SH basis functions for degree 4
++    # This is a standard mathematical transformation
++    # For brevity, assuming a function that returns 16 floats per direction
++    pass
++
++def volume_render(samples, hash_table, table_size, num_res, feat_dim, 
++                  density_weights, density_biases, 
++                  color_weights, color_biases, 
++                  near, far, num_samples):
++    """
++    Performs one forward pass of ray marching with hash encoding.
++    """
++    # 1. Sample points along ray
++    t_vals = torch.linspace(near, far, num_samples)
++    points = samples.origin + samples.direction.unsqueeze(1) * t_vals.unsqueeze(2)
++    
++    # 2. Hash Encode
++    # Flatten points for encoding
++    flat_points = points.reshape(-1, 3)
++    encoded = hash_encode(flat_points, hash_table, table_size, num_res, feat_dim)
++    encoded = encoded.reshape(num_samples, -1, num_res * feat_dim)
++    
++    # 3. Density Prediction
++    density_out = density_mlp(encoded, density_weights, density_biases)
++    log_density = density_out[:, :, 0] # First value is log density
++    sigma = torch.exp(log_density)
++    
++    # 4. View Direction Encoding
++    # Assuming direction is constant for the ray
++    dir_enc = spherical_harmonic_encode(samples.direction)
++    dir_enc = dir_enc.unsqueeze(0).unsqueeze(0).expand(num_samples, -1, -1)
++    
++    # 5. Color Prediction
++    # Concatenate density output (16 values) and direction encoding (16 values)
++    # Density MLP output is 16 values, we take all 16 for color MLP input
++    density_all = density_out # [N, 16]
++    color_input = torch.cat([density_all, dir_enc], dim=2)
++    color_out = color_mlp(color_input, color_weights, color_biases)
++    
++    # 6. Volume Rendering
++    deltas = t_vals[:, 1:] - t_vals[:, :-1]
++    deltas = torch.cat([deltas, torch.tensor([0.0])], dim=1) # Last delta
++    
++    alpha = 1.0 - torch.exp(-sigma * deltas)
++    transmittance = torch.cumprod(torch.exp(-torch.cat([torch.zeros_like(alpha[:, :1]), sigma[:, :-1] * deltas[:, :-1]]), dim=1), dim=1)
++    
++    weights = alpha * transmittance
++    color = torch.sum(weights.unsqueeze(2) * color_out, dim=1)
++    
++    return color
++
++def train_step(rays, gt_colors, hash_table, table_size, num_res, feat_dim, 
++               density_weights, density_biases, 
++               color_weights, color_biases, optimizer):
++    optimizer.zero_grad()
++    
++    rendered_colors = volume_render(rays, hash_table, table_size, num_res, feat_dim,
++                                    density_weights, density_biases,
++                                    color_weights, color_biases,
++                                    near=2.0, far=6.0, num_samples=128)
++    
++    loss = torch.mean((rendered_colors - gt_colors) ** 2)
++    loss.backward()
++    optimizer.step()
++    
++    return loss.item()
+ ```
+ 
+-**Parameters**
+-*   **Density MLP:** 1 hidden layer, 64 neurons [S4].
+-*   **Color MLP:** 2 hidden layers, 64 neurons [S4].
+-*   **View Direction Encoding:** First 16 coefficients of spherical harmonics (degree 4) [S4].
+-*   **Color Activation:** Sigmoid for sRGB, Exponential for linear HDR [S4].
+-*   **Batch Size (`netchunk`):** Default 1024*64 [S1, unofficial].
+-
+-**Edge Cases and Pitfalls**
+-*   **Hash Collisions:** Cause "grainy" microstructure artifacts, especially visible in learned signed distance functions. The MLP cannot fully compensate for this [S4].
+-*   **Concatenation vs. Reduction:** Concatenating $F$-dimensional features from each resolution is preferred over reduction (e.g., summing) because reduction may result in dimensionality $L \times F$ being too small to encode useful information [S4].
+-*   **Linear Replacement:** Replacing the MLP with a single linear matrix multiplication compromises quality significantly, failing to capture specular effects and resolve hash collisions, despite being cheaper [S4].
++**Parameters:**
++- `num_resolutions` ($L$): Typically 16 [S4].
++- `table_size` ($T$): Typically $2^{19}$ or $2^{20}$ [S4].
++- `feature_dim` ($F$): Typically 2 [S4].
++- `density_mlp_layers`: 1 hidden layer, 64 neurons [S4].
++- `color_mlp_layers`: 2 hidden layers, 64 neurons [S4].
++- `max_iterations`: 1,000,000 for JaxNeRF/VaxNeRF [S1, unofficial].
++
++**Edge Cases and Pitfalls:**
++- **Hash Collisions:** Cause "grainy" microstructure artifacts, especially in SDFs. The MLP cannot fully compensate for this [S4].
++- **Out-of-Bounds Points:** Points sampled outside the voxel set $V$ must be handled to avoid NaNs. Clamp density to 0 for these points [S1, unofficial].
++- **Concatenation vs. Reduction:** Concatenating features from each resolution is preferred over reduction (e.g., summing) to maintain dimensionality and allow parallel processing [S4].
+ 
+ ## Subtopics
+ 
+ ### [HybridNeRF Model Architecture](4842-hybridnerf-model-architecture.md)
+-HybridNeRF is a neural radiance field architecture that combines dense multi-resolution 3D feature grids with multi-resolution triplanes to efficiently featurize 3D sample locations. It solves the trade-off between the high memory cost of pure 3D grids and the limited geometric expressiveness of pure 2D triplanes by using a hybrid representation. It sets itself apart from its sibling [MVS Network Query](7517-mvs-network-query.md) by explicitly summing features across resolution levels rather than concatenating them, and from [SqueezeNeRF](8704-squeezenerf.md) by utilizing a spatially adaptive surfaceness field for density estimation.
++HybridNeRF combines coarse-level learnable positional encoding with fine-level multi-resolution hash encoding. It sets itself apart from standard HashNeRF by replacing fixed positional encoding at coarse levels with learnable weights modulated by cone-tracing features, and by using a larger coarsest resolution $N_{min}$ with fewer fine levels to reduce trainable parameters while maintaining quality. Choose it when balancing high-frequency detail capture with training efficiency and parameter count is critical.
+ 
+ ### [MVS Network Query](7517-mvs-network-query.md)
+-MVS Network Query prepares inputs for a neural network by embedding points and view directions, then applies the network in batches. It differs from standard NeRF network queries by explicitly handling multi-view geometric consistency through the generation of angle and point features derived from camera poses and depth candidates. It builds on [NeRF Network Query with Hashed Embeddings](3107-nerf-network-query-with-hashed-embeddings.md) and relates to [HybridNeRF Model Architecture](4842-hybridnerf-model-architecture.md), [Simple-ZipNeRF](7424-simple-zipnerf.md), [VoxNeRF](8865-voxnerf.md), [Deformation Field Integration for Telepresence](10866-deformation-field-integration-for-telepresence.md), and [Multi-resolution Hash Encoding](13125-multi-resolution-hash-encoding.md).
++MVS Network Query prepares inputs for a neural network by embedding points and view directions, then applies the network in batches. It differs from standard NeRF queries by explicitly handling multi-view geometric consistency through the generation of angle and point features derived from camera poses and depth candidates. Choose it when multi-view geometric consistency is required.
+ 
+ ### SqueezeNeRF
+-SqueezeNeRF is a memory-efficient neural rendering method that further factorizes the position-dependent Multi-Layer Perceptron (MLP) of FastNeRF into three separate 2D networks operating on coordinate pairs $(x,y)$, $(y,z)$, and $(z,x)$ to reduce cache size complexity from $O(n^3)$ to $O(n^2)$ [S1, unofficial]. It builds on [NeRF Network Query with Hashed Embeddings](3107-nerf-network-query-with-hashed-embeddings.md) by replacing the dense 3D position cache with a set of 2D position caches and a 2D direction cache, enabling real-time inference with significantly lower memory overhead than FastNeRF or NeRF-SH while maintaining high rendering speeds [S1, unofficial].
++SqueezeNeRF factorizes the position-dependent MLP into three separate 2D networks operating on coordinate pairs $(x,y)$, $(y,z)$, and $(z,x)$ to reduce cache size complexity from $O(n^3)$ to $O(n^2)$ [S1, unofficial]. It sets itself apart by replacing the dense 3D position cache with 2D caches, enabling real-time inference with significantly lower memory overhead than FastNeRF or NeRF-SH [S1, unofficial]. Choose it for memory-constrained real-time applications [S1, unofficial].
+ 
+ ### VoxNeRF
+-VoxNeRF is a neural rendering method that integrates explicit scene geometry priors (mesh, point cloud, or depth map) with implicit radiance field representation to improve sampling efficiency and reconstruction accuracy [S1, unofficial]. It addresses the ill-posed nature of recovering 3D geometry from 2D images by using a Sparse Voxel Octree (SVO) to model geometric uncertainty, which guides a hybrid sampling strategy [S1, unofficial].
++VoxNeRF integrates explicit scene geometry priors (mesh, point cloud, or depth map) with implicit radiance field representation [S1, unofficial]. It sets itself apart by using a Sparse Voxel Octree (SVO) to model geometric uncertainty, guiding a hybrid sampling strategy that concentrates samples near the estimated surface [S1, unofficial]. Choose it when explicit geometry priors are available to improve sampling efficiency [S1, unofficial].
+ 
+ ### [Deformation Field Integration for Telepresence](10866-deformation-field-integration-for-telepresence.md)
+-This method extends the FastNeRF architecture to support dynamic, expression-driven head avatars for telepresence by integrating a learnable deformation field network ($F_{deform}$) and a non-trainable skeletal deformation field ($F_{bone}$) into the ray marching process. It solves the problem of rendering animatable 3D heads from static multi-view images by warping sample positions based on an expression vector before querying the radiance field. It is distinguished from static NeRF variants by its explicit handling of temporal expression parameters and from other dynamic NeRF methods by its specific integration with the FastNeRF caching infrastructure and grid-based pruning.
++This method extends FastNeRF to support dynamic, expression-driven head avatars by integrating a learnable deformation field network ($F_{deform}$) and a non-trainable skeletal deformation field ($F_{bone}$). It sets itself apart by explicitly handling temporal expression parameters and warping sample positions before querying the radiance field. Choose it for animatable 3D head avatars from static multi-view images.
+ 
+ ### [HDR-HexPlane](13548-hdr-hexplane.md)
+-HDR-HexPlane is an end-to-end neural radiance field framework for dynamic scenes that learns 3D scene representations from dynamic 2D images captured with various exposures, allowing for novel view synthesis with adjustable exposure levels. It explicitly separates the modeling of dynamic scene geometry/radiance from the learning of scene illumination (exposure), addressing color inconsistency caused by objects moving between dark and bright regions. Unlike static HDR-NeRF methods, HDR-HexPlane handles dynamic scenes by incorporating temporal information (timestamp $t$) into the HexPlane representation.
++HDR-HexPlane is a framework for dynamic scenes that learns 3D scene representations from dynamic 2D images captured with various exposures. It sets itself apart by explicitly separating the modeling of dynamic scene geometry/radiance from the learning of scene illumination (exposure) and incorporating temporal information (timestamp $t$) into the HexPlane representation. Choose it for dynamic HDR novel view synthesis.
+ 
+ ### [Multi-scale PointNeRF++ Feature Aggregation](13651-multi-scale-pointnerf-feature-aggregation.md)
+-Multi-scale PointNeRF++ is a method for obtaining radiance ($\rho_q$) and density ($\sigma_q$) for a query point $q$ by operating on a sparse, hierarchical point cloud representation at multiple granularity levels. It solves the problem of rendering in empty regions without relying on failure-prone region-growing heuristics. Unlike its sibling [PointNeRF](link-to-pointnerf), this method naturally fills empty regions by averaging feature embeddings over valid scale levels where neighbors exist. It builds on [NeRF Network Query with Hashed Embeddings](3107-nerf-network-query-with-hashed-embeddings.md) by replacing hash grids with a multi-scale point cloud hierarchy.
++Multi-scale PointNeRF++ obtains radiance and density for a query point by operating on a sparse, hierarchical point cloud representation at multiple granularity levels. It sets itself apart by naturally filling empty regions by averaging feature embeddings over valid scale levels where neighbors exist, unlike PointNeRF. Choose it for rendering in empty regions without region-growing heuristics.
+ 
+ ### FourieRF
+-FourieRF is a few-shot Neural Radiance Field (NeRF) estimation method that prevents high-frequency artifacts and catastrophic overfitting by parameterizing grid-based features with a Fourier Transform prior [S1, unofficial]. Unlike sibling methods that rely on external data priors or complex occlusion regularization, FourieRF uses an explicit curriculum training procedure to progressively increase the maximum learnable Fourier frequency, ensuring stable convergence on sparse data [S1, unofficial]. It builds on [NeRF Network Query with Hashed Embeddings](3107-nerf-network-query-with-hashed-embeddings.md) by applying frequency control to the feature grids of grid-based NeRFs (specifically TensoRF) rather than MLP positional encodings [S1, unofficial].
++FourieRF prevents high-frequency artifacts and catastrophic overfitting by parameterizing grid-based features with a Fourier Transform prior [S1, unofficial]. It sets itself apart by using an explicit curriculum training procedure to progressively increase the maximum learnable Fourier frequency, ensuring stable convergence on sparse data [S1, unofficial]. Choose it for few-shot NeRF estimation on sparse data [S1, unofficial].
++
++### [Appearance Matching](15579-appearance-matching.md)
++Appearance matching is a post-training optimization procedure used in multi-block neural radiance field frameworks to ensure visual consistency across block boundaries. It sets itself apart by freezing network weights and optimizing only latent codes or specific appearance parameters, whereas siblings integrate appearance handling into the primary forward pass. Choose it to fix appearance discontinuities in block-based NeRFs.
+ 
+ ### [Hash-grid anti-aliasing and regularization](15594-hash-grid-anti-aliasing-and-regularization.md)
+-This family encompasses techniques that modify the hash-grid encoding mechanism in neural radiance fields to mitigate artifacts such as high-frequency aliasing and sparse-view floaters. It differs from standard hash-grid encoding by introducing either capacity constraints (smaller hash tables) to enforce feature sharing and geometric consistency, or statistical down-weighting factors to suppress high-frequency noise during rendering.
++This family of methods addresses high-frequency aliasing artifacts (floaters, noise) and overfitting inherent in multi-resolution hash-encoded NeRFs. It sets itself apart by explicitly modifying the training objective or network inputs to suppress high-frequency discontinuities, either through dual-model depth consistency, scale-space variance injection, or statistical down-weighting of hash queries. Choose it when training on sparse or unstructured data.
+ 
+ ### [NeRF-W](15666-nerf-w.md)
+-NeRF-W extends Neural Radiance Fields to handle unconstrained internet photo collections by modeling temporal modifications, specifically variable illuminations and transient objects (people, cars, occlusions). It distinguishes itself from standard NeRF by introducing per-image appearance embeddings to handle photometric variations and a secondary transient MLP head to model dynamic content, allowing the rendering of static geometry while accounting for scene changes.
++NeRF-W extends NeRF to handle unconstrained internet photo collections by modeling temporal modifications, specifically variable illuminations and transient objects. It sets itself apart by introducing per-image appearance embeddings and a secondary transient MLP head to model dynamic content. Choose it for internet photo collections with changing scenes.
+ 
+ ### [UniSDF-based Latent NeRF](17022-unisdf-based-latent-nerf.md)
+-A geometry estimator and appearance model using UniSDF, a state-of-the-art volume rendering approach based on a signed distance function (SDF), which decouples geometry from appearance and allows mesh extraction for radiance cue computation.
++UniSDF-based Latent NeRF utilizes UniSDF, a signed distance function (SDF) based volume rendering approach, to decouple geometry from appearance. It sets itself apart by explicitly leveraging SDF-based mesh extraction to compute physically-based shading normals and radiance cues, rather than relying solely on differentiable volume rendering. Choose it for generating relightable 3D assets.
+ 
+ ### RawNeRF
+-A method that modifies Neural Radiance Fields (NeRF) to reconstruct scenes in linear HDR color space by supervising directly on noisy raw input images, rather than postprocessed low dynamic range (LDR) images [S1, unofficial].
++RawNeRF adapts Mip-NeRF to train directly on raw linear images, preserving the scene's full dynamic range [S1, unofficial][S2]. It sets itself apart by optimizing the neural radiance field in the linear raw domain, allowing it to recover correct colors in dark regions and unclipped highlights lost in standard camera pipelines [S2]. Choose it for HDR view synthesis and denoising [S1, unofficial][S2].
+ 
+ ### [Neural Duplex Radiance Field](17643-neural-duplex-radiance-field.md)
+-A radiance field representation that uses two geometric proxy meshes (inner and outer) to define a ray segment. Instead of dense volumetric sampling, it learns to map the two endpoints of the ray segment (intersections with the inner and outer meshes) and the view direction to the final pixel color, reducing the number of sampled points per ray to two.
+-
+-### Stratified PDF Sampling for NeRF
+-A method to resample points along a ray based on the importance (weight) of previous samples, improving detail in high-density regions [S5, unofficial]. It normalizes bin weights by adding epsilon (1e-5) and dividing by sum to create a PDF, computes the Cumulative Distribution Function (CDF) by cumsumming the PDF and padding with zeros at the start, generates uniform random values $u$ in $[0, 1]$ (or deterministic midpoints if `det=True`), finds indices in the CDF where $u$ falls using `searchsorted`, identifies lower and upper bin indices for interpolation, and interpolates the final sample position within the bin using linear interpolation based on $u$'s position in the CDF interval [S5, unofficial].
+-
+-### MikeLee Method
+-A sparse neural rendering method that explicitly conditions the color prediction network on local features extracted from a pretrained network to improve color and feature consistency [S6]. It extracts local features $F_{gt}(r)$ from a pretrained VGG network's Relu1-1 layer for each ray $r$, concatenates bottleneck feature $b_i$, prior feature $f_i$, and view direction $d$, and predicts color $c_i = M_c(b_i, f_i, d)$ [S6]. The loss function is $L = L_c + \lambda L_f$, where $L_f = || F(r) - F^{gt}(r) ||_2$ [S6]. It is trained at low resolution for 44K iterations with a batch size of 1024 due to memory limitations, and frequency regulation ends at 40K iterations [S6]. Using deeper VGG layers introduces interpolation artifacts because their output size differs from the input image; Relu1-1 is used because it is the same size as the input image [S6].
+-
+-### [Appearance Matching](15579-appearance-matching.md)
+-A post-training optimization step to ensure consistent appearance across adjacent Block-NeRFs by matching an appearance latent code from a target Block-NeRF to its neighbors. It selects a 3D matching location between pairs of adjacent Block-NeRFs where visibility prediction is high for both blocks, freezes the Block-NeRF network weights, and optimizes only the appearance code of the adjacent Block-NeRF to match the target appearance. Without appearance matching, randomly initialized appearance codes lead to different appearances in different blocks, causing inconsistencies during compositing.
+-
+-### Shadow-Aware Irradiance Model
+-A rendering model that computes NeRF-based color by combining albedo, a shading scalar, and ambient color, replacing the standard transmittance/opacity accumulation with a shadow-aware irradiance formulation to handle illumination inconsistency [S7]. The rendered color is $I_{p1} = \rho(P) \times (s(P, w) + (1 - s(P, w)) \times a(w))$, where $\rho(P)$ is the albedo of surface point $P$, $s(P, w)$ is the shading scalar (values 0 to 1), and $a(w)$ is the ambient color indicating shadowed areas [S7]. The NeRF-based rendering color is $C(r) = \sum_{i=1}^{N} T_i o_i s_{vi}$, where $C(r)$ is the rendered color, $o_i$ is opacity, $T_i$ is transmittance, and $s_{vi}$ is the shadow value at the $i$-th sampled point [S7]. Opacity is $o_i = 1 - \exp(-\sigma_i \delta_i)$, where $\sigma_i$ is the density value at the sampled point and $\delta_i$ is the distance between adjacent sampled points along the ray [S7]. Transmittance is $T_i = \prod_{j=1}^{i-1} (1 - o_j)$ [S7].
++The Neural Duplex Radiance Field replaces dense volumetric ray marching with a two-surface proxy representation. It sets itself apart by abandoning per-point MLP queries in favor of vertex-attached features interpolated via hardware rasterization, and from siblings like HybridNeRF by relying on explicit mesh proxies. Choose it for real-time view synthesis with explicit geometry.
++
++### [NeuRay Occlusion-Aware Parameterization](18695-neuray-occlusion-aware-parameterization.md)
++NeuRay parameterizes visibility and hitting probability directly using an occlusion probability function $t(z)$, rather than deriving them from volume density. It sets itself apart from NeRF by computing visibility directly from $t(z)$ as $v_i = 1 - t(z_i)$, allowing efficient computation without multiple network forward passes. Choose it for efficient visibility computation.
++
++### [SHINE-Mapping](20278-shine-mapping.md)
++SHINE-Mapping is a large-scale incremental 3D mapping system that represents the environment as a continuous Signed Distance Field (SDF) using sparse hierarchical implicit neural representations. It sets itself apart by using a sparse hash-table-based octree with feature update regularization to prevent catastrophic forgetting while maintaining limited memory usage. Choose it for memory-efficient, real-time mapping for autonomous robots.
++
++### [NeRF-LiDAR](20283-nerf-lidar.md)
++NeRF-LiDAR generates realistic LiDAR point clouds and semantic labels by leveraging real-world images and sparse LiDAR data. It sets itself apart from physics-based simulators and reconstruction-based methods by using multi-view images and sparse LiDAR signals to implicitly reconstruct the scene and avoid domain gaps. Choose it for generating realistic LiDAR data from images.
++
++### [DINER (Disorder-Invariant Implicit Neural Representation)](21718-diner-disorder-invariant-implicit-neural-representation.md)
++DINER augments a traditional INR backbone with a learnable full-resolution hash-table to map input coordinates. It sets itself apart by being disorder-invariant: signals with the same histogram of attributes but different spatial arrangements share the same optimized network parameters. Choose it to alleviate spectral bias and improve expressive power in INRs.
++
++### [Generative Radiance Fields (GRAF)](21722-generative-radiance-fields-graf.md)
++GRAF is a method for 3D-aware image synthesis and shape estimation from unposed images, enabling volume reconstruction without explicit camera pose information. It sets itself apart by using an adversarial training scheme where a generator conditioned on pose, shape, and appearance codes learns to synthesize images that fool a patch-based discriminator. Choose it for 3D-aware synthesis from unposed images.
++
++### [Instant NGP-based Surface Rendering](22798-instant-ngp-based-surface-rendering.md)
++Instant NGP-based Surface Rendering repurposes the Instant NGP ray-marching infrastructure for explicit surface reconstruction by treating the radiance field as an occupancy field. It sets itself apart from standard NeRF by returning the color of the first sample where the occupancy value exceeds a threshold, resulting in a 2.4× average speedup in FPS. Choose it for fast explicit surface reconstruction.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training time is significantly reduced compared to standard NeRF. For example, accumulating 128 samples at 1080p on a single RTX 3090 GPU takes approximately 5 seconds for a modular synthesizer scene [S4].
+-*   **Memory Complexity:** The hash grid memory usage is determined by the hash table size and the number of levels [G]. It is generally more memory-efficient than dense 3D grids for large scenes but can still be substantial depending on the number of levels and feature dimensions [G].
+-*   **Measured Performance:** Rendering performance can reach 10 frames per second on an RTX 3090 GPU for a large natural 360 scene [S4].
+-*   **Scaling:** Performance scales well with hardware acceleration due to the efficient implementation of the hash encoding and MLPs [G].
+-*   **Strengths:** Fast training convergence, real-time rendering capabilities, ability to handle large scenes with occupancy grid pruning [S4].
+-*   **Limitations:** Hash collisions can cause grainy artifacts. The quality is significantly compromised if the MLP is replaced with a simple linear lookup [S4].
+-*   **When to Use:** When real-time rendering or fast training is required, and the scene can benefit from sparse representations [G].
+-*   **When Not to Use:** When high-fidelity specular details are critical and hardware constraints prevent the use of the MLP component, or when the scene is very small and the overhead of hash encoding is not justified [G].
++- **Time Complexity:** $O(N \cdot L \cdot F)$ per sample, where $N$ is the number of samples, $L$ is the number of resolutions, and $F$ is the feature dimension. The hash lookup is $O(1)$ [S4].
++- **Memory Complexity:** $O(L \cdot T \cdot F)$ for the hash table, where $T$ is the table size [S4].
++- **Measured Performance:** 5 seconds to accumulate 128 samples at 1080p on a single RTX 3090 GPU for a modular synthesizer scene [S4]. Rendering performance of 10 frames per second on an RTX 3090 GPU for a large natural 360 scene [S4].
++- **Scaling:** Performance scales well with GPU memory due to the sparse nature of the hash table. Training speed is two orders of magnitude faster than original NeRF for explicit representations like DVGO, but HashNeRF retains the MLP for quality [S4, S14].
++- **Strengths:** Fast training and rendering, high quality, supports HDR, efficient memory usage compared to dense grids.
++- **Limitations:** Hash collisions can cause artifacts, requires careful tuning of hash table size and feature dimension.
++- **When to use:** When real-time training and rendering are required, and high-quality view synthesis is needed.
++- **When not to use:** When memory is extremely constrained and hash table size cannot be reduced, or when explicit geometry is preferred over implicit radiance fields.
+ 
+ ## Background
+-The method originates from the "Instant Neural Graphics Primitives with a Multiresolution Hash Encoding" paper by Müller et al. [S4]. It builds on the original NeRF architecture by Mildenhall et al. [S4], which uses positional encoding and concatenated MLPs. The key innovation is the introduction of a learnable multiresolution hash encoding that maps 3D coordinates to feature vectors, enabling efficient training and rendering. The method has been widely adopted in various NeRF variants and extensions, such as [HybridNeRF](4842-hybridnerf-model-architecture.md), [SqueezeNeRF](8704-squeezenerf.md), and [VoxNeRF](8865-voxnerf.md).
++Originated by Müller et al. in 2022 with the paper "Instant Neural Graphics Primitives with a Multiresolution Hash Encoding" [S4]. It was developed to address the computational bottleneck of original NeRF [Mildenhall et al. 2020], which relies on expensive positional encoding and deep MLPs. The method uses a learnable hash table to map 3D coordinates to feature vectors, enabling fast and efficient generation of 3D models [S13]. It is widely used in real-time neural rendering applications, including SLAM and dynamic scene reconstruction [S14].
+ 
+ ## Sources
+ [S1] VaxNeRF: Revisiting the Classic for Voxel-Accelerated Neural Radiance Field, https://doi.org/10.48550/arxiv.2111.13112, fetched 2026-10-26 (unofficial)
++[S2] TensoIR: Tensorial Inverse Rendering, https://doi.org/10.1109/cvpr52729.2023.00024, fetched 2026-10-26
++[S3] yashbhalgat/HashNeRF-pytorch, https://github.com/yashbhalgat/HashNeRF-pytorch, fetched 2026-10-26 (unofficial)
+ [S4] Instant Neural Graphics Primitives with a Multiresolution ..., https://www.cs.jhu.edu/~misha/ReadingSeminar/Papers/Mueller22.pdf, fetched 2026-10-28
+ [S5] NeRF-Factory/IDDR-NGP, https://github.com/NeRF-Factory/IDDR-NGP, fetched 2026-10-27 (unofficial)
+ [S6] AIM 2024 Sparse Neural Rendering Challenge: Methods and Results, https://doi.org/10.1007/978-3-031-91856-8_2, fetched 2026-10-27
+-[S7] Shading and Geometric Constraint Neural Radiance Field for DSM Reconstruction from Multi-View Satellite Images, https://doi.org/10.3390/rs18071091, fetched 2026-11-05+[S7] Shading and Geometric Constraint Neural Radiance Field for DSM Reconstruction from Multi-View Satellite Images, https://doi.org/10.3390/rs18071091, fetched 2026-11-05
++[S8] A-NeRF: Articulated Neural Radiance Fields for Learning Human Shape, Appearance, and Pose, https://doi.org/10.48550/arxiv.2102.06199, fetched 2026-10-30 (unofficial)
++[S9] Neural Radiance Fields-Based 3D Reconstruction of Power Transmission Lines Using Progressive Motion Sequence Images., https://doi.org/10.3390/s23239537, fetched 2026-10-26
++[S10] Conditional-Flow NeRF: Accurate 3D Modelling with Reliable Uncertainty Quantification, https://doi.org/10.1007/978-3-031-20062-5_31, fetched 2026-10-30
++[S11] Structure-Aware Sparse-View X-Ray 3D Reconstruction, https://doi.org/10.1109/cvpr52733.2024.01062, fetched 2026-10-26
++[S12] NeRF for Outdoor Scene Relighting, https://doi.org/10.1007/978-3-031-19787-1_35, fetched 2026-10-26
++[S13] A Critical Analysis of NeRF-Based 3D Reconstruction, https://doi.org/10.3390/rs15143585, fetched 2026-10-26
++[S14] Advancement in Neural Radiance Fields Propulsion for SLAM: A Novel Upgrade, https://www.atlantis-press.com/proceedings/icaic-24/126003439, fetched 2026-10-28

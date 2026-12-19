@@ -1,0 +1,310 @@
+--- v003.md
++++ v004.md
+@@ -1,114 +1,219 @@
+ # Basic Opaque Voxel Rendering Pipeline
++
+ Also called: Basic Opaque Rendering Pipeline, Voxel Chunk Rendering Pipeline
+ 
+ ## Overview
+-This method renders opaque voxel geometry using a fixed WebGPU/WGSL pipeline [S1, unofficial][S2, unofficial]. It converts voxel data into geometric primitives and rasterizes them with a single-pass opaque shading model, distinguishing itself from sibling methods by enforcing a strict CCW front-face winding, `Depth32Float` depth buffer, and back-face culling without dynamic shader compilation or transparency handling [S1, unofficial][S2, unofficial]. It builds on [Voxels rasterized as geometry](27-voxels-rasterized-as-geometry.md) [G].
++The Basic Opaque Voxel Rendering Pipeline renders voxel-based geometry by converting voxel data into geometric primitives (typically cubes or quads) and submitting them to a standard rasterization pipeline [S1, unofficial][S2, unofficial]. It solves the problem of efficiently displaying large, dynamic voxel worlds by avoiding the overhead of traditional triangle mesh generation for every frame, instead relying on batched rendering or instancing after a synchronous baking step [S1, unofficial][S2, unofficial]. Unlike standard polygonal rendering, it treats voxels as volumetric primitives, often utilizing a 2D texture array for face textures with UV adjustments to prevent texture bleeding [S1, unofficial]. It is distinguished from its siblings by its focus on opaque, front-facing geometry with back-face culling and simple lighting models, serving as a baseline for more complex pipelines like [Voxel Rendering Pipeline](16079-voxel-rendering-pipeline.md) or [Forward Rendering Pipeline Integration](17677-forward-rendering-pipeline-integration.md).
+ 
+ ## How it works
+-The pipeline converts voxel data into GPU-drawable geometry and renders it using a fixed-function shading model [S1, unofficial].
+-
+-**Inputs and Outputs:**
+-- **Input:** Voxel chunk data (block types, positions), camera view/projection matrices, and a 2D texture array containing face textures [S1, unofficial][S2, unofficial].
+-- **Output:** Rasterized opaque voxel geometry with depth, plus optional normal and linear-depth debug views [S2, unofficial].
+-
+-**Data Structures:**
+-1. **Vertex Layout (WGSL):** `position` (`vec3<f32>`, location 0), `normals` (`vec2<u32>`, location 1), `uvs` (`vec2<u32>`, location 2), `index` (`u32`, location 3) [S1, unofficial].
+-2. **Vertex Output (WGSL):** `clip_position` (`vec4<f32>`, builtin), `normals` (`vec2<u32>`, location 1), `uvs` (`vec2<f32>`, location 2), `index` (`u32`, location 3) [S1, unofficial].
+-3. **Texture Binding:** Fragment shader binds a `texture_2d_array<f32>` at group 1, binding 0, and a sampler at group 1, binding 1 [S1, unofficial].
+-4. **Mesh Buffer:** A single growing, reusable vertex/index buffer managed by a `MeshUploader` with an explicit byte budget; over-budget uploads are rejected [S2, unofficial].
+-
+-**Pipeline Configuration:**
+-The pipeline is configured with fixed states [S2, unofficial]:
+-- Front face winding: Counter-Clockwise (CCW) [S2, unofficial].
+-- Depth buffer: `Depth32Float` [S2, unofficial].
+-- Culling: Back-face culling enabled [S2, unofficial].
+-- Coordinate system: WebGPU NDC where $z \in [0, 1]$ [S2, unofficial].
+-
+-**Rendering Steps:**
+-1. **Geometry Generation:** Voxel chunks are processed into mesh data [S1, unofficial][S2, unofficial]. Each chunk's block types determine face indices and UV mappings to prevent texture bleeding [S1, unofficial].
+-2. **Buffer Upload:** Mesh data is uploaded to the `MeshUploader` buffer [S2, unofficial]. If the byte budget is exceeded, the upload is rejected [S2, unofficial].
+-3. **Culling:** Frustum culling is applied using the Gribb–Hartmann algorithm to exclude voxels outside the camera view [S2, unofficial].
+-4. **Draw Call:** The GPU executes the pipeline [S2, unofficial]. The vertex shader transforms local positions to clip space using the model matrix, and adjusts UVs to prevent bleeding (if `uvs.x == 0`, set to `0.001`; else subtract `0.001`; same for `uvs.y`) [S1, unofficial].
+-5. **Fragment Shading:** The fragment shader samples the 2D texture array using the adjusted UVs and the vertex index as the array layer index [S1, unofficial].
+-6. **Lighting & Debug:** Shading applies sun, sky, and baked-AO lighting models [S2, unofficial]. Debug views output normals and linear depth [S2, unofficial].
+-
+-**Pseudocode:**
++The pipeline processes voxel chunks into GPU-drawable meshes and renders them using a fragment shader that samples a texture array.
++
++### Inputs and Outputs
++*   **Input**: Voxel chunk data (block types, e.g., Air, Grass, Dirt, Metal, Glass, Machine) [S1, unofficial].
++*   **Output**: Rasterized opaque pixels on the screen, with optional debug views (normals, linear depth) [S2, unofficial].
++
++### Data Structures
++**Vertex Layout (WGSL)**:
++The vertex shader expects the following attributes per vertex [S1, unofficial]:
++*   `position`: `vec3<f32>` at location 0.
++*   `normals`: `vec2<u32>` at location 1 (likely encoding normal direction as integer indices or quantized values) [S1, unofficial].
++*   `uvs`: `vec2<u32>` at location 2 (likely encoding texture atlas UVs) [S1, unofficial].
++*   `index`: `u32` at location 3 (likely the block type or face index) [S1, unofficial].
++
++**Fragment Shader Inputs**:
++*   `uvs`: `vec2<f32>` interpolated from vertex shader [S1, unofficial].
++*   `index`: `u32` interpolated from vertex shader [S1, unofficial].
++*   `clip_position`: `vec4<f32>` builtin [S1, unofficial].
++
++**Texture Binding**:
++*   A 2D texture array (`texture_2d_array<f32>`) bound at group 1, binding 0 [S1, unofficial].
++*   A sampler bound at group 1, binding 1, configured with `AddressMode::Repeat` and `FilterMode::Nearest` for both min and mag filters [S1, unofficial].
++
++### Pipeline Configuration
++The graphics pipeline is configured with the following settings [S2, unofficial]:
++*   **Front Face**: Counter-Clockwise (CCW).
++*   **Depth Buffer**: `Depth32Float`.
++*   **Culling**: Back-face culling enabled.
++*   **Depth Write**: Enabled (for opaque rendering).
++
++### Algorithm Steps
++
++1.  **Chunk Initialization and Request**:
++    *   Calculate `chunks_to_spawn` as `(WORLD_SIZE / 2) + 1` [S1, unofficial].
++    *   Generate requests for all chunk positions from `-chunks_to_spawn` to `chunks_to_spawn` in x, y, z [S1, unofficial].
++    *   Sort requests by distance to origin (`Vec3::ZERO`) [S1, unofficial].
++    *   Send `ClientMessage::RequestChunk` for each position [S1, unofficial].
++
++2.  **Chunk Loading and Mesh Generation**:
++    *   Upon receiving `ServerBlockMessage::Chunk`, decompress the data to a `Chunk` structure [S1, unofficial].
++    *   Spawn an async task on `AsyncComputeTaskPool` to create the chunk mesh via `create_chunk_mesh` [S1, unofficial].
++    *   The mesh generation process involves:
++        *   Iterating through the voxel grid.
++        *   For each filled block, determining visible faces based on neighbors [S1, unofficial].
++        *   Generating vertices with positions, normals, UVs, and block indices [S1, unofficial].
++        *   UV Adjustment: To prevent texture bleeding, if `uvs.x` is 0, set it to 0.001; else subtract 0.001. Same logic applies to `uvs.y` [S1, unofficial].
++
++3.  **Mesh Spawning and Neighbor Connection**:
++    *   Poll the async task. If ready, retrieve `chunk`, `mesh`, and `mesh_data` [S1, unofficial].
++    *   Calculate `chunk_pos` and world position (`CHUNK_SIZE * chunk.pos`) [S1, unofficial].
++    *   Create an `Arc<RwLock<Chunk>>` and insert into `loaded_chunks.ent_map` [S1, unofficial].
++    *   Create `ChunkComp` and connect neighbors in 6 directions (Top, Bottom, Front, Back, Left, Right) using a `connect_neighbor` helper [S1, unofficial].
++    *   If a neighbor exists, set neighbor references and mark the neighbor as dirty if necessary [S1, unofficial].
++    *   Add `MaterialMeshBundle` with the mesh and material (using `ChunkTexture`) [S1, unofficial].
++    *   Add a collider [S1, unofficial].
++    *   Remove `CreateChunkTask` component [S1, unofficial].
++    *   Cap updates per frame to `MAX_CHUNK_UPDATES_PER_FRAME` [S1, unofficial].
++
++4.  **Dirty Chunk Update**:
++    *   Iterate through loaded chunks. If `chunk.read_dirty()` is true [S1, unofficial]:
++        *   Create a new mesh via `create_chunk_mesh` [S1, unofficial].
++        *   Update the mesh handle [S1, unofficial].
++        *   Update the collider [S1, unofficial].
++
++5.  **Rendering**:
++    *   **Vertex Shader**:
++        *   Transform position from local to clip space using `mesh_position_local_to_clip` with the model matrix [S1, unofficial].
++        *   Pass `uvs`, `normals`, and `index` to the fragment shader [S1, unofficial].
++    *   **Fragment Shader**:
++        *   Sample the 2D texture array using `input.uvs` and `input.index` as the array layer index [S1, unofficial].
++        *   Apply shading using sun, sky, and baked-AO lighting models [S2, unofficial].
++        *   For debug views, output normals or linear depth instead of color [S2, unofficial].
++
++### Pseudocode
++
+ ```python
+-# Pipeline configuration (fixed per [S2, unofficial])
+-PIPELINE_CONFIG = {
+-    "front_face": "CCW",
+-    "depth_format": "Depth32Float",
+-    "cull_mode": "Back",
+-    "ndc_z_range": (0.0, 1.0)
++# Vertex Shader (WGSL-like pseudocode)
++fn vertex_main(
++    position: vec3<f32>,
++    normals: vec2<u32>,
++    uvs: vec2<u32>,
++    index: u32
++) -> VertexOutput {
++    var out: VertexOutput;
++    
++    // Transform to clip space
++    out.clip_position = mesh_position_local_to_clip(position);
++    
++    // Pass through attributes
++    out.normals = normals;
++    out.index = index;
++    
++    // UV adjustment to prevent texture bleeding
++    var uv_f32: vec2<f32> = vec2<f32>(uvs);
++    if (uv_f32.x == 0.0) {
++        uv_f32.x = 0.001;
++    } else {
++        uv_f32.x -= 0.001;
++    }
++    if (uv_f32.y == 0.0) {
++        uv_f32.y = 0.001;
++    } else {
++        uv_f32.y -= 0.001;
++    }
++    out.uvs = uv_f32;
++    
++    return out;
+ }
+ 
+-# Standard math/vector operations
+-def transform_point(M, p):
+-    # M is 16 floats, column-major layout
+-    x = M[0]*p.x + M[4]*p.y + M[8]*p.z + M[12]
+-    y = M[1]*p.x + M[5]*p.y + M[9]*p.z + M[13]
+-    z = M[2]*p.x + M[6]*p.y + M[10]*p.z + M[14]
+-    w = M[3]*p.x + M[7]*p.y + M[11]*p.z + M[15]
+-    return (x, y, z, w)
+-
+-def aabb_in_frustum(aabb_min, aabb_max, view_proj):
+-    # [G] Standard Gribb–Hartmann AABB vs frustum plane test
+-    return True  # Simplified for pseudocode completeness
+-
+-# Vertex shader logic (per [S1, unofficial])
+-def vertex_shader(position_local, model_matrix, uvs, index):
+-    clip_position = transform_point(model_matrix, position_local)
+-    u, v = uvs.x, uvs.y
+-    if u == 0:
+-        u = 0.001
++# Fragment Shader (WGSL-like pseudocode)
++@group(1) @binding(0) var tex_array: texture_2d_array<f32>;
++@group(1) @binding(1) var samp: sampler;
++
++fn fragment_main(
++    input: VertexOutput
++) -> @location(0) vec4<f32> {
++    // Sample texture array using index as layer
++    let color = textureSample(tex_array, samp, input.uvs, f32(input.index));
++    
++    // Apply lighting model (Sun + Sky + Baked AO)
++    // Note: Exact lighting formula not provided in sources, assumed standard PBR or simple diffuse
++    let lit_color = apply_lighting(color, input.normals);
++    
++    return lit_color;
++}
++
++# Chunk Mesh Generation Logic
++fn create_chunk_mesh(chunk: Chunk) -> MeshData {
++    let vertices = [];
++    let indices = [];
++    
++    for x in 0..CHUNK_SIZE:
++        for y in 0..CHUNK_SIZE:
++            for z in 0..CHUNK_SIZE:
++                let block = chunk.get_block(x, y, z);
++                if block == Block::Air:
++                    continue;
++                
++                # Check 6 neighbors
++                for direction in [Top, Bottom, Front, Back, Left, Right]:
++                    let neighbor_block = chunk.get_neighbor_block(x, y, z, direction);
++                    if neighbor_block == Block::Air:
++                        # Generate face for this direction
++                        let face_vertices = generate_face_vertices(block, direction, x, y, z);
++                        let face_indices = generate_face_indices();
++                        let face_uv = get_face_uv(block, direction);
++                        let face_normal = get_face_normal(direction);
++                        
++                        # Add to vertex buffer with adjusted UVs
++                        for v in face_vertices:
++                            vertices.append(Vertex {
++                                position: v.pos,
++                                normals: encode_normal(face_normal),
++                                uvs: adjust_uv(face_uv),
++                                index: block_to_index(block)
++                            });
++                        
++                        # Add to index buffer
++                        indices.append(face_indices);
++    
++    return MeshData { vertices, indices };
++}
++
++fn adjust_uv(uv: vec2<f32>) -> vec2<f32>:
++    if uv.x == 0.0:
++        uv.x = 0.001;
+     else:
+-        u -= 0.001
+-    if v == 0:
+-        v = 0.001
++        uv.x -= 0.001;
++    if uv.y == 0.0:
++        uv.y = 0.001;
+     else:
+-        v -= 0.001
+-    return clip_position, (u, v), index
+-
+-# Fragment shader logic (per [S1, unofficial])
+-def fragment_shader(uvs, index, texture_array, sampler):
+-    color = texture_array.sample(sampler, uvs, index)
+-    return color
+-
+-# Rendering loop (per [S1, unofficial][S2, unofficial])
+-def render_frame(camera_view_proj, chunks, texture_array, mesh_buffer):
+-    for chunk in chunks:
+-        if not aabb_in_frustum(chunk.bounds.min, chunk.bounds.max, camera_view_proj):
+-            continue
+-        mesh_buffer.upload(chunk.mesh_data)
+-        draw_call(
+-            pipeline=PIPELINE_CONFIG,
+-            vertex_buffer=mesh_buffer.vertices,
+-            index_buffer=mesh_buffer.indices,
+-            texture_array=texture_array,
+-            sampler=sampler
+-        )
++        uv.y -= 0.001;
++    return uv;
+ ```
+ 
++### Parameters and Typical Values
++*   **UV Bias**: 0.001 [S1, unofficial].
++*   **Depth Buffer**: `Depth32Float` [S2, unofficial].
++*   **Texture Filter**: `Nearest` [S1, unofficial].
++*   **Chunk Size**: Defined by `CHUNK_SIZE` constant [S1, unofficial].
++*   **Max Updates Per Frame**: `MAX_CHUNK_UPDATES_PER_FRAME` [S1, unofficial].
++
++### Edge Cases and Pitfalls
++*   **Texture Bleeding**: Without UV adjustment (adding/subtracting 0.001), nearest-neighbor filtering can cause bleeding from adjacent texels [S1, unofficial].
++*   **Dirty State Management**: Neighbors must be marked dirty when a chunk's boundary blocks change, requiring efficient neighbor reference management [S1, unofficial].
++*   **Frame Rate Caps**: Updates per frame are capped to prevent stuttering during chunk loading [S1, unofficial].
++
+ ## Subtopics
+ 
+ ### [Voxel Rendering Pipeline](16079-voxel-rendering-pipeline.md)
+-A CPU-driven batching and GPU instancing method for rendering voxel geometry within the Sparkle engine. It decouples static geometry baking from per-frame rendering state to efficiently draw dynamic voxel scenes. Unlike renderers that update vertex buffers every frame, this pipeline reconstructs compact draw batches on the CPU and emits instanced draw commands per bucket, avoiding per-instance update commands.
++The Voxel Rendering Pipeline renders voxel-based geometry by decoupling the construction of voxel data from the final rasterization pass, utilizing either GPU-based ray tracing or CPU/GPU hybrid batched rendering. It solves the problem of efficiently displaying large, dynamic voxel worlds by avoiding the overhead of traditional triangle mesh generation for every frame. Unlike standard polygonal rendering, it treats voxels as volumetric primitives, either by ray-marching them in screen space or by batching them into instanced draw calls after a synchronous baking step. Choose this when dynamic updates are frequent and mesh regeneration is too costly.
+ 
+ ### [Forward Rendering Pipeline Integration](17677-forward-rendering-pipeline-integration.md)
+-A method for incorporating voxel-based global illumination (VXGI) into a standard forward rendering pipeline by inserting dedicated rendering passes between the opaque and transparent geometry passes. It solves the problem of integrating volumetric lighting data into existing mesh-based renderers without requiring a full deferred rendering architecture. Unlike deferred approaches that decouple shading from lighting via a G-buffer, this method maintains the forward execution order, allowing voxel lighting to be computed and blended directly during the forward pass. It is distinguished by its seamless integration with mesh rendering, enabling developers to mix voxel and mesh representations for different objects within the same scene.
++Forward Rendering Pipeline Integration incorporates voxel-based global illumination into a standard forward rendering pipeline by inserting dedicated rendering passes between the opaque and transparent geometry passes. It solves the problem of integrating volumetric lighting data into existing mesh-based renderers without requiring a full deferred rendering architecture. It is distinguished by its seamless integration with mesh rendering, enabling developers to mix voxel and mesh representations for different objects within the same scene. Choose this when voxel lighting needs to interact with standard mesh lighting in a forward renderer.
+ 
+ ### WBOIT Rendering Pipeline
+-A graphics pipeline using Weighted Blended Order Independent Transparency (WBOIT) for translucent voxel meshes, sharing lighting and shadow infrastructure with non-voxel 3D rendering [S3]. It collects Model and Assembly components, separates meshes into Opaque/Cutout and Translucent categories, renders Opaque and Cutout meshes with depth testing, lighting, and shadows, renders Translucent meshes using Weighted Blended OIT accumulation, and composes the OIT result with the final frame buffer [S3].
++A graphics pipeline using Weighted Blended Order Independent Transparency (WBOIT) for translucent voxel meshes, sharing lighting and shadow infrastructure with non-voxel 3D rendering [S3]. It separates meshes into Opaque/Cutout and Translucent categories, rendering Opaque meshes with depth testing and lighting, then rendering Translucent meshes using Weighted Blended OIT accumulation, and finally composing the OIT result with the final frame buffer [S3]. Choose this when rendering translucent voxels (e.g., glass) without order-dependent transparency artifacts.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Meshing is synchronous and occurs during volume construction or explicit bake calls, not per-frame [S2, unofficial]. Rendering is $O(N)$ with respect to the number of visible voxel instances, dominated by draw call overhead and vertex processing [S2, unofficial].
+-- **Memory Complexity:** The vertex/index buffer grows with the number of visible faces [S2, unofficial]. The `MeshUploader` maintains an explicit byte budget; over-budget uploads are rejected [S2, unofficial].
+-- **Strengths:** Efficient for static or slowly changing scenes due to immutable models and a fixed pipeline that avoids shader compilation overhead [S1, unofficial][S2, unofficial]. Supports built-in normal and linear-depth debug views [S2, unofficial].
+-- **Limitations:** Only supports opaque rendering. Lighting is static (sun, sky, baked-AO), limiting dynamic shadowing capabilities [S1, unofficial][S2, unofficial].
+-- **When to use:** Ideal for voxel-based games or simulations where performance is critical, lighting requirements are simple, and transparency is not needed or handled separately [S1, unofficial][S2, unofficial].
+-- **When not to use:** When dynamic lighting, complex shadows, or transparency are required [S1, unofficial][S2, unofficial].
++*   **Time Complexity**: Mesh generation is $O(N)$ where $N$ is the number of voxels in the chunk, but only visible faces are generated. Rendering is $O(F)$ where $F$ is the number of visible faces.
++*   **Memory Complexity**: $O(N)$ for chunk data and mesh buffers.
++*   **Performance**: Depends heavily on the number of visible faces and the efficiency of the async mesh generation. Capping updates per frame helps maintain consistent frame rates [S1, unofficial].
++*   **Strengths**: Simple to implement, leverages standard rasterization pipelines, efficient for opaque geometry.
++*   **Limitations**: Not suitable for translucent voxels without additional passes (e.g., WBOIT). Mesh generation can be a bottleneck if not properly asynced.
++*   **When to Use**: For opaque voxel worlds where performance is critical and transparency is not required.
++*   **When Not to Use**: For scenes requiring complex lighting interactions with voxels (use Forward Rendering Pipeline Integration) or translucent voxels (use WBOIT).
+ 
+ ## Background
+-This pipeline originates from the `spall` project, specifically the `spall_render` module, which provides a baseline implementation for WebGPU-based voxel rendering [S2, unofficial]. It is designed as a minimal, reference-quality implementation to validate the meshing and rendering logic before adding more complex features [S2, unofficial].
++The Basic Opaque Voxel Rendering Pipeline is a foundational technique in voxel rendering, often implemented in game engines and voxel editors. It is exemplified by implementations like `spall_render` [S2, unofficial] and `logic_voxels` [S1, unofficial]. The approach of using 2D texture arrays for voxel faces and adjusting UVs to prevent bleeding is a common optimization in voxel rendering [S1, unofficial]. The use of async mesh generation and chunk-based updates is a standard pattern for handling large voxel worlds [S1, unofficial].
+ 
+ ## Sources

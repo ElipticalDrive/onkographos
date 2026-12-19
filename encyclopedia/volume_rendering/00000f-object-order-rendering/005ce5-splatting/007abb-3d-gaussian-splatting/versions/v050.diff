@@ -1,0 +1,177 @@
+--- v049.md
++++ v050.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-3D Gaussian Splatting (3DGS) is an explicit scene representation method for novel view synthesis that models a scene as a collection of anisotropic 3D Gaussian primitives, each parameterized by position, covariance, opacity, and view-dependent color [S1, S2, S5, S6]. It solves the computational bottleneck of implicit neural radiance fields (NeRFs) by replacing volumetric ray marching with a differentiable, tile-based rasterization pipeline, enabling real-time rendering speeds while maintaining high photorealistic quality [S1, S6, S28]. Unlike NeRFs, which query a continuous function, 3DGS optimizes a discrete set of geometric primitives directly from sparse Structure-from-Motion (SfM) points, allowing for efficient adaptive density control during training [S1][S25, unofficial][S59].
++3D Gaussian Splatting (3DGS) is an explicit scene representation method for novel view synthesis that models a scene as a collection of learnable 3D Gaussian ellipsoids, rendered via differentiable tile-based rasterization [S1, S8][S25, unofficial]. It solves the computational bottleneck of implicit neural radiance fields (NeRFs), which require expensive volumetric ray marching and MLP queries, by replacing them with fast, object-order splatting of explicit primitives [S1][S44, unofficial][S49]. Unlike NeRFs, which store scene information implicitly in network weights, 3DGS stores it in a structured set of geometric primitives, enabling real-time rendering speeds (30+ FPS) and significantly faster training times while maintaining comparable or superior photometric quality [S2, S8][S25, unofficial].
+ 
+ ## How it works
+@@ -10,64 +10,85 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   A set of posed input images $\{I_i\}$ with known camera intrinsics $K$ and extrinsics (world-to-camera matrices $W$) [S1][S77, unofficial].
+-*   A sparse 3D point cloud obtained via Structure-from-Motion (SfM) (e.g., from COLMAP) [S1, S32].
++*   A set of $N$ posed input images $\{I_i\}$ with known camera intrinsics $K$ and extrinsics (world-to-camera matrices $W$) [S1][S77, unofficial].
++*   Optionally, a sparse point cloud from Structure-from-Motion (SfM) for initialization [S1, S32].
+ 
+ **Outputs:**
+-*   A rendered image $I_{rend}$ for a target viewpoint [S1].
+-*   A set of optimized 3D Gaussian primitives $\mathcal{G} = \{g_i\}_{i=1}^N$, where each $g_i$ is defined by parameters optimized via gradient descent [S1][S25, unofficial].
++*   A rendered image $I_{rend}$ for a target viewpoint.
++*   A set of optimized 3D Gaussian primitives $\mathcal{G} = \{g_i\}_{i=1}^M$, where each $g_i$ is defined by parameters optimized during training [S1][S19, unofficial].
+ 
+ ### Data Structures
+-Each Gaussian primitive $i$ is stored with the following attributes:
+-1.  **Mean ($\boldsymbol{\mu}_i$):** A 3D vector $\in \mathbb{R}^3$ representing the center of the Gaussian in world space [S1].
+-2.  **Covariance ($\boldsymbol{\Sigma}_i$):** A $3 \times 3$ positive-definite matrix $\in \mathbb{R}^{3 \times 3}$ defining the shape and orientation [S1]. To ensure positive definiteness and efficient storage, it is parameterized by a rotation quaternion $\mathbf{q}_i \in \mathbb{R}^4$ and a scale vector $\mathbf{s}_i \in \mathbb{R}^3$ [S1][S31, S46, unofficial]:
+-    $$ \boldsymbol{\Sigma}_i = \mathbf{R}(\mathbf{q}_i) \mathbf{S}(\mathbf{s}_i) \mathbf{S}(\mathbf{s}_i)^T \mathbf{R}(\mathbf{q}_i)^T $$
+-    where $\mathbf{R}$ is the rotation matrix derived from $\mathbf{q}_i$ and $\mathbf{S}$ is a diagonal scaling matrix [S31, unofficial].
+-3.  **Opacity ($\sigma_i$):** A scalar representing the primitive's transparency [S1].
+-4.  **Color ($\mathbf{c}_i$):** View-dependent color represented by spherical harmonics (SH) coefficients [S1].
++Each 3D Gaussian primitive $i$ is defined by the following attributes [S1][S19, S31, unofficial]:
++*   **Mean (Position):** $\boldsymbol{\mu}_i \in \mathbb{R}^3$, the center of the Gaussian in world space.
++*   **Covariance:** $\boldsymbol{\Sigma}_i \in \mathbb{R}^{3 \times 3}$, a positive-definite matrix defining the shape and orientation. It is parameterized for optimization efficiency as $\boldsymbol{\Sigma}_i = \mathbf{R}_i \mathbf{S}_i \mathbf{S}_i^T \mathbf{R}_i^T$, where:
++    *   $\mathbf{R}_i \in \mathbb{R}^{3 \times 3}$ is a rotation matrix derived from a unit quaternion $\mathbf{q}_i \in \mathbb{R}^4$ (normalized such that $\|\mathbf{q}_i\|=1$) [S1][S31, S46, unofficial].
++    *   $\mathbf{S}_i \in \mathbb{R}^{3 \times 3}$ is a diagonal scaling matrix with entries $\mathbf{s}_i = [s_{x,i}, s_{y,i}, s_{z,i}]^T$, where $s_{k,i} = \exp(\sigma_{k,i})$ to ensure positive scales [S45, S46, unofficial].
++*   **Opacity:** $\alpha_i \in [0, 1]$, a scalar representing the intrinsic transparency of the primitive [S1][S19, unofficial].
++*   **Color:** Represented by spherical harmonics (SH) coefficients to model view-dependent appearance. The color $\mathbf{c}_i(v)$ for a viewing direction $v$ is computed from coefficients $\mathbf{c}_{i,lm}$ [S1, S5]:
++    $$ \mathbf{c}_i(v) = \sum_{l=0}^{L} \sum_{m=-l}^{l} \mathbf{c}_{i,lm} Y_{lm}(v) $$
++    where $L$ is the degree of the SH basis (typically $L=3$ or $4$) and $Y_{lm}$ are the real spherical harmonic basis functions [S5, S8].
+ 
+ ### Rendering Pipeline
+-The rendering process projects 3D Gaussians to 2D screen space and composites them using alpha blending [S1, S7].
+-
+-1.  **Initialization:** Initialize $N$ Gaussians using the SfM point cloud. Set $\boldsymbol{\mu}_i$ to the point coordinates. Initialize $\mathbf{c}_i$ from visible pixels in input images [S1][S75, unofficial].
+-2.  **Frustum Culling:** Discard Gaussians outside the camera frustum [S8].
++
++1.  **Initialization:**
++    Initialize $M$ Gaussians using a sparse point cloud obtained from SfM (e.g., via COLMAP) [S1, S32].
++    *   Set $\boldsymbol{\mu}_i$ to the 3D point coordinates.
++    *   Initialize $\mathbf{q}_i$ to identity (no rotation) [S45, unofficial].
++    *   Initialize $\mathbf{s}_i$ to small random values or derived from local point density [S45, S75, unofficial].
++    *   Initialize $\alpha_i$ to a small constant (e.g., 0.1) or derived from SfM confidence [S45, unofficial].
++    *   Initialize SH coefficients $\mathbf{c}_{i,lm}$ by averaging or median-filtering the RGB colors of the input images visible at that point [S75, unofficial].
++
++2.  **Frustum Culling:**
++    Transform Gaussian centers $\boldsymbol{\mu}_i$ to camera space using $W$. Discard Gaussians whose centers are behind the camera near plane or outside the view frustum [S8][S19, unofficial][S42].
++
+ 3.  **3D-to-2D Projection (Splatting):**
+-    *   Transform the 3D mean and covariance to camera space using the world-to-camera matrix $W$:
+-        $$ \boldsymbol{\mu}'_i = W \boldsymbol{\mu}_i, \quad \boldsymbol{\Sigma}'_{3D} = W \boldsymbol{\Sigma}_i W^T $$
+-        [S8, S62].
+-    *   Project to 2D screen space using a local affine approximation of the perspective projection. Let $J \in \mathbb{R}^{2 \times 3}$ be the Jacobian of the projective transformation $P_K$ evaluated at $\boldsymbol{\mu}'_i$ [S1][S56, unofficial]:
+-        $$ \tilde{\boldsymbol{\mu}}_i := \boldsymbol{\phi}_{\mathbf{K}}(\boldsymbol{\mu}'_i), \quad \tilde{\boldsymbol{\Sigma}}_i := \mathbf{J} \boldsymbol{\Sigma}'_{3D} \mathbf{J}^T $$
+-        [S1, S53, S64].
+-    *   Compute the 2D Gaussian response (unnormalized density) at pixel $\mathbf{x}$:
+-        $$ \tilde{\mathcal{G}}_i(\mathbf{x}) = \exp\left(-\frac{1}{2} (\mathbf{x} - \tilde{\boldsymbol{\mu}}_i)^T \tilde{\boldsymbol{\Sigma}}_i^{-1} (\mathbf{x} - \tilde{\boldsymbol{\mu}}_i)\right) $$
+-        [S1][S31, unofficial].
+-4.  **Tile-Based Sorting:**
+-    *   Divide the image into non-overlapping tiles (typically $16 \times 16$ pixels) [S44, unofficial][S52].
+-    *   Assign each Gaussian to the tiles it intersects based on its 2D bounding box [S52, S65].
+-    *   Sort the Gaussians within each tile by depth ($\boldsymbol{\mu}'_{3D, z}$) in front-to-back order using a GPU-optimized radix sort [S33][S35, S77, unofficial].
+-5.  **Alpha Compositing:**
+-    *   For each pixel in a tile, iterate through the sorted Gaussians overlapping that pixel [S7].
+-    *   Compute the effective opacity $\alpha'_i$ for the $i$-th Gaussian at pixel $\mathbf{x}$:
+-        $$ \alpha'_i = \sigma_i \tilde{\mathcal{G}}_i(\mathbf{x}) $$
+-        [S1, S7][S31, unofficial].
+-    *   Compute the view-dependent color $\mathbf{c}_i(v)$ by evaluating the SH coefficients with the viewing direction vector $v$ [S5][S77, unofficial].
+-    *   Accumulate color $C$ and transmittance $T$ from front to back:
+-        $$ C = \sum_{i=1}^{N_{tile}} \mathbf{c}_i(v) \alpha'_i \prod_{j=1}^{i-1} (1 - \alpha'_j) $$
+-        [S1, S5, S7].
+-
+-### Training and Optimization
+-Training minimizes a loss function between the rendered image $I_{rend}$ and the ground truth image $I_{gt}$ [S1, S23]:
+-$$ \mathcal{L} = (1 - \lambda) \mathcal{L}_{L1}(I_{rend}, I_{gt}) + \lambda \mathcal{L}_{D-SSIM}(I_{rend}, I_{gt}) $$
+-where $\lambda$ is a weighting factor (typically 0.2) [S5, S23].
+-
+-**Adaptive Density Control:** To manage the number of Gaussians and prevent over/under-reconstruction, 3DGS employs periodic updates that clone or split Gaussians with large position gradients, and prune those with low opacity [S1][S44, unofficial]:
+-1.  **Clone:** If a Gaussian has a large position gradient and small scale, clone it to increase density in under-reconstructed areas [S44, unofficial].
+-2.  **Split:** If a Gaussian has a large position gradient and large scale, split it into two smaller Gaussians to capture fine details [S44, unofficial].
+-3.  **Prune:** Remove Gaussians with opacity below a threshold $\tau$ or those that are excessively large in screen space [S44, unofficial][S16].
+-4.  **Opacity Reset:** Periodically reset opacities to a small value to prune redundant Gaussians that have converged [S44, unofficial].
++    For each remaining Gaussian, compute its 2D footprint on the image plane [S1, S33].
++    *   **Transform to Camera Space:**
++        $$ \boldsymbol{\mu}'_i = W \boldsymbol{\mu}_i $$
++        $$ \boldsymbol{\Sigma}'_{3D} = W \boldsymbol{\Sigma}_i W^T $$
++        where $\boldsymbol{\mu}'_i$ is the mean in camera coordinates and $\boldsymbol{\Sigma}'_{3D}$ is the transformed 3D covariance [S1, S62].
++    *   **Affine Approximation:**
++        Projective transformation $P_K$ is non-affine. Approximate it locally around $\boldsymbol{\mu}'_i$ using the Jacobian $\mathbf{J} \in \mathbb{R}^{2 \times 3}$ of the perspective projection [S1][S56, unofficial]:
++        $$ P_K(\mathbf{x}) \approx P_K(\boldsymbol{\mu}'_i) + \mathbf{J}(\mathbf{x} - \boldsymbol{\mu}'_i) $$
++    *   **Compute 2D Covariance:**
++        The 2D covariance matrix $\boldsymbol{\Sigma}'_i \in \mathbb{R}^{2 \times 2}$ is computed by propagating the 3D covariance through the Jacobian [S1, S32, S53]:
++        $$ \boldsymbol{\Sigma}'_i = \mathbf{J} \boldsymbol{\Sigma}'_{3D} \mathbf{J}^T $$
++        The 2D mean is $\tilde{\boldsymbol{\mu}}_i = P_K(\boldsymbol{\mu}'_i)$, which corresponds to the pixel coordinates $(u_i, v_i)$ [S1][S19, unofficial].
++    *   **Preserve Attributes:**
++        The opacity and color are preserved during projection: $\tilde{\alpha}_i = \alpha_i$ and $\tilde{\mathbf{c}}_i = \mathbf{c}_i$ [S1][S19, unofficial].
++    *   **Rotation of SH Coefficients:**
++        The viewing direction for each Gaussian must be rotated to align with the camera view. For degree $l > 0$, the SH coefficients are rotated using the rotation matrix derived from the viewing transformation [S12][S77, unofficial]. The zeroth-degree ($l=0$) coefficients are invariant to rotation [S12].
++
++4.  **Tile-Based Assignment and Sorting:**
++    *   **Tiling:** Divide the image into non-overlapping tiles, typically $16 \times 16$ pixels [S33, S52].
++    *   **Assignment:** Determine which tiles intersect the 2D Gaussian footprint (e.g., using an axis-aligned bounding box derived from $\boldsymbol{\Sigma}'_i$) [S19, unofficial][S65]. Duplicate the Gaussian entry for each intersecting tile, attaching the tile ID [S8][S19, unofficial].
++    *   **Sorting:** Sort the Gaussian entries within each tile by depth ($\boldsymbol{\mu}'_{i,z}$) in front-to-back order. This is typically done using a GPU-optimized radix sort on the combined tile ID and depth values [S33, S42][S77, unofficial].
++
++5.  **Rasterization and Compositing:**
++    For each pixel $(u, v)$ in a tile, compute the final color $\mathbf{C}(u, v)$ by alpha-compositing the overlapping Gaussians in sorted order [S1, S34].
++    *   **Adjusted Opacity:**
++        The contribution of the $i$-th Gaussian at pixel $(u, v)$ depends on its 2D Gaussian density. The adjusted opacity $\alpha'_i$ is [S3, unofficial][S7]:
++        $$ \alpha'_i = \alpha_i \exp\left(-\frac{1}{2} (\mathbf{p} - \tilde{\boldsymbol{\mu}}_i)^T (\boldsymbol{\Sigma}'_i)^{-1} (\mathbf{p} - \tilde{\boldsymbol{\mu}}_i)\right) $$
++        where $\mathbf{p} = [u, v]^T$ is the pixel coordinate [S3, unofficial][S7].
++    *   **Alpha Blending:**
++        The color is accumulated using front-to-back compositing [S1, S8]:
++        $$ \mathbf{C}(u, v) = \sum_{i \in \mathcal{N}} \mathbf{c}_i(v) \alpha'_i \prod_{j=1}^{i-1} (1 - \alpha'_j) $$
++        where $\mathcal{N}$ is the set of Gaussians sorted by depth overlapping the pixel, and the term $\prod (1 - \alpha'_j)$ represents the cumulative transmittance $T_i$ from foreground to background [S1, S5, S34].
++
++### Optimization (Training)
++The parameters $\{\boldsymbol{\mu}_i, \mathbf{q}_i, \mathbf{s}_i, \alpha_i, \mathbf{c}_{i,lm}\}$ are optimized via gradient descent to minimize the difference between rendered images and ground truth [S1][S25, unofficial].
++*   **Loss Function:**
++    $$ \mathcal{L} = (1 - \lambda) \mathcal{L}_{L1} + \lambda \mathcal{L}_{D-SSIM} $$
++    where $\mathcal{L}_{L1}$ is the L1 loss and $\mathcal{L}_{D-SSIM}$ is the differentiable Structural Similarity index loss, with $\lambda$ typically set to 0.2 [S5, S23].
++*   **Adaptive Density Control:**
++    To manage the number of Gaussians and prevent over/under-reconstruction, 3DGS employs periodic adaptation steps [S1][S25, unofficial]:
++    1.  **Clone:** Gaussians with large position gradients and small scales are cloned to increase density in under-reconstructed areas [S44, unofficial].
++    2.  **Split:** Gaussians with large position gradients and large scales are split into two smaller Gaussians to refine detail [S44, unofficial].
++    3.  **Prune:** Gaussians with opacity below a threshold $\tau$ or with excessively large screen-space size are removed [S44, unofficial][S16].
++    4.  **Opacity Reset:** Periodically, opacities are reset to a small value to prune redundant Gaussians that have converged [S44, unofficial].
+ 
+ ### Edge Cases and Pitfalls
+-*   **Degenerate Covariance:** If the covariance matrix becomes singular or near-singular during optimization, the inverse $(\tilde{\boldsymbol{\Sigma}}_i)^{-1}$ becomes unstable [G].
+-*   **Sorting Artifacts:** Sorting by center depth can cause "popping" artifacts when Gaussians overlap significantly but have different extents, as the order may not reflect the true front-to-back contribution at every pixel [S2].
+-*   **Self-Attenuation:** 3DGS ignores self-attenuation (light absorption within a single Gaussian), treating opacity as a constant scalar rather than an integrated extinction coefficient [S2]. This is an approximation that holds well for dense scenes but may fail for sparse, thick primitives [S2].
++*   **Degenerate Covariance:** If the 3D Gaussian is viewed edge-on, the 2D covariance $\boldsymbol{\Sigma}'_i$ can become singular or near-singular, leading to numerical instability in the inverse $(\boldsymbol{\Sigma}'_i)^{-1}$ [S1, S2]. Stabilization techniques (e.g., adding a small epsilon to the diagonal) are required [G].
++*   **Sorting Artifacts:** Sorting by center depth can cause "popping" artifacts when Gaussians overlap significantly but have different extents, as the relative order of contributions may change incorrectly [S2].
++*   **Self-Attenuation:** 3DGS ignores self-attenuation (light absorption within a single primitive), treating opacity as a constant scalar rather than an integrated extinction coefficient [S2]. This is an approximation that holds well for thin structures but may fail for dense volumes.
+ 
+ ## Subtopics
+@@ -130,7 +151,4 @@
+ Feed-forward 3D Gaussian Splatting is an explicit scene representation technique that reconstructs a 3D scene from 2D images by predicting a collection of anisotropic Gaussian primitives directly via a neural network, enabling real-time novel view synthesis via differentiable rasterization. It sets itself apart from implicit neural representations like NeRF by bypassing dense volumetric sampling, and from iterative optimization-based 3DGS by predicting the primitive parameters directly via a feed-forward neural network (e.g., a multi-view Transformer) rather than learning them through gradient descent per scene.
+ 
+-### [Distributed 3DGS Training](10473-distributed-3dgs-training.md)
+-Distributed 3DGS Training partitions 3D Gaussian Splatting parameters and datasets across multiple GPUs or HPC nodes to overcome single-GPU memory limits, enabling the training of high-resolution and large-scale scenes (e.g., >100M Gaussians). It sets itself apart from single-GPU baselines by preserving the original 3DGS algorithm and convergence characteristics while using spatial partitioning with ghost cells for boundary consistency and sparse all-to-all communication to distribute the rasterization workload.
+-
+ ### [Point-Based Ray Tracing for Visibility](10934-point-based-ray-tracing-for-visibility.md)
+ Point-Based Ray Tracing for Visibility serves as a sparse visibility oracle that evaluates transmittance along sampled light directions using a bounding volume hierarchy (BVH) of Gaussian proxies, enabling evaluation from any point in space in any direction. Unlike the camera-tied rasterizer, it decouples visibility estimation from screen-space projection, allowing it to act as a drop-in companion to standard 3D Gaussian Splatting (3DGS) by reusing the same EWA-splatting formulation for consistent blending without requiring training mismatch.
+@@ -161,14 +179,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Rendering is $O(N)$ where $N$ is the number of Gaussians, but optimized via tile-based rasterization to $O(T \cdot K)$ where $T$ is the number of tiles and $K$ is the average number of Gaussians per tile [S8]. Training time is significantly faster than NeRF (minutes to hours vs. hours to days) due to the efficiency of rasterization over ray marching [S2, S28].
+-*   **Memory Complexity:** Storage is $O(N)$, scaling linearly with the number of primitives [S6]. This is higher than NeRF's fixed model size but allows for explicit scene manipulation [S6].
+-*   **Performance:** Achieves real-time rendering (30-100+ FPS) on modern GPUs for scenes with hundreds of thousands to millions of Gaussians [S6, S42].
+-*   **Strengths:** Real-time rendering, high visual fidelity, explicit representation allows for easy editing and compression, fast training [S1, S6, S28].
+-*   **Limitations:** High memory usage for large scenes, potential for "popping" artifacts due to center-depth sorting, and lack of physical accuracy in transparency handling (opacity vs. extinction) [S2, S6].
+-*   **When to use:** Novel view synthesis, real-time interactive applications, scenes with complex geometry and fine details [S1, S6].
+-*   **When not to use:** Scenes requiring physically accurate light transport (e.g., subsurface scattering, complex shadows) without extensions, or extremely large-scale open-world scenes where memory constraints are critical [S2, S6].
++*   **Time Complexity:** Rendering is $O(N)$ where $N$ is the number of Gaussians, but practically dominated by the sorting step $O(N \log N)$ per tile and the rasterization of active Gaussians. Training involves iterative gradient descent, with each step requiring a forward render and backward pass through the rasterizer.
++*   **Memory Complexity:** $O(N)$, storing position, covariance, opacity, and SH coefficients for each Gaussian. Typical scenes require millions of Gaussians, leading to GB-scale model sizes [S6, S49].
++*   **Performance:** Enables real-time rendering (30+ FPS) on modern GPUs for scenes with hundreds of thousands to millions of Gaussians [S2][S25, unofficial]. Training is significantly faster than NeRF (minutes to hours vs. hours to days) [S2][S25, unofficial].
++*   **Strengths:** High visual fidelity, real-time rendering speed, explicit representation allows for easy editing and compression, differentiable nature enables gradient-based optimization [S1, S8][S25, unofficial].
++*   **Limitations:** High memory usage for large scenes, potential for "popping" artifacts due to center-depth sorting, difficulty in representing thin structures without excessive Gaussian counts, and lack of physical accuracy in volume rendering (e.g., self-attenuation) [S2, S6].
++*   **When to use:** Novel view synthesis, real-time interactive visualization, 3D editing where explicit primitives are beneficial.
++*   **When not to use:** Applications requiring physically accurate volume rendering (e.g., medical imaging with precise density integration) or extremely constrained memory environments without LOD strategies [S2][S26, unofficial].
+ 
+ ## Background
+-3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1, S2][S25, unofficial]. It builds upon the foundations of Elliptical Weighted Average (EWA) splatting [S2][S4, unofficial] and point-based rendering techniques [S2, S7]. The method was developed to address the computational inefficiencies of Neural Radiance Fields (NeRFs) while maintaining their high-quality novel view synthesis capabilities [S2]. By leveraging differentiable rasterization and adaptive density control, 3DGS has become a dominant paradigm in 3D scene representation and neural rendering [S6, S28].
++3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1, S8][S25, unofficial]. It builds upon the foundations of Elliptical Weighted Average (EWA) splatting, proposed by Zwicker et al. [S2, S32], and traditional signal processing techniques for volume rendering [S2]. The method was developed to address the computational inefficiencies of Neural Radiance Fields (NeRFs), which rely on implicit neural representations and volumetric ray marching [S1][S44, unofficial]. By leveraging explicit 3D Gaussians and a differentiable tile-based rasterizer, 3DGS achieved a breakthrough in balancing rendering quality and speed, becoming a dominant paradigm in 3D scene representation and novel view synthesis [S6][S25, unofficial].
+ 
+ ## Sources

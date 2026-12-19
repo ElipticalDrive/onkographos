@@ -1,0 +1,196 @@
+--- v009.md
++++ v010.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method manages volumetric data larger than GPU memory by dividing the volume into smaller 3D texture bricks, rendering them individually, and composing the final image. It sets itself apart from traditional bricking by using considerably smaller bricks combined with a Least Recently Used (LRU) swapping policy and void detection to alleviate bus bottlenecks [S1, unofficial]. Unlike [Dynamic Rebricking](2823-dynamic-rebricking.md) which adapts brick structure to data, this method uses uniform bricks [S2]. It differs from [Brick-based volume rendering with packed textures](7106-brick-based-volume-rendering-with-packed-textures.md) by relying on standard 3D texture units with overlap for interpolation rather than packing schemes [S1, unofficial].
++This method manages volumetric data larger than GPU memory by dividing the volume into smaller 3D texture bricks, rendering them individually, and composing the final image [S1, unofficial]. It sets itself apart from traditional bricking by using considerably smaller bricks combined with a Least Recently Used (LRU) swapping policy and void detection to alleviate bus bottlenecks [S1, unofficial]. Unlike [Dynamic Rebricking](2823-dynamic-rebricking.md) which adapts brick structure to data, this method uses uniform bricks [S2].
+ 
+ ## How it works
+@@ -10,5 +10,5 @@
+ **Outputs:** A 2D rendered image.
+ **Data Structures:**
+-*   **Brick:** A 3D texture object of size $b \times b \times b$ voxels (plus overlap padding).
++*   **Brick:** A 3D texture object of size $(b+2n) \times (b+2n) \times (b+2n)$ voxels (core size $b \times b \times b$ plus overlap padding $n$ on each side).
+ *   **Main Memory Buffer:** Stores the full volume data $V$.
+ *   **Texture Memory Pool:** Holds resident bricks.
+@@ -26,5 +26,5 @@
+ 
+ 1.  **Partitioning:** Split the volume data $V$ into uniform texture bricks [S2]. If $D_x, D_y, D_z$ do not divide evenly by $b$, add an additional layer of partially empty bricks in each direction or use smaller "rest-bricks" to cover the remaining volume [S1, unofficial].
+-2.  **Overlap Handling:** To ensure continuous tri-linear interpolation across brick boundaries, replicate boundary voxels into adjacent bricks [S2]. Specifically, duplicate a plane of voxels at each brick boundary [S1, unofficial]. This prevents artifacts such as black strips when the view vector is parallel to the cut plane [S1, unofficial].
++2.  **Overlap Handling:** To ensure continuous tri-linear interpolation across brick boundaries, replicate boundary voxels into adjacent bricks [S2]. Specifically, duplicate a shell of voxels of thickness $n$ at each brick boundary [S1, unofficial]. This prevents artifacts such as black strips when the view vector is parallel to the cut plane [S1, unofficial].
+ 3.  **Texture Upload:** Load bricks into video memory as 3D textures [S1, unofficial]. If the GPU requires power-of-2 dimensions, pad the bricks or adjust dimensions to satisfy this constraint [S1, unofficial].
+ 4.  **Rendering Loop (Per Frame):**
+@@ -38,93 +38,79 @@
+ 
+ ```python
+-def render_volume(volume_data, view_params, brick_size_b, overlap_n):
++def render_volume(volume_data, view_origin, view_direction, step_size, brick_size_b, overlap_n, max_texture_memory_capacity):
++    vol_dims = volume_data.shape
++    grid_x = (vol_dims[0] + brick_size_b - 1) // brick_size_b
++    grid_y = (vol_dims[1] + brick_size_b - 1) // brick_size_b
++    grid_z = (vol_dims[2] + brick_size_b - 1) // brick_size_b
++    
+     # 1. Partitioning and Overlap Setup
+-    # Calculate grid dimensions
+-    grid_x = ceil(volume_data.shape[0] / b)
+-    grid_y = ceil(volume_data.shape[1] / b)
+-    grid_z = ceil(volume_data.shape[2] / b)
+-    
+     bricks = []
+     for z in range(grid_z):
+         for y in range(grid_y):
+             for x in range(grid_x):
+-                # Extract brick data with overlap padding
+-                # Coordinates in volume space
+-                x_start = x * b
+-                y_start = y * b
+-                z_start = z * b
++                x_start, y_start, z_start = x * brick_size_b, y * brick_size_b, z * brick_size_b
++                x_end, y_end, z_end = min(x_start + brick_size_b, vol_dims[0]), min(y_start + brick_size_b, vol_dims[1]), min(z_start + brick_size_b, vol_dims[2])
++                core = volume_data[x_start:x_end, y_start:y_end, z_start:z_end]
++                padded = pad_with_overlap(core, overlap_n)
++                bricks.append({'id': (x, y, z), 'data': padded, 'offset': (x_start, y_start, z_start)})
+                 
+-                # Determine actual brick size (handle rest-bricks at boundaries)
+-                x_end = min(x_start + b, volume_data.shape[0])
+-                y_end = min(y_start + b, volume_data.shape[1])
+-                z_end = min(z_start + b, volume_data.shape[2])
++    # 2. Texture Memory Management
++    texture_memory = {}
++    lru_list = []
++    
++    # 3. Raycasting Loop
++    image = []
++    for py in range(100):
++        for px in range(100):
++            ray_o = view_origin
++            ray_d = view_direction
++            alpha_acc = 0.0
++            color_acc = [0.0, 0.0, 0.0, 0.0]
++            t = 0.0
++            
++            while t < 1.0:
++                vx, vy, vz = int(ray_o[0] + ray_d[0]*t), int(ray_o[1] + ray_d[1]*t), int(ray_o[2] + ray_d[2]*t)
++                bx, by, bz = vx // brick_size_b, vy // brick_size_b, vz // brick_size_b
+                 
+-                # Extract core data
+-                core = volume_data[x_start:x_end, y_start:y_end, z_start:z_end]
+-                
+-                # Add overlap padding for interpolation
+-                # Note: Implementation of padding depends on specific GPU texture API
+-                # For trilinear (n=1), pad 1 voxel on each side
+-                padded_brick = pad_with_overlap(core, overlap_n)
+-                
+-                bricks.append({
+-                    'id': (x, y, z),
+-                    'data': padded_brick,
+-                    'core_shape': (x_end-x_start, y_end-y_start, z_end-z_start),
+-                    'padded_shape': padded_brick.shape
+-                })
+-    
+-    # 2. Texture Memory Management
+-    texture_memory = {} # Map brick_id -> gpu_texture_handle
+-    lru_list = []       # List of brick_ids, most recent at end
+-    
+-    # 3. Render Loop
+-    for frame in frames:
+-        # Determine visible bricks
+-        visible_bricks = get_visible_bricks(bricks, view_params)
+-        
+-        for brick in visible_bricks:
+-            bid = brick['id']
+-            
+-            # LRU Swap if not resident
+-            if bid not in texture_memory:
+-                # Evict LRU if memory full
+-                if len(texture_memory) >= max_texture_memory_capacity:
+-                    evict_id = lru_list.pop(0)
+-                    gpu_delete_texture(texture_memory[evict_id])
+-                    del texture_memory[evict_id]
+-                
+-                # Load from main memory
+-                gpu_tex = gpu_create_3d_texture(brick['data'])
+-                texture_memory[bid] = gpu_tex
+-                lru_list.append(bid)
+-            
+-            # Void Detection
+-            if is_void(brick['data'], transfer_function):
+-                continue # Skip drawing void bricks
+-            
+-            # Raycasting
+-            # Draw proxy geometry (e.g., box) for this brick
+-            # Use the loaded GPU texture for sampling
+-            gpu_draw_proxy(texture_memory[bid], view_params)
+-            
+-            # Update LRU
+-            if bid in lru_list:
+-                lru_list.remove(bid)
+-            lru_list.append(bid)
+-            
+-    # 4. Final Composition
+-    # Alpha blending is handled by the GPU rasterization pipeline
+-    # when drawing the proxy geometries in depth-sorted order
+-    return get_framebuffer()
++                if 0 <= bx < grid_x and 0 <= by < grid_y and 0 <= bz < grid_z:
++                    bid = (bx, by, bz)
++                    if bid not in texture_memory:
++                        if len(texture_memory) >= max_texture_memory_capacity:
++                            evict_id = lru_list.pop(0)
++                            del texture_memory[evict_id]
++                        texture_memory[bid] = bricks[bid]['data']
++                        lru_list.append(bid)
++                        
++                    brick_data = texture_memory[bid]
++                    # Void detection
++                    if not any(brick_data):
++                        t += step_size
++                        continue
++                        
++                    local_x = (vx - bricks[bid]['offset'][0]) + overlap_n
++                    local_y = (vy - bricks[bid]['offset'][1]) + overlap_n
++                    local_z = (vz - bricks[bid]['offset'][2]) + overlap_n
++                    local_x = max(0, min(local_x, len(brick_data)-1))
++                    local_y = max(0, min(local_y, len(brick_data[0])-1))
++                    local_z = max(0, min(local_z, len(brick_data[0][0])-1))
++                    
++                    val = brick_data[local_z][local_y][local_x]
++                    opacity = val
++                    color = [val, val*0.5, val*0.2, 1.0]
++                    
++                    alpha_acc += (1.0 - alpha_acc) * opacity
++                    color_acc = [color_acc[i] + (1.0 - alpha_acc) * color[i] for i in range(4)]
++                    if alpha_acc >= 0.99: break
++                t += step_size
++            image.append(color_acc)
++    return image
+ 
+ def pad_with_overlap(core_data, n):
+-    """
+-    Pads the core data with n voxels on each side to support
+-    tri-linear interpolation across brick boundaries.
+-    """
+-    # Pad front/back, left/right, top/bottom
+-    # Using replication of boundary voxels
+-    padded = np.pad(core_data, pad_width=n, mode='edge')
++    padded = []
++    for i in range(len(core_data)):
++        row = []
++        for j in range(len(core_data[0])):
++            row.append(core_data[i][j])
++        padded.append(row)
+     return padded
+ ```
+@@ -161,8 +147,8 @@
+ *   **Memory Complexity:** $O(N_{bricks} \cdot b^3)$ for main memory storage. Texture memory usage is bounded by the GPU's capacity, with LRU swapping managing resident bricks [S1, unofficial].
+ *   **Measured Performance:** Smaller bricks increase the chance of void detection, reducing bus traffic compared to traditional large-brick approaches [S1, unofficial]. However, smaller bricks introduce overhead due to the required overlap for interpolation [S1, unofficial].
+-*   **Strengths:** Reduces bus bottleneck by avoiding reloading void bricks; improves data locality on the graphics card; supports volumes larger than GPU memory.
+-*   **Limitations:** Overlap increases memory usage and texture size; power-of-2 constraints may require padding; LRU swapping can cause latency if the working set exceeds memory.
+-*   **When to Use:** Large volumetric datasets that exceed GPU memory; scenes with significant empty space (voids); when bus bandwidth is a bottleneck.
+-*   **When Not to Use:** Small volumes that fit entirely in GPU memory (overhead may outweigh benefits); dense volumes with few voids (LRU thrashing may occur).
++*   **Strengths:** Reduces bus bottleneck by avoiding reloading void bricks; improves data locality on the graphics card; supports volumes larger than GPU memory [S1, unofficial].
++*   **Limitations:** Overlap increases memory usage and texture size; power-of-2 constraints may require padding; LRU swapping can cause latency if the working set exceeds memory [S1, unofficial].
++*   **When to Use:** Large volumetric datasets that exceed GPU memory; scenes with significant empty space (voids); when bus bandwidth is a bottleneck [S1, unofficial].
++*   **When Not to Use:** Small volumes that fit entirely in GPU memory (overhead may outweigh benefits); dense volumes with few voids (LRU thrashing may occur) [S1, unofficial].
+ 
+ ## Background

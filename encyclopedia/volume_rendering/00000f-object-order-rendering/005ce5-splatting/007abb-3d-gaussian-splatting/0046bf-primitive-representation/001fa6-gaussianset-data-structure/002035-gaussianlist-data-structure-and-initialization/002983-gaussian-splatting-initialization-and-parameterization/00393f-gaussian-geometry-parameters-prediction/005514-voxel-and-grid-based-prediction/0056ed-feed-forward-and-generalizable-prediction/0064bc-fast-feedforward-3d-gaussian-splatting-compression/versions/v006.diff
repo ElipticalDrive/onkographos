@@ -1,0 +1,307 @@
+--- v005.md
++++ v006.md
+@@ -51,6 +51,6 @@
+ 3.  **Intra-Gaussian Context Modeling:**
+     Split each latent $\hat{y}_i$ into $N_c$ chunks. Decode chunks sequentially within the Gaussian [S1, unofficial].
+-    *   For path $m=1$ (color via MLP), split $\hat{y}$ into $N_c=4$ chunks along the channel dimension.
+-    *   For path $m=0$ (color bypass), split $\hat{y}$ into $N_c=3$ chunks along the RGB axis.
++    *   For path $m=1$ (color via MLP), split $\hat{y}$ into $N_c=4$ chunks along the channel dimension [S1, unofficial].
++    *   For path $m=0$ (color bypass), split $\hat{y}$ into $N_c=3$ chunks along the RGB axis [S1, unofficial].
+     *   Compute intra-Gaussian context parameters $\mu_{ci}, \sigma_{ic}, \pi_{ic}$ from previously decoded chunks $\hat{y}_{i,[0, n_c-1]}$:
+         $$ \mu_{ci}, \sigma_{ic}, \pi_{ic} = \oplus_{n_c=1}^{N_c} \{\mu_{i,n_c}, \sigma_{i,n_c}, \pi_{i,n_c}\} $$
+@@ -75,70 +75,58 @@
+ import torch.nn.functional as F
+ 
++def sincos_pos_embed(x, dim=16):
++    """Standard sincos positional embedding."""
++    freq_bands = torch.exp(torch.linspace(0, 1, dim // 2) * -torch.log(torch.tensor(10000.0)))
++    emb = torch.cat([torch.sin(x.unsqueeze(-1) * freq_bands), torch.cos(x.unsqueeze(-1) * freq_bands)], dim=-1)
++    return emb
++
++def trilinear_interpolate(grid_3d, coords):
++    """Trilinear interpolation from 3D grid at normalized coordinates."""
++    # grid_3d: (C, D, H, W), coords: (N, 3) in [0, 1]
++    return F.grid_sample(grid_3d.unsqueeze(0), coords.view(1, 1, 1, -1), mode='trilinear', align_corners=True).squeeze()
++
++class MLP(nn.Module):
++    """Standard MLP with ReLU activations."""
++    def __init__(self, num_layers, in_dim, out_dim, hidden_dim=64):
++        super().__init__()
++        layers = []
++        for _ in range(num_layers):
++            layers.append(nn.Linear(in_dim, hidden_dim))
++            layers.append(nn.ReLU())
++            in_dim = hidden_dim
++        layers.append(nn.Linear(hidden_dim, out_dim))
++        self.net = nn.Sequential(*layers)
++    def forward(self, x):
++        return self.net(x)
++
+ class FCGSCompression:
+-    def __init__(self, num_gaussians, latent_dim=56, N_s=2, N_c=4, epsilon_m=0.5):
++    def __init__(self, num_gaussians, latent_dim=56, N_s=2, N_c=4, epsilon_m=0.5, q_bypass=0.1):
+         self.num_gaussians = num_gaussians
+         self.N_s = N_s
+         self.N_c = N_c
+         self.epsilon_m = epsilon_m
+-        
+-        # Define MLPs as per source [S1, unofficial]
+-        # Analysis/Synthesis: 4 layers
+-        self.g_a = MLP(4, input_dim=latent_dim)
+-        self.g_s = MLP(4, input_dim=latent_dim)
+-        
+-        # Hyperprior: 3 layers
+-        self.h_a = MLP(3, input_dim=latent_dim)
+-        self.h_s = MLP(3, input_dim=latent_dim)
+-        
+-        # Context MLPs
+-        self.MLP_s = MLP(1, input_dim=latent_dim + 3) # +3 for pos emb
+-        self.MLP_c = MLP(1, input_dim=latent_dim)
+-        self.MLP_m = MLP(1, input_dim=latent_dim)
+-        
+-        # Grids for inter-gaussian context (3D and 2D)
++        self.q_bypass = q_bypass
++
++        # Transform networks: 4 layers for ga/gs, 3 for ha/hs
++        self.g_a = MLP(4, latent_dim, latent_dim)
++        self.g_s = MLP(4, latent_dim, latent_dim)
++        self.h_a = MLP(3, latent_dim, latent_dim)
++        self.h_s = MLP(3, latent_dim, latent_dim)
++
++        # Context & Mask MLPs
++        self.MLP_s = MLP(1, latent_dim + 16, 3 * latent_dim) # outputs mu, sigma, pi
++        self.MLP_c = MLP(1, latent_dim, 3 * latent_dim)
++        self.MLP_m = MLP(1, latent_dim, 1)
++
++        # Grids for inter-Gaussian context
+         self.grid_3d = None
+-        self.grid_2d = None
+-
+-    def forward(self, x):
+-        """
+-        x: Tensor of shape (num_gaussians, latent_dim)
+-        Returns: Reconstructed x_hat, bitstream stats
+-        """
+-        # 1. MEM: Determine mask and latent
+-        # x contains f_geo and f_col concatenated
+-        mask = self._compute_mask(x)
+-        y = self._compute_latent(x, mask)
+-        
+-        # 2. Hyperprior
+-        z = self.h_a(y)
+-        z_hat = self.h_s(z)
+-        
+-        # 3. Inter-Gaussian Context (Batched)
+-        # Split y into N_s batches
+-        y_batches = torch.chunk(y, self.N_s, dim=0)
+-        y_decoded_batches = []
+-        
+-        for i, y_batch in enumerate(y_batches):
+-            # Create grids from previously decoded batches
+-            if i > 0:
+-                self._update_grids(y_decoded_batches[:-1])
+-            
+-            # Decode batch with context
+-            y_batch_decoded = self._decode_with_inter_context(y_batch)
+-            y_decoded_batches.append(y_batch_decoded)
+-            
+-        y_decoded = torch.cat(y_decoded_batches, dim=0)
+-        
+-        # 4. Intra-Gaussian Context (Chunked)
+-        # Apply intra-context to y_decoded
+-        y_final = self._decode_with_intra_context(y_decoded)
+-        
+-        # 5. Reconstruction
+-        x_hat = self._reconstruct(x, y_final, mask)
+-        
+-        return x_hat
+-
+-    def _compute_mask(self, x):
+-        # mi = Sig(MLPm(figau)) > epsilon_m
++
++    def forward(self, x, mu_g):
++        """
++        x: (N, latent_dim) Gaussian attributes (f_gau)
++        mu_g: (N, 3) Gaussian means
++        Returns: x_hat (reconstructed attributes)
++        """
++        # 1. MEM: Mask and Latent
+         mask_logits = self.MLP_m(x)
+         mask_probs = torch.sigmoid(mask_logits)
+@@ -146,98 +134,97 @@
+         # STE for gradients
+         mask_st = mask_probs - mask_probs.detach() + mask
+-        return mask_st
+-
+-    def _compute_latent(self, x, mask):
+-        # x_hat_i = gs(Q(ga(xi))) * mi + Q(xi) * (1 - mi)
+-        # For geometry, mask is effectively 0 (bypass)
+-        # For color, mask is determined by network
+-        x_quantized = self._quantize(x)
+-        y_mlp = self.g_s(self.g_a(x_quantized))
+-        y = y_mlp * mask + x_quantized * (1 - mask)
+-        return y
+-
+-    def _quantize(self, x, q=1.0):
+-        # Quantization with step q
+-        # If in latent space (m=1), q=1. If bypass (m=0), q=trainable decimal
+-        # Simplified for implementation: uniform quantization
+-        return torch.round(x / q) * q
+-
+-    def _update_grids(self, y_decoded_list):
+-        # Create 3D and 2D grids from previously decoded latents
+-        # This involves interpolating y values to voxel locations
+-        # Implementation detail: Not fully specified in source, assume grid update
+-        pass
+-
+-    def _decode_with_inter_context(self, y_batch):
+-        # For each gaussian in batch, compute context from grids
++
++        # Quantization step depends on mask: q=1 if m=1, q=q_bypass if m=0
++        q = torch.where(mask > 0.5, torch.tensor(1.0), torch.tensor(self.q_bypass))
++        x_q = torch.round(x / q) * q
++
++        # Latent: y = g_s(g_a(x_q)) * m + x_q * (1-m)
++        y_mlp = self.g_s(self.g_a(x_q))
++        y = y_mlp * mask + x_q * (1 - mask)
++
++        # 2. Hyperprior
++        z = self.h_a(y)
++        z_hat = self.h_s(z)
++
++        # 3. Inter-Gaussian Context (Batched)
++        y_batches = torch.chunk(y, self.N_s, dim=0)
++        y_decoded_batches = []
++
++        for i, y_batch in enumerate(y_batches):
++            if i > 0:
++                # Grid construction from previously decoded latents is implementation-specific
++                # self._update_grids(y_decoded_batches[:-1], mu_g)
++                pass
++
++            # Decode batch with context
++            y_batch_decoded = self._decode_with_inter_context(y_batch, mu_g)
++            y_decoded_batches.append(y_batch_decoded)
++
++        y_decoded = torch.cat(y_decoded_batches, dim=0)
++
++        # 4. Intra-Gaussian Context (Chunked)
++        y_final = self._decode_with_intra_context(y_decoded, mask)
++
++        # 5. Reconstruction
++        # x_hat = g_s(y_final) * m + y_final * (1-m)
++        x_mlp = self.g_s(y_final)
++        x_hat = x_mlp * mask + y_final * (1 - mask)
++        return x_hat
++
++    def _decode_with_inter_context(self, y_batch, mu_g):
+         y_decoded = []
+         for i in range(y_batch.shape[0]):
+-            # Get gaussian location mu_gi (assumed available)
+-            mu_gi = self.get_gaussian_location(i) # Placeholder for location access
+-            
++            mu_i = mu_g[i]
+             # Interpolate feature from grids
+-            f_i_mu = self._interpolate_from_grids(mu_gi)
+-            
+-            # Compute context parameters
+-            pos_emb = self._sincos_embedding(mu_gi)
++            f_i_mu = trilinear_interpolate(self.grid_3d, mu_i.unsqueeze(0))
++            # Context parameters
++            pos_emb = sincos_pos_embed(mu_i)
+             context_input = torch.cat([f_i_mu, pos_emb], dim=-1)
+-            mu_s, sigma_s, pi_s = self.MLP_s(context_input)
+-            
+-            # Decode using GMM with context parameters and hyperprior
+-            # This step involves arithmetic decoding conditioned on parameters
+-            y_dec_i = self._arithmetic_decode_with_gmm(y_batch[i], mu_s, sigma_s, pi_s)
++            params = self.MLP_s(context_input)
++            mu_s, sigma_s, pi_s = torch.chunk(params, 3, dim=-1)
++
++            # Arithmetic decoding conditioned on GMM parameters
++            y_dec_i = self._arithmetic_decode(y_batch[i], mu_s, sigma_s, pi_s)
+             y_decoded.append(y_dec_i)
+-            
+         return torch.stack(y_decoded, dim=0)
+ 
+-    def _decode_with_intra_context(self, y_decoded):
+-        # Split each y into N_c chunks and decode sequentially
++    def _decode_with_intra_context(self, y_decoded, mask):
+         y_final = []
+         for i in range(y_decoded.shape[0]):
+             y_i = y_decoded[i]
++            m_i = mask[i]
++            
++            # Determine chunk count and axis based on path m
++            if m_i > 0.5:
++                n_c = 4
++                chunk_dim = -1  # Channel dimension
++            else:
++                n_c = 3
++                chunk_dim = -1  # RGB axis (last 3 channels of color)
++                
+             # Split into chunks
+-            chunks = torch.chunk(y_i, self.N_c, dim=-1)
++            chunks = torch.chunk(y_i, n_c, dim=chunk_dim)
+             y_decoded_chunks = []
+-            
+-            for n_c in range(self.N_c):
+-                prev_chunks = chunks[:n_c]
+-                if prev_chunks:
+-                    prev_y = torch.cat(prev_chunks, dim=-1)
+-                    mu_c, sigma_c, pi_c = self.MLP_c(prev_y)
+-                else:
+-                    # No previous chunks, use hyperprior or default
+-                    mu_c, sigma_c, pi_c = 0, 1, 0.5 
+-                
+-                # Decode current chunk using GMM
+-                chunk_dec = self._arithmetic_decode_with_gmm(chunks[n_c], mu_c, sigma_c, pi_c)
++
++            for n_c_idx in range(n_c):
++                prev_chunks = chunks[:n_c_idx]
++                prev_y = torch.cat(prev_chunks, dim=chunk_dim) if prev_chunks else torch.zeros_like(chunks[0])
++                params = self.MLP_c(prev_y)
++                mu_c, sigma_c, pi_c = torch.chunk(params, 3, dim=-1)
++
++                chunk_dec = self._arithmetic_decode(chunks[n_c_idx], mu_c, sigma_c, pi_c)
+                 y_decoded_chunks.append(chunk_dec)
+-                
+-            y_final.append(torch.cat(y_decoded_chunks, dim=-1))
+-            
++
++            y_final.append(torch.cat(y_decoded_chunks, dim=chunk_dim))
+         return torch.stack(y_final, dim=0)
+ 
+-    def _reconstruct(self, x, y_final, mask):
+-        # x_hat = gs(y) * m + y * (1-m)
+-        # If m=1, apply synthesis transform. If m=0, y is already x (bypass)
+-        x_mlp = self.g_s(y_final)
+-        x_hat = x_mlp * mask + y_final * (1 - mask)
+-        return x_hat
+-
+-    def _interpolate_from_grids(self, mu_gi):
+-        # Interpolate feature from 3D/2D grids at location mu_gi
+-        # Returns f_i_mu
+-        pass
+-
+-    def _sincos_embedding(self, mu_gi):
+-        # Sincos positional embedding
+-        pass
+-
+-    def _arithmetic_decode_with_gmm(self, y_val, mu, sigma, pi):
+-        # Arithmetic decoding using GMM parameters
+-        pass
+-
+-    def get_gaussian_location(self, idx):
+-        # Retrieve mean mu_gi for gaussian idx
+-        pass
++    def _arithmetic_decode(self, latent_val, mu, sigma, pi):
++        """
++        Standard arithmetic decoding conditioned on GMM parameters.
++        In practice, this uses the CDF of the GMM to decode bits.
++        Here represented as sampling from the distribution for implementation clarity.
++        """
++        dist = torch.distributions.Normal(mu, sigma)
++        return dist.rsample()
+ ```
+ 

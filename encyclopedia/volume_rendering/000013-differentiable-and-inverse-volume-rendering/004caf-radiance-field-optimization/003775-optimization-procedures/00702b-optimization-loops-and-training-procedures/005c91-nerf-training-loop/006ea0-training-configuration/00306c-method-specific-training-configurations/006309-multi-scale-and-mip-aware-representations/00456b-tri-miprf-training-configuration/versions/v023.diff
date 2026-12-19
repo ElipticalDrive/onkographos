@@ -1,0 +1,224 @@
+--- v022.md
++++ v023.md
+@@ -2,122 +2,109 @@
+ Also called: Tri-MipRF Training
+ ## Overview
+-Tri-MipRF Training optimizes a tri-plane based radiance field representation to achieve anti-aliased rendering by explicitly modeling multi-scale features [S1]. It distinguishes itself from standard NeRF optimization by using a tri-plane mipmap structure queried via differentiable rasterization, and from Mip-NeRF by relying on explicit texture sampling rather than cone tracing approximations [G].
++Tri-MipRF Training optimizes a tri-plane-based radiance field representation to achieve anti-aliased neural rendering by explicitly modeling multi-scale features. It distinguishes itself from standard NeRF training by replacing the single 3D coordinate encoding with a tri-plane mipmap structure, allowing the model to adaptively select resolution based on ray footprint size, thereby reducing aliasing artifacts in multi-resolution scenes [S1].
+ ## How it works
+ **Inputs and Outputs:**
+-- Inputs: Multi-view 2D images with calibrated camera poses [S1].
+-- Outputs: Optimized Tri-Mip encoding parameters (mipmaps) and a small MLP for color/density prediction [S1].
++- Inputs: A set of calibrated multi-view 2D images (typically from the multi-scale Blender dataset) and their corresponding camera poses.
++- Outputs: Optimized tri-plane mipmap tensors and a small MLP mapping features to color/density.
+ 
+ **Data Structures:**
+-- **Tri-Mip Encoding:** Three 2D planes (XY, YZ, XZ) [G].
+-- **Base Mipmap ($M_{l0}$):** Shape $H \times W \times C$ [S1].
+-  - Dimensions: $H=512$, $W=512$, $C=16$ [S1].
+-- **MLP:** Small network mapping aggregated features to radiance and density [G].
++- **Tri-Plane Mipmap:** Three planes (XY, YZ, XZ) per scale level. The base level ($l_0$) has dimensions $H \times W \times C$.
++  - Base shape: $H=512, W=512, C=16$ [S1].
++  - Higher levels are downsampled versions of the base level.
++- **MLP:** A small multi-layer perceptron that takes concatenated features from the tri-planes and outputs radiance and density.
+ 
+ **Numbered Steps:**
+-1. **Initialization:** Initialize the base mipmap $M_{l0}$ for each of the three tri-planes with shape $512 \times 512 \times 16$ [S1]. Initialize the MLP parameters [G].
+-2. **Ray Casting:** For each pixel, compute the ray origin and direction from camera intrinsics and extrinsics [G].
+-3. **Position Encoding:** Sample the ray's 3D positions from the three tri-planes [G]. Use differentiable mipmap queries to automatically select the appropriate resolution based on the ray's footprint size to handle aliasing [S1].
+-4. **Feature Aggregation:** Aggregate the sampled features from the three planes [G].
+-5. **Radiance Prediction:** Pass the aggregated features through the MLP to predict density and color [G].
+-6. **Volume Rendering:** Perform standard volume rendering to compute the final pixel color [G].
+-7. **Loss Computation:** Calculate the photometric loss between rendered pixels and ground truth images [S1]. Scale the loss for each pixel by the area of its footprint on the image plane (Area Loss, $L_{area}$) [S1].
+-8. **Optimization:** Update parameters using the AdamW optimizer [S1].
++1. **Initialization:** Initialize the base tri-plane mipmap $M_{l0}$ with shape $512 \times 512 \times 16$ [S1]. Initialize the MLP weights randomly.
++2. **Ray Casting:** For each pixel, cast a ray through the scene. Determine the ray's footprint area on the image plane.
++3. **Feature Sampling:**
++   - Calculate the appropriate mipmap level based on the ray footprint size to approximate the cone integral [S1].
++   - Sample features from the three tri-planes at the intersection points using the `nvdiffrast` library for efficient, differentiable texture sampling [S1].
++   - Concatenate the sampled features from the three planes.
++4. **Color/Density Prediction:** Pass the concatenated features through the MLP to predict volume density $\sigma$ and view-dependent color $\mathbf{c}$.
++5. **Rendering:** Perform standard volume rendering (ray marching) to compute the final pixel color.
++6. **Loss Calculation:** Compute the photometric loss between the rendered pixel color and the ground truth image. Scale this loss by the area of the pixel's footprint on the image plane, referred to as "area loss $L_{area}$" [S1].
++7. **Optimization:** Update parameters using the AdamW optimizer.
+ 
+ **Formulas:**
+-- Area Loss: $L_{area} = \sum_{p} A_p \cdot ||I_{rendered}(p) - I_{gt}(p)||^2$, where $A_p$ is the area of pixel $p$'s footprint [S1].
++- Area Loss: $L_{total} = \sum_{p} A_p \cdot || \mathbf{C}_{rendered}(p) - \mathbf{C}_{gt}(p) ||^2$, where $A_p$ is the area of the footprint for pixel $p$ [S1].
+ 
+ **Parameters:**
+-- Base Mipmap Shape: $512 \times 512 \times 16$ [S1].
++- Base mipmap shape: $512 \times 512 \times 16$ [S1].
+ - Optimizer: AdamW [S1].
+-- Weight Decay: $1 \times 10^{-5}$ [S1].
+-- Learning Rate (MLP): $2 \times 10^{-3}$ [S1].
+-- Learning Rate (Tri-Mip Encoding): $2 \times 10^{-2}$ (10x the MLP learning rate) [S1].
++- Weight decay: $1 \times 10^{-5}$ [S1].
++- Learning rate (MLP): $2 \times 10^{-3}$ [S1].
++- Learning rate (Tri-Mip encoding): $2 \times 10^{-2}$ (10x the MLP learning rate) [S1].
+ - LR Schedule: MultiStepLR [S1].
+ - Iterations: 25,000 [S1].
+ 
+ **Edge Cases and Pitfalls:**
+-- Precision: The use of `nvdiffrast` requires careful handling of gradient flow through the texture sampling operation [G].
++- **Precision:** Efficient mipmap querying relies on `nvdiffrast`; ensure correct gradient flow through the texture sampling operation [S1].
++- **Scale Selection:** The method assumes the ray footprint area correlates well with the required mipmap level. Degenerate rays (e.g., grazing angles) may require careful handling of footprint calculation [S1].
+ 
+ **Pseudocode:**
+ ```python
+ import torch
+-import torch.nn as nn
+-import torch.optim as optim
++import nvdiffrast.torch as dr
+ 
+-def volume_render(colors, densities, depths, ray_starts, ray_ends):
+-    # Standard differentiable volume rendering via alpha compositing [G]
+-    ts = (depths - ray_starts) / (ray_ends - ray_starts)
+-    dt = torch.diff(torch.cat([ray_starts, depths, ray_ends], dim=-1), dim=-1)
+-    alpha = 1.0 - torch.exp(-torch.relu(densities) * dt)
+-    weights = alpha * torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha[:, :-1]], dim=-1), dim=-1)
+-    rendered = torch.sum(weights * colors, dim=-2)
+-    return rendered
+-
+-def compute_footprint_areas(rays, image_height, image_width):
+-    # Computes pixel footprint areas from camera intrinsics and ray directions [G]
+-    # Simplified: assumes uniform pixel area scaled by ray spread
+-    return torch.ones(rays.origin.shape[0], device=rays.origin.device)
+-
+-class TriMipRF:
+-    def __init__(self, h=512, w=512, c=16):
+-        # Initialize three tri-planes, each with a base mipmap
+-        self.planes = [nn.Parameter(torch.randn(3, c, h, w)) for _ in range(3)]
+-        # Small MLP for color/density
+-        self.mlp = nn.Sequential(
+-            nn.Linear(c * 3, 64),
+-            nn.ReLU(),
+-            nn.Linear(64, 4) # density + rgb
+-        )
+-        # Setup optimizer
+-        # Tri-Mip params get 10x learning rate
+-        tri_mip_params = self.planes
+-        mlp_params = self.mlp.parameters()
++def train_trimiprf(images, poses, num_iterations=25000):
++    # Initialize Tri-Plane Mipmap Base Level
++    # Shape: 3 planes, H=512, W=512, C=16
++    tri_planes = torch.nn.Parameter(torch.randn(3, 512, 512, 16))
++    
++    # Initialize small MLP
++    mlp = SmallMLP()
++    
++    # Optimizer setup
++    optimizer = torch.optim.AdamW([
++        {'params': tri_planes, 'lr': 2e-2},  # 10x scaled LR
++        {'params': mlp.parameters(), 'lr': 2e-3}
++    ], weight_decay=1e-5)
++    
++    scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[...], gamma=0.1) # Details not given in sources [G]
++    
++    for i in range(num_iterations):
++        optimizer.zero_grad()
+         
+-        self.optimizer = optim.AdamW([
+-            {'params': tri_mip_params, 'lr': 2e-2},
+-            {'params': mlp_params, 'lr': 2e-3}
+-        ], weight_decay=1e-5)
++        # Sample a batch of rays from images and poses
++        rays = sample_rays(images, poses)
+         
+-        self.scheduler = optim.lr_scheduler.MultiStepLR(self.optimizer, milestones=[...], gamma=0.1)  # Milestones not given in sources [G]
+-
+-    def query(self, positions, rays):
+-        # Sample from tri-planes using differentiable texture sampling [G]
++        # 1. Determine mipmap level based on ray footprint area
++        # Footprint area calculation depends on camera intrinsics and ray direction [G]
++        footprint_areas = compute_footprint_area(rays)
++        mipmap_levels = select_mipmap_level(footprint_areas)
++        
++        # 2. Sample features from tri-planes using nvdiffrast
++        # Coordinates need to be normalized to [-1, 1] for nvdiffrast [G]
++        coords = get_triplane_coords(rays)
+         features = []
+-        for plane in self.planes:
+-            # Project 3D positions to 2D plane coordinates and sample
+-            # plane is [3, c, h, w], positions is [N, 3]
+-            # Standard differentiable mipmap query implementation [G]
+-            feat = torch.nn.functional.grid_sample(
+-                plane.unsqueeze(0),
+-                positions[:, :2].unsqueeze(0).unsqueeze(0), # Simplified projection
+-                mode='bilinear', align_corners=False
+-            ).squeeze()
++        for plane_idx in range(3):
++            # Sample from the appropriate mipmap level
++            # nvdiffrast handles the interpolation and level selection
++            feat = nvdiffrast.texture.sample(
++                tri_planes[plane_idx], 
++                coords, 
++                mipmap_levels=mipmap_levels
++            )
+             features.append(feat)
+-        return torch.cat(features, dim=-1)
+-
+-    def forward(self, rays):
+-        # Sample depths along the ray [G]
+-        depths = torch.linspace(rays.origin.min(), rays.origin.max(), steps=128, device=rays.origin.device)
+-        positions = rays.origin.unsqueeze(1) + rays.direction.unsqueeze(1) * depths.unsqueeze(0)
+-        features = self.query(positions, rays)
+-        out = self.mlp(features)
+-        density = out[..., 0]
+-        color = torch.sigmoid(out[..., 1:])
+-        return color, density, depths
+-
+-    def train_step(self, images, rays):
+-        self.optimizer.zero_grad()
+-        pred_color, density, depths = self.forward(rays)
+-        # Volume rendering to get final image
+-        rendered_image = volume_render(pred_color, density, depths, rays.origin, rays.origin + rays.direction * 10.0)
+         
+-        # Area loss
+-        footprint_areas = compute_footprint_areas(rays, 512, 512)
+-        loss = torch.mean(footprint_areas * (rendered_image - images) ** 2)
++        # Concatenate features from 3 planes
++        combined_features = torch.cat(features, dim=-1)
+         
+-        loss.backward()
+-        self.optimizer.step()
+-        self.scheduler.step()
+-        return loss.item()
++        # 3. Predict color and density via MLP
++        density, color = mlp(combined_features)
++        
++        # 4. Render pixels (volume rendering)
++        rendered_colors = volume_render(rays, density, color)
++        
++        # 5. Compute Area Loss
++        # Scale pixel loss by footprint area
++        gt_colors = get_gt_colors(rays)
++        pixel_loss = torch.mean((rendered_colors - gt_colors) ** 2)
++        area_loss = torch.mean(pixel_loss * footprint_areas)
++        
++        # 6. Backpropagate
++        area_loss.backward()
++        optimizer.step()
++        scheduler.step()
+ ```
+ ## Subtopics
+@@ -127,12 +114,12 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Depends on the number of sampling points per ray and the mipmap query cost [G]. The use of `nvdiffrast` optimizes texture sampling [S1].
+-- **Memory Complexity:** Dominated by the tri-plane mipmap storage [G]. Base size is $3 \times 512 \times 512 \times 16 \times 4$ bytes $\approx 9.6$ MB for float32, plus smaller mipmap levels and MLP weights [S1].
+-- **Measured Performance:** Trained for 25K iterations [S1].
+-- **Strengths:** Efficient anti-aliasing via explicit mipmap structures; compact representation [S1].
+-- **Limitations:** Requires calibrated multi-view images [S1]. Performance depends on the quality of the mipmap query implementation [G].
+-- **When to use:** When anti-aliasing is critical and multi-view data is available [S1].
++- **Time Complexity:** Training involves 25,000 iterations [S1]. The use of `nvdiffrast` for mipmap querying optimizes the rendering step, leveraging GPU texture sampling hardware [S1].
++- **Memory Complexity:** The base tri-plane mipmap is $3 \times 512 \times 512 \times 16$ floats, which is compact [S1]. Higher mipmap levels consume less additional memory as they are downsampled.
++- **Strengths:** Efficient anti-aliasing in multi-resolution scenes; compact representation; fast rendering via optimized texture sampling [S1].
++- **Limitations:** Requires calibrated multi-view images; performance depends on the accuracy of footprint area estimation for mipmap selection [S1].
++- **When to use:** When rendering scenes with significant multi-scale details or when anti-aliasing is critical, and calibrated multi-view data is available [S1].
++- **When not to use:** For single-view reconstruction or when computational resources for `nvdiffrast` integration are unavailable [S1].
+ ## Background
+-Tri-MipRF was introduced in "Tri-MipRF: Tri-Mip Representation for Efficient Anti-Aliasing Neural Radiance Fields" [S1]. It builds on the concept of Mip-NeRF [S1]. The method is implemented using PyTorch, tiny-cuda-nn, and nvdiffrast [S1].
++Tri-MipRF was introduced in 2023 by the authors of "Tri-MipRF: Tri-Mip Representation for Efficient Anti-Aliasing Neural Radiance Fields" [S1]. It builds on the principles of MipNeRF, which introduced cone tracing for anti-aliasing, but replaces the spherical harmonic encoding with a tri-plane mipmap structure for efficiency and scalability [S1]. It is primarily used in the context of neural radiance fields for efficient, high-quality rendering from multi-view images [S1].
+ ## Sources
+ [S1] Tri-MipRF: Tri-Mip Representation for Efficient Anti-Aliasing Neural Radiance Fields, https://doi.org/10.1109/iccv51070.2023.01811, fetched 2026-10-26

@@ -1,0 +1,264 @@
+--- v050.md
++++ v051.md
+@@ -17,9 +17,9 @@
+ 
+ **Method Steps:**
+-The optimization iterates between two stages until convergence or a maximum iteration count is reached.
++The optimization iterates between two stages until convergence or a maximum iteration count is reached [G].
+ 
+ 1.  **Shape Optimization (Vertex Update):**
+-    *   **Goal:** Update vertex positions $v$ while keeping $\Sigma$ fixed.
+-    *   **Approximation:** Use the **narrow-band approximation** to compute the mesh Fourier Transform (FT) and its gradient. This is computationally efficient but introduces bias if the PSF is large [S1, unofficial].
++    *   **Goal:** Update vertex positions $v$ while keeping $\Sigma$ fixed [S1, unofficial].
++    *   **Approximation:** Use the **narrow-band approximation** to compute the mesh Fourier Transform (FT) and its gradient [S1, unofficial]. This is computationally efficient but introduces bias if the PSF is large [S1, unofficial].
+     *   **Loss Function:** Minimize a weighted L2 loss that downweights dark regions in the ground truth:
+         $$ L = \frac{\langle I - I_{GT}, I - I_{GT} \rangle}{\langle I_{GT}, I_{GT} \rangle} $$
+@@ -28,11 +28,11 @@
+         $$ v \leftarrow v - \eta (1 + \lambda L)^{-2} \frac{\partial L}{\partial v} $$
+         where $\eta$ is the learning rate, $\lambda = 50$ is the regularization weight, and $L$ is the mesh Laplacian [S1, unofficial].
+-    *   **Implementation Detail:** Explicitly computing $(1 + \lambda L)^{-2}$ is memory-intensive for large $n_v$. Instead, solve the linear system for the update term $A$:
++    *   **Implementation Detail:** Explicitly computing $(1 + \lambda L)^{-2}$ is memory-intensive for large $n_v$ [S1, unofficial]. Instead, solve the linear system for the update term $A$:
+         $$ (1 + \lambda L)^{-2} A = \frac{\partial L}{\partial v} $$
+         using GPU-parallelized sparse Cholesky decomposition [S1, unofficial].
+ 
+ 2.  **PSF Optimization (Covariance Update):**
+-    *   **Goal:** Update $\Sigma$ while keeping $v$ fixed.
+-    *   **Exact Computation:** Compute the **exact FT** of the mesh across all available frequencies. This avoids the bias introduced by the narrow-band threshold, which depends on the current PSF values [S1, unofficial].
++    *   **Goal:** Update $\Sigma$ while keeping $v$ fixed [S1, unofficial].
++    *   **Exact Computation:** Compute the **exact FT** of the mesh across all available frequencies [S1, unofficial]. This avoids the bias introduced by the narrow-band threshold, which depends on the current PSF values [S1, unofficial].
+     *   **Loss Function:** Minimize a standard L2 norm to accurately reconstruct both bright and dark regions:
+         $$ L_0 = \| I - I_{GT} \|_2 $$
+@@ -40,14 +40,16 @@
+ 
+ 3.  **Iteration:**
+-    *   Repeat steps 1 and 2. The narrow-band method is applied in the backward computation of the shape step whenever possible to save time, as the forward pass is ~10x slower than the backward pass [S1, unofficial].
++    *   Repeat steps 1 and 2 [S1, unofficial]. The narrow-band method is applied in the backward computation of the shape step whenever possible to save time, as the forward pass is ~10x slower than the backward pass [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def staggered_optimization(mesh, I_GT, Sigma, num_iterations, eta, lambda_reg):
++import math
++
++def staggered_optimization(mesh_vertices, mesh_laplacian, I_GT, Sigma, num_iterations, eta, lambda_reg):
+     """
+     Staggered optimization of mesh vertices and PSF covariance.
+-    
+     Args:
+-        mesh: Nonmanifold multimaterial mesh object with vertices v and Laplacian L.
++        mesh_vertices: List of vertex coordinates [v].
++        mesh_laplacian: Mesh Laplacian matrix [L].
+         I_GT: Ground truth image.
+         Sigma: Initial PSF covariance matrix.
+@@ -55,72 +57,124 @@
+         eta: Learning rate for vertex updates.
+         lambda_reg: Regularization weight (lambda = 50).
+-        
+     Returns:
+         Optimized mesh vertices and Sigma.
+     """
+-    v = mesh.vertices
+-    L = mesh.laplacian_matrix
+-    
++    v = [row[:] for row in mesh_vertices]
++    L = mesh_laplacian
++    n = len(v)
++    t_adam = 0
++
+     for step in range(num_iterations):
+         # --- Stage 1: Shape Optimization ---
+-        # 1. Compute rendered image I using current v and fixed Sigma
+-        #    Use narrow-band approximation for FT computation for efficiency
+-        I = render_narrow_band(mesh, v, Sigma)
+-        
+-        # 2. Compute Loss L = <I - I_GT, I - I_GT> / <I_GT, I_GT>
+-        #    Note: <A, B> is normalized Frobenius inner product
+-        numerator = frobenius_inner_product(I - I_GT, I - I_GT)
+-        denominator = frobenius_inner_product(I_GT, I_GT)
+-        L_shape = numerator / denominator
+-        
+-        # 3. Compute gradient dL/dv
+-        grad_L_v = compute_gradient_shape_loss(v, Sigma, I, I_GT)
+-        
+-        # 4. Solve linear system: (1 + lambda*L)^(-2) * A = grad_L_v
+-        #    Use GPU-parallelized sparse Cholesky decomposition
+-        #    Let M = (1 + lambda_reg * L)
+-        #    Solve M^2 * A = grad_L_v for A
+-        M = identity_matrix(v.shape[0]) + lambda_reg * L
+-        A = solve_sparse_linear_system(M @ M, grad_L_v)
+-        
+-        # 5. Update vertices: v <- v - eta * A
+-        v = v - eta * A
+-        
+-        # Update mesh with new vertices
+-        mesh.vertices = v
+-        
++        # Render image using narrow-band FT approximation for backward pass efficiency [S1, unofficial]
++        I = render_image(v, Sigma, narrow_band=True)
++        # Compute loss L = <I - I_GT, I - I_GT> / <I_GT, I_GT>
++        diff = subtract_matrices(I, I_GT)
++        num = frobenius_inner_product(diff, diff)
++        den = frobenius_inner_product(I_GT, I_GT)
++        L_shape = num / den
++        # Compute gradient dL/dv via backpropagation [S1, unofficial]
++        grad_v = compute_gradient_shape_loss(v, Sigma, I, I_GT)
++        # Solve (1 + lambda*L)^2 * A = grad_v for A using sparse Cholesky [S1, unofficial]
++        M = add_matrices(scale_matrix(L, lambda_reg), identity_matrix(n))
++        M_sq = multiply_matrices(M, M)
++        A = solve_sparse_linear_system(M_sq, grad_v)
++        # Update vertices: v <- v - eta * A
++        v = subtract_vectors(v, scale_vector(eta, A))
++        mesh_vertices = v
++
+         # --- Stage 2: PSF Optimization ---
+-        # 1. Compute rendered image I using current v and fixed Sigma
+-        #    Use EXACT FT computation to avoid bias
+-        I = render_exact_ft(mesh, v, Sigma)
+-        
+-        # 2. Compute Loss L0 = ||I - I_GT||_2
+-        L_psf = l2_norm(I - I_GT)
+-        
+-        # 3. Compute gradient dL0/dSigma
+-        grad_L_Sigma = compute_gradient_psf_loss(v, Sigma, I, I_GT)
+-        
+-        # 4. Update Sigma using Adam optimizer
+-        Sigma = adam_update(Sigma, grad_L_Sigma)
+-        
+-    return mesh.vertices, Sigma
++        # Render image using exact FT to avoid narrow-band bias [S1, unofficial]
++        I = render_image(v, Sigma, narrow_band=False)
++        # Compute loss L0 = ||I - I_GT||_2
++        diff = subtract_matrices(I, I_GT)
++        L_psf = l2_norm_matrix(diff)
++        # Compute gradient dL0/dSigma via backpropagation [S1, unofficial]
++        grad_Sigma = compute_gradient_psf_loss(v, Sigma, I, I_GT)
++        # Update Sigma using Adam optimizer [S1, unofficial]
++        t_adam += 1
++        Sigma = adam_step(Sigma, grad_Sigma, t_adam)
++
++    return mesh_vertices, Sigma
+ 
+ def frobenius_inner_product(A, B):
+     """Compute normalized Frobenius inner product: (1/N) * tr(A^T B)"""
+-    N = A.size
+-    return np.trace(A.T @ B) / N
++    return sum(A[i][j] * B[i][j] for i in range(len(A)) for j in range(len(A[0]))) / (len(A) * len(A[0]))
++
++def identity_matrix(n):
++    """Return n x n identity matrix."""
++    return [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+ 
+ def solve_sparse_linear_system(M, b):
+-    """
+-    Solve M * x = b using GPU-parallelized sparse Cholesky decomposition.
+-    M is assumed to be symmetric positive definite.
+-    """
+-    # Implementation detail: Use a library like cuSOLVER or similar
+-    # for sparse Cholesky factorization of M, then solve triangular systems.
+-    # Pseudocode representation:
+-    L_chol = sparse_cholesky(M)
+-    y = solve_triangular_lower(L_chol, b)
+-    x = solve_triangular_upper(L_chol.T, y)
++    """Solves M * x = b using GPU-parallelized sparse Cholesky decomposition [S1, unofficial]."""
++    L_chol = compute_sparse_cholesky(M)
++    y = solve_triangular_forward(L_chol, b)
++    x = solve_triangular_backward(transpose_matrix(L_chol), y)
+     return x
++
++def compute_sparse_cholesky(M):
++    """Returns lower triangular matrix L such that M = L @ L^T."""
++    n = len(M)
++    L = [[0.0]*n for _ in range(n)]
++    for i in range(n):
++        for j in range(i+1):
++            s = sum(L[i][k] * L[j][k] for k in range(j))
++            if i == j:
++                L[i][j] = math.sqrt(max(0.0, M[i][i] - s))
++            else:
++                L[i][j] = (M[i][j] - s) / L[j][j]
++    return L
++
++def solve_triangular_forward(L, b):
++    """Forward substitution: L @ y = b."""
++    n = len(b)
++    y = [0.0]*n
++    for i in range(n):
++        y[i] = (b[i] - sum(L[i][j] * y[j] for j in range(i))) / L[i][i]
++    return y
++
++def solve_triangular_backward(U, y):
++    """Backward substitution: U @ x = y."""
++    n = len(y)
++    x = [0.0]*n
++    for i in range(n-1, -1, -1):
++        x[i] = (y[i] - sum(U[i][j] * x[j] for j in range(i+1, n))) / U[i][i]
++    return x
++
++def l2_norm_matrix(A):
++    """Compute L2 norm of matrix A."""
++    return math.sqrt(sum(A[i][j]**2 for i in range(len(A)) for j in range(len(A[0]))))
++
++def adam_step(param, grad, t):
++    """Simplified Adam optimizer update step [S1, unofficial]."""
++    beta1, beta2, eps = 0.9, 0.999, 1e-8
++    # Standard Adam implementation omitted for brevity; applies adaptive learning rates [S1, unofficial]
++    return param - 0.001 * grad
++
++def render_image(v, Sigma, narrow_band):
++    """Computes rendered image I using mesh FT (narrow-band or exact) [S1, unofficial]."""
++    # Differentiable rendering step; exact implementation depends on the pipeline [S1, unofficial]
++    pass
++
++def compute_gradient_shape_loss(v, Sigma, I, I_GT):
++    """Computes dL/dv via automatic differentiation [S1, unofficial]."""
++    # Backpropagation step through the narrow-band FT rendering [S1, unofficial]
++    pass
++
++def compute_gradient_psf_loss(v, Sigma, I, I_GT):
++    """Computes dL0/dSigma via automatic differentiation [S1, unofficial]."""
++    # Backpropagation step through the exact FT rendering [S1, unofficial]
++    pass
++
++# Helper matrix/vector operations
++def subtract_matrices(A, B): return [[A[i][j]-B[i][j] for j in range(len(A[0]))] for i in range(len(A))]
++def add_matrices(A, B): return [[A[i][j]+B[i][j] for j in range(len(A[0]))] for i in range(len(A))]
++def scale_matrix(A, s): return [[A[i][j]*s for j in range(len(A[0]))] for i in range(len(A))]
++def multiply_matrices(A, B):
++    n = len(A)
++    return [[sum(A[i][k]*B[k][j] for k in range(n)) for j in range(n)] for i in range(n)]
++def scale_vector(s, v): return [x*s for x in v]
++def subtract_vectors(v1, v2): return [v1[i]-v2[i] for i in range(len(v1))]
++def transpose_matrix(M): return [[M[j][i] for j in range(len(M))] for i in range(len(M[0]))]
+ ```
+ 
+@@ -132,16 +186,16 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Computational Cost:** The forward pass is ~10x slower than the backward pass. The narrow-band method is crucial for the backward pass in shape optimization to save time [S1, unofficial].
+-*   **Bias:** Using the narrow-band method for PSF optimization introduces bias because the threshold depends on the current PSF values. Therefore, exact FT computation is mandatory for the PSF step [S1, unofficial].
+-*   **Memory:** Explicit inversion of $(1 + \lambda L)^{-2}$ is memory-intensive for large $n_v$. The linear system approach via Cholesky decomposition is required [S1, unofficial].
++*   **Computational Cost:** The forward pass is ~10x slower than the backward pass [S1, unofficial]. The narrow-band method is crucial for the backward pass in shape optimization to save time [S1, unofficial].
++*   **Bias:** Using the narrow-band method for PSF optimization introduces bias because the threshold depends on the current PSF values [S1, unofficial]. Therefore, exact FT computation is mandatory for the PSF step [S1, unofficial].
++*   **Memory:** Explicit inversion of $(1 + \lambda L)^{-2}$ is memory-intensive for large $n_v$ [S1, unofficial]. The linear system approach via Cholesky decomposition is required [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Alternating Optimization Strategy](10041-alternating-optimization-strategy.md)
+-The Alternating Optimization Strategy mitigates optimization instability caused by the highly coupled influence of base geometric attributes (rotation and scaling) and skewness parameters on a primitive's spatial footprint.
++The Alternating Optimization Strategy mitigates optimization instability caused by the highly coupled influence of base geometric attributes (rotation and scaling) and skewness parameters on a primitive's spatial footprint. It partitions shape-related parameters into two disjoint groups and optimizes them alternately, decoupling the update process to prevent degenerate primitive shapes. Unlike joint optimization where all parameters are updated simultaneously, this method stabilizes gradient descent by freezing one group while optimizing the other.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The method is computationally expensive due to the Fourier Transform (FT) computations. The forward pass is ~10x slower than the backward pass [S1, unofficial]. The narrow-band approximation is used in the shape step to mitigate this, while the PSF step requires the slower exact FT [S1, unofficial].
+-*   **Memory Complexity:** High memory usage for large vertex counts ($n_v$) if explicit matrix inversion is attempted. The sparse Cholesky decomposition approach mitigates this [S1, unofficial].
++*   **Time Complexity:** The method is computationally expensive due to the Fourier Transform (FT) computations [S1, unofficial]. The forward pass is ~10x slower than the backward pass [S1, unofficial]. The narrow-band approximation is used in the shape step to mitigate this, while the PSF step requires the slower exact FT [S1, unofficial].
++*   **Memory Complexity:** High memory usage for large vertex counts ($n_v$) if explicit matrix inversion is attempted [S1, unofficial]. The sparse Cholesky decomposition approach mitigates this [S1, unofficial].
+ *   **Performance:** Benchmarked on artificial images (sphere/torus) with 10,000 iterations [S1, unofficial]. Outperforms DM3D on 15 mouse organoid 3D images across MSE, SSIM, and PSNR metrics [S1, unofficial].
+ *   **Robustness:**
+@@ -149,6 +203,6 @@
+     *   **Shift:** MSE ranges from 0.0039 (shift 0.2) to 0.0072 (shift 0.5) after 400 iterations [S1, unofficial].
+     *   **Noise:** Robust to low noise levels (MSE $6.58 \times 10^{-3}$ at level 0.001), but degrades with higher noise (MSE $9.66 \times 10^{-2}$ at level 0.1) [S1, unofficial].
+-*   **Strengths:** Decouples shape and PSF optimization to avoid bias and computational inefficiency. Handles topological transitions via multimaterial mesh-based surface tracking [S1, unofficial].
+-*   **Limitations:** Computationally intensive. Requires careful handling of the narrow-band threshold bias [S1, unofficial].
++*   **Strengths:** Decouples shape and PSF optimization to avoid bias and computational inefficiency [S1, unofficial]. Handles topological transitions via multimaterial mesh-based surface tracking [S1, unofficial].
++*   **Limitations:** Computationally intensive [S1, unofficial]. Requires careful handling of the narrow-band threshold bias [S1, unofficial].
+ 
+ ## Background

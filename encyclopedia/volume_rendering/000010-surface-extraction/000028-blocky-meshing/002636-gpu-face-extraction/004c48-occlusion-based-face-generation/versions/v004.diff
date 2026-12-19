@@ -1,0 +1,186 @@
+--- v003.md
++++ v004.md
+@@ -1,90 +1,123 @@
+ # Occlusion-Based Face Generation
++
++Also called: Cap Faces, Greedy Chunk Meshing, Greedy Voxel Face Generation
++
+ ## Overview
+-Occlusion-Based Face Generation iterates over all voxels in a chunk and generates face primitives only for sides that are not occluded [S1, unofficial]. It builds on [GPU Face Extraction](3760-gpu-face-extraction.md) and differs from [Validator Reference Face Reconstruction](3794-validator-reference-face-reconstruction.md) by directly producing visible quads per voxel side [G].
++Occlusion-Based Face Generation extracts surface geometry from a 3D voxel grid by identifying and generating face primitives only for voxel sides that are not occluded by adjacent voxels [S1, unofficial]. It solves the problem of converting dense voxel data into a sparse set of visible quads, significantly reducing the vertex count compared to naive voxel rendering. It differs from [Validator Reference Face Reconstruction](3794-validator-reference-face-reconstruction.md) by focusing on real-time GPU-friendly extraction with explicit occlusion culling, whereas the validator likely focuses on correctness verification. It differs from [Cap Faces](3794-validator-reference-face-reconstruction.md) (in the context of VTK) which is a visualization option to cover exposed box faces, by being a general meshing algorithm for arbitrary voxel data [S2].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-- **Input:** A voxel chunk containing voxel positions, material kinds, occlusion masks, and soft light values [S1, unofficial].
+-- **Output:** A vector of face primitives (`faces_vertices`), where each face represents a visible side of a voxel [S1, unofficial].
++**Inputs:**
++- A voxel chunk (typically 16x16x16 or similar block size).
++- A voxel data array (binary mask or multi-state) indicating occupied/empty voxels.
++- Optional metadata: occlusion flags, soft light values, block types.
++
++**Outputs:**
++- A packed buffer of face primitives (quads), typically stored as a flat array of floats or structs.
+ 
+ **Data Structures:**
+-- `Chunk::BUFFER_SIZE`: The total number of voxels in the chunk [S1, unofficial].
+-- `voxel::SIDE_COUNT`: The number of sides per voxel (6) [S1, unofficial].
+-- `voxel::SIDES`: An iterable collection of the 6 face normals/directions [S1, unofficial].
+-- `voxel::Face`: A struct containing:
+-  - `vertices`: An array of 4 vertex coordinates (defined by the voxel position and side) [S1, unofficial].
+-  - `side`: The face normal/direction [S1, unofficial].
+-  - `kind`: The material type of the voxel [S1, unofficial].
+-  - `light`: The soft light value for the specific side [S1, unofficial].
++- **Voxel Chunk:** A 3D array of voxels. Each voxel has an ID or state.
++- **Face Buffer:** A dynamic array (e.g., `Vec` or `std::vector`) of face records.
++- **Face Record Layout:** 7 floats per face entry [S3, unofficial]:
++  - Indices 0-2: Position $(x, y, z)$ of the face vertex/center.
++  - Indices 3-4: Size $(width, height)$ of the face quad.
++  - Index 5: Face ID (side identifier, e.g., 0-5 for FRONT, BACK, LEFT, RIGHT, TOP, BOTTOM).
++  - Index 6: Block ID (derived from mask value minus 1) [S3, unofficial].
+ 
+-**Parameters:**
+-- `FACES_ESTIMATION`: A capacity hint for the output vector, calculated as `(Chunk::BUFFER_SIZE * voxel::SIDE_COUNT) / 2` [S1, unofficial].
+-
+-**Steps:**
+-1. Initialize `faces_vertices` with capacity `FACES_ESTIMATION` [S1, unofficial].
+-2. Iterate over all voxels in the chunk [S1, unofficial].
+-3. For each voxel, retrieve `kind`; if `None`, skip to the next voxel [S1, unofficial].
+-4. Retrieve `occlusion` mask and `voxel_soft_light` data for the voxel [S1, unofficial].
+-5. Iterate over all 6 `side`s in `voxel::SIDES` [S1, unofficial].
+-6. Check if `occlusion.is_occluded(side)`; if true, skip to the next side [S1, unofficial].
+-7. Construct a `voxel::Face` with vertices computed from the voxel position and `side`, `side`, `kind`, and `light` from `voxel_soft_light.get(side)` [S1, unofficial].
+-8. Append the face to `faces_vertices` [S1, unofficial].
++**Algorithm Steps:**
++1. **Initialize Face Buffer:** Create a vector for faces with a capacity estimation to avoid reallocation. A common heuristic is `(Chunk::BUFFER_SIZE * SIDE_COUNT) / 2` [S1, unofficial].
++2. **Iterate Voxels:** Loop through every voxel in the chunk.
++3. **Skip Empty Voxels:** If the voxel is empty (no data/kind), skip to the next voxel.
++4. **Retrieve Data:** Get the occlusion status and soft light data for the current voxel.
++5. **Iterate Sides:** For each of the 6 face normals (sides):
++   - **Check Occlusion:** If the side is occluded by an adjacent voxel, skip this side.
++   - **Generate Face:** Create a face record.
++     - **Position:** Calculate the position based on the voxel coordinates and the side direction. For example, if the side is BACK, LEFT, or BOTTOM, the position might be the voxel's base coordinate. If TOP, it might be offset by the voxel's dimensions. Specific implementations vary: some use `pos = it` for FRONT/RIGHT, `pos = it + du` for BACK/LEFT/BOTTOM, and `pos = it + du + dv` for TOP [S3, unofficial].
++     - **Size:** Determine width and height. If the dimension $d \neq 2$, size uses $h$ and $w$ swapped [S3, unofficial].
++     - **Attributes:** Assign the side identifier, block kind, and light value from soft light storage.
++   - **Push to Buffer:** Add the face record to the face vector.
++6. **Reset/Mark Processed:** In some implementations, after processing a direction, the iterator is decremented or the mask region is zeroed out to prevent double-counting or to manage chunk boundaries [S3, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def generate_faces(chunk_voxels, chunk_buffer_size, voxel_side_count, voxel_sides, get_kind, get_occlusion, get_soft_light):
+-    # Capacity hint from source [S1, unofficial]
+-    FACES_ESTIMATION = (chunk_buffer_size * voxel_side_count) // 2
+-    faces_vertices = []
+-    # Pre-allocate capacity if supported by the runtime [G]
+-    for voxel in chunk_voxels:
+-        kind = get_kind(voxel)
++def generate_faces(chunk, voxel_data, occlusion_data, soft_light_data):
++    # Constants
++    SIDE_COUNT = 6
++    CHUNK_SIZE = chunk.width * chunk.height * chunk.depth
++    FACES_ESTIMATION = (CHUNK_SIZE * SIDE_COUNT) // 2
++    
++    faces = []
++    faces.reserve(FACES_ESTIMATION)
++    
++    # Iterate over all voxels in the chunk
++    for voxel in chunk.voxels():
++        # Get voxel kind/state
++        kind = voxel_data.get_kind(voxel)
++        
++        # Skip empty voxels
+         if kind is None:
+             continue
+-        occlusion = get_occlusion(voxel)
+-        voxel_soft_light = get_soft_light(voxel)
+-        for side in voxel_sides:
++            
++        # Get occlusion and light data
++        occlusion = occlusion_data.get(voxel)
++        voxel_soft_light = soft_light_data.get(voxel)
++        
++        # Iterate over all 6 sides
++        for side in voxel.SIDES:
++            # Skip if occluded
+             if occlusion.is_occluded(side):
+                 continue
+-            # Vertex coordinates are derived from voxel position and side normal [G]
+-            x, y, z = voxel
+-            if side == 0: v1, v2, v3, v4 = (x,y,z), (x+1,y,z), (x+1,y+1,z), (x,y+1,z)
+-            elif side == 1: v1, v2, v3, v4 = (x+1,y,z), (x+1,y+1,z), (x+1,y+1,z+1), (x+1,y,z+1)
+-            elif side == 2: v1, v2, v3, v4 = (x+1,y,z+1), (x+1,y+1,z+1), (x,y+1,z+1), (x,y,z+1)
+-            elif side == 3: v1, v2, v3, v4 = (x,y+1,z), (x,y+1,z+1), (x,y,z+1), (x,y,z)
+-            elif side == 4: v1, v2, v3, v4 = (x,y,z+1), (x+1,y,z+1), (x+1,y,z), (x,y,z)
+-            elif side == 5: v1, v2, v3, v4 = (x,y+1,z), (x+1,y+1,z), (x+1,y+1,z+1), (x,y+1,z+1)
++                
++            # Calculate face position and size
++            # Note: Exact position logic depends on implementation specifics
++            # e.g., pos = voxel.pos + side_offset
++            pos = calculate_face_position(voxel, side)
++            size = calculate_face_size(voxel, side)
++            
++            # Create face record
+             face = {
+-                'vertices': [v1, v2, v3, v4],
+-                'side': side,
+-                'kind': kind,
+-                'light': voxel_soft_light.get(side)
++                'position': pos,      # 3 floats: x, y, z
++                'size': size,         # 2 floats: width, height
++                'faceId': side,       # 1 float: side identifier
++                'blockId': kind - 1   # 1 float: block ID
+             }
+-            faces_vertices.append(face)
+-    return faces_vertices
++            
++            # Add light if applicable
++            face['light'] = voxel_soft_light.get(side)
++            
++            # Push to buffer
++            faces.append(face)
++            
++    return faces
+ ```
+ 
++**Parameters:**
++- `FACES_ESTIMATION`: Capacity hint for the face buffer. Typical value: `(Chunk::BUFFER_SIZE * voxel::SIDE_COUNT) / 2` [S1, unofficial].
++- `rowSize`: Number of floats per face vertex, fixed at 7 [S3, unofficial].
++
+ **Edge Cases and Pitfalls:**
+-- Empty voxels are explicitly skipped to avoid generating unnecessary geometry [S1, unofficial].
+-- `FACES_ESTIMATION` is a heuristic capacity hint; if the actual visible face count exceeds it, the vector reallocates [S1, unofficial].
+-- Not given in the sources. [G]
++- **Occlusion Logic:** Incorrect occlusion checks can lead to holes in the mesh or unnecessary faces. Ensure adjacent voxels are correctly identified.
++- **Boundary Conditions:** Voxels on the chunk boundary must handle neighbors outside the chunk (treat as empty or use halo voxels).
++- **Precision:** Floating-point positions should be consistent to avoid gaps between adjacent faces.
++- **Memory:** Without capacity estimation, frequent reallocations can degrade performance.
+ 
+ ## Subtopics
+ 
+ ### [Voxel Face Extraction](14112-voxel-face-extraction.md)
+-Generates surface geometry by identifying exposed faces adjacent to empty space or different materials. Operates per-chunk, iterating face normals to compute an exposed voxel mask, then assembles a face buffer. Distinguished by explicit handling of axis-aligned shifts and boundary conditions to determine visibility without ray casting. [G]
++A specific implementation of Occlusion-Based Face Generation that uses explicit axis-aligned shifts and boundary conditions to determine visibility without ray casting. It operates on a per-chunk basis, iterating through defined face normals to compute a boolean mask of exposed voxels. Choose this when you need a straightforward, GPU-friendly extraction method for voxel chunks.
+ 
+ ## Operating characteristics
+-**Time Complexity:** $O(V \times S)$, where $V$ is the number of voxels in the chunk and $S$ is the number of sides per voxel (6) [G].
+-**Memory Complexity:** $O(F)$, where $F$ is the number of visible faces. The output buffer size is bounded by $V \times S$ [G].
+-**Measured Performance:** Not given in the sources. [G]
+-**Strengths:** Not given in the sources. [G]
+-**Limitations:** Not given in the sources. [G]
+-**When to Use:** Not given in the sources. [G]
+-**When Not to Use:** Not given in the sources. [G]
++- **Time Complexity:** $O(N)$, where $N$ is the number of voxels in the chunk. Each voxel is visited once, and for each voxel, up to 6 sides are checked.
++- **Memory Complexity:** $O(F)$, where $F$ is the number of exposed faces. The face buffer size depends on the surface area of the voxel data.
++- **Performance:** Efficient for sparse voxel data where the surface area is much smaller than the volume. Performance degrades if the voxel data is dense (e.g., solid block) as nearly all faces are generated.
++- **Strengths:** Simple to implement, low memory overhead for sparse data, easy to parallelize.
++- **Limitations:** Does not handle transparency or complex lighting natively (requires additional passes). May generate more faces than necessary if occlusion culling is not optimized.
++- **When to Use:** Real-time voxel rendering, Minecraft-like games, sparse volume visualization.
++- **When Not to Use:** Dense volume rendering, complex lighting requirements, or when smooth surfaces are needed (consider Marching Cubes).
+ 
+ ## Background
+-Not given in the sources. [G]
++Occlusion-based face generation is a common technique in voxel-based games and applications. It is closely related to "Greedy Meshing" or "Greedy Chunk Meshing" algorithms used to compress voxel data into fewer quads. The term "Cap Faces" is also used in visualization tools like UCSF ChimeraX to describe covering exposed faces of volume data [S2]. The algorithm is fundamental to efficient voxel rendering, allowing for the display of large voxel worlds with manageable vertex counts.
+ 
+ ## Sources
+-[S1] afonsolage/projekto, https://github.com/afonsolage/projekto, fetched 2026-10-27 (unofficial)+[S1] afonsolage/projekto, https://github.com/afonsolage/projekto, fetched 2026-10-27 (unofficial)
++[S2] Command: volume, https://www.rbvi.ucsf.edu/chimerax/docs/user/commands/volume.html, fetched 2026-10-27
++[S3] zer0nim/ft_vox, https://github.com/zer0nim/ft_vox, fetched 2026-10-27 (unofficial)

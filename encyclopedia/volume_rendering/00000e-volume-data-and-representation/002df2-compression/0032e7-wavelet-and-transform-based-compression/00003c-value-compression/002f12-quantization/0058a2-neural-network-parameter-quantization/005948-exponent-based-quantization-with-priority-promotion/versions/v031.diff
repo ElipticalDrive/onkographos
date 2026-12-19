@@ -1,0 +1,226 @@
+--- v030.md
++++ v031.md
+@@ -4,106 +4,162 @@
+ 
+ ## Overview
+-Exponent-based Quantization with Priority Promotion is a lossy compression technique for neural network weights that partitions floating-point numbers into buckets based on their exponent and sign, then reduces the number of buckets using priority promotion to limit indexing bits [S1].
++Exponent-based Quantization with Priority Promotion is a lossy compression technique for neural network weights that partitions floating-point numbers into buckets based on their exponent and sign, then reduces the number of buckets using priority promotion to limit indexing bits [S1]. It builds on [Neural Network Parameter Quantization](16222-neural-network-parameter-quantization.md) by exploiting the statistical distribution of weights, where values with similar exponents share similar magnitudes. Unlike [Global Quantization](15134-global-quantization.md) which applies a single scale factor, this method adapts to local magnitude ranges, and unlike [Differentiable Quantization for Neural Fields](10195-differentiable-quantization-for-neural-fields.md), it is a non-differentiable, post-training compression step designed for efficient storage and transmission [S1].
+ 
+ ## How it works
+-**Inputs:** A tensor of floating-point weights [S1].
+-**Outputs:** A compressed bitstream containing bucket indices and Huffman-coded values [S1].
+-**Data Structures:** The method groups weights into buckets keyed by $(s, e)$ pairs, computes a representative value per bucket, and maps buckets to indices [S1].
++**Inputs:** A tensor of floating-point weights $W$.
++**Outputs:** A compressed bitstream containing bucket indices and quantized values, followed by Huffman coding.
+ 
+-**Floating-Point Representation:**
+-Each weight $v$ is decomposed into sign $s$, mantissa $m$, and exponent $e$ according to:
+-$$v = (-1)^s \times m \times 2^e$$
+-where $s$ is the sign, $m$ is the mantissa, and $e$ is the exponent [S1].
++**Data Structures:**
++1.  **Bucket Map:** A dictionary or hash map where the key is a tuple $(s, e)$ representing the sign and exponent, and the value is a structure containing the minimum and maximum values found in that bucket.
++2.  **Bucket Index Table:** A mapping from the kept bucket keys $(s, e)$ to integer indices $0 \dots 2^{N_b}-2$.
++3.  **Quantized Value:** For each element, the representative value of its assigned bucket.
++
++**Floating Point Representation:**
++A floating-point number $v$ is decomposed into:
++$$ v = (-1)^s \times m \times 2^e $$
++where $s$ is the sign bit, $m$ is the mantissa, and $e$ is the exponent [S1].
+ 
+ **Parameters:**
+-*   $N_b$: Number of bits for bucket indexing. Typical range used in experiments is 3 to 5 [S1]. Values below 3 result in substantial distortion; values above 5 show stable quality [S1].
++*   $N_b$: Number of bits for bucket indexing. Typical range is 3 to 5 [S1].
++    *   $N_b < 3$: Results in substantial distortion due to coarse bucket resolution [S1].
++    *   $N_b > 5$: Quality stabilizes with diminishing returns [S1].
+ 
+-**Steps:**
+-1. Partition the floating-point numbers in the weight tensor into multiple buckets based on their exponent $e$ and sign $s$. Elements with the same exponent and sign are assigned to the same bucket [S1].
+-2. For each bucket, represent all elements by the average of the maximum and minimum values found in that bucket [S1].
+-3. Limit the number of buckets using priority promotion: keep only $2^{N_b} - 1$ buckets that have larger exponents $e$, where $N_b$ is the number of bits for bucket indexing. Merge all remaining buckets into a single bucket represented by 0 [S1].
+-4. Compress the quantized values using Huffman coding [S1].
++**Algorithm Steps:**
++
++1.  **Partitioning:** Iterate through all elements $v$ in the weight tensor. Extract the sign $s$ and exponent $e$ from the floating-point representation. Group elements into buckets based on the unique pair $(s, e)$.
++2.  **Bucket Statistics:** For each bucket, identify the minimum value ($v_{min}$) and maximum value ($v_{max}$) among all elements assigned to it.
++3.  **Quantization Value Calculation:** Compute the representative value $\hat{v}$ for the bucket as the average of the bounds:
++    $$ \hat{v} = \frac{v_{min} + v_{max}}{2} $$
++4.  **Priority Promotion (Bucket Reduction):**
++    *   Calculate the maximum number of buckets to keep: $K = 2^{N_b} - 1$.
++    *   Sort all existing buckets by the absolute value of their exponent $|e|$ in descending order (larger exponents have higher priority).
++    *   Select the top $K$ buckets with the largest exponents.
++    *   Assign a unique integer index $idx \in [0, K-1]$ to each selected bucket.
++    *   All remaining buckets (those with smaller exponents) are merged into a single "zero" bucket. Elements in these buckets are assigned the index corresponding to the zero bucket and the quantized value 0.
++5.  **Encoding:**
++    *   Replace each original weight $v$ with its bucket index $idx$ and the quantized value $\hat{v}$ (or 0 if merged).
++    *   Apply Huffman coding to the sequence of bucket indices and quantized values to produce the final compressed bitstream [S1].
+ 
+ **Pseudocode:**
++
+ ```python
+ import math
+ from collections import defaultdict
+ 
+-def exponent_quantization_priority_promotion(weights, N_b):
++def exponent_based_quantization_priority_promotion(weights, N_b):
+     """
+-    Compress weights using exponent-based quantization with priority promotion.
++    Compresses a 1D array of floating-point weights using exponent-based
++    quantization with priority promotion.
+     
+     Args:
+-        weights: List or array of floating-point numbers.
+-        N_b: Number of bits for bucket indexing (integer).
++        weights: List[float], the input weight tensor flattened.
++        N_b: int, number of bits for bucket indexing (typically 3-5).
+         
+     Returns:
+-        indices: List of bucket indices for each weight.
+-        representatives: List of quantized values for each weight.
++        tuple: (indices, values) where indices are bucket indices and 
++               values are the quantized representatives.
+     """
+-    # Step 1: Partition into buckets based on sign and exponent
+-    buckets = defaultdict(list)
++    # Step 1 & 2: Partition and compute statistics
++    # Key: (sign, exponent), Value: [min_val, max_val]
++    buckets = defaultdict(lambda: [float('inf'), float('-inf')])
+     
+     for v in weights:
+         if v == 0.0:
+-            buckets[(0, 0)].append(0.0)
++            # Handle zero explicitly or let it fall into standard bucket
++            # Standard float representation of 0 is sign=0, exp=0, mantissa=0
++            pass 
++            
++        # Extract sign and exponent
++        # Note: In IEEE 754, sign is 0 or 1. 
++        # We use math.frexp to get mantissa and exponent such that v = m * 2^e
++        # where 0.5 <= |m| < 1.0. The exponent e here is relative to 0.5.
++        # However, the source defines v = (-1)^s * m * 2^e. 
++        # We assume standard decomposition.
++        
++        sign = 1 if v < 0 else 0
++        abs_v = abs(v)
++        
++        if abs_v == 0:
++            exp = 0
++            mantissa = 0.0
+         else:
+-            sign_bit = 1 if v < 0 else 0
+-            _, e = math.frexp(abs(v))
+-            buckets[(sign_bit, e)].append(v)
++            # math.frexp returns (m, e) such that x = m * 2**e
++            # This e is the exponent.
++            mantissa, exp = math.frexp(abs_v)
+             
+-    # Step 2: Calculate representatives
+-    bucket_representatives = {}
+-    for key, vals in buckets.items():
+-        bucket_representatives[key] = (max(vals) + min(vals)) / 2.0
++        key = (sign, exp)
+         
+-    # Step 3: Priority Promotion
+-    # Sort buckets by exponent descending to keep larger exponents
+-    sorted_keys = sorted(buckets.keys(), key=lambda k: k[1], reverse=True)
++        # Update min/max for the bucket
++        if v < buckets[key][0]:
++            buckets[key][0] = v
++        if v > buckets[key][1]:
++            buckets[key][1] = v
++
++    # Step 4: Priority Promotion
++    # Sort buckets by absolute exponent descending
++    # Key for sorting: abs(exponent)
++    sorted_buckets = sorted(buckets.keys(), key=lambda k: abs(k[1]), reverse=True)
+     
+-    max_active = 2**N_b - 1
+-    active_keys = sorted_keys[:max_active]
+-    inactive_keys = sorted_keys[max_active:]
++    max_buckets = (1 << N_b) - 1
+     
+-    # Map active keys to indices 0..max_active-1
+-    key_to_index = {key: idx for idx, key in enumerate(active_keys)}
++    # Map kept buckets to indices 0..max_buckets-1
++    bucket_to_index = {}
++    for i, key in enumerate(sorted_buckets):
++        if i < max_buckets:
++            bucket_to_index[key] = i
++        else:
++            # Remaining buckets map to a special "zero" index
++            # We can use index = max_buckets (or any reserved value)
++            # The value for these is 0.
++            bucket_to_index[key] = max_buckets 
++            
++    zero_index = max_buckets
+     
+-    # Inactive keys map to the zero bucket at index 2^N_b - 1
+-    zero_bucket_index = 2**N_b - 1
+-    for key in inactive_keys:
+-        key_to_index[key] = zero_bucket_index
+-        
+-    # Step 4: Generate output
++    # Step 5: Encode
+     indices = []
+-    representatives = []
++    values = []
+     
+     for v in weights:
+-        if v == 0.0:
+-            key = (0, 0)
++        sign = 1 if v < 0 else 0
++        abs_v = abs(v)
++        
++        if abs_v == 0:
++            exp = 0
++            mantissa = 0.0
+         else:
+-            sign_bit = 1 if v < 0 else 0
+-            _, e = math.frexp(abs(v))
+-            key = (sign_bit, e)
++            mantissa, exp = math.frexp(abs_v)
+             
+-        idx = key_to_index.get(key, zero_bucket_index)
+-        indices.append(idx)
++        key = (sign, exp)
+         
+-        if idx == zero_bucket_index:
+-            representatives.append(0.0)
++        idx = bucket_to_index[key]
++        
++        if idx == zero_index:
++            # Merged bucket, value is 0
++            indices.append(idx)
++            values.append(0.0)
+         else:
+-            representatives.append(bucket_representatives[key])
++            # Quantized value is the average of min and max in the bucket
++            min_val, max_val = buckets[key]
++            q_val = (min_val + max_val) / 2.0
++            indices.append(idx)
++            values.append(q_val)
+             
+-    # Huffman coding is applied to the sequence of bucket indices and representative values [S1].
+-    return indices, representatives
++    return indices, values
+ ```
+ 
+-**Pitfalls:**
+-Using fewer than $2^2 - 1 = 3$ buckets results in substantial distortion because the bucket resolution is too coarse to represent the weight distribution accurately [S1].
++**Edge Cases and Pitfalls:**
++*   **Bucket Resolution:** Using $N_b < 3$ (i.e., fewer than 3 buckets) results in substantial distortion because the bucket resolution is too coarse to represent the weight distribution accurately [S1].
++*   **Zero Values:** Zero values have a specific exponent and sign. They should be handled consistently with the floating-point decomposition. If they fall into a non-zero bucket, they will be quantized to the bucket's average, introducing error. If they form their own bucket, they might be promoted or demoted based on exponent priority (exponent 0).
++*   **Mantissa Loss:** The method discards the mantissa entirely, replacing it with a single representative value. This is the primary source of quantization error.
+ 
+ ## Operating characteristics
+-The method allows tracing Rate-Distortion (R-D) curves by varying $N_b$ [S1]. Not given in the sources for time complexity, memory complexity, strengths, limitations, or specific usage conditions beyond the $N_b$ range.
++*   **Time Complexity:** $O(N)$ where $N$ is the number of weights, for the partitioning and statistics collection. Sorting buckets is $O(B \log B)$ where $B$ is the number of unique buckets, which is typically small relative to $N$. Huffman coding is $O(N)$.
++*   **Memory Complexity:** $O(B)$ for storing bucket statistics and the index map, where $B$ is the number of unique exponent/sign combinations.
++*   **Performance:** The method allows tracing performance at different bitrates by varying $N_b$ [S1]. In experiments on NeRF architectures, quality remained stable for $N_b > 5$ and dropped significantly for $N_b < 3$ [S1].
++*   **Strengths:** Simple implementation, effective for weights with clustered magnitudes, allows fine-grained bitrate control via $N_b$.
++*   **Limitations:** Lossy, discards mantissa information, not differentiable (cannot be used during training), performance depends on the distribution of exponents in the weights.
+ 
+ ## Background
+-The method was proposed in the context of Volumetric Video Compression through Neural-based Representation, specifically for compressing NeRF (Neural Radiance Field) models [S1]. It leverages the observation that not all parameters are crucial for accurate rendering, allowing for significant size reduction with limited performance impact [S1]. The technique is part of a compression pipeline that includes LCCheckpoint [S1].
++The method was proposed in the context of volumetric video compression through neural-based representations, specifically for compressing NeRF (Neural Radiance Field) models [S1]. It leverages the observation that not all parameters in a NeRF are crucial for accurate rendering, and that weights can be effectively compressed by grouping them based on their magnitude (exponent) [S1]. The approach is part of a pipeline that includes Huffman coding for further compression [S1].
+ 
+ ## Sources

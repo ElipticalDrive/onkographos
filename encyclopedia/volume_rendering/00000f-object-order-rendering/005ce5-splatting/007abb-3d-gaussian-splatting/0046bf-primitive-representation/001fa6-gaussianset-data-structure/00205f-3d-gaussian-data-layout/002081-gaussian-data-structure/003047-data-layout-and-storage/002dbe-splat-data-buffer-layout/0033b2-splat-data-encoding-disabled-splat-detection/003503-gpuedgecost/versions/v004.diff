@@ -1,0 +1,210 @@
+--- v003.md
++++ v004.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-`GpuEdgeCost` is a WebGPU compute shader that evaluates the L2 field-error cost for merging pairs of 3D Gaussians, mirroring the logic of the CPU `computeEdgeCost` function [S1]. It enables differentiable inverse volume rendering optimizations by calculating the error introduced when two splats are merged, allowing the system to identify and remove redundant Gaussians [S1]. Unlike CPU-based implementations, it utilizes WGSL shaders and storage buffers to handle large datasets in batches, overcoming GPU memory binding limits [S1].
++`GpuEdgeCost` is a WebGPU compute shader that evaluates the L2 field-error cost for merging pairs of 3D Gaussians, mirroring the logic of the CPU `computeEdgeCost` function [S1]. It utilizes WGSL shaders and storage buffers to handle large datasets in batches, overcoming GPU memory binding limits [S1].
+ 
+ ## How it works
+@@ -107,17 +107,26 @@
+ ### Pseudocode
+ ```python
++# Constants (values not provided in sources)
++SPLAT_STRIDE = CACHE_STRIDE
++EPS_COV = 1e-12
++COLOR_WEIGHT = 1.0
++PI_1_5 = 3.141592653589793 ** 1.5
++
+ def gpu_edge_cost_dispatch(nb_rows, splat_data, max_n, splat_stride, slots_per_batch=4194240):
+     s = len(nb_rows)
++    # K is the number of neighbors per splat (nb_rows length / s)
++    K = len(nb_rows) // s
+     num_batches = (s + slots_per_batch - 1) // slots_per_batch
+     out_costs = [0.0] * s
+     
+-    # Pre-allocate buffers (conceptual)
+-    splat_buf = allocate_buffer(max_n * splat_stride * 4)
+-    nb_row_buf = allocate_buffer(slots_per_batch * 4)
+-    out_buf = allocate_buffer(slots_per_batch * 4)
++    # Host manages buffers
++    splat_buf = [0.0] * (max_n * splat_stride)
++    nb_row_buf = [0] * slots_per_batch
++    out_buf = [0.0] * slots_per_batch
+     
+     # Write splat data once
+-    write_to_buffer(splat_buf, splat_data)
+-    
++    for idx in range(len(splat_data)):
++        splat_buf[idx] = splat_data[idx]
++        
+     for batch in range(num_batches):
+         slot_base = batch * slots_per_batch
+@@ -125,23 +134,20 @@
+         
+         # Prepare nbRow buffer for this batch
+-        write_to_buffer(nb_row_buf, nb_rows[slot_base : slot_base + slot_count])
+-        
+-        # Dispatch Compute Shader
+-        # Uniforms: slotBase=slot_base, slotCount=slot_count
+-        # Bindings: splatBuf, nbRowBuf, outBuf
+-        dispatch_compute_shader(slot_base, slot_count)
++        for i in range(slot_count):
++            nb_row_buf[i] = nb_rows[slot_base + i]
++        
++        # Dispatch Compute Shader (simulated)
++        for gid in range(slot_count):
++            compute_edge_cost(gid, slot_base, slot_count, nb_row_buf, splat_buf, out_buf, K)
+         
+         # Read results
+-        out_scratch = read_from_buffer(out_buf, slot_count * 4)
+-        
+-        # Copy to final output
+         for i in range(slot_count):
+-            out_costs[slot_base + i] = out_scratch[i]
++            out_costs[slot_base + i] = out_buf[i]
+             
+     return out_costs
+ 
+-def compute_edge_cost(gid, uniforms, nb_row, splat_buf, costs):
++def compute_edge_cost(gid, slot_base, slot_count, nb_row, splat_buf, costs, K):
+     bid = gid
+-    if bid >= uniforms.slotCount:
++    if bid >= slot_count:
+         return
+ 
+@@ -152,24 +158,24 @@
+ 
+     # Offsets
+-    io = ((uniforms.slotBase + bid) / K) * SPLAT_STRIDE
++    io = ((slot_base + bid) // K) * SPLAT_STRIDE
+     jo = row * SPLAT_STRIDE
+ 
+     # Load Splat i
+-    mui = splat_buf[io + 0 : io + 3]
+-    si = splat_buf[io + 3 : io + 9]
+-    sdi = splat_buf[io + 9]
+-    ai = splat_buf[io + 10]
+-    mi = splat_buf[io + 11]
+-    bi = splat_buf[io + 12 : io + 15]
+-    bni = splat_buf[io + 15]
++    mui = splat_buf[io : io+3]
++    si = splat_buf[io+3 : io+9]
++    sdi = splat_buf[io+9]
++    ai = splat_buf[io+10]
++    mi = splat_buf[io+11]
++    bi = splat_buf[io+12 : io+15]
++    bni = splat_buf[io+15]
+ 
+     # Load Splat j
+-    muj = splat_buf[jo + 0 : jo + 3]
+-    sj = splat_buf[jo + 3 : jo + 9]
+-    sdj = splat_buf[jo + 9]
+-    aj = splat_buf[jo + 10]
+-    mj = splat_buf[jo + 11]
+-    bj = splat_buf[jo + 12 : jo + 15]
+-    bnj = splat_buf[jo + 15]
++    muj = splat_buf[jo : jo+3]
++    sj = splat_buf[jo+3 : jo+9]
++    sdj = splat_buf[jo+9]
++    aj = splat_buf[jo+10]
++    mj = splat_buf[jo+11]
++    bj = splat_buf[jo+12 : jo+15]
++    bnj = splat_buf[jo+15]
+ 
+     # Merge Weights
+@@ -179,49 +185,45 @@
+ 
+     # Merged Mean
+-    mm = pi_ * mui + pj_ * muj
+-    di = mui - mm
+-    dj = muj - mm
++    mm = [pi_ * mui[k] + pj_ * muj[k] for k in range(3)]
++    di = [mui[k] - mm[k] for k in range(3)]
++    dj = [muj[k] - mm[k] for k in range(3)]
+ 
+     # Merged Covariance
+     sm = [0.0] * 6
+-    sm[0] = pi_ * (di[0] * di[0] + si[0]) + pj_ * (dj[0] * dj[0] + sj[0]) + EPS_COV
+-    sm[1] = pi_ * (di[0] * di[1] + si[1]) + pj_ * (dj[0] * dj[1] + sj[1])
+-    sm[2] = pi_ * (di[0] * di[2] + si[2]) + pj_ * (dj[0] * dj[2] + sj[2])
+-    sm[3] = pi_ * (di[1] * di[1] + si[3]) + pj_ * (dj[1] * dj[1] + sj[3]) + EPS_COV
+-    sm[4] = pi_ * (di[1] * di[2] + si[4]) + pj_ * (dj[1] * dj[2] + sj[4])
+-    sm[5] = pi_ * (di[2] * di[2] + si[5]) + pj_ * (dj[2] * dj[2] + sj[5]) + EPS_COV
++    sm[0] = pi_ * (di[0]**2 + si[0]) + pj_ * (dj[0]**2 + sj[0]) + EPS_COV
++    sm[1] = pi_ * (di[0]*di[1] + si[1]) + pj_ * (dj[0]*dj[1] + sj[1])
++    sm[2] = pi_ * (di[0]*di[2] + si[2]) + pj_ * (dj[0]*dj[2] + sj[2])
++    sm[3] = pi_ * (di[1]**2 + si[3]) + pj_ * (dj[1]**2 + sj[3]) + EPS_COV
++    sm[4] = pi_ * (di[1]*di[2] + si[4]) + pj_ * (dj[1]*dj[2] + sj[4])
++    sm[5] = pi_ * (di[2]**2 + si[5]) + pj_ * (dj[2]**2 + sj[5]) + EPS_COV
+ 
+     # Merged Determinant
+-    # cofactor_expansion helper: sources do not give implementation [G]
+     detm = cofactor_expansion(sm)
+     detm = max(detm, 1e-30)
+-    sqrtDetM = sqrt(detm)
++    sqrtDetM = detm ** 0.5
+ 
+     # Merged Opacity
+-    # eig3 helper: sources do not give implementation [G]
+     e = eig3(sm)
+-    s0 = sqrt(max(e[0], 1e-18))
+-    s1 = sqrt(max(e[1], 1e-18))
+-    s2 = sqrt(max(e[2], 1e-18))
+-    # ellipsoid_area helper: sources do not give implementation [G]
++    s0 = (max(e[0], 1e-18)) ** 0.5
++    s1 = (max(e[1], 1e-18)) ** 0.5
++    s2 = (max(e[2], 1e-18)) ** 0.5
+     ellipsoidArea = ellipsoid_area(s0, s1, s2)
+     am = min(1.0, W / max(ellipsoidArea, 1e-30))
+ 
+     # Color Terms
+-    bij = dot(bi, bj)
++    bij = sum(bi[k] * bj[k] for k in range(3))
+     bim = pi_ * bni + pj_ * bij
+     bjm = pi_ * bij + pj_ * bnj
+-    bnm = pi_ * pi_ * bni + 2.0 * pi_ * pj_ * bij + pj_ * pj_ * bnj
++    bnm = pi_**2 * bni + 2.0 * pi_ * pj_ * bij + pj_**2 * bnj
+ 
+     # Self-Interaction
+-    selfI = ai * ai * bni * PI_1_5 * sdi
+-    selfJ = aj * aj * bnj * PI_1_5 * sdj
+-    selfM = am * am * bnm * PI_1_5 * sqrtDetM
++    selfI = ai**2 * bni * PI_1_5 * sdi
++    selfJ = aj**2 * bnj * PI_1_5 * sdj
++    selfM = am**2 * bnm * PI_1_5 * sqrtDetM
+ 
+     # Cross-Gaussian Products
+-    # crossG helper: sources do not give implementation [G]
+-    cIJ = crossG(sdi, sdj, si + sj, mui - muj)
+-    cIM = crossG(sdi, sqrtDetM, si + sm, di)
+-    cJM = crossG(sdj, sqrtDetM, sj + sm, dj)
++    cIJ = crossG(sdi, sdj, [si[k]+sj[k] for k in range(6)], [mui[k]-muj[k] for k in range(3)])
++    cIM = crossG(sdi, sqrtDetM, [si[k]+sm[k] for k in range(6)], di)
++    cJM = crossG(sdj, sqrtDetM, [sj[k]+sm[k] for k in range(6)], dj)
+ 
+     # Total Error
+@@ -236,4 +238,23 @@
+     
+     costs[bid] = cost_val
++
++# Standard math helpers
++def cofactor_expansion(sm):
++    # Determinant of 3x3 symmetric matrix stored as [xx, xy, xz, yy, yz, zz]
++    return sm[0]*(sm[3]*sm[5] - sm[4]**2) - sm[1]*(sm[1]*sm[5] - sm[2]*sm[4]) + sm[2]*(sm[1]*sm[4] - sm[2]*sm[3])
++
++def eig3(sm):
++    # Standard 3x3 symmetric eigenvalue solver (e.g., Jacobi or analytical cubic)
++    # Sources do not give implementation [G]
++    pass 
++
++def ellipsoid_area(s0, s1, s2):
++    # Approximate surface area of ellipsoid
++    return 4.0 * 3.141592653589793 * ((s0*s1 + s0*s2 + s1*s2) / 3.0) ** 0.5
++
++def crossG(sigma1, sigma2, cov_sum, delta):
++    # Integral of product of two Gaussians
++    # Sources do not give implementation [G]
++    pass
+ ```
+ 

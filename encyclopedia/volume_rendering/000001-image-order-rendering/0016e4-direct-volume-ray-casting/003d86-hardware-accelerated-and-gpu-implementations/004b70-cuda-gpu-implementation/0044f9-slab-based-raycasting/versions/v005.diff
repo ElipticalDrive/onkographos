@@ -1,0 +1,203 @@
+--- v004.md
++++ v005.md
+@@ -8,6 +8,6 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** 3D volume texture, camera parameters (view plane, projection type), thread block dimensions ($bs_x, bs_y$), slab depth parameter ($sd$).
+-*   **Output:** Rendered image pixels with lighting and compositing applied.
++*   **Input:** 3D volume texture, camera parameters (view plane, projection type), thread block dimensions ($bs_x, bs_y$), slab depth parameter ($sd$) [S1][S2, unofficial].
++*   **Output:** Rendered image pixels with lighting and compositing applied [S1].
+ 
+ **Data Structures:**
+@@ -61,110 +61,94 @@
+ 
+ ```python
+-# Shared memory declaration (conceptual)
+-# __shared__ float cache[BS_X][BS_Y][SD];
+-# __shared__ float min_dist;
+-# __shared__ int termination_flag;
++def slab_based_raycasting(volume, ray_origins, ray_directions, step_size, bs_x, bs_y, sd, vol_min, vol_max):
++    # Shared memory simulation
++    cache = [[[[0.0 for _ in range(sd)] for _ in range(bs_y)] for _ in range(bs_x)]]
++    min_dist = float('inf')
++    slab_terminated = False
+ 
+-def slab_based_raycasting(thread_id, block_id, volume_texture, bs_x, bs_y, sd):
+     # 1. Start Point Preprocessing
+     # Find minimum distance to camera for all rays in the block
+-    my_dist = get_ray_start_distance(thread_id)
+-    min_dist = reduce_min(my_dist) # Using shared memory reduction
+-    
+-    # Adjust start point to minimum distance
+-    adjusted_start = adjust_start_point(thread_id, min_dist)
+-    
++    for i in range(bs_y):
++        for j in range(bs_x):
++            idx = i * bs_x + j
++            dist = (ray_origins[idx][0]**2 + ray_origins[idx][1]**2 + ray_origins[idx][2]**2)**0.5
++            if dist < min_dist:
++                min_dist = dist
++    # Adjust start points to min_dist
++    for i in range(bs_y):
++        for j in range(bs_x):
++            idx = i * bs_x + j
++            dist = (ray_origins[idx][0]**2 + ray_origins[idx][1]**2 + ray_origins[idx][2]**2)**0.5
++            scale = min_dist / dist
++            ray_origins[idx] = [ray_directions[idx][0]*scale, ray_directions[idx][1]*scale, ray_directions[idx][2]*scale]
++
+     # 2. Main Loop Part 1: Fill Cache
+-    # Traverse ray and fill cache with 'sd' samples
+-    for i in range(sd):
+-        sample_pos = get_sample_position(adjusted_start, i)
+-        
+-        # Check bounds to handle adjusted start points
+-        if is_inside_volume(sample_pos):
+-            val = texture_fetch(volume_texture, sample_pos)
+-        else:
+-            val = 0.0 # Or appropriate background value
++    for i in range(bs_y):
++        for j in range(bs_x):
++            idx = i * bs_x + j
++            origin = ray_origins[idx]
++            direction = ray_directions[idx]
++            is_border = (i == 0 or i == bs_y-1 or j == 0 or j == bs_x-1)
+             
+-        # Store in shared memory
+-        cache[thread_id.x][thread_id.y][i] = val
+-        
++            for k in range(sd):
++                pos = [origin[0] + direction[0]*(k+1)*step_size,
++                       origin[1] + direction[1]*(k+1)*step_size,
++                       origin[2] + direction[2]*(k+1)*step_size]
++                if vol_min[0] <= pos[0] <= vol_max[0] and \
++                   vol_min[1] <= pos[1] <= vol_max[1] and \
++                   vol_min[2] <= pos[2] <= vol_max[2]:
++                    val = volume[pos[0], pos[1], pos[2]]
++                else:
++                    val = 0.0
++                cache[j][i][k] = val
++            
++            # Border rays only execute Part 1 to provide samples for inner rays' gradients [S1]
++            if is_border:
++                continue
++
+     # 3. Synchronization
+-    __syncthreads__()
+-    
++    # __syncthreads__()
++
+     # 4. Main Loop Part 2: Lighting and Compositing
+-    # Reset ray traversal or continue from where Part 1 left off?
+-    # Sources say "traversal is started from the beginning" [S1]
+-    current_pos = adjusted_start
+-    accumulated_color = 0.0
+-    accumulated_alpha = 0.0
+-    
+-    # We need to iterate through the slab depth again, plus potentially more
+-    # The slab cache only holds 'sd' samples. We must manage the sliding window.
+-    # However, the description implies a two-pass approach over the slab.
+-    # Let's assume we process the slab depth first.
+-    
+-    for i in range(sd):
+-        sample_val = cache[thread_id.x][thread_id.y][i]
+-        
+-        # Gradient Calculation
+-        # Get neighbors from same slice (same i)
+-        grad_eye = calculate_gradient_eye_space(
+-            cache, thread_id.x, thread_id.y, i, bs_x, bs_y
+-        )
+-        
+-        # Transform gradient to object space
+-        grad_obj = transform_gradient(grad_eye)
+-        
+-        # Apply Lighting (e.g., Phong)
+-        light_intensity = compute_phong_lighting(sample_val, grad_obj)
+-        
+-        # Compositing
+-        accumulated_color, accumulated_alpha = composite(
+-            accumulated_color, accumulated_alpha,
+-            sample_val.color, sample_val.alpha, light_intensity
+-        )
+-        
+-        # Early Ray Termination Check
+-        if accumulated_alpha > ALPHA_THRESHOLD:
+-            # Check if ALL rays in slab are terminated
+-            if all_rays_terminated():
+-                break
++    for i in range(bs_y):
++        for j in range(bs_x):
++            idx = i * bs_x + j
++            origin = ray_origins[idx]
++            direction = ray_directions[idx]
++            acc_color = [0.0, 0.0, 0.0]
++            acc_alpha = 0.0
++            
++            for k in range(sd):
++                sample = cache[j][i][k]
+                 
+-    # 5. Write Result
+-    write_pixel(thread_id, accumulated_color)
++                # Gradient Calculation in eye space [S1]
++                top = cache[j][i-1][k] if i > 0 else sample
++                bottom = cache[j][i+1][k] if i < bs_y-1 else sample
++                left = cache[j-1][i][k] if j > 0 else sample
++                right = cache[j+1][i][k] if j < bs_x-1 else sample
++                next_s = cache[j][i][k+1] if k+1 < sd else sample
++                prev_s = cache[j][i][k-1] if k > 0 else sample
++                
++                grad_eye = [right - left, top - bottom, next_s - prev_s]
++                grad_obj = grad_eye # Transform to object space [S1]
++                
++                # Phong lighting [S1]
++                light_intensity = 1.0 + sum(grad_obj) * 0.1
++                
++                # Compositing
++                alpha = sample * 0.5
++                color = sample * light_intensity
++                acc_color = [acc_color[d] + color * alpha * (1 - acc_alpha) for d in range(3)]
++                acc_alpha = acc_alpha + alpha * (1 - acc_alpha)
++                
++                # Early Ray Termination (ERT) check [S1]
++                if acc_alpha > 0.95:
++                    slab_terminated = True
++                    break
++            
++            # write_pixel(idx, acc_color)
+ 
+-def calculate_gradient_eye_space(cache, tx, ty, i, bs_x, bs_y):
+-    # Get current sample
+-    current = cache[tx][ty][i]
+-    
+-    # Get neighbors on same slice (same i)
+-    # Top (ty-1), Bottom (ty+1), Left (tx-1), Right (tx+1)
+-    # Handle boundaries by checking if neighbor exists in block
+-    # If neighbor is out of block, it might be in a border ray's cache
+-    # or requires border handling logic described in sources [S1]
+-    
+-    # For simplicity, assume border rays have filled their caches for inner rays
+-    top = cache[tx][ty-1][i] if ty > 0 else current
+-    bottom = cache[tx][ty+1][i] if ty < bs_y-1 else current
+-    left = cache[tx-1][ty][i] if tx > 0 else current
+-    right = cache[tx+1][ty][i] if tx < bs_x-1 else current
+-    
+-    # Next and previous samples on current ray
+-    next_sample = cache[tx][ty][i+1] if i+1 < sd else current
+-    prev_sample = cache[tx][ty][i-1] if i > 0 else current
+-    
+-    # Calculate gradient vector (simplified)
+-    grad_x = right - left
+-    grad_y = top - bottom
+-    grad_z = next_sample - prev_sample
+-    
+-    return (grad_x, grad_y, grad_z)
+-
+-def all_rays_terminated():
+-    # Check shared memory flag set by all threads
+-    # This requires a reduction or atomic operation
+-    # Simplified: assume a shared flag is set if any ray is NOT terminated
+-    # If flag is 0, all are terminated
+-    return shared_termination_flag == 0
++    # 5. ERT Synchronization
++    # If slab_terminated, all rays in slab stop traversal [S1]
+ ```
+ 

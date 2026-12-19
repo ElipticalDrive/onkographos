@@ -1,0 +1,186 @@
+--- v012.md
++++ v013.md
+@@ -4,99 +4,119 @@
+ 
+ ## Overview
+-Locality-preserving Densification addresses the memory layout throttling factor in 3D Gaussian Splatting, where adding new primitives at the end of parameter buffers causes spatially close Gaussians to be stored far apart in memory, resulting in uncoalesced memory accesses [S1, unofficial]. It improves memory access coalescing during Gaussian densification by reordering the Gaussian parameter buffers based on their 3D spatial proximity using Z-ordering (Morton order) [S1, unofficial]. This technique reduces warp divergence and cache misses, leading to faster training times for scenes with high Gaussian counts, distinguishing it from sibling methods that focus primarily on geometric accuracy or loss minimization rather than memory layout optimization [S1, unofficial].
++Locality-preserving densification addresses the memory layout bottleneck in 3D Gaussian Splatting where adding new primitives at the end of parameter buffers causes spatially close Gaussians to be stored far apart in memory, leading to uncoalesced memory accesses [S1, unofficial]. It improves rendering performance by reordering the Gaussian parameter buffers based on 3D spatial proximity using Z-ordering (Morton order) [S1, unofficial]. Unlike sibling methods that focus on geometric validity or multi-view consistency, this method is purely a memory optimization technique that reduces warp divergence and cache misses during the rasterization and backward passes [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** The current set of $N$ Gaussians, each defined by position $\mu_k$, scale $s_k$, rotation $q_k$, opacity $\alpha_k$, and spherical harmonics coefficients. The parameter buffers storing these attributes.
+-*   **Output:** A permuted set of parameter buffers where Gaussians are reordered such that spatially adjacent Gaussians in 3D space are adjacent in memory.
++*   **Input:** The current set of $N$ Gaussians, each defined by position $\mu_k$, scale $s_k$, rotation $q_k$, opacity $\alpha_k$, and spherical harmonics coefficients.
++*   **Output:** A permutation of the Gaussian indices such that Gaussians with similar 3D spatial coordinates are adjacent in the linear parameter buffer.
+ 
+ **Data Structures:**
+-*   **Gaussian Buffer:** A contiguous array of structures containing Gaussian attributes. The specific layout depends on the implementation (e.g., separate arrays for positions, scales, etc., or a Structure of Arrays / Array of Structures).
+-*   **Z-Order Key:** A 64-bit integer derived from the 3D position of a Gaussian.
++The method operates on the index array of the Gaussian cloud. Let $I$ be an array of size $N$ where $I[k]$ is the index of the $k$-th Gaussian in the parameter buffer. Initially, $I[k] = k$.
+ 
+ **Steps:**
+-1.  **Trigger Check:** Determine if the current training iteration $t$ is a multiple of the Z-ordering frequency $T_{freq}$. If not, skip.
+-2.  **Coordinate Normalization:** Map the 3D positions $\mu_k = (x_k, y_k, z_k)$ of all $N$ Gaussians into a normalized unit cube $[0, 1]^3$. This requires knowing the bounding box of the scene or the current Gaussian cloud. Let $min_x, max_x, min_y, max_y, min_z, max_z$ be the bounds.
+-    $$ x'_k = \frac{x_k - min_x}{max_x - min_x} $$
+-    $$ y'_k = \frac{y_k - min_y}{max_y - min_y} $$
+-    $$ z'_k = \frac{z_k - min_z}{max_z - min_z} $$
+-    [G] If bounds are not explicitly tracked, the method may assume the initial training bounds or use a fixed large bounding box, though this reduces precision.
+-3.  **Z-Order Encoding:** Convert the normalized floating-point coordinates $(x'_k, y'_k, z'_k)$ into a Morton code (Z-order key) $M_k$. This involves interleaving the bits of the fixed-point representations of the coordinates.
+-    $$ M_k = \text{MortonEncode}(x'_k, y'_k, z'_k) $$
+-    [G] A standard bit-interleaving algorithm is used. For 10-bit precision per coordinate, the Morton code is a 30-bit integer.
+-4.  **Sorting:** Create a list of indices $I = [0, 1, ..., N-1]$. Sort $I$ based on the ascending order of the Morton codes $M_{I_j}$.
+-5.  **Buffer Reordering:** Apply the permutation $I$ to all Gaussian parameter buffers. If the buffers are separate arrays (e.g., `pos`, `scale`, `opacity`), apply the same index permutation to each array.
+-    $$ \text{NewBuffer}[j] = \text{OldBuffer}[I[j]] \quad \forall j \in [0, N-1] $$
+-6.  **State Update:** Ensure that subsequent densification operations (splitting/cloning) append new Gaussians to the end of the newly ordered buffers, maintaining the locality property for the next interval.
++1.  **Trigger:** At regular intervals during training (specifically every 5000 iterations [S1, unofficial]), when densification is active, initiate the reordering process.
++2.  **Coordinate Extraction:** Extract the 3D position $\mu_k = (x_k, y_k, z_k)$ for each Gaussian $k \in \{0, \dots, N-1\}$.
++3.  **Z-Ordering (Morton Code) Calculation:** Compute the Morton code for each Gaussian. The Morton code interleaves the bits of the normalized coordinates. For a coordinate $(x, y, z)$, the Morton code $M$ is calculated by interleaving the bits of $x$, $y$, and $z$.
++    *   Let $x, y, z$ be normalized to integers in a fixed range (e.g., $[0, 2^b-1]$).
++    *   $M = \text{interleave}(x, y, z)$.
++    *   The interleave operation packs the $i$-th bit of $x$, $y$, and $z$ into the $3i$-th, $3i+1$-th, and $3i+2$-th bits of $M$, respectively.
++4.  **Sorting:** Sort the indices $I$ based on the computed Morton codes $M_k$. If two Gaussians have the same Morton code, their relative order is preserved (stable sort) or determined by a secondary key (e.g., original index) to ensure determinism.
++5.  **Buffer Reordering:** Reorder the actual Gaussian parameters (position, scale, rotation, opacity, SH coefficients) in the GPU memory buffers according to the sorted index array $I$. This ensures that spatially neighboring Gaussians are stored in contiguous or nearby memory locations.
+ 
+ **Parameters:**
+-*   **Z-ordering frequency ($T_{freq}$):** The number of iterations between Z-ordering applications. The source empirically determines **5000 iterations** works well across scenes [S1, unofficial].
+-*   **Computational Cost:** Approximately **4 ms per million Gaussians** [S1, unofficial].
++*   **Frequency:** Every 5000 iterations [S1, unofficial].
++*   **Cost:** Approximately 4 ms per million Gaussians [S1, unofficial].
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Atomic Contention:** Z-ordering performs effectively **only** when used with the per-Gaussian backward pass. If used with the original backward pass, numerous atomic operations heighten atomic contention, negating the benefits [S1, unofficial].
+-*   **Small Gaussian Counts:** Repeated Z-ordering slows down training when the number of Gaussians is small. This is due to a massive increase in atomic contention in the alpha blending backward pass (false sharing) [S1, unofficial].
+-*   **Precision:** The effectiveness depends on the precision of the Morton encoding. Insufficient bit depth for coordinate normalization may lead to collisions or poor locality preservation.
++**Pitfalls and Edge Cases:**
++*   **Atomic Contention:** This method performs effectively only when used with the per-Gaussian backward pass [S1, unofficial]. If used with the original backward pass, numerous atomic operations heighten atomic contention, negating the benefits [S1, unofficial].
++*   **Small Scene Size:** Repeated Z-ordering slows down training when the number of Gaussians is small due to a massive increase in atomic contention in the alpha blending backward pass (false sharing) [S1, unofficial].
++*   **Precision:** The Morton code calculation requires sufficient bit depth to distinguish between nearby Gaussians. Insufficient bit depth leads to collisions and poor locality preservation.
+ 
+ **Pseudocode:**
+ ```python
+-def apply_z_ordering(gaussians, iteration, freq=5000):
++def apply_z_ordering(gaussians, iteration, interval=5000):
+     """
+-    Reorders Gaussian buffers based on 3D spatial proximity using Z-ordering.
++    Reorders Gaussian parameters based on 3D spatial proximity using Z-ordering.
+     
+     Args:
+-        gaussians: Object containing arrays for position, scale, opacity, etc.
+-                   Each array has shape (N, D).
++        gaussians: Object containing arrays for position, scale, rotation, opacity, etc.
+         iteration: Current training iteration number.
+-        freq: Frequency of Z-ordering application (default 5000).
++        interval: Frequency of Z-ordering application (default 5000).
+     """
+-    if iteration % freq != 0:
++    if iteration % interval != 0:
+         return
+ 
+-    N = gaussians.position.shape[0]
+-    if N == 0:
++    n = gaussians.position.shape[0]
++    if n == 0:
+         return
+ 
+-    # 1. Normalize positions to [0, 1]
+-    # [G] Assumes bounds are available or computed from current positions
+-    min_pos = gaussians.position.min(axis=0)
+-    max_pos = gaussians.position.max(axis=0)
+-    range_pos = max_pos - min_pos
+-    # Avoid division by zero
+-    range_pos[range_pos == 0] = 1.0
++    # Extract positions
++    positions = gaussians.position # Shape: (N, 3)
++
++    # Normalize positions to integers for Morton code calculation
++    # Assuming positions are in a known bounding box [min_val, max_val]
++    # This step depends on the specific implementation of normalization
++    # For simplicity, we assume a helper function exists
++    int_coords = normalize_to_int(positions)
++
++    # Compute Morton codes
++    morton_codes = compute_morton_codes(int_coords)
++
++    # Get sorted indices based on Morton codes
++    sorted_indices = np.argsort(morton_codes)
++
++    # Reorder all Gaussian parameters
++    gaussians.position = gaussians.position[sorted_indices]
++    gaussians.scale = gaussians.scale[sorted_indices]
++    gaussians.rotation = gaussians.rotation[sorted_indices]
++    gaussians.opacity = gaussians.opacity[sorted_indices]
++    # Reorder SH coefficients similarly
++    gaussians.sh_coeffs = gaussians.sh_coeffs[sorted_indices]
++
++def compute_morton_codes(coords):
++    """
++    Computes Morton codes for 3D coordinates.
++    coords: Array of shape (N, 3) with integer coordinates.
++    """
++    n = coords.shape[0]
++    codes = np.zeros(n, dtype=np.uint64)
+     
+-    normalized_pos = (gaussians.position - min_pos) / range_pos
+-    
+-    # 2. Compute Morton codes
+-    # [G] MortonEncode takes 3 floats in [0,1] and returns an integer
+-    morton_codes = np.zeros(N, dtype=np.uint64)
+-    for i in range(N):
+-        morton_codes[i] = morton_encode(normalized_pos[i, 0], 
+-                                        normalized_pos[i, 1], 
+-                                        normalized_pos[i, 2])
++    # Interleave bits of x, y, z
++    # This is a simplified representation; actual implementation uses bit manipulation
++    for i in range(n):
++        x, y, z = coords[i]
++        codes[i] = interleave_bits(x, y, z)
+         
+-    # 3. Sort indices based on Morton codes
+-    sorted_indices = np.argsort(morton_codes)
+-    
+-    # 4. Reorder all buffers
+-    for attr_name in ['position', 'scale', 'rotation', 'opacity', 'sh_coeffs']:
+-        if hasattr(gaussians, attr_name):
+-            attr_array = getattr(gaussians, attr_name)
+-            setattr(gaussians, attr_name, attr_array[sorted_indices])
++    return codes
++
++def interleave_bits(x, y, z):
++    """
++    Interleaves the bits of x, y, and z into a single Morton code.
++    """
++    # This function requires efficient bit interleaving
++    # A common approach is to use lookup tables or bit manipulation tricks
++    # For the purpose of this article, we assume a correct implementation exists
++    # Example logic (conceptual):
++    # m = 0
++    # for i in range(num_bits):
++    #     m |= ((x >> i) & 1) << (3*i)
++    #     m |= ((y >> i) & 1) << (3*i + 1)
++    #     m |= ((z >> i) & 1) << (3*i + 2)
++    # return m
++    pass # Implementation details omitted for brevity, see standard Morton code implementations
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The sorting step dominates, typically $O(N \log N)$ or $O(N)$ with radix sort, where $N$ is the number of Gaussians. The source reports a fixed cost of approximately 4 ms per million Gaussians [S1, unofficial].
+-*   **Memory Complexity:** $O(N)$ for storing the Morton codes and the permutation index array.
+-*   **Performance:** Reduces warp divergence and cache misses, accelerating training when scenes contain many Gaussians [S1, unofficial]. It is most beneficial in outdoor scenes with high Gaussian counts (e.g., 3.8M Gaussians) compared to indoor scenes (e.g., 1.3M Gaussians) [S1, unofficial].
++*   **Time Complexity:** The sorting step dominates, with a complexity of $O(N \log N)$ where $N$ is the number of Gaussians. The Morton code computation is $O(N)$. The measured cost is approximately 4 ms per million Gaussians [S1, unofficial].
++*   **Memory Complexity:** $O(N)$ for storing the Morton codes and sorted indices.
++*   **Performance:** Reduces warp divergence and cache misses, resulting in faster training when scenes contain many Gaussians [S1, unofficial]. It is particularly effective in reducing memory access latency during the rasterization and backward passes.
+ *   **Limitations:**
+-    *   Ineffective or detrimental for small Gaussian counts due to false sharing and atomic contention in the backward pass [S1, unofficial].
+-    *   Requires the per-Gaussian backward pass to be active; otherwise, atomic contention increases [S1, unofficial].
++    *   Ineffective or detrimental for small numbers of Gaussians due to false sharing and atomic contention [S1, unofficial].
++    *   Requires the per-Gaussian backward pass to be effective; otherwise, atomic contention increases [S1, unofficial].
+     *   Frequent application yields diminishing returns [S1, unofficial].
+-*   **When to Use:** Use when training large-scale scenes with millions of Gaussians and when using a fused backward pass that supports per-Gaussian updates.
+-*   **When Not to Use:** Do not use for small scenes, or if the original backward pass (with heavy atomic operations) is used.
++*   **When to Use:** Use when training scenes with a large number of Gaussians (e.g., >1M) and memory bandwidth is a bottleneck. Do not use for small scenes or when using the original backward pass.
+ 
+ ## Background
+-Locality-preserving Densification, also known as Z-ordering for Gaussians, was introduced in the context of optimizing 3D Gaussian Splatting training performance. It is described in the paper "Faster-GS: Analyzing and Improving Gaussian Splatting Optimization" [S1, unofficial]. The work highlights that memory layout becomes a throttling factor during densification, where naive appending of new Gaussians degrades memory access patterns. The method leverages Z-ordering (Morton order) [72] to align spatially close Gaussians in memory, reducing warp divergence and cache misses. It is part of a broader set of optimizations including fused backward and optimizer steps to alleviate bottlenecks in the Adam update routine, which can consume 40-60% of training time [S1, unofficial].
++Locality-preserving densification, also known as Z-ordering for Gaussians, was introduced in the "Faster-GS" paper [S1, unofficial]. The authors observed that memory layout became a throttling factor in 3D Gaussian Splatting optimization. The original 3DGS implementation adds new Gaussians at the end of parameter buffers during densification, leading to spatially close Gaussians being far apart in memory. This paper proposed Z-ordering as a simple addition to training to align Gaussians in memory with their 3D spatial positions. The method is part of a broader set of optimizations in Faster-GS, including fusing backward and optimizer steps, to achieve significant speedups over the original 3DGS implementation.
+ 
+ ## Sources

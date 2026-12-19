@@ -1,0 +1,153 @@
+--- v006.md
++++ v007.md
+@@ -32,53 +32,79 @@
+ **Pseudocode:**
+ ```python
+-def proposal_network_sampling(ray, proposal_network, fine_network, config):
+-    """
+-    ray: RayBundle containing origin, direction, near, far
+-    proposal_network: MLP outputting density sigma
+-    fine_network: MLP outputting color and density
+-    config: Configuration object with parameters
+-    """
+-    # Step 1: Initialize
+-    samples = uniform_lin_disp_piecewise_sampler(ray, config.num_nerf_samples_per_ray) # Default initial sampler [S2, unofficial]
++import math
++import random
++
++def uniform_sampler(near, far, num_samples):
++    """Generates uniform samples with linear dispersion jitter."""
++    step = (far - near) / num_samples
++    return [near + (i + random.random()) * step for i in range(num_samples)]
++
++def inverse_cdf_sample(pdf, near, far, num_samples):
++    """Samples from a discrete PDF using inverse CDF interpolation."""
++    cdf = [0.0]
++    for p in pdf:
++        cdf.append(cdf[-1] + p)
++    max_cdf = cdf[-1]
++    cdf = [c / max_cdf for c in cdf]
++    samples = []
++    for _ in range(num_samples):
++        u = random.random()
++        idx = 0
++        while idx < len(cdf) - 1 and cdf[idx + 1] < u:
++            idx += 1
++        t = near + (idx / (len(pdf) - 1)) * (far - near)
++        samples.append(t)
++    return samples
++
++def compute_dt(samples):
++    dt = [samples[i+1] - samples[i] for i in range(len(samples)-1)]
++    dt.append(dt[-1])
++    return dt
++
++def update_schedule_fn(iteration, warmup, update_every):
++    if warmup <= 0:
++        return update_every
++    progress = min(iteration / warmup, 1.0)
++    val = progress * update_every
++    return max(1, int(val))
++
++def update_anneal(current_anneal):
++    return current_anneal
++
++def compute_loss(predicted, target):
++    return sum((p - t) ** 2 for p, t in zip(predicted, target))
++
++def proposal_network_sampling(ray_near, ray_far, proposal_network, fine_network, config, is_training, ground_truth):
++    num_nerf_samples = config.get('num_nerf_samples_per_ray', 32)
++    num_proposal_samples = config.get('num_proposal_samples_per_ray', (64,))
++    num_iterations = config.get('num_proposal_network_iterations', 2)
++    warmup = config.get('proposal_warmup', 1000)
++    update_every = config.get('proposal_update_every', 100)
++
++    samples = uniform_sampler(ray_near, ray_far, num_nerf_samples)
+     anneal = 1.0
+     steps_since_update = 0
+-    
+-    # Step 2-6: Iterative refinement
+-    for iteration in range(config.num_proposal_network_iterations):
+-        # Query proposal network at current sample locations
+-        # Assume samples are midpoints of intervals
+-        densities = proposal_network(samples) # Output sigma(t_i) [S1]
+-        
+-        # Compute PDF from densities [S1]
+-        dt = samples[1:] - samples[:-1] # Distance between samples
+-        dt = torch.cat([dt, dt[-1]]) # Handle boundary
+-        pdf = densities * torch.exp(-densities * dt)
+-        
+-        # Normalize PDF to sum to 1
+-        pdf = pdf / pdf.sum()
+-        
+-        # Sample new locations using inverse CDF [Hierarchical Sampling (Inverse CDF Sampling)](973-hierarchical-sampling-inverse-cdf-sampling.md)
+-        new_samples = inverse_cdf_sample(pdf, ray.near, ray.far, config.num_proposal_samples_per_ray[iteration])
+-        
+-        # Update samples for next iteration or final rendering
+-        samples = new_samples
+-        
+-        # Update proposal network if training and schedule allows [S4, unofficial]
+-        if is_training and steps_since_update >= update_schedule(iteration):
+-            # Compute rendering loss using fine_network at samples
+-            color, fine_density = fine_network(samples)
+-            loss = rendering_loss(color, ground_truth)
+-            loss.backward()
+-            proposal_network.optimizer.step()
+-            steps_since_update = 0
+-        else:
++
++    for iteration in range(num_iterations):
++        densities = proposal_network(samples)
++        dt = compute_dt(samples)
++        pdf = [d * math.exp(-d * d_dt) for d, d_dt in zip(densities, dt)]
++        pdf_sum = sum(pdf)
++        pdf = [p / pdf_sum for p in pdf]
++
++        samples = inverse_cdf_sample(pdf, ray_near, ray_far, num_proposal_samples[iteration])
++
++        if is_training:
+             steps_since_update += 1
+-            
+-        # Annealing update [S2, unofficial]
+-        anneal = set_anneal(anneal) # Internal state update
+-        
+-    # Final rendering with fine network
+-    final_color, _ = fine_network(samples)
+-    return final_color
++            threshold = update_schedule_fn(iteration, warmup, update_every)
++            if steps_since_update >= threshold:
++                fine_outputs = fine_network(samples)
++                loss = compute_loss(fine_outputs, ground_truth)
++                # loss.backward() and optimizer.step() would happen here
++                steps_since_update = 0
++        anneal = update_anneal(anneal)
++
++    final_outputs, _ = fine_network(samples)
++    return final_outputs
+ ```
+ 
+@@ -127,6 +153,5 @@
+ ## Operating characteristics
+ **Time and Memory Complexity:**
+-- Time complexity is dominated by the proposal network query and the fine network query at sampled locations. The number of proposal iterations (`num_proposal_network_iterations`) multiplies the cost. Adaptive sampling reduces the number of fine network queries compared to uniform sampling [S1][S7, unofficial].
+-- Memory complexity is proportional to the size of the proposal network and the number of samples stored per ray [S1, S9].
++- Time complexity is dominated by proposal and fine network queries, multiplied by `num_proposal_network_iterations` [S1][S7, unofficial]. Memory scales with proposal network size and per-ray sample storage [S1, S9]. Annealing and update schedules balance training quality and speed [S4, unofficial]. High-resolution probing at $128 \times 128$ with 192 samples is computationally equivalent to 12 samples at $512 \times 512$ [S9].
+ 
+ **Measured Performance:**
+@@ -134,15 +159,10 @@
+ - High-resolution proposal networks allow cheap probing at low resolution ($128 \times 128$) to guide sampling at high resolution ($512 \times 512$), with 192 samples at low res being equivalent to 12 samples at high res [S9].
+ 
+-**Scaling:**
+-- Performance scales with the number of proposal iterations and the complexity of the proposal network [S1].
+-- Annealing and update schedules help balance quality and speed during training [S4, unofficial].
+-
+ **Strengths and Limitations:**
+ - Strengths: More accurate transmittance estimation, concentrates samples on high-contribution areas, reduces computational burden via importance prediction [S1][S7, unofficial].
+-- Limitations: Introduces aliasing effects due to piece-wise linearity assumption, samples are always spread out without skipping, difficult to handle depth discontinuities accurately [S1, S3]. Biased and expensive sampling in deep learning path guiding variants [S8].
++- Limitations: Samples are always spread out throughout the entire space without skipping [S1]. Piece-wise linearity assumption for transmittance estimation introduces aliasing effects (z-aliasing) [S1]. Depth discontinuities are difficult to handle accurately, leading to visual artifacts [S3]. Deep learning path guiding variants are biased and sampling is very expensive [S8].
+ 
+ **When to Use:**
+ - Use when high-quality rendering with fewer samples is needed, and computational resources allow for neural network inference [S1, S3].
+-- Use when dealing with complex scenes where uniform sampling is inefficient [S1].
+ 
+ **When Not to Use:**

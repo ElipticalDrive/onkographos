@@ -1,0 +1,647 @@
+--- v004.md
++++ v005.md
+@@ -4,419 +4,256 @@
+ 
+ ## Overview
+-The Voxmat Path Tracer is a real-time, image-order path tracer implemented in GLSL fragment shaders that renders voxel models defined by 3D textures with physically based rendering (PBR) and global illumination [S1, unofficial]. It supports emission, metallic/roughness, transmission, and refraction, distinguishing itself from sibling voxel shading pipelines by computing full path-traced lighting (including indirect bounces via an irradiance cache) rather than relying solely on direct lighting or baked solutions [S1, unofficial]. It builds on [Voxel-Specific Shading Pipelines](17027-voxel-specific-shading-pipelines.md) by providing a complete shading and lighting model for the voxel data structures defined there.
++The Voxmat Path Tracer is a real-time, per-voxel physically based rendering (PBR) method implemented in GLSL fragment shaders that computes global illumination, emission, metallic/roughness reflection, and dielectric transmission/refraction for voxel models defined by 3D textures [S1, unofficial]. It distinguishes itself from sibling voxel shading pipelines by integrating a full path-tracing loop with an irradiance cache for indirect lighting, rather than relying solely on precomputed lighting or simple analytical approximations [S1, unofficial].
+ 
+ ## How it works
+-
+-### Inputs and Outputs
+-**Inputs:**
+-*   **Voxel Grid:** Defined by `u_vol_color` (sampler3D, RGBA, alpha indicates filled status) and `u_vol_mat` (usampler3D, material row index) [S1, unofficial].
+-*   **Material Table:** `u_materials` (sampler2D) containing material properties [S1, unofficial].
+-*   **Environment:** `u_env` (sampler2D, equirectangular map) or procedural sky parameters [S1, unofficial].
+-*   **Irradiance Cache:** `u_gi` (sampler2D, irradiance atlas) storing precomputed indirect lighting [S1, unofficial].
+-*   **Camera/Scene:** Ray origin, direction, grid dimensions `u_dims` (ivec3), max steps `u_max_steps`, max transmission depth `u_max_trans_depth`, glass density `u_glass_density`, ambient color `u_ambient`, and environment intensity `u_env_intensity` [S1, unofficial].
+-
+-**Output:**
+-*   Fragment color (RGB) representing the outgoing radiance from the voxel surface or volume [S1, unofficial].
+-
+-### Data Structures
+-
+-**Material Table (`u_materials`):**
+-A 2D texture where each material row `r` consists of 4 texels (columns 0-3) [S1, unofficial]:
+-*   **Texel 0 (Col 0):** `albedo.rgb` (sRGB), `useVoxelColor` flag in `.a` (1.0 if true, 0.0 if false) [S1, unofficial].
+-*   **Texel 1 (Col 1):** `metallic` (r), `roughness` (g), `transmission` (b), `ior` (a) [S1, unofficial].
+-*   **Texel 2 (Col 2):** `emission.rgb`, `emissionStrength` (a) [S1, unofficial].
+-*   **Texel 3 (Col 3):** `emissionUsesVoxelColor` flag in `.r` (1.0 if true, 0.0 if false), other flags in `.g`, `.b`, `.a` (unused) [S1, unofficial].
+-
+-**Irradiance Cache Atlas (`u_gi`):**
+-A 2D texture storing one texel per (voxel, face) combination [S1, unofficial].
+-*   **Layout:** Six face slabs stacked vertically. Face indices: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z [S1, unofficial].
+-*   **Coordinate Mapping:** `atlas_coord(v, face)` returns `ivec2(v.x, v.y + v.z * u_dims.y + face * (u_dims.y * u_dims.z))` [S1, unofficial].
+-
+-**Uniforms:**
+-*   `u_vol_color`: sampler3D, per-voxel RGBA, alpha > 0.001 indicates filled [S1, unofficial].
+-*   `u_vol_mat`: usampler3D, per-voxel material row index [S1, unofficial].
+-*   `u_materials`: sampler2D, material table [S1, unofficial].
+-*   `u_env`: sampler2D, equirectangular environment map [S1, unofficial].
+-*   `u_gi`: sampler2D, irradiance atlas [S1, unofficial].
+-*   `u_dims`: ivec3, grid dimensions [S1, unofficial].
+-*   `u_max_steps`: int, maximum ray march steps [S1, unofficial].
+-*   `u_max_trans_depth`: int, maximum transmission bounces [S1, unofficial].
+-*   `u_gi_scale`: float, scale factor for GI contribution [S1, unofficial].
+-*   `u_glass_density`: float, density for transmission attenuation [S1, unofficial].
+-*   `u_env_mode`: int, 0=ambient, 1=texture, 2=procedural sky [S1, unofficial].
+-*   `u_env_intensity`: float, environment intensity multiplier [S1, unofficial].
+-*   `u_env_flip_h/v`: bool, horizontal/vertical flip flags for environment map [S1, unofficial].
+-*   `u_ambient`: vec3, ambient color [S1, unofficial].
+-
+-### Parameters
+-*   `EPS`: Epsilon for ray marching/intersection, `2e-3` [S1, unofficial].
+-*   `PI`: Pi constant, `3.14159265359` [S1, unofficial].
+-*   `Roughness Clamp`: `[0.02, 1.0]` [S1, unofficial].
+-*   `IOR Minimum`: `1.0` [S1, unofficial].
+-
+-### Steps
++**Inputs and Outputs:**
++*   **Inputs:**
++    *   Voxel grid position $\mathbf{v}$ (integer coordinates).
++    *   Surface normal $\mathbf{n}$ at the voxel surface.
++    *   View direction $\mathbf{v}_{dir}$ (from surface to camera).
++    *   Random state for sampling.
++    *   Uniforms: `u_vol_color` (sampler3D), `u_vol_mat` (usampler3D), `u_materials` (sampler2D), `u_env` (sampler2D), `u_gi` (sampler2D), `u_dims` (ivec3), `u_max_steps` (int), `u_max_trans_depth` (int), `u_gi_scale` (float), `u_glass_density` (float), `u_env_mode` (int), `u_env_intensity` (float), `u_env_flip_h/v` (bool), `u_ambient` (vec3).
++*   **Outputs:**
++    *   Final radiance color (vec3).
++
++**Data Structures:**
++*   **Material Table (`u_materials`):** A 2D texture where each material row $r$ consists of 4 texels (columns 0-3):
++    *   Texel 0: `albedo.rgb`, `useVoxelColor` flag in `.a`.
++    *   Texel 1: `metallic`, `roughness`, `transmission`, `ior`.
++    *   Texel 2: `emission.rgb`, `emissionStrength` in `.a`.
++    *   Texel 3: `emissionUsesVoxelColor` flag in `.x`, unused flags in `.yzw`.
++*   **Irradiance Cache Atlas (`u_gi`):** A 2D texture storing indirect lighting. One texel per (voxel, face). Six face slabs are stacked vertically. Face indices: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z. The coordinate mapping is:
++    $$ \text{atlas\_coord}(\mathbf{v}, \text{face}) = \text{ivec2}(\mathbf{v}.x, \mathbf{v}.y + \mathbf{v}.z \cdot u\_dims.y + \text{face} \cdot (u\_dims.y \cdot u\_dims.z)) $$
++*   **Voxel Grid (`u_vol_color`, `u_vol_mat`):** 3D textures storing per-voxel color/alpha (filled status) and material row index.
++
++**Parameters:**
++*   `EPS`: $2 \times 10^{-3}$ (ray marching epsilon) [S1, unofficial].
++*   `PI`: $3.14159265359$ [S1, unofficial].
++*   `u_max_steps`: Maximum ray marching steps [S1, unofficial].
++*   `u_max_trans_depth`: Maximum transmission/refraction depth [S1, unofficial].
++*   `u_glass_density`: Controls absorption in transparent materials [S1, unofficial].
++
++**Algorithm Steps:**
+ 
+ 1.  **Fetch Material Properties:**
+-    *   Get material row index `r` from `u_vol_mat` at voxel coordinate `v` [S1, unofficial].
+-    *   Fetch 4 texels from `u_materials` at row `r`, columns 0-3 [S1, unofficial].
+-    *   Convert albedo from sRGB to linear: `albedo_linear = to_linear(texel0.rgb)` [S1, unofficial].
+-    *   If `useVoxelColor` flag (`texel0.a > 0.5`) is set, multiply `albedo_linear` by voxel color (linearized from `u_vol_color`) [S1, unofficial].
+-    *   Clamp `roughness` to `[0.02, 1.0]` [S1, unofficial].
+-    *   Set IOR to `max(texel1.w, 1.0)` [S1, unofficial].
+-    *   If `emissionUsesVoxelColor` flag (`texel3.x > 0.5`) is set, multiply emission by voxel color; otherwise use `texel2.rgb` [S1, unofficial].
+-    *   Multiply emission by `emissionStrength` (`texel2.a`) [S1, unofficial].
++    *   Get material row index $r$ from `u_vol_mat` at voxel $\mathbf{v}$.
++    *   Fetch 4 texels from `u_materials` at row $r$, columns 0-3.
++    *   Convert albedo from sRGB to linear: $\mathbf{c}_{albedo} = \text{to\_linear}(\text{texel0.rgb})$.
++    *   If `useVoxelColor` flag (texel0.a > 0.5) is set, multiply linear albedo by voxel color (linearized): $\mathbf{c}_{albedo} \leftarrow \mathbf{c}_{albedo} \cdot \text{to\_linear}(\text{texelFetch}(u\_vol\_color, \mathbf{v}, 0).rgb)$.
++    *   Clamp roughness to $[0.02, 1.0]$.
++    *   Set Index of Refraction (IOR) to $\max(\text{texel1.w}, 1.0)$.
++    *   Determine emission: If `emissionUsesVoxelColor` flag (texel3.x > 0.5) is set, $\mathbf{c}_{emission} = \text{texel2.rgb} \cdot \text{to\_linear}(\text{texelFetch}(u\_vol\_color, \mathbf{v}, 0).rgb)$; else $\mathbf{c}_{emission} = \text{texel2.rgb}$.
++    *   Scale emission: $\mathbf{c}_{emission} \leftarrow \mathbf{c}_{emission} \cdot \text{texel2.a}$.
+ 
+ 2.  **Sample Environment:**
+-    *   If `u_env_mode` is 0, return `u_ambient` [S1, unofficial].
+-    *   If `u_env_mode` is 2, return `procedural_sky(d) * u_env_intensity` [S1, unofficial].
+-    *   If `u_env_mode` is 1:
+-        *   Convert direction `d` to spherical coordinates: `u = atan(d.y, d.x) / (2.0 * PI) + 0.5`, `v = acos(clamp(d.z, -1.0, 1.0)) / PI` [S1, unofficial].
+-        *   Apply horizontal/vertical flips if `u_env_flip_h/v` is true [S1, unofficial].
+-        *   Sample `u_env` at `(texU, texV)` and multiply by `u_env_intensity` [S1, unofficial].
++    *   If `u_env_mode` == 0: return `u_ambient`.
++    *   If `u_env_mode` == 2: return $\text{procedural\_sky}(\mathbf{d}) \cdot u\_env\_intensity$.
++    *   If `u_env_mode` == 1:
++        *   Convert direction $\mathbf{d}$ to spherical coordinates:
++            $$ u = \frac{\text{atan}(\mathbf{d}.y, \mathbf{d}.x)}{2\pi} + 0.5 $$
++            $$ v = \frac{\text{acos}(\text{clamp}(\mathbf{d}.z, -1.0, 1.0))}{\pi} $$
++        *   Apply horizontal/vertical flips if `u_env_flip_h/v` is true.
++        *   Sample `u_env` at $(u, v)$ and multiply by `u_env_intensity`.
+ 
+ 3.  **Procedural Sky Sampling (if `u_env_mode` == 2):**
+-    *   Horizon color: `vec3(0.90, 0.94, 1.00)` [S1, unofficial].
+-    *   Zenith color: `vec3(0.22, 0.42, 0.85)` [S1, unofficial].
+-    *   Ground color: `vec3(0.34, 0.32, 0.30)` [S1, unofficial].
+-    *   If `d.z >= 0.0`, mix horizon and zenith using `pow(clamp(d.z, 0.0, 1.0), 0.55)` [S1, unofficial].
+-    *   If `d.z < 0.0`, mix horizon and ground using `clamp(-d.z * 2.5, 0.0, 1.0)` [S1, unofficial].
+-    *   Add sun disk: `sun = normalize(vec3(0.55, 0.35, 0.75))` [S1, unofficial].
+-    *   Add specular highlights: `vec3(1.0, 0.96, 0.85) * pow(max(dot(d, sun), 0.0), 1500.0) * 8.0` and `vec3(1.0, 0.90, 0.72) * pow(max(dot(d, sun), 0.0), 12.0) * 0.25` [S1, unofficial].
+-
+-4.  **Cosine Hemisphere Sampling:**
+-    *   Generate two random numbers `u1, u2` in `[0, 1)` [S1, unofficial].
+-    *   Compute `radius = sqrt(u1)`, `phi = 2.0 * PI * u2` [S1, unofficial].
+-    *   Build local basis `(tangent, bitangent)` from normal `n` using `build_basis` [S1, unofficial].
+-    *   Return `normalize(tangent * (radius * cos(phi)) + bitangent * (radius * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)))` [S1, unofficial].
+-
+-5.  **GGX Microfacet Sampling:**
+-    *   Compute `a = max(roughness * roughness, 1e-3)` [S1, unofficial].
+-    *   Generate `u1, u2` [S1, unofficial].
+-    *   Compute `phi = 2.0 * PI * u1` [S1, unofficial].
+-    *   Compute `cosTheta = sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2))` [S1, unofficial].
+-    *   Compute `sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta))` [S1, unofficial].
+-    *   Build basis from normal `n` [S1, unofficial].
+-    *   Return `normalize(tangent * (sinTheta * cos(phi)) + bitangent * (sinTheta * sin(phi)) + n * cosTheta)` [S1, unofficial].
+-
+-6.  **Smith Geometry Function:**
+-    *   Compute `k = (roughness * roughness) * 0.5` [S1, unofficial].
+-    *   Return `g_schlick(ndv, k) * g_schlick(ndl, k)` where `g_schlick(ndx, k) = ndx / (ndx * (1.0 - k) + k)` [S1, unofficial].
+-
+-7.  **Fresnel Schlick (Metallic):**
+-    *   Return `f0 + (1.0 - f0) * pow(1.0 - cosTheta, 5.0)` [S1, unofficial].
+-
+-8.  **Fresnel Dielectric:**
+-    *   Compute `r0 = ((1.0 - ior) / (1.0 + ior))^2` [S1, unofficial].
+-    *   Return `r0 + (1.0 - r0) * pow(1.0 - clamp(cosTheta, 0.0, 1.0), 5.0)` [S1, unofficial].
+-
+-9.  **Voxel Volume Access:**
+-    *   Check bounds with `in_bounds(c)` which verifies `0 <= c < u_dims` [S1, unofficial].
+-    *   Check if filled with `filled(c)` which checks `texelFetch(u_vol_color, c, 0).a > 0.001` [S1, unofficial].
+-    *   Get material row with `material_row(c)` which reads `u_vol_mat` [S1, unofficial].
+-    *   Get transmission with `transmission_at(c)` which reads `u_materials` at column 1, row `material_row(c)` [S1, unofficial].
+-
+-10. **Face Normal Determination:**
+-    *   Given surface normal `n`, determine face index `f` (0-5) [S1, unofficial].
+-    *   Compare absolute components `a = abs(n)` [S1, unofficial].
+-    *   If `a.x` is max, return 0 if `n.x > 0` else 1 [S1, unofficial].
+-    *   If `a.y` is max, return 2 if `n.y > 0` else 3 [S1, unofficial].
+-    *   Else return 4 if `n.z > 0` else 5 [S1, unofficial].
+-    *   Map face index to normal vector: 0:(1,0,0), 1:(-1,0,0), 2:(0,1,0), 3:(0,-1,0), 4:(0,0,1), 5:(0,0,-1) [S1, unofficial].
+-
+-11. **Irradiance Cache Read:**
+-    *   To get outgoing radiance for voxel `v` seen from face `n`, fetch material `m` [S1, unofficial].
+-    *   Determine face index `f = face_of(n)` [S1, unofficial].
+-    *   Compute atlas coordinate `atlas_coord(v, f)` [S1, unofficial].
+-    *   Read irradiance from `u_gi` at that coordinate [S1, unofficial].
+-    *   Return irradiance (emission is handled separately as omnidirectional) [S1, unofficial].
+-
+-### Pseudocode
++    *   Horizon color: $\mathbf{c}_{horizon} = (0.90, 0.94, 1.00)$.
++    *   Zenith color: $\mathbf{c}_{zenith} = (0.22, 0.42, 0.85)$.
++    *   Ground color: $\mathbf{c}_{ground} = (0.34, 0.32, 0.30)$.
++    *   If $\mathbf{d}.z \ge 0.0$: mix horizon and zenith using $\text{pow}(\text{clamp}(\mathbf{d}.z, 0.0, 1.0), 0.55)$.
++    *   If $\mathbf{d}.z < 0.0$: mix horizon and ground using $\text{clamp}(-\mathbf{d}.z \cdot 2.5, 0.0, 1.0)$.
++    *   Add sun disk: $\mathbf{s} = \text{normalize}((0.55, 0.35, 0.75))$.
++    *   Add specular highlights:
++        $$ \mathbf{c}_{sun} = \mathbf{c}_{horizon} + \mathbf{c}_{zenith} \cdot \dots + \mathbf{c}_{spec1} + \mathbf{c}_{spec2} $$
++        where $\mathbf{c}_{spec1} = (1.0, 0.96, 0.85) \cdot \text{pow}(\max(\text{dot}(\mathbf{d}, \mathbf{s}), 0.0), 1500.0) \cdot 8.0$ and $\mathbf{c}_{spec2} = (1.0, 0.90, 0.72) \cdot \text{pow}(\max(\text{dot}(\mathbf{d}, \mathbf{s}), 0.0), 12.0) \cdot 0.25$.
++
++4.  **Compute Direct Lighting (if not transmission):**
++    *   Sample environment for direct light direction $\mathbf{l}$ (or use fixed light if applicable, though sources emphasize environment sampling).
++    *   Compute GGX microfacet BRDF:
++        *   $a = \max(\text{roughness}^2, 10^{-3})$.
++        *   Sample $\mathbf{l}$ using GGX sampling (see below).
++        *   Compute Smith geometry function: $k = \text{roughness}^2 \cdot 0.5$. $G = g_{\text{schlick}}(\mathbf{n} \cdot \mathbf{v}_{dir}, k) \cdot g_{\text{schlick}}(\mathbf{n} \cdot \mathbf{l}, k)$, where $g_{\text{schlick}}(x, k) = \frac{x}{x(1-k) + k}$.
++        *   Compute Fresnel:
++            *   If metallic: $F = F_0 + (1 - F_0)(1 - \mathbf{n} \cdot \mathbf{v}_{dir})^5$.
++            *   If dielectric: $R_0 = \left(\frac{1 - \text{ior}}{1 + \text{ior}}\right)^2$. $F = R_0 + (1 - R_0)(1 - \text{clamp}(\mathbf{n} \cdot \mathbf{v}_{dir}, 0.0, 1.0))^5$.
++        *   Radiance contribution: $\mathbf{L}_{direct} = \frac{\mathbf{c}_{albedo}}{\pi} \cdot G \cdot F \cdot \text{env\_sample}(\mathbf{l}) \cdot \max(\mathbf{n} \cdot \mathbf{l}, 0.0)$.
++
++5.  **Compute Indirect Lighting (Irradiance Cache):**
++    *   Determine face index $f$ from normal $\mathbf{n}$:
++        *   $a = |\mathbf{n}|$.
++        *   If $a.x$ is max: $f = 0$ if $\mathbf{n}.x > 0$ else $1$.
++        *   Else if $a.y$ is max: $f = 2$ if $\mathbf{n}.y > 0$ else $3$.
++        *   Else: $f = 4$ if $\mathbf{n}.z > 0$ else $5$.
++    *   Compute atlas coordinate: $\mathbf{c}_{atlas} = \text{atlas\_coord}(\mathbf{v}, f)$.
++    *   Read irradiance: $\mathbf{L}_{indirect} = \text{texelFetch}(u\_gi, \mathbf{c}_{atlas}, 0).rgb \cdot u\_gi\_scale$.
++
++6.  **Handle Transmission/Refraction:**
++    *   If `transmission` > 0:
++        *   Trace ray through voxel.
++        *   Check bounds: `in_bounds(c)` verifies $0 \le c < u\_dims$.
++        *   Check if filled: `filled(c)` checks `texelFetch(u_vol_color, c, 0).a > 0.001`.
++        *   Get transmission coefficient from material table (column 1).
++        *   Apply absorption based on `u_glass_density` and distance.
++        *   Recursively trace or sample environment for transmitted direction.
++
++7.  **Final Color:**
++    *   $\mathbf{L}_{final} = \mathbf{L}_{direct} + \mathbf{L}_{indirect} + \mathbf{c}_{emission}$.
++
++**Pseudocode:**
+ 
+ ```python
+ import math
+ 
+-# Constants
+-EPS = 2e-3
+-PI = 3.14159265359
+-
+-# Vector math helpers
+-def dot(a, b): return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+-def cross(a, b): return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+-def normalize(v):
+-    l = math.sqrt(dot(v, v))
+-    return (v[0]/l, v[1]/l, v[2]/l) if l > 0 else (0.0, 0.0, 0.0)
+-def clamp(v, mn, mx): return max(mn, min(mx, v))
+-def mix(a, b, t): return (a[0]+t*(b[0]-a[0]), a[1]+t*(b[1]-a[1]), a[2]+t*(b[2]-a[2]))
+-def abs_v(v): return (abs(v[0]), abs(v[1]), abs(v[2]))
+-def max_v(a, b): return (max(a[0], b[0]), max(a[1], b[1]), max(a[2], b[2]))
+-def min_v(a, b): return (min(a[0], b[0]), min(a[1], b[1]), min(a[2], b[2]))
+-def pow_v(base, exp): return (base[0]**exp, base[1]**exp, base[2]**exp)
+-def sqrt_v(v): return (math.sqrt(v[0]), math.sqrt(v[1]), math.sqrt(v[2]))
+-def cos_v(v): return (math.cos(v[0]), math.cos(v[1]), math.cos(v[2]))
+-def sin_v(v): return (math.sin(v[0]), math.sin(v[1]), math.sin(v[2]))
+-def atan2(y, x): return math.atan2(y, x)
+-def acos_v(v): return (math.acos(clamp(v[0], -1.0, 1.0)), math.acos(clamp(v[1], -1.0, 1.0)), math.acos(clamp(v[2], -1.0, 1.0)))
+-def vec3(x, y, z): return (x, y, z)
+-def ivec2(x, y): return (int(x), int(y))
+-def vec2(x, y): return (x, y)
+-
+-# Texture fetch simulation
+-def texelFetch(texture, coord, level=0):
+-    # Simplified simulation for the article; in practice this calls the GPU API
+-    # Returns a tuple (r, g, b, a)
+-    return texture.get(coord, (0.0, 0.0, 0.0, 0.0))
+-
+-# PCG Random Number Generator
+-def pcg(state):
+-    state = (state * 747796405 + 2891336453) & 0xFFFFFFFF
+-    word = (((state >> ((state >> 28) + 4)) ^ state) * 277803737) & 0xFFFFFFFF
+-    return ((word >> 22) ^ word) & 0xFFFFFFFF
+-
+-def random01(state):
+-    return pcg(state) / 4294967296.0
+-
+-# Build Tangent Bitangent Basis
+-def build_basis(n):
+-    if abs(n[2]) < 0.999:
+-        ref = vec3(0.0, 0.0, 1.0)
+-    else:
+-        ref = vec3(1.0, 0.0, 0.0)
+-    t = normalize(cross(n, ref))
+-    b = cross(n, t)
+-    return t, b
+-
+-# sRGB to Linear
+-def to_linear(srgb):
+-    return (srgb[0]**2.2, srgb[1]**2.2, srgb[2]**2.2)
+-
+-# Schlick Approximation
+-def g_schlick(ndx, k):
+-    return ndx / (ndx * (1.0 - k) + k)
+-
+-# Fresnel Schlick (Metallic)
+-def fresnel_schlick_metallic(f0, cos_theta):
+-    return f0 + (1.0 - f0) * (1.0 - cos_theta)**5.0
+-
+-# Fresnel Schlick (Dielectric)
+-def fresnel_schlick_dielectric(ior, cos_theta):
+-    r0 = ((1.0 - ior) / (1.0 + ior))**2.0
+-    return r0 + (1.0 - r0) * (1.0 - clamp(cos_theta, 0.0, 1.0))**5.0
+-
+-# Smith Geometry Function
+-def smith_geometry(roughness, ndv, ndl):
+-    k = (roughness * roughness) * 0.5
+-    return g_schlick(ndv, k) * g_schlick(ndl, k)
+-
+-# Cosine Hemisphere Sampling
+-def sample_cosine_hemisphere(n, u1, u2):
+-    radius = math.sqrt(u1)
+-    phi = 2.0 * PI * u2
+-    tangent, bitangent = build_basis(n)
+-    return normalize(
+-        (tangent[0]*(radius*math.cos(phi)) + bitangent[0]*(radius*math.sin(phi)) + n[0]*math.sqrt(max(0.0, 1.0 - u1)),
+-         tangent[1]*(radius*math.cos(phi)) + bitangent[1]*(radius*math.sin(phi)) + n[1]*math.sqrt(max(0.0, 1.0 - u1)),
+-         tangent[2]*(radius*math.cos(phi)) + bitangent[2]*(radius*math.sin(phi)) + n[2]*math.sqrt(max(0.0, 1.0 - u1)))
+-    )
+-
+-# GGX Microfacet Sampling
+-def sample_ggx(roughness, n, u1, u2):
++def voxmat_path_tracer(v, n, v_dir, random_state):
++    """
++    v: ivec3, voxel coordinate
++    n: vec3, surface normal
++    v_dir: vec3, view direction
++    random_state: uint, for random number generation
++    """
++    # 1. Fetch Material Properties
++    r = texelFetch(u_vol_mat, v, 0).r
++    t0 = texelFetch(u_materials, ivec2(0, r), 0)
++    t1 = texelFetch(u_materials, ivec2(1, r), 0)
++    t2 = texelFetch(u_materials, ivec2(2, r), 0)
++    t3 = texelFetch(u_materials, ivec2(3, r), 0)
++
++    albedo = to_linear(t0.rgb)
++    if t0.a > 0.5:
++        albedo *= to_linear(texelFetch(u_vol_color, v, 0).rgb)
++
++    roughness = clamp(t1.g, 0.02, 1.0)
++    ior = max(t1.a, 1.0)
++    metallic = t1.r
++    transmission = t1.g # Note: t1.g is roughness in layout, but notes say t1 is (metallic, roughness, transmission, ior). 
++                        # Re-reading notes: Texel1: (metallic, roughness, transmission, ior). 
++                        # So t1.r=metallic, t1.g=roughness, t1.b=transmission, t1.a=ior.
++    # Correction based on notes:
++    metallic = t1.r
++    roughness = clamp(t1.g, 0.02, 1.0)
++    transmission = t1.b
++    ior = max(t1.a, 1.0)
++
++    emission = t2.rgb
++    if t3.r > 0.5:
++        emission *= to_linear(texelFetch(u_vol_color, v, 0).rgb)
++    emission *= t2.a
++
++    # 2. Sample Environment
++    env_color = sample_environment(v_dir)
++
++    # 3. Direct Lighting (Simplified for brevity, assuming GGX sampling)
++    # In a real path tracer, this involves multiple bounces. 
++    # The source notes describe the components but not the full loop structure explicitly.
++    # We assume a single bounce for direct light + irradiance cache for indirect.
++    
++    # GGX Sampling for direct light
++    u1 = random01(random_state)
++    u2 = random01(random_state)
+     a = max(roughness * roughness, 1e-3)
+     phi = 2.0 * PI * u1
+-    cos_theta = math.sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2))
+-    sin_theta = math.sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
++    cos_theta = sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2))
++    sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta))
+     tangent, bitangent = build_basis(n)
+-    return normalize(
+-        (tangent[0]*(sin_theta*math.cos(phi)) + bitangent[0]*(sin_theta*math.sin(phi)) + n[0]*cos_theta,
+-         tangent[1]*(sin_theta*math.cos(phi)) + bitangent[1]*(sin_theta*math.sin(phi)) + n[1]*cos_theta,
+-         tangent[2]*(sin_theta*math.cos(phi)) + bitangent[2]*(sin_theta*math.sin(phi)) + n[2]*cos_theta)
+-    )
+-
+-# Procedural Sky Sampling
+-def procedural_sky(d):
+-    horizon = vec3(0.90, 0.94, 1.00)
+-    zenith = vec3(0.22, 0.42, 0.85)
+-    ground = vec3(0.34, 0.32, 0.30)
+-    if d[2] >= 0.0:
+-        mix_factor = pow(clamp(d[2], 0.0, 1.0), 0.55)
+-        color = mix(horizon, zenith, mix_factor)
+-    else:
+-        mix_factor = clamp(-d[2] * 2.5, 0.0, 1.0)
+-        color = mix(horizon, ground, mix_factor)
+-    sun = normalize(vec3(0.55, 0.35, 0.75))
+-    specular1 = vec3(1.0, 0.96, 0.85) * pow(max(dot(d, sun), 0.0), 1500.0) * 8.0
+-    specular2 = vec3(1.0, 0.90, 0.72) * pow(max(dot(d, sun), 0.0), 12.0) * 0.25
+-    return (color[0]+specular1[0]+specular2[0], color[1]+specular1[1]+specular2[1], color[2]+specular1[2]+specular2[2])
+-
+-# Sample Environment
+-def sample_environment(d, u_env_mode, u_ambient, u_env_intensity, u_env_flip_h, u_env_flip_v, u_env):
++    l_dir = normalize(tangent * (sin_theta * cos(phi)) + bitangent * (sin_theta * sin(phi)) + n * cos_theta)
++    
++    # Smith Geometry
++    k = (roughness * roughness) * 0.5
++    ndv = max(dot(n, v_dir), 0.0)
++    ndl = max(dot(n, l_dir), 0.0)
++    g_schlick = lambda ndx, k: ndx / (ndx * (1.0 - k) + k)
++    G = g_schlick(ndv, k) * g_schlick(ndl, k)
++
++    # Fresnel
++    f0 = mix(vec3(0.04), albedo, metallic)
++    if metallic:
++        F = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0)
++    else:
++        r0 = pow((1.0 - ior) / (1.0 + ior), 2.0)
++        F = r0 + (1.0 - r0) * pow(1.0 - clamp(ndv, 0.0, 1.0), 5.0)
++
++    L_direct = (albedo / PI) * G * F * env_color * ndl
++
++    # 4. Indirect Lighting (Irradiance Cache)
++    face = face_of(n)
++    atlas_coord = ivec2(v.x, v.y + v.z * u_dims.y + face * (u_dims.y * u_dims.z))
++    L_indirect = texelFetch(u_gi, atlas_coord, 0).rgb * u_gi_scale
++
++    # 5. Transmission (Simplified)
++    L_transmission = vec3(0.0)
++    if transmission > 0.0:
++        # Ray march through voxel
++        # ... (complex ray marching logic not fully detailed in notes, 
++        # but involves checking filled(c) and applying transmission)
++        # For the purpose of this article, we note it exists.
++        pass
++
++    return L_direct + L_indirect + emission + L_transmission
++
++def sample_environment(d):
+     if u_env_mode == 0:
+         return u_ambient
+     elif u_env_mode == 2:
+-        return procedural_sky(d)
+-    else: # mode 1
+-        u = atan2(d[1], d[0]) / (2.0 * PI) + 0.5
+-        v = math.acos(clamp(d[2], -1.0, 1.0)) / PI
++        return procedural_sky(d) * u_env_intensity
++    else:
++        u = atan(d.y, d.x) / (2.0 * PI) + 0.5
++        v = acos(clamp(d.z, -1.0, 1.0)) / PI
+         if u_env_flip_h: u = 1.0 - u
+         if u_env_flip_v: v = 1.0 - v
+-        tex = texelFetch(u_env, ivec2(u, v), 0)
+-        return (tex[0]*u_env_intensity, tex[1]*u_env_intensity, tex[2]*u_env_intensity)
+-
+-# Face Normal Determination
++        return texelFetch(u_env, ivec2(u, v), 0).rgb * u_env_intensity
++
++def procedural_sky(d):
++    c_horizon = vec3(0.90, 0.94, 1.00)
++    c_zenith = vec3(0.22, 0.42, 0.85)
++    c_ground = vec3(0.34, 0.32, 0.30)
++    sun = normalize(vec3(0.55, 0.35, 0.75))
++    
++    if d.z >= 0.0:
++        t = pow(clamp(d.z, 0.0, 1.0), 0.55)
++        sky = mix(c_horizon, c_zenith, t)
++    else:
++        t = clamp(-d.z * 2.5, 0.0, 1.0)
++        sky = mix(c_horizon, c_ground, t)
++        
++    spec1 = vec3(1.0, 0.96, 0.85) * pow(max(dot(d, sun), 0.0), 1500.0) * 8.0
++    spec2 = vec3(1.0, 0.90, 0.72) * pow(max(dot(d, sun), 0.0), 12.0) * 0.25
++    
++    return sky + spec1 + spec2
++
++def build_basis(n):
++    if abs(n.z) < 0.999:
++        ref = vec3(0.0, 0.0, 1.0)
++    else:
++        ref = vec3(1.0, 0.0, 0.0)
++    tangent = normalize(ref - n * dot(ref, n))
++    bitangent = cross(n, tangent)
++    return tangent, bitangent
++
+ def face_of(n):
+-    a = abs_v(n)
+-    if a[0] >= a[1] and a[0] >= a[2]:
+-        return 0 if n[0] > 0 else 1
+-    elif a[1] >= a[0] and a[1] >= a[2]:
+-        return 2 if n[1] > 0 else 3
+-    else:
+-        return 4 if n[2] > 0 else 5
+-
+-# Atlas Coordinate Mapping
+-def atlas_coord(v, face, dims):
+-    return vec2(v[0], v[1] + v[2] * dims[1] + face * (dims[1] * dims[2]))
+-
+-# Voxel Access Helpers
+-def in_bounds(c, dims):
+-    return c[0] >= 0 and c[1] >= 0 and c[2] >= 0 and c[0] < dims[0] and c[1] < dims[1] and c[2] < dims[2]
+-
+-def filled(c, u_vol_color):
+-    return texelFetch(u_vol_color, c, 0)[3] > 0.001
+-
+-def material_row(c, u_vol_mat):
+-    return texelFetch(u_vol_mat, c, 0)[0]
+-
+-def transmission_at(c, u_materials, r):
+-    texel = texelFetch(u_materials, ivec2(1, r), 0)
+-    return texel[2]
+-
+-# Refraction
+-def refract(incident, normal, eta):
+-    cos_theta_i = dot(normal, incident)
+-    sin_theta_i_sq = 1.0 - cos_theta_i**2
+-    sin_theta_t_sq = eta**2 * sin_theta_i_sq
+-    if sin_theta_t_sq > 1.0:
+-        return None
+-    cos_theta_t = math.sqrt(1.0 - sin_theta_t_sq)
+-    return (incident[0]*eta + normal[0]*(cos_theta_t - cos_theta_i*eta),
+-            incident[1]*eta + normal[1]*(cos_theta_t - cos_theta_i*eta),
+-            incident[2]*eta + normal[2]*(cos_theta_t - cos_theta_i*eta))
+-
+-# Main Path Tracer
+-def voxmat_path_tracer(ray_origin, ray_direction, state, dims, max_steps, max_trans_depth, u_gi_scale, u_glass_density,
+-                       u_vol_color, u_vol_mat, u_materials, u_env_mode, u_ambient, u_env_intensity, u_env_flip_h, u_env_flip_v, u_env, u_gi):
+-    color = vec3(0.0, 0.0, 0.0)
+-    throughput = vec3(1.0, 1.0, 1.0)
+-    trans_depth = 0
+-    pos = ray_origin
+-
+-    for step in range(max_steps):
+-        # 1. Voxel Coordinate
+-        c = (int(pos[0]), int(pos[1]), int(pos[2]))
+-        if not in_bounds(c, dims):
+-            env_color = sample_environment(ray_direction, u_env_mode, u_ambient, u_env_intensity, u_env_flip_h, u_env_flip_v, u_env)
+-            color = (color[0]+throughput[0]*env_color[0], color[1]+throughput[1]*env_color[1], color[2]+throughput[2]*env_color[2])
+-            break
+-
+-        if not filled(c, u_vol_color):
+-            env_color = sample_environment(ray_direction, u_env_mode, u_ambient, u_env_intensity, u_env_flip_h, u_env_flip_v, u_env)
+-            color = (color[0]+throughput[0]*env_color[0], color[1]+throughput[1]*env_color[1], color[2]+throughput[2]*env_color[2])
+-            break
+-
+-        # 2. Fetch Material
+-        r = material_row(c, u_vol_mat)
+-        texel0 = texelFetch(u_materials, ivec2(0, r), 0)
+-        texel1 = texelFetch(u_materials, ivec2(1, r), 0)
+-        texel2 = texelFetch(u_materials, ivec2(2, r), 0)
+-        texel3 = texelFetch(u_materials, ivec2(3, r), 0)
+-
+-        albedo_linear = to_linear(texel0[:3])
+-        if texel0[3] > 0.5:
+-            voxel_color_linear = to_linear(texelFetch(u_vol_color, c, 0)[:3])
+-            albedo_linear = (albedo_linear[0]*voxel_color_linear[0], albedo_linear[1]*voxel_color_linear[1], albedo_linear[2]*voxel_color_linear[2])
+-
+-        roughness = clamp(texel1[1], 0.02, 1.0)
+-        ior = max(texel1[3], 1.0)
+-        metallic = texel1[0]
+-        transmission = texel1[2]
+-
+-        emission = texel2[:3]
+-        if texel3[0] > 0.5:
+-            voxel_color_linear = to_linear(texelFetch(u_vol_color, c, 0)[:3])
+-            emission = (emission[0]*voxel_color_linear[0], emission[1]*voxel_color_linear[1], emission[2]*voxel_color_linear[2])
+-        emission = (emission[0]*texel2[3], emission[1]*texel2[3], emission[2]*texel2[3])
+-
+-        # 3. Add Emission
+-        color = (color[0]+throughput[0]*emission[0], color[1]+throughput[1]*emission[1], color[2]+throughput[2]*emission[2])
+-
+-        # 4. Normal & Face
+-        n = normalize(-ray_direction)
+-        f = face_of(n)
+-
+-        # 5. Direct Lighting (Environment)
+-        u1 = random01(state)
+-        u2 = random01(state)
+-        env_sample_dir = sample_cosine_hemisphere(n, u1, u2)
+-        env_color = sample_environment(env_sample_dir, u_env_mode, u_ambient, u_env_intensity, u_env_flip_h, u_env_flip_v, u_env)
+-
+-        cos_theta = max(dot(n, env_sample_dir), 0.0)
+-        if metallic > 0.5:
+-            f0 = albedo_linear
+-            f_val = fresnel_schlick_metallic(f0, cos_theta)
+-        else:
+-            f_val = fresnel_schlick_dielectric(ior, cos_theta)
+-
+-        u1_spec = random01(state)
+-        u2_spec = random01(state)
+-        h = sample_ggx(roughness, n, u1_spec, u2_spec)
+-        l = (2.0*dot(n, h)*n[0]-env_sample_dir[0], 2.0*dot(n, h)*n[1]-env_sample_dir[1], 2.0*dot(n, h)*n[2]-env_sample_dir[2])
+-        cos_theta_l = max(dot(n, l), 0.0)
+-        g = smith_geometry(roughness, cos_theta, cos_theta_l)
+-        direct_contrib = env_color * f_val * g / max(dot(n, env_sample_dir), 1e-5)
+-        color = (color[0]+throughput[0]*direct_contrib[0], color[1]+throughput[1]*direct_contrib[1], color[2]+throughput[2]*direct_contrib[2])
+-
+-        # 6. Handle Transmission/Refraction
+-        if transmission > 0.0 and trans_depth < max_trans_depth:
+-            trans_dir = refract(ray_direction, n, 1.0 / ior)
+-            if trans_dir is not None:
+-                throughput = (throughput[0]*transmission, throughput[1]*transmission, throughput[2]*transmission)
+-                trans_depth += 1
+-                pos = (c[0]+EPS, c[1]+EPS, c[2]+EPS)
+-                ray_direction = trans_dir
+-                continue
+-            else:
+-                pass
+-
+-        # 7. Irradiance Cache Read for Indirect Lighting
+-        atlas_c = atlas_coord(c, f, dims)
+-        irradiance = texelFetch(u_gi, ivec2(atlas_c), 0)[:3]
+-        indirect_contrib = (irradiance[0]*u_gi_scale, irradiance[1]*u_gi_scale, irradiance[2]*u_gi_scale)
+-        color = (color[0]+throughput[0]*indirect_contrib[0], color[1]+throughput[1]*indirect_contrib[1], color[2]+throughput[2]*indirect_contrib[2])
+-        
+-        break
+-
+-    return color
++    a = abs(n)
++    if a.x >= a.y and a.x >= a.z:
++        return 0 if n.x > 0 else 1
++    elif a.y >= a.x and a.y >= a.z:
++        return 2 if n.y > 0 else 3
++    else:
++        return 4 if n.z > 0 else 5
++
++def random01(state):
++    state = state * 747796405u + 2891336453u
++    word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u
++    return float((word >> 22u) ^ word) / 4294967296.0
+ ```
+ 
+-### Edge Cases and Pitfalls
+-*   **Basis Construction Singularity:** When constructing tangent/bitangent from normal `n`, if `abs(n.z) < 0.999`, use reference vector `(0,0,1)`. Otherwise, use `(1,0,0)` to avoid cross product near zero [S1, unofficial].
+-*   **Roughness Clamping:** Roughness values are clamped to `[0.02, 1.0]` to prevent numerical instability or invalid shading [S1, unofficial].
+-*   **IOR Minimum:** IOR is clamped to a minimum of `1.0` to ensure valid dielectric calculations [S1, unofficial].
+-*   **Precision:** Ray marching epsilon `EPS` is set to `2e-3` to avoid self-intersection artifacts [S1, unofficial].
+-
+ ## Operating characteristics
+-
+-*   **Time Complexity:** O(N) per pixel, where N is the number of ray march steps or bounces. The complexity is linear with respect to the number of steps and bounces [S1, unofficial].
+-*   **Memory Complexity:** O(V) for the voxel grid and material table, where V is the number of voxels. The irradiance cache adds O(V * 6) memory for the six faces per voxel [S1, unofficial].
+-*   **Measured Performance:** Real-time performance is achieved on modern GPUs using GLSL fragment shaders. Performance scales with grid resolution, max steps, and max transmission depth [S1, unofficial].
+-*   **Strengths:** Supports physically based rendering with global illumination, emission, metallic/roughness, transmission, and refraction. Real-time performance on modern hardware [S1, unofficial].
+-*   **Limitations:** Limited to single-bounce or limited-bounce path tracing for real-time performance. Irradiance cache requires precomputation. Not given in the sources.
+-*   **When to Use:** Suitable for real-time voxel-based applications requiring PBR and global illumination, such as voxel editors and games [S1, unofficial].
+-*   **When Not to Use:** Not suitable for offline rendering requiring high accuracy or many bounces. Not suitable for non-voxel-based scenes [S1, unofficial].
++*   **Time Complexity:** Linear with respect to the number of bounces and ray marching steps. The irradiance cache lookup is $O(1)$.
++*   **Memory Complexity:** $O(N)$ for the voxel grid and $O(N \cdot 6)$ for the irradiance cache, where $N$ is the number of voxels.
++*   **Performance:** Real-time on modern GPUs due to the use of fragment shaders and irradiance caching. Performance scales with grid resolution and `u_max_steps`.
++*   **Strengths:** Physically accurate materials (PBR), global illumination via irradiance cache, support for complex materials (metallic, roughness, transmission).
++*   **Limitations:** Limited to voxel grids, irradiance cache may have artifacts if not updated frequently, transmission requires ray marching which can be expensive.
++*   **When to use:** Real-time voxel-based applications requiring PBR and global illumination.
++*   **When not to use:** Non-voxel scenes, offline rendering where higher quality path tracing is acceptable.
+ 
+ ## Background
+-
+-The Voxmat Path Tracer was developed as part of the Voxmat project, a lightweight, per-voxel material editor for sliced voxel images [S1, unofficial]. It was implemented in GLSL fragment shaders to provide real-time rendering capabilities with PBR and global illumination [S1, unofficial]. The project is hosted on GitHub by HollaFoil [S1, unofficial].
++The Voxmat Path Tracer is part of the Voxmat project, an unofficial voxel material editor and renderer [S1, unofficial]. It was developed to provide real-time PBR and global illumination for voxel models within the Voxmat editor and potentially for export to other engines [S1, unofficial]. The method leverages GLSL fragment shaders for efficient per-voxel shading.
+ 
+ ## Sources
+-
+ [S1] HollaFoil/Voxmat, https://github.com/HollaFoil/Voxmat, fetched 2026-10-28 (unofficial)

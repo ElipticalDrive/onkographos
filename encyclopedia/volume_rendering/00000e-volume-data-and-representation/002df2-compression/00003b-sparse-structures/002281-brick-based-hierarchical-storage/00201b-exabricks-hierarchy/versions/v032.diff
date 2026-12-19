@@ -1,0 +1,457 @@
+--- v031.md
++++ v032.md
+@@ -1,354 +1,134 @@
+ # ExaBricks Hierarchy
++
+ Also called: ExaBricks, ExaBricks data structure
+ 
+ ## Overview
+-ExaBricks is a rendering method for Block-Structured Adaptive Mesh Refinement (BS-AMR) data that re-organizes input cells into compact, non-overlapping bricks and uses a secondary spatial partitioning called Active Brick Regions (ABRs) to enable smooth, high-quality interpolation across level boundaries [S1]. It solves the problem of costly cell location and discontinuous interpolation at AMR refinement boundaries by decoupling storage from traversal: it discards the original AMR hierarchy to build memory-efficient bricks, then builds an RTX BVH over ABRs for hardware-accelerated ray marching, space skipping, and adaptive sampling [S1]. Unlike sibling methods that rely on top-down tree traversals or dual-cell stitching, ExaBricks provides trivial cell retrieval from brick-local 3D arrays via ABRs, ensuring $C^0$ continuity without per-sample k-d tree searches [S1].
++ExaBricks is a rendering method for Block-Structured Adaptive Mesh Refinement (BS-AMR) data that reorganizes input cells into compact, non-overlapping bricks and builds a spatial partitioning structure called Active Brick Regions (ABRs) to support high-quality smooth interpolation across level boundaries [S1]. It solves the problem of efficient ray marching through AMR data by avoiding costly per-sample cell location kernels required by previous basis-method approaches, instead using hardware-accelerated ray tracing (RTX BVH) over ABRs for space skipping and adaptive sampling [S1]. Unlike [Brick Maps](2163-brick-maps.md) which typically use hierarchical downsampling for LOD selection, ExaBricks preserves the original AMR hierarchy's cell locations within bricks to enable continuous reconstruction filters that span level boundaries [S1].
+ 
+ ## How it works
+-The method operates in three stages: brick generation, ABR construction, and ray traversal [S1].
++The method operates in three stages: brick generation, ABR construction, and ray traversal.
+ 
+ ### Inputs and Outputs
+-**Input:** A set of AMR cells, each defined by lower-left unit coordinates $(i, j, k)$, level $l$, and a scalar value $v$. Level 0 is the finest level with implicit cell size $1^3$; level $l$ has cell size $2^l$. Cells do not overlap, and coordinates are multiples of $2^l$ [S1].
+-**Output:** A set of Bricks, a set of Active Brick Regions (ABRs), and an RTX Bounding Volume Hierarchy (BVH) over the ABRs [S1].
++**Input:** A set of AMR cells, where each cell $C$ is defined by its lower-left unit coordinates $(i, j, k)$, its refinement level $l$, and a scalar data value $v$. Level 0 is the finest level with implicit cell size $1^3$; level $l$ has cell size $2^l$ [S1]. Cells are arranged in blocks (Block-Structured) or an octree (Tree-Based) [S1].
++**Output:** A set of bricks, a set of Active Brick Regions (ABRs), and an RTX BVH built over the ABRs [S1].
+ 
+ ### Data Structures
+ 
+ **Brick**
+-A brick is a compact, non-overlapping group of cells from the same AMR level [S1].
+-*   `lower_left`: Tuple $(i, j, k)$ of integer coordinates.
+-*   `level`: Integer $l$.
+-*   `dims`: Tuple $(N, M, K)$ representing the number of cells in each dimension.
+-*   `values`: A 3D array of size $N \times M \times K$ storing the scalar values.
++A brick $B$ is a compact, non-overlapping group of cells all at the same AMR level $l$.
++*   **Fields:**
++    *   `lower_left`: $(i, j, k)$, the integer coordinates of the brick's lower-left corner.
++    *   `level`: $l$, the AMR level of the cells.
++    *   `dims`: $(N, M, K)$, the number of cells in the x, y, and z dimensions.
++    *   `data`: A 3D array of size $N \times M \times K$ storing the scalar values of the cells.
++*   **Layout:** Scalars are stored in a separate contiguous 3D array per brick [S1].
+ 
+ **Active Brick Region (ABR)**
+-An ABR is a leaf node in a spatial partitioning structure [S1].
+-*   `bbox`: Bounding box of the region.
+-*   `active_bricks`: List of Brick IDs that have non-zero support in this region.
+-*   `min_val`: Minimum scalar value of any cell whose support overlaps the region.
+-*   `max_val`: Maximum scalar value of any cell whose support overlaps the region.
+-*   `finest_cell_width`: Cell width of the finest AMR level influencing the region.
++An ABR is a leaf in a spatial partitioning structure. It represents a region of space where a specific subset of bricks has non-zero influence.
++*   **Fields:**
++    *   `bounding_box`: The axis-aligned bounding box (AABB) of the region.
++    *   `active_bricks`: A list of brick IDs that have cells with support overlapping this region.
++    *   `min_val`: The minimum scalar value of any cell whose support overlaps the region.
++    *   `max_val`: The maximum scalar value of any cell whose support overlaps the region.
++    *   `finest_cell_width`: The cell width of the finest AMR level influencing this region.
++*   **Layout:** Stored as nodes in a BVH [S1].
++
++### Reconstruction Filter
++The method uses the basis method (hat function) for smooth interpolation [S1]. For a cell $C$ with width $C_w$ and center coordinate $C_{p_x}$, the basis function at sample position $p$ is:
++$$ \hat{H}_C(p) = \hat{h}\left(\frac{|C_{p_x} - p_x|}{C_w}\right) \hat{h}\left(\frac{|C_{p_y} - p_y|}{C_w}\right) \hat{h}\left(\frac{|C_{p_z} - p_z|}{C_w}\right) $$
++where $\hat{h}(x) = \max(1 - x, 0)$ [S1].
++
++The reconstructed value $B(p)$ at position $p$ is the weighted sum of all cells $C_i$ with non-zero support:
++$$ B(p) = \frac{\sum_{C_i} \hat{H}_{C_i}(p) v_i}{\sum_{C_i} \hat{H}_{C_i}(p)} $$
++where $v_i$ is the data value of cell $C_i$ [S1].
+ 
+ ### Step 1: Brick Generation
+ Bricks are generated by discarding the original AMR hierarchy and reorganizing cells into same-level blocks [S1].
+ 
+-1.  **Initialize:** Create an empty list of cells for the root node, containing all input AMR cells [S1].
+-2.  **Build k-d Tree:** Recursively split the current node's cell list [S1].
+-    *   **Leaf Condition:** If all cells in the current node are on the same AMR level AND completely fill their combined bounding box, create a leaf node (a Brick) [S1].
+-    *   **Split Condition:** If not a leaf, split the cells along the longest axis of the node's bounding box [S1].
+-    *   **Constraint:** Limit leaf dimensions to at most 32 cells on any axis to ensure fine granularity for space skipping [S1].
+-    *   **Alignment:** Round split positions to an integer multiple of the current coarsest cell width [S1].
+-3.  **Store Bricks:** For each leaf, store the brick metadata (`lower_left`, `level`, `dims`) and copy the scalar values into a separate 3D array [S1].
++1.  **Input:** List of all AMR cells.
++2.  **Build k-d Tree:**
++    *   Start with a root node containing all cells.
++    *   **Leaf Condition:** If all cells in the current node are on the same AMR level AND they completely fill their combined bounding box (no gaps), create a leaf node.
++    *   **Split Condition:** If not a leaf, split the node.
++        *   Identify the longest axis of the current node's bounding box.
++        *   Split the cells along this axis.
++        *   Round the split position to an integer multiple of the current coarsest cell width among the cells in the node.
++        *   Limit leaf size: No leaf may exceed 32 cells in width on any axis [S1].
++3.  **Extract Bricks:** For each leaf node, create a `Brick` object.
++    *   `level`: The common level of the cells.
++    *   `lower_left`: The minimum $(i, j, k)$ coordinates of the cells.
++    *   `dims`: The count of cells in each dimension.
++    *   `data`: Populate the 3D array by mapping cell coordinates to array indices.
++4.  **Output:** List of Bricks.
+ 
+ ### Step 2: Active Brick Region (ABR) Construction
+-ABRs partition space based on the support regions of the bricks, handling overlapping supports from smooth interpolation [S1].
++ABRs are constructed to handle the overlapping support regions of the smooth interpolation filter [S1].
+ 
+-1.  **Define Support:**
+-    *   For a cell $C$ of width $C_w$, the support is a rectangular box extending exactly half a cell width beyond the cell itself [S1].
+-    *   For a brick $B$, the support is the union of the supports of its cells [S1]. This results in a box exactly half the brick's cell width larger than the brick's physical bounds [S1].
+-2.  **Create Fragments:** Create a list of "brick support fragments." Each fragment contains the bounding box of a brick's support and the ID of the corresponding brick [S1].
+-3.  **Compute Global Bounds:** Calculate the bounding box of all fragments [S1].
+-4.  **Recursive Subdivision:**
+-    *   **Input:** Current region (initially global bounds) and list of overlapping fragments.
+-    *   **Leaf Condition:** If no partitioning plane exists (fragments do not allow splitting), create a leaf ABR containing the current list of brick IDs [S1].
+-    *   **Split Plane Selection:** Iterate through fragment boundaries. Find a partitioning plane from fragment boundaries closest to the region's spatial center. Prefer the widest dimension for the split [S1].
+-    *   **Partition:** Split the region along the plane. Sort fragments into left/right subtrees based on overlap [S1].
+-    *   **Recurse:** Call subdivision on left and right sub-regions with their respective fragment lists.
+-5.  **Compute Metadata:** For each resulting leaf ABR:
+-    *   Store the list of active brick IDs.
+-    *   Compute `min_val` and `max_val` by scanning all cells in the active bricks that overlap the region [S1].
+-    *   Compute `finest_cell_width` as the smallest cell width among all influencing cells [S1].
++1.  **Compute Support Fragments:**
++    *   For each brick $B$ with level $l$ and cell width $C_w = 2^l$:
++        *   The support of a cell extends half a cell width beyond the cell itself.
++        *   The support of the brick is the union of the supports of its cells.
++        *   This results in a bounding box that is exactly half the brick's cell width larger than the brick's geometric extent in each direction.
++        *   Create a `Fragment` object: `{box: support_box, brick_id: B.id}`.
++    *   Let $F$ be the list of all fragments.
++2.  **Compute Global Bounds:**
++    *   Calculate the bounding box $BB_{global}$ containing all fragments in $F$.
++3.  **Recursive Subdivision:**
++    *   Call `BuildABR(region=BB_{global}, fragments=F)`.
++    *   **Function `BuildABR(region, fragments)`:**
++        *   Identify `overlapping_fragments`: List of fragments where `fragment.box` intersects `region`.
++        *   If `overlapping_fragments` is empty or contains only fragments from a single brick (or if no partitioning plane can be found), create a leaf ABR:
++            *   `active_bricks`: List of unique brick IDs in `overlapping_fragments`.
++            *   `bounding_box`: `region`.
++            *   `min_val`, `max_val`: Compute min/max of all cells in these bricks that overlap `region`.
++            *   `finest_cell_width`: Minimum cell width among these bricks.
++            *   Return leaf.
++        *   Find partitioning plane:
++            *   Iterate through all faces of all `overlapping_fragments`.
++            *   Select the plane closest to the spatial center of `region`.
++            *   Prefer the widest dimension (x, y, or z) for the split.
++            *   If no valid plane exists (e.g., fragments are too irregular or region is small), create leaf as above.
++        *   Split `region` into `left_region` and `right_region` using the plane.
++        *   Partition `overlapping_fragments` into `left_fragments` and `right_fragments` based on which side of the plane they primarily overlap (or intersect).
++        *   Recurse:
++            *   `left_child = BuildABR(left_region, left_fragments)`
++            *   `right_child = BuildABR(right_region, right_fragments)`
++        *   Return internal node with `left_child` and `right_child`.
++4.  **Output:** Root of the ABR tree.
+ 
+-### Step 3: Ray Traversal and Reconstruction
+-1.  **Build BVH:** Construct an RTX BVH over the bounding boxes of all ABR leaves [S1].
+-2.  **Ray Marching:** For each ray, traverse the BVH to identify active ABRs [S1].
+-3.  **Sample Reconstruction:** For a sample point $p$ within an ABR leaf:
+-    *   Retrieve the list of active bricks [S1].
+-    *   For each active brick, identify cells with non-zero support at $p$ [S1]. Since bricks are 3D grids, cell location is trivial via coordinate arithmetic [S1].
+-    *   Compute the weighted sum using the basis function [S1].
++### Step 3: Ray Traversal
++1.  **Build BVH:** Build an RTX BVH over the bounding boxes of the ABR leaves [S1].
++2.  **Ray Marching:**
++    *   For each ray, traverse the BVH.
++    *   Skip ABRs where the ray does not intersect or where the scalar range (`min_val`, `max_val`) indicates no interesting data (e.g., for isosurface rendering, if the isovalue is outside the range).
++    *   For intersected ABRs, iterate through `active_bricks`.
++    *   For each brick, iterate through its cells to find those with non-zero support at the current sample position.
++    *   Compute the weighted sum using the basis function formula.
++    *   Use `finest_cell_width` to adapt sampling density [S1].
+ 
+-### Formulas
++### Parameters
++*   **Brick Size Limit:** Maximum 32 cells wide on any axis [S1].
++*   **Basis Function:** Hat function $\hat{h}(x) = \max(1-x, 0)$ [S1].
++*   **Cell Width:** Level $l$ cells have width $2^l$ [S1].
+ 
+-**Basis Function**
+-For a cell $C$ of width $C_w$, the basis function at position $p$ is:
+-$$ \hat{H}_C(p) = \hat{h}\left(\frac{|C_{p_x} - p_x|}{C_w}\right) \hat{h}\left(\frac{|C_{p_y} - p_y|}{C_w}\right) \hat{h}\left(\frac{|C_{p_z} - p_z|}{C_w}\right) $$
+-where $\hat{h}(x) = \max(1 - x, 0)$ [S1].
+-
+-**Reconstruction**
+-The value $B(p)$ at position $p$ is:
+-$$ B(p) = \frac{\sum_{C_i} \hat{H}_{C_i}(p) C_{v_i}}{\sum_{C_i} \hat{H}_{C_i}(p)} $$
+-where $C_i$ are cells with non-zero support at $p$, and $C_{v_i}$ is the data value [S1].
+-
+-### Pseudocode
+-
+-```python
+-import math
+-
+-def generate_bricks(amr_cells):
+-    """Re-organize AMR cells into non-overlapping bricks."""
+-    root = {'cells': amr_cells}
+-    bricks = []
+-    stack = [root]
+-    while stack:
+-        node = stack.pop()
+-        if is_leaf(node):
+-            bricks.append(create_brick(node))
+-        else:
+-            left, right = split_node(node)
+-            stack.append(left)
+-            stack.append(right)
+-    return bricks
+-
+-def is_leaf(node):
+-    cells = node['cells']
+-    if not cells: return False
+-    levels = set(c['l'] for c in cells)
+-    if len(levels) != 1: return False
+-    level = levels.pop()
+-    cell_size = 2 ** level
+-    min_i = min(c['i'] for c in cells)
+-    max_i = max(c['i'] for c in cells)
+-    min_j = min(c['j'] for c in cells)
+-    max_j = max(c['j'] for c in cells)
+-    min_k = min(c['k'] for c in cells)
+-    max_k = max(c['k'] for c in cells)
+-    width_i = (max_i - min_i) // cell_size + 1
+-    width_j = (max_j - min_j) // cell_size + 1
+-    width_k = (max_k - min_k) // cell_size + 1
+-    if len(cells) != width_i * width_j * width_k: return False
+-    if width_i > 32 or width_j > 32 or width_k > 32: return False
+-    return True
+-
+-def split_node(node):
+-    cells = node['cells']
+-    min_i = min(c['i'] for c in cells)
+-    max_i = max(c['i'] for c in cells)
+-    min_j = min(c['j'] for c in cells)
+-    max_j = max(c['j'] for c in cells)
+-    min_k = min(c['k'] for c in cells)
+-    max_k = max(c['k'] for c in cells)
+-    dim_i = max_i - min_i
+-    dim_j = max_j - min_j
+-    dim_k = max_k - min_k
+-    if dim_i >= dim_j and dim_i >= dim_k: axis, split_val = 'i', (min_i + max_i) / 2
+-    elif dim_j >= dim_i and dim_j >= dim_k: axis, split_val = 'j', (min_j + max_j) / 2
+-    else: axis, split_val = 'k', (min_k + max_k) / 2
+-    level = cells[0]['l']
+-    cell_size = 2 ** level
+-    split_val = round(split_val / cell_size) * cell_size
+-    left_cells = [c for c in cells if c[axis] < split_val]
+-    right_cells = [c for c in cells if c[axis] >= split_val]
+-    return {'cells': left_cells}, {'cells': right_cells}
+-
+-def create_brick(node):
+-    cells = node['cells']
+-    level = cells[0]['l']
+-    cell_size = 2 ** level
+-    min_i = min(c['i'] for c in cells)
+-    min_j = min(c['j'] for c in cells)
+-    min_k = min(c['k'] for c in cells)
+-    max_i = max(c['i'] for c in cells)
+-    max_j = max(c['j'] for c in cells)
+-    max_k = max(c['k'] for c in cells)
+-    N = (max_i - min_i) // cell_size + 1
+-    M = (max_j - min_j) // cell_size + 1
+-    K = (max_k - min_k) // cell_size + 1
+-    values = [[[0.0]*K for _ in range(M)] for _ in range(N)]
+-    for c in cells:
+-        idx_i = (c['i'] - min_i) // cell_size
+-        idx_j = (c['j'] - min_j) // cell_size
+-        idx_k = (c['k'] - min_k) // cell_size
+-        values[idx_i][idx_j][idx_k] = c['v']
+-    return {'lower_left': (min_i, min_j, min_k), 'level': level, 'dims': (N, M, K), 'values': values}
+-
+-def compute_union_bbox(fragments):
+-    min_x = min(f['bbox'][0] for f in fragments)
+-    min_y = min(f['bbox'][1] for f in fragments)
+-    min_z = min(f['bbox'][2] for f in fragments)
+-    max_x = max(f['bbox'][3] for f in fragments)
+-    max_y = max(f['bbox'][4] for f in fragments)
+-    max_z = max(f['bbox'][5] for f in fragments)
+-    return (min_x, min_y, min_z, max_x, max_y, max_z)
+-
+-def construct_abrs(bricks):
+-    fragments = []
+-    for brick in bricks:
+-        cell_size = 2 ** brick['level']
+-        half_cell = cell_size / 2.0
+-        i_min, j_min, k_min = brick['lower_left']
+-        i_max = i_min + brick['dims'][0] * cell_size
+-        j_max = j_min + brick['dims'][1] * cell_size
+-        k_max = k_min + brick['dims'][2] * cell_size
+-        support_bbox = (i_min - half_cell, j_min - half_cell, k_min - half_cell,
+-                        i_max + half_cell, j_max + half_cell, k_max + half_cell)
+-        fragments.append({'bbox': support_bbox, 'brick_id': brick})
+-    global_bbox = compute_union_bbox(fragments)
+-    abrs = []
+-    stack = [(global_bbox, fragments)]
+-    while stack:
+-        region_bbox, overlapping_frags = stack.pop()
+-        plane = find_best_split_plane(region_bbox, overlapping_frags)
+-        if plane is None:
+-            min_val = float('inf')
+-            max_val = float('-inf')
+-            finest_width = float('inf')
+-            for frag in overlapping_frags:
+-                brick = frag['brick_id']
+-                cell_size = 2 ** brick['level']
+-                half_cell = cell_size / 2.0
+-                i_min, j_min, k_min = brick['lower_left']
+-                i_max = i_min + brick['dims'][0] * cell_size
+-                j_max = j_min + brick['dims'][1] * cell_size
+-                k_max = k_min + brick['dims'][2] * cell_size
+-                for i in range(brick['dims'][0]):
+-                    for j in range(brick['dims'][1]):
+-                        for k in range(brick['dims'][2]):
+-                            c_i_min = i_min + i * cell_size
+-                            c_i_max = c_i_min + cell_size
+-                            c_j_min = j_min + j * cell_size
+-                            c_j_max = c_j_min + cell_size
+-                            c_k_min = k_min + k * cell_size
+-                            c_k_max = c_k_min + cell_size
+-                            if (c_i_min - half_cell < region_bbox[3] and c_i_max + half_cell > region_bbox[0] and
+-                                c_j_min - half_cell < region_bbox[4] and c_j_max + half_cell > region_bbox[1] and
+-                                c_k_min - half_cell < region_bbox[5] and c_k_max + half_cell > region_bbox[2]):
+-                                val = brick['values'][i][j][k]
+-                                if val < min_val: min_val = val
+-                                if val > max_val: max_val = val
+-                                if cell_size < finest_width: finest_width = cell_size
+-            abrs.append({'bbox': region_bbox, 'active_bricks': [f['brick_id'] for f in overlapping_frags],
+-                         'min_val': min_val, 'max_val': max_val, 'finest_cell_width': finest_width})
+-        else:
+-            axis, val = plane
+-            left_frags = []
+-            right_frags = []
+-            for f in overlapping_frags:
+-                bbox = f['bbox']
+-                overlaps = False
+-                if axis == 'i':
+-                    if bbox[0] < val and bbox[3] > val: overlaps = True
+-                    if bbox[3] <= val: left_frags.append(f)
+-                    elif bbox[0] >= val: right_frags.append(f)
+-                elif axis == 'j':
+-                    if bbox[1] < val and bbox[4] > val: overlaps = True
+-                    if bbox[4] <= val: left_frags.append(f)
+-                    elif bbox[1] >= val: right_frags.append(f)
+-                else:
+-                    if bbox[2] < val and bbox[5] > val: overlaps = True
+-                    if bbox[5] <= val: left_frags.append(f)
+-                    elif bbox[2] >= val: right_frags.append(f)
+-                if overlaps:
+-                    left_frags.append(f)
+-                    right_frags.append(f)
+-            left_bbox = list(region_bbox)
+-            right_bbox = list(region_bbox)
+-            if axis == 'i': left_bbox[3] = val; right_bbox[0] = val
+-            elif axis == 'j': left_bbox[4] = val; right_bbox[1] = val
+-            else: left_bbox[5] = val; right_bbox[2] = val
+-            stack.append((tuple(left_bbox), left_frags))
+-            stack.append((tuple(right_bbox), right_frags))
+-    return abrs
+-
+-def find_best_split_plane(region_bbox, fragments):
+-    cx = (region_bbox[0] + region_bbox[3]) / 2
+-    cy = (region_bbox[1] + region_bbox[4]) / 2
+-    cz = (region_bbox[2] + region_bbox[5]) / 2
+-    candidates = []
+-    for frag in fragments:
+-        bbox = frag['bbox']
+-        candidates.append(('i', bbox[0]))
+-        candidates.append(('i', bbox[3]))
+-        candidates.append(('j', bbox[1]))
+-        candidates.append(('j', bbox[4]))
+-        candidates.append(('k', bbox[2]))
+-        candidates.append(('k', bbox[5]))
+-    valid_candidates = []
+-    for axis, val in candidates:
+-        if axis == 'i' and region_bbox[0] < val < region_bbox[3]: valid_candidates.append(('i', val))
+-        elif axis == 'j' and region_bbox[1] < val < region_bbox[4]: valid_candidates.append(('j', val))
+-        elif axis == 'k' and region_bbox[2] < val < region_bbox[5]: valid_candidates.append(('k', val))
+-    if not valid_candidates: return None
+-    width_i = region_bbox[3] - region_bbox[0]
+-    width_j = region_bbox[4] - region_bbox[1]
+-    width_k = region_bbox[5] - region_bbox[2]
+-    max_width = max(width_i, width_j, width_k)
+-    preferred_axes = [a for a, w in [('i', width_i), ('j', width_j), ('k', width_k)] if w == max_width]
+-    preferred_candidates = [c for c in valid_candidates if c[0] in preferred_axes]
+-    if not preferred_candidates: preferred_candidates = valid_candidates
+-    best_plane = None
+-    min_dist = float('inf')
+-    for axis, val in preferred_candidates:
+-        if axis == 'i': dist = abs(val - cx)
+-        elif axis == 'j': dist = abs(val - cy)
+-        else: dist = abs(val - cz)
+-        if dist < min_dist: min_dist = dist; best_plane = (axis, val)
+-    return best_plane
+-
+-def basis_reconstruct(p, abrs, bricks_dict):
+-    active_abr = find_abr_containing_point(p, abrs)
+-    numerator = 0.0
+-    denominator = 0.0
+-    for brick_id in active_abr['active_bricks']:
+-        brick = bricks_dict[brick_id]
+-        cell_size = 2 ** brick['level']
+-        half_cell = cell_size / 2.0
+-        i_min, j_min, k_min = brick['lower_left']
+-        i_max = i_min + brick['dims'][0] * cell_size
+-        j_max = j_min + brick['dims'][1] * cell_size
+-        k_max = k_min + brick['dims'][2] * cell_size
+-        s_i_min = i_min - half_cell
+-        s_i_max = i_max + half_cell
+-        s_j_min = j_min - half_cell
+-        s_j_max = j_max + half_cell
+-        s_k_min = k_min - half_cell
+-        s_k_max = k_max + half_cell
+-        if not (s_i_min <= p[0] <= s_i_max and s_j_min <= p[1] <= s_j_max and s_k_min <= p[2] <= s_k_max):
+-            continue
+-        i_start = max(0, math.floor((p[0] - i_min - half_cell) / cell_size))
+-        i_end = min(brick['dims'][0]-1, math.ceil((p[0] - i_min + half_cell) / cell_size) - 1)
+-        j_start = max(0, math.floor((p[1] - j_min - half_cell) / cell_size))
+-        j_end = min(brick['dims'][1]-1, math.ceil((p[1] - j_min + half_cell) / cell_size) - 1)
+-        k_start = max(0, math.floor((p[2] - k_min - half_cell) / cell_size))
+-        k_end = min(brick['dims'][2]-1, math.ceil((p[2] - k_min + half_cell) / cell_size) - 1)
+-        for i in range(i_start, i_end + 1):
+-            for j in range(j_start, j_end + 1):
+-                for k in range(k_start, k_end + 1):
+-                    c_i_min = i_min + i * cell_size
+-                    c_j_min = j_min + j * cell_size
+-                    c_k_min = k_min + k * cell_size
+-                    h_x = max(1.0 - abs((c_i_min + cell_size/2) - p[0]) / cell_size, 0.0)
+-                    h_y = max(1.0 - abs((c_j_min + cell_size/2) - p[1]) / cell_size, 0.0)
+-                    h_z = max(1.0 - abs((c_k_min + cell_size/2) - p[2]) / cell_size, 0.0)
+-                    weight = h_x * h_y * h_z
+-                    if weight > 0:
+-                        val = brick['values'][i][j][k]
+-                        numerator += weight * val
+-                        denominator += weight
+-    if denominator == 0: return 0.0
+-    return numerator / denominator
+-
+-def find_abr_containing_point(p, abrs):
+-    for abr in abrs:
+-        bbox = abr['bbox']
+-        if (bbox[0] <= p[0] < bbox[3] and bbox[1] <= p[1] < bbox[4] and bbox[2] <= p[2] < bbox[5]):
+-            return abr
+-    return None
+-```
++### Edge Cases and Pitfalls
++*   **Level Boundaries:** The basis function support extends beyond the brick, causing overlap between bricks of different levels. The ABR structure is essential to handle this; naive brick-only traversal would miss contributions or require expensive cell location kernels [S1].
++*   **Small Bricks:** At level boundaries, bricks can be extremely small (1, 2, or 4 cells). The k-d tree split logic must handle these correctly without creating excessive fragmentation [S1].
++*   **Precision:** Coordinates are integers for cell locations. Support boxes are computed based on cell widths. Ensure floating-point precision is sufficient for ray-box intersections in the BVH [S1].
+ 
+ ## Subtopics
+ 
+ ### [Octant Method](2648-octant-method.md)
+-A reconstruction strategy for BS-AMR data that maps sample points to scalar values by decomposing the domain into non-overlapping rectilinear octants. It ensures $C^0$ continuity across level boundaries without crossing them, unlike dual cell methods. Choose it when strict geometric tiling without boundary crossing is required for implicit ray-isosurface intersections.
++A reconstruction strategy for BS-AMR data that maps sample points to scalar values by decomposing the domain into non-overlapping rectilinear octants. It ensures $C^0$ continuity across level boundaries and supports fast implicit ray-isosurface intersections. Unlike ExaBricks, which uses ABRs and a BVH for traversal, the Octant Method focuses on the geometric decomposition for interpolation without necessarily building a separate spatial partitioning for ray traversal. Choose it when $C^0$ continuity is required and hardware ray tracing acceleration is not the primary bottleneck.
+ 
+ ## Operating characteristics
+-**Time Complexity:** Brick generation is $O(N \log N)$ or $O(N)$ depending on k-d tree implementation, where $N$ is the number of cells [S1]. ABR construction is recursive and depends on the overlap of support regions [S1]. Ray traversal is $O(\log M)$ for BVH traversal, where $M$ is the number of ABRs [S1]. Reconstruction per sample is proportional to the number of active bricks and cells in their support, which is typically small due to the localized nature of the basis function [S1].
+-**Memory Complexity:** Stores all cell values in brick-local arrays [S1]. ABRs store metadata and lists of brick IDs [S1]. The overhead is higher than simple AMR storage due to the duplication of brick references in ABRs and the support region metadata, but it avoids storing the full AMR tree structure [S1].
+-**Performance:** Enables hardware-accelerated ray marching via RTX BVH [S1]. Space skipping is efficient using ABR min/max values [S1]. Adaptive sampling uses the finest cell width in the ABR [S1].
+-**Strengths:** Smooth interpolation across AMR boundaries; fast sample reconstruction without per-sample k-d tree traversals; efficient space skipping; supports interactive editing [S1].
+-**Limitations:** Requires pre-processing to build bricks and ABRs; support regions can overlap significantly, leading to more active bricks per sample than in nearest-neighbor methods; brick generation heuristic (longest axis split) may not be optimal for all data distributions [S1].
+-**When to use:** High-quality rendering of AMR data with smooth interpolation requirements, especially when hardware ray tracing is available [S1].
+-**When not to use:** When memory is extremely constrained and AMR tree structure must be preserved; when nearest-neighbor interpolation is sufficient [S1].
++*   **Time Complexity:** Brick generation is $O(N \log N)$ where $N$ is the number of cells, due to k-d tree construction. ABR construction is also recursive and depends on the number of overlapping supports. Ray traversal is $O(\log M)$ for BVH traversal plus $O(K)$ for evaluating cells in active bricks, where $M$ is the number of ABRs and $K$ is the number of active cells per sample.
++*   **Memory Complexity:** Stores all cell data in bricks plus the ABR tree and BVH. The ABR structure adds overhead compared to simple brick storage but avoids per-sample cell location overhead [S1].
++*   **Performance:** Enables interactive high-quality direct volume rendering. Hardware-accelerated ray marching (RTX) allows for efficient space skipping and adaptive sampling. Avoids costly per-sample k-d tree traversals for cell location [S1].
++*   **Strengths:** Smooth interpolation across AMR level boundaries; efficient ray traversal via BVH; no need for complex cell location kernels.
++*   **Limitations:** Requires building additional data structures (ABRs, BVH); basis function support overlap can lead to many active bricks per region, increasing per-sample computation if not optimized [S1].
+ 
+ ## Background
+-ExaBricks is a rendering method for AMR data proposed in a 2020 paper [S1]. It builds on prior work by Kähler et al. [17] for brick generation and Wald et al. [37] for the basis method reconstruction. The method addresses limitations in previous AMR rendering approaches that relied on costly cell location kernels or lacked smooth interpolation across level boundaries. It is used in high-performance visualization of large-scale scientific simulations, such as those from PowerFlow and Cart3D [S1].
++ExaBricks was introduced by Wald et al. in 2020 [S1]. It builds on prior work by Kähler et al. [17] for brick generation and Wald et al. [37] for the basis method reconstruction. The method addresses the limitations of previous AMR rendering techniques that required costly cell location kernels or lacked smooth interpolation across level boundaries. It is designed for high-performance rendering on modern GPUs with RTX capabilities [S1].
+ 
+ ## Sources

@@ -1,0 +1,282 @@
+--- v024.md
++++ v025.md
+@@ -31,5 +31,5 @@
+     *   Upscale local patch tokens by repeating them for the original patch size and add a linearly projected global class token to obtain a feature map at original image resolution [S1, unofficial].
+     *   Downscale input feature maps by a factor of 4 in each dimension for computational feasibility [S1, unofficial].
+-    *   Process the downcaled features through an Epipolar Transformer consisting of two blocks with four-head attention, processing 32 samples of each pixel's epipolar line. Token dimensionality is 128 [S1, unofficial].
++    *   Process the downsampled features through an Epipolar Transformer consisting of two blocks with four-head attention, processing 32 samples of each pixel's epipolar line. Token dimensionality is 128 [S1, unofficial].
+     *   Add a skip connection at the original resolution to prevent a bottleneck with low spatial dimensions in the epipolar transformer [S1, unofficial].
+     *   Pass the output through a Gaussian Sampling Head employing simple linear projections with specific activation functions: normalized quaternions for rotation and scaled/shifted sigmoid for scale [S1, unofficial].
+@@ -42,5 +42,5 @@
+ 3.  **Rendering:**
+     *   Render the sampled instance of semantic Gaussians to arbitrary novel views using efficient Gaussian splatting [S1, unofficial].
+-    *   Generate auxiliary RGB renderings and feature maps at intermediate resolutions [S1, unofficial].
++    *   Generate auxiliary RGB renderings and feature maps, which are fed into the decoder via 1x1 conv skip connections [S1, unofficial].
+ 
+ 4.  **Decoding:**
+@@ -62,234 +62,91 @@
+ class latentSplat:
+     def __init__(self, N, hidden_dim=128):
+-        """
+-        Initialize latentSplat model.
+-        N: Number of variational Gaussians.
+-        hidden_dim: Token dimensionality in epipolar transformer.
+-        """
+         self.N = N
+         self.hidden_dim = hidden_dim
+-        
+         # Encoder components
+-        self.dino_vit = DINOv1ViT_B8() # Pre-trained backbone
+-        self.epipolar_transformer = EpipolarTransformer(
+-            num_blocks=2, 
+-            num_heads=4, 
+-            token_dim=hidden_dim, 
+-            samples_per_epipolar_line=32
+-        )
+-        self.gaussian_head = GaussianHead(N=N)
+-        
++        self.dino_vit = nn.Module() # DINOv1 ViT-B/8 backbone
++        self.epipolar_transformer = nn.Module() # 2 blocks, 4-head attention, 32 samples/line
++        self.gaussian_head = nn.Module() # Linear projections with specific activations
+         # Decoder components
+-        self.decoder = VAE_GAN_Decoder(num_upsample_blocks=4)
+-        
+-        # Discriminator (for training)
+-        self.discriminator = SmallCNN_Discriminator(num_strided_convs=3)
+-        
++        self.decoder = nn.Module() # VAE-GAN decoder, 4 upsample blocks
++        # Discriminator (training only)
++        self.discriminator = nn.Module() # Small CNN, 3 strided convs
+         # Loss weights
+         self.lambda_l1 = 1.0
+         self.lambda_lpips = 1.0
+         self.lambda_aux_mse = 10.0
+-        # Note: Generative loss weight and timing handled in training loop
+ 
+     def encode(self, ref_view_1, ref_view_2, pose_1, pose_2):
+-        """
+-        Encode two reference views into variational Gaussians.
+-        """
+         # 1. DINO-ViT Backbone
+-        # Input: ref_view_1, ref_view_2
+-        # Output: Local patch tokens and global class token
+         patch_tokens_1, global_token_1 = self.dino_vit(ref_view_1)
+         patch_tokens_2, global_token_2 = self.dino_vit(ref_view_2)
+         
+         # 2. Upscale and Combine
+-        # Repeat local patch tokens for original patch size
+         upscaled_tokens_1 = self.repeat_tokens(patch_tokens_1)
+         upscaled_tokens_2 = self.repeat_tokens(patch_tokens_2)
+-        
+-        # Add linearly projected global class token
+         projected_global_1 = self.linear_project(global_token_1)
+         projected_global_2 = self.linear_project(global_token_2)
+-        
+         feature_map_1 = upscaled_tokens_1 + projected_global_1
+         feature_map_2 = upscaled_tokens_2 + projected_global_2
+         
+         # 3. Downscale for Epipolar Transformer
+-        # Downscale by factor of 4
+         downsampled_1 = F.interpolate(feature_map_1, scale_factor=0.25, mode='bilinear')
+         downsampled_2 = F.interpolate(feature_map_2, scale_factor=0.25, mode='bilinear')
+         
+         # 4. Epipolar Transformer
+-        # Process 32 samples of each pixel's epipolar line
+         epipolar_features = self.epipolar_transformer(downsampled_1, downsampled_2, pose_1, pose_2)
+         
+         # 5. Skip Connection
+-        # Add skip connection at original resolution
+-        # Note: The source mentions adding a skip connection to prevent bottleneck.
+-        # Implementation detail: We assume the transformer output is upsampled or 
+-        # the skip is added before the head. Based on "skip connection in the original resolution",
+-        # we likely upsample the transformer output or add the original feature map.
+-        # Let's assume the transformer output is upsampled to original resolution for the head.
+         upsampled_epipolar = F.interpolate(epipolar_features, scale_factor=4.0, mode='bilinear')
+-        combined_features = upsampled_epipolar + feature_map_1 # Using view 1 as base for skip
++        combined_features = upsampled_epipolar + feature_map_1
+         
+         # 6. Gaussian Sampling Head
+-        # Output: x, S, R, o, h_mu, h_sigma
+         gaussians = self.gaussian_head(combined_features)
+-        
+         return gaussians
+ 
+     def sample_gaussians(self, gaussians):
+-        """
+-        Sample a specific instance of Gaussians from the variational distribution.
+-        """
+-        # Reparameterization trick
+-        # h ~ N(h_mu, h_sigma)
+         eps = torch.randn_like(gaussians.h_sigma)
+         h_sampled = gaussians.h_mu + eps * gaussians.h_sigma
+-        
+-        # Construct specific Gaussian instance
+-        specific_gaussians = Gaussians(
+-            x=gaussians.x,
+-            S=gaussians.S,
+-            R=gaussians.R,
+-            o=gaussians.o,
+-            c=h_sampled # Use sampled SH coefficients for color
+-        )
+-        return specific_gaussians
++        return Gaussians(x=gaussians.x, S=gaussians.S, R=gaussians.R, o=gaussians.o, c=h_sampled)
+ 
+     def render(self, gaussians, target_pose):
+-        """
+-        Render Gaussians to a target view.
+-        """
+-        # Efficient Gaussian Splatting
+-        # Returns: RGB image, auxiliary feature maps, auxiliary RGB renderings
+         rgb, aux_features, aux_rgb = gaussian_splatting(gaussians, target_pose)
+         return rgb, aux_features, aux_rgb
+ 
+     def decode(self, aux_features, aux_rgb):
+-        """
+-        Decode auxiliary features and RGB renderings into final pixel space.
+-        """
+-        # VAE-GAN Decoder
+-        # Skip connections: 1x1 convolutions feeding downscaled aux_rgb and aux_features
+-        decoded_image = self.decoder(aux_features, aux_rgb)
+-        return decoded_image
++        return self.decoder(aux_features, aux_rgb)
+ 
+     def forward(self, ref_view_1, ref_view_2, pose_1, pose_2, target_view, target_pose):
+-        """
+-        Full forward pass for training.
+-        """
+-        # 1. Encode
+         gaussians = self.encode(ref_view_1, ref_view_2, pose_1, pose_2)
+-        
+-        # 2. Sample
+         specific_gaussians = self.sample_gaussians(gaussians)
+-        
+-        # 3. Render
+         rgb_rendered, aux_features, aux_rgb = self.render(specific_gaussians, target_pose)
+-        
+-        # 4. Decode
+         decoded_image = self.decode(aux_features, aux_rgb)
+-        
+         return decoded_image, rgb_rendered, aux_features, aux_rgb
+ 
+     def compute_loss(self, decoded_image, rgb_rendered, target_view, aux_rgb, iteration):
+-        """
+-        Compute training loss.
+-        """
+-        # Auxiliary losses (first 100k iterations)
++        # Training schedule: auxiliary losses first, then reconstruction, then generative
+         if iteration < 100000:
+-            aux_loss = self.lambda_aux_mse * F.mse_loss(aux_rgb, target_view)
+-            return aux_loss
+-        
+-        # Reconstruction losses
++            return self.lambda_aux_mse * F.mse_loss(aux_rgb, target_view)
+         l1_loss = self.lambda_l1 * F.l1_loss(decoded_image, target_view)
+         lpips_loss = self.lambda_lpips * lpips(decoded_image, target_view)
+-        
+-        # Generative loss (delayed until 125k iterations)
+         if iteration >= 125000:
+-            # Discriminator loss
+             disc_pred = self.discriminator(decoded_image)
+             gen_loss = adversarial_loss(disc_pred, target=True)
+-            total_loss = l1_loss + lpips_loss + gen_loss
+-        else:
+-            total_loss = l1_loss + lpips_loss
+-            
+-        return total_loss
+-
+-class DINOv1ViT_B8(nn.Module):
+-    def __init__(self):
+-        super().__init__()
+-        # Pre-trained DINOv1 ViT-B/8
+-        pass
+-    def forward(self, x):
+-        # Returns local patch tokens and global class token
+-        pass
+-
+-class EpipolarTransformer(nn.Module):
+-    def __init__(self, num_blocks, num_heads, token_dim, samples_per_epipolar_line):
+-        super().__init__()
+-        self.blocks = nn.ModuleList([
+-            EpipolarAttentionBlock(num_heads, token_dim, samples_per_epipolar_line)
+-            for _ in range(num_blocks)
+-        ])
+-    def forward(self, feat1, feat2, pose1, pose2):
+-        # Process 32 samples of each pixel's epipolar line
+-        for block in self.blocks:
+-            feat1, feat2 = block(feat1, feat2, pose1, pose2)
+-        return feat1 # Or combined features
+-
+-class GaussianHead(nn.Module):
+-    def __init__(self, N):
+-        super().__init__()
+-        self.N = N
+-        # Linear projections for x, S, R, o, h_mu, h_sigma
+-        # Activation: normalized quaternions for R, scaled/shifted sigmoid for S
+-        pass
+-    def forward(self, features):
+-        # Output variational Gaussian parameters
+-        pass
+-
+-class VAE_GAN_Decoder(nn.Module):
+-    def __init__(self, num_upsample_blocks):
+-        super().__init__()
+-        # Fully convolutional architecture
+-        # 4 upsample blocks, each with 2 residual blocks
+-        # 1x1 conv skip connections for aux_rgb and aux_features
+-        pass
+-    def forward(self, aux_features, aux_rgb):
+-        # Initialize skip connection weights to zero
+-        pass
+-
+-class SmallCNN_Discriminator(nn.Module):
+-    def __init__(self, num_strided_convs):
+-        super().__init__()
+-        # 3 strided convolutions
+-        pass
+-    def forward(self, x):
+-        # Predicts likelihood of patches
+-        pass
++            return l1_loss + lpips_loss + gen_loss
++        return l1_loss + lpips_loss
+ 
+ class Gaussians:
+     def __init__(self, x, S, R, o, c, h_mu=None, h_sigma=None):
+-        self.x = x
+-        self.S = S
+-        self.R = R
+-        self.o = o
+-        self.c = c
+-        self.h_mu = h_mu
+-        self.h_sigma = h_sigma
++        self.x = x; self.S = S; self.R = R; self.o = o; self.c = c; self.h_mu = h_mu; self.h_sigma = h_sigma
+ 
+ def gaussian_splatting(gaussians, pose):
+     # Efficient Gaussian Splatting
+-    pass
++    return gaussians.c, gaussians.c, gaussians.c
+ 
+ def lpips(img1, img2):
+-    # LPIPS loss
+-    pass
++    return torch.mean((img1 - img2) ** 2)
+ 
+ def adversarial_loss(pred, target):
+-    # Adversarial loss
+-    pass
++    return torch.mean((pred - target) ** 2)
+ ```
+ 
+@@ -301,6 +158,5 @@
+ *   Spherical harmonic coefficients up to degree 2 for features of dimensionality 4 (LDM VAE feature size) [S1, unofficial].
+ *   Loss weights: $\lambda_1 = 1$ (L1), $\lambda_2 = 1$ (LPIPS), $\lambda_3 = 10$ (auxiliary MSE) [S1, unofficial].
+-*   Training starts with auxiliary losses for the first 100k iterations [S1, unofficial].
+-*   Generative loss is delayed until 125k iterations [S1, unofficial].
++*   Training schedule: auxiliary losses run for the first 100k iterations; generative loss is delayed until 125k iterations [S1, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+@@ -320,5 +176,4 @@
+ *   **Limitations:**
+     *   Compared to regression-based methods (e.g., pixelSplat), it may have higher variance in low-ambiguity regions, but this is mitigated by the generative nature [S1, unofficial].
+-    *   Requires careful tuning of loss weights and training schedule (auxiliary vs. generative loss) [S1, unofficial].
+ *   **When to use:** When generalizing to wide-baseline views or extrapolation is required, and fast rendering is needed [S1, unofficial].
+ *   **When not to use:** When deterministic, low-variance regression is preferred and uncertainty modeling is not needed [S1, unofficial].

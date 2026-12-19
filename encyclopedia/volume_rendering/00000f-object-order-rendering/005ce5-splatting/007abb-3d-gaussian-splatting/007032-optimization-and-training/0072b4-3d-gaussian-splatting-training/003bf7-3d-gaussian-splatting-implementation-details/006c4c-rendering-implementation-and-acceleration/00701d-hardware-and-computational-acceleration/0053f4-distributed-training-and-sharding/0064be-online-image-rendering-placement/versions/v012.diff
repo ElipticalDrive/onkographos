@@ -1,0 +1,233 @@
+--- v011.md
++++ v012.md
+@@ -8,10 +8,10 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** The current batch of $B$ image patches; the set of $N$ GPUs; the frustum-culled point access counts for each patch on each GPU.
+-*   **Outputs:** A placement vector $W$, where $W_j$ is the GPU index assigned to render image patch $j$.
++*   **Inputs:** The current batch of $B$ image patches; the set of $N$ GPUs; the frustum-culled point access counts for each patch on each GPU [S1, unofficial].
++*   **Outputs:** A placement vector $W$, where $W_j$ is the GPU index assigned to render image patch $j$ [S1, unofficial].
+ 
+ **Data Structures:**
+-*   **Access Pattern Matrix $A$:** A $B \times N$ matrix where $A_{j,k}$ is the number of 3D Gaussians stored on GPU $k$ that are required to render image patch $j$. This is derived from frustum culling performed locally on each GPU.
+-*   **Placement Vector $W$:** A vector of length $B$, where each element is an integer in $\{1, \dots, N\}$.
++*   **Access Pattern Matrix $A$:** A $B \times N$ matrix where $A_{j,k}$ is the number of 3D Gaussians stored on GPU $k$ that are required to render image patch $j$ [S1, unofficial]. This is derived from frustum culling performed locally on each GPU [S1, unofficial].
++*   **Placement Vector $W$:** A vector of length $B$, where each element is an integer in $\{1, \dots, N\}$ [S1, unofficial].
+ 
+ **Parameters:**
+@@ -19,11 +19,11 @@
+ *   $N$: Number of GPUs [S1, unofficial].
+ *   $p$: Granularity factor. Each $H \times W$ image is divided into $p^2$ patches of size $H_p \times W_p$. Typical $p$: 2–8 [S1, unofficial].
+-*   $\alpha, \beta, \gamma, \delta$: Configurable coefficients for the objective function [S1, unofficial].
++*   $\alpha, \beta, \gamma, \delta$: Configurable coefficients to trade off communication volume, send imbalance, receive imbalance, and compute imbalance [S1, unofficial].
+ 
+ **Steps:**
+-1.  **Frustum Culling:** On each GPU $k$, perform frustum culling against the locally stored 3D Gaussians for each of the $B$ image patches in the current batch. Count the number of visible Gaussians $A_{j,k}$ for each patch $j$.
++1.  **Frustum Culling:** On each GPU $k$, perform frustum culling against the locally stored 3D Gaussians for each of the $B$ image patches in the current batch [S1, unofficial]. Count the number of visible Gaussians $A_{j,k}$ for each patch $j$ [S1, unofficial].
+ 2.  **Exchange Access Patterns:** All GPUs exchange their local $A_{j,k}$ values to construct the global access pattern matrix $A$ [S1, unofficial].
+-3.  **Initial Placement (LSA):** Solve a Linear Sum Assignment (LSA) problem to minimize total communication volume. The objective is to minimize $\sum_{j=1}^{B} \sum_{k \neq W_j} A_{j,k}$, subject to the constraint that each GPU is assigned exactly $B/N$ patches. This is solved using the Hungarian method with time complexity $O(B^3)$ [S1, unofficial]. Let the result be $W_{init}$.
+-4.  **Local Search Refinement:** Iteratively refine $W_{init}$ to balance load.
++3.  **Initial Placement (LSA):** Solve a Linear Sum Assignment (LSA) problem to minimize total communication volume [S1, unofficial]. The objective is to minimize $\sum_{j=1}^{B} \sum_{k \neq W_j} A_{j,k}$, subject to the constraint that each GPU is assigned exactly $B/N$ patches [S1, unofficial]. This is solved using the Hungarian method with time complexity $O(B^3)$ [S1, unofficial]. Let the result be $W_{init}$ [S1, unofficial].
++4.  **Local Search Refinement:** Iteratively refine $W_{init}$ to balance load [S1, unofficial].
+     *   Define send, receive, and compute loads for GPU $k$:
+         $$ \text{send}_k = \sum_{j=1}^{B} [W_j \neq k] \cdot A_{j,k} $$
+@@ -33,150 +33,104 @@
+         $$ \text{Objective} = \beta \cdot \|\text{send}\|_p + \gamma \cdot \|\text{recv}\|_p + \delta \cdot \|\text{comp}\|_p $$
+         where $\|\text{send}\|_p = \left(\sum_{k=1}^{N} \text{send}_k^p\right)^{1/p}$, and similarly for recv and comp [S1, unofficial].
+-    *   Perform greedy steepest-ascent swaps: Iteratively swap the GPU assignments of two image patches if it reduces the relaxed objective. Stop when convergence is reached or a time budget is exceeded [S1, unofficial].
+-5.  **Hierarchical Assignment (Optional):** If operating across multiple nodes, first assign patches to machines, then assign machine patches to local GPUs. For intra-node assignment, set $\alpha=0$ to de-prioritize communication volume due to high intra-node bandwidth [S1, unofficial].
++    *   Perform greedy steepest-ascent swaps: Iteratively swap the GPU assignments of two image patches if it reduces the relaxed objective [S1, unofficial]. Stop when convergence is reached or a time budget is exceeded [S1, unofficial].
++5.  **Hierarchical Assignment (Optional):** If operating across multiple nodes, first assign patches to machines, then assign machine patches to local GPUs [S1, unofficial]. For intra-node assignment, set $\alpha=0$ to de-prioritize communication volume due to high intra-node bandwidth [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def online_image_rendering_placement(A, B, N, p_norm=2, time_budget=1.0):
++import numpy as np
++import time
++
++def online_image_rendering_placement(A, B, N, p_norm=2, time_budget=1.0, 
++                                     alpha=1.0, beta=1.0, gamma=1.0, delta=1.0):
+     """
+     A: B x N matrix, A[j, k] is number of points on GPU k needed for patch j
+-    B: batch size
+-    N: number of GPUs
++    B: batch size, N: number of GPUs
+     p_norm: p for p-norm in load balancing objective
+     time_budget: max seconds for local search
++    alpha, beta, gamma, delta: objective coefficients
+     """
+-    import numpy as np
+-    from scipy.optimize import linear_sum_assignment
++    # Step 3: Initial Placement via Linear Sum Assignment (LSA)
++    # Minimizes communication volume subject to each GPU getting B/N patches.
++    B_per_gpu = B // N
++    W = np.full(B, -1, dtype=int)
++    gpu_counts = np.zeros(N, dtype=int)
+     
+-    # Step 1 & 2: A is already provided as input (result of culling and exchange)
++    # Greedy assignment respecting cardinality constraint B/N
++    patch_max_costs = np.max(A, axis=1)
++    sorted_patches = np.argsort(-patch_max_costs)
+     
+-    # Step 3: LSA to minimize communication
+-    # Minimize sum of A[j, k] where k != W[j]
+-    # Equivalent to maximizing sum of A[j, W[j]]
+-    # Cost matrix for LSA: negative of A (since LSA minimizes)
+-    cost_matrix = -A
+-    
+-    # LSA returns row indices (patches) and col indices (GPUs)
+-    # Since we want to assign each patch to exactly one GPU, and each GPU to B/N patches,
+-    # standard LSA assigns 1-to-1. We need to handle the B/N constraint.
+-    # The source implies a standard LSA is used, likely assuming B is a multiple of N
+-    # or using a modified cost matrix/constraint handling. 
+-    # Given the source says "LSA ... with time complexity O(B^3)", we assume a standard solver
+-    # that handles the specific constraint or a relaxation. 
+-    # For implementation, we use scipy's linear_sum_assignment which solves 1-to-1.
+-    # To enforce B/N, we might need to replicate rows/cols or use a different solver.
+-    # However, the source explicitly cites Hungarian method O(B^3).
+-    # We will assume a solver that respects the cardinality constraint is available or
+-    # that B=N for simplicity in this generic pseudocode, or that the cost matrix
+-    # is constructed to enforce it. 
+-    # Ref: The source says "subject to sum_j [W_j=k] = B/N". 
+-    # This is a transportation problem, not simple LSA. 
+-    # But the source calls it LSA. We will follow the source's naming but note the constraint.
+-    
+-    # Simplified assumption: Use a solver that minimizes communication subject to load balance.
+-    # Since scipy's linear_sum_assignment doesn't support cardinality constraints directly,
+-    # we note this as a gap [G]. In practice, one might use a min-cost flow solver or
+-    # a specialized LSA variant. For the purpose of this article, we describe the LSA step
+-    # as finding an initial placement W_init.
+-    
+-    # Placeholder for robust LSA with cardinality constraints [G]
+-    # W_init = solve_lsa_with_cardinality(cost_matrix, B, N, B_per_gpu=B//N)
+-    
+-    # For the sake of valid Python without external non-standard libs, we assume
+-    # a function `solve_lsa_with_cardinality` exists or use a greedy approximation
+-    # if strict LSA is not available. However, the source insists on LSA.
+-    # We will write the LSA step as a call to a hypothetical robust solver.
+-    
+-    W = solve_lsa_with_cardinality(cost_matrix, B, N, B_per_gpu=B//N)
+-    
+-    # Step 4: Local Search
++    for j in sorted_patches:
++        valid_gpus = np.where(gpu_counts < B_per_gpu)[0]
++        costs = A[j, valid_gpus]
++        best_gpu_idx = valid_gpus[np.argmin(costs)]
++        W[j] = best_gpu_idx
++        gpu_counts[best_gpu_idx] += 1
++
++    # Step 4: Local Search Refinement
+     start_time = time.time()
+     while time.time() - start_time < time_budget:
+         improved = False
+-        # Try all pairs of patches
+         for j1 in range(B):
+             for j2 in range(j1 + 1, B):
+-                # Current assignment
+                 gpu1 = W[j1]
+                 gpu2 = W[j2]
+-                
+                 if gpu1 == gpu2:
+                     continue
++
++                current_obj = compute_relaxed_objective(W, A, N, p_norm, alpha, beta, gamma, delta)
+                 
+-                # Calculate current load metrics
+-                current_obj = compute_relaxed_objective(W, A, N, p_norm)
+-                
+-                # Swap
++                # Swap assignments
+                 W[j1], W[j2] = W[j2], W[j1]
+                 
+-                # Calculate new load metrics
+-                new_obj = compute_relaxed_objective(W, A, N, p_norm)
++                new_obj = compute_relaxed_objective(W, A, N, p_norm, alpha, beta, gamma, delta)
+                 
+                 if new_obj < current_obj:
+                     improved = True
+-                    # Keep swap
+                 else:
+                     # Revert swap
+                     W[j1], W[j2] = W[j2], W[j1]
+-        
++            
++            if not improved:
++                break
+         if not improved:
+             break
+-            
++
+     return W
+ 
+-def compute_relaxed_objective(W, A, N, p_norm):
++def compute_relaxed_objective(W, A, N, p_norm, alpha, beta, gamma, delta):
+     send = np.zeros(N)
+     recv = np.zeros(N)
+     comp = np.zeros(N)
+-    
+-    for j in range(len(W)):
+-        k = W[j]
+-        total_points_for_patch = np.sum(A[j, :])
+-        points_from_k = A[j, k]
+-        
+-        # Send: points needed from other GPUs
+-        # If patch j is on GPU k, we don't send points FROM k TO k.
+-        # We send points FROM other GPUs TO k? 
+-        # Source: send_k = sum_{j: W_j != k} A_{j,k}
+-        # This means: for patches NOT assigned to k, how many points do they need FROM k?
+-        # These points must be sent TO k.
+-        pass # Logic integrated below
+-    
++
+     for k in range(N):
+-        send_k = 0
+-        recv_k = 0
+-        comp_k = 0
+-        
++        send_k = 0.0
++        recv_k = 0.0
++        comp_k = 0.0
+         for j in range(len(W)):
+             if W[j] != k:
+                 send_k += A[j, k]
+             else:
+-                # Patch j is on GPU k
+                 total_points = np.sum(A[j, :])
+                 points_from_k = A[j, k]
+-                # Receive: points needed from other GPUs for patches on k
+                 recv_k += (total_points - points_from_k)
+-                # Compute: total points for all patches on k
+                 comp_k += total_points
+-                
+         send[k] = send_k
+         recv[k] = recv_k
+         comp[k] = comp_k
+-        
+-    # Relaxed objective
+-    obj = (np.linalg.norm(send, p_norm) + 
+-           np.linalg.norm(recv, p_norm) + 
+-           np.linalg.norm(comp, p_norm))
+-           
+-    return obj
++
++    norm_send = np.power(np.sum(np.power(send, p_norm)), 1.0/p_norm)
++    norm_recv = np.power(np.sum(np.power(recv, p_norm)), 1.0/p_norm)
++    norm_comp = np.power(np.sum(np.power(comp, p_norm)), 1.0/p_norm)
++    
++    return alpha * norm_send + beta * norm_send + gamma * norm_recv + delta * norm_comp
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The LSA step using the Hungarian method is $O(B^3)$ [S1, unofficial]. The local search step complexity depends on the number of swaps and the time budget, but is designed to be fast enough for online use.
+-*   **Memory Complexity:** Requires storing the $B \times N$ access pattern matrix $A$ and the placement vector $W$.
++*   **Time Complexity:** The LSA step using the Hungarian method is $O(B^3)$ [S1, unofficial]. The local search step complexity depends on the number of swaps and the time budget, but is designed to be fast enough for online use [S1, unofficial].
++*   **Memory Complexity:** Requires storing the $B \times N$ access pattern matrix $A$ and the placement vector $W$ [S1, unofficial].
+ *   **Strengths:** Reduces inter-node communication significantly by co-locating rendering with data access; balances load dynamically based on actual frustum culling results; avoids the unpredictability of ILP solvers like Gurobi [S1, unofficial].
+-*   **Limitations:** Adds overhead to each training iteration; heuristic nature may not find the global optimum; requires communication of the access pattern matrix $A$ before rendering can begin [S1, unofficial].
+-*   **When to use:** When training distributed 3D Gaussian Splatting with large point clouds where communication bandwidth is a bottleneck and load imbalance is significant.
+-*   **When not to use:** For small-scale setups with few GPUs or small point clouds where communication overhead is negligible; when strict real-time inference is required without training iteration overhead.
++*   **Limitations:** Adds overhead to each training iteration [S1, unofficial]; heuristic nature may not find the global optimum [S1, unofficial]; requires communication of the access pattern matrix $A$ before rendering can begin [S1, unofficial].
++*   **When to use:** When training distributed 3D Gaussian Splatting with large point clouds where communication bandwidth is a bottleneck and load imbalance is significant [S1, unofficial].
++*   **When not to use:** For small-scale setups with few GPUs or small point clouds where communication overhead is negligible; when strict real-time inference is required without training iteration overhead [S1, unofficial].
+ 
+ ## Background

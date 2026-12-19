@@ -1,0 +1,258 @@
+--- v007.md
++++ v008.md
+@@ -1,108 +1,137 @@
+ # Mipmap Generation
++
+ Also called: 3D Texture Mipmap Generation, Compute Shader Mipmap Generation, Volume Mipmapping
++
+ ## Overview
+-Mipmap generation creates a hierarchy of downscaled volume data representations to enable multi-resolution rendering and faster traversal [S2, unofficial]. It solves the problem of aliasing and performance degradation when viewing high-resolution volumes from a distance or at varying scales [S4, unofficial]. It sets itself apart from siblings like [VoxelGrid Down Sample](1014-voxelgrid-down-sample.md) by explicitly managing the creation of a full mip-chain via compute shaders or specific filtering modes rather than simple grid reduction, and differs from [Streaming MIP Implementation (Basic)](1803-streaming-mip-implementation-basic.md) by focusing on the static generation of the hierarchy rather than the streaming of levels [G].
++Mipmap generation creates a hierarchy of downscaled volume data representations to enable multi-resolution rendering and faster traversal [S2, unofficial]. It solves the problem of high-frequency aliasing and performance bottlenecks in ray-marching or cone-tracing algorithms by providing pre-integrated lighting and density data at multiple resolutions [S1, unofficial][S5, unofficial]. Unlike simple nearest-neighbor sampling, it provides continuous interpolation across spatial dimensions and LOD levels, and unlike pure downsampling, it actively manages the transition between levels to prevent visible seams [S1, S2, unofficial]. It sets itself apart from siblings like [VoxelGrid Down Sample](1014-voxelgrid-down-sample.md) by explicitly managing the transition from specific memory layouts (such as clipmap layers or display buffers) to a linear mipmap array, often requiring intermediate textures to avoid read-write conflicts [S2, unofficial].
++
+ ## How it works
+ **Inputs and Outputs:**
+-- Input: A base 3D texture (Level 0) containing the original volume data [S2, unofficial].
+-- Output: A mip-chain of 3D textures where each subsequent level has reduced spatial dimensions [S2, unofficial].
++*   **Input:** A base volume texture (Level 0) with dimensions $N_0 \times N_0 \times N_0$ (typically power-of-two).
++*   **Output:** A mipmap chain where Level $n$ has dimensions $\lfloor N_0 / 2^n \rfloor \times \lfloor N_0 / 2^n \rfloor \times \lfloor N_0 / 2^n \rfloor$.
+ 
+ **Data Structures:**
+-The mipmap levels are managed via a `MipmapLevel` structure [S2, unofficial]:
+-- `sizeX_`, `sizeY_`, `sizeZ_`: Integer dimensions of the current level [S2, unofficial].
+-- `dataCpu_`: Pointer to CPU-side memory [S2, unofficial].
+-- `dataGpu_`: Pointer to CUDA/GPU array memory [S2, unofficial].
+-- `dataTex_`: CUDA texture object handle [S2, unofficial].
+-- `cpuDataCounter_`, `gpuDataCounter_`: Usage counters for synchronization [S2, unofficial].
+-- `parent_`: Reference to the parent Volume object [S2, unofficial].
++The mipmap level is managed via a structure containing:
++*   `sizeX_`, `sizeY_`, `sizeZ_`: Integer dimensions of the current level.
++*   `dataCpu_`: Pointer to CPU-side data.
++*   `dataGpu_`: CUDA array or GPU buffer handle.
++*   `dataTex_`: CUDA texture object or GPU texture reference.
++*   `cpuDataCounter_`, `gpuDataCounter_`: Usage counters for synchronization.
++*   `parent_`: Reference to the parent Volume object [S2, unofficial].
+ 
+ **Parameters:**
+-- `MipmapFilterMode::AVERAGE`: Applies average filtering when generating the mipmap level [S2, unofficial].
+-- `MipmapFilterMode::HALTON`: Uses Halton sampling to select voxels when generating the mipmap level [S2, unofficial].
+-- Level scaling: Level 0 is the original data [S2, unofficial]. Level 1 is 2x downsampling, level 2 is 3x downsampling, and level $n$ is $(n+1)$x downsampling [S2, unofficial].
++*   **Filter Mode:**
++    *   `AVERAGE`: Applies average filtering (box filter) when generating the mipmap level [S2, unofficial].
++    *   `HALTON`: Uses Halton sampling to select voxels when generating the mipmap level [S2, unofficial].
++*   **WebGPU Specific:**
++    *   `UNFILTERABLE`: Boolean define to switch between sampler-based filtering and `textureLoad`-based averaging for formats like `RGBA32F` on devices lacking `float32-filterable` capability [S5, unofficial].
+ 
+ **Algorithm Steps:**
+-1. Initialize `current_dimension` to the grid resolution and `mip_level` to 0 [S1, unofficial].
+-2. Loop while `current_dimension` is greater than or equal to 1 [S1, unofficial].
+-3. Check if the next mipmap level already exists using `mipmapCheckOrCreate` before creating it [S2, unofficial].
+-4. Bind each 3D texture face as a write-only image texture at the next mip level using RGBA8 format [S1, unofficial].
+-5. Dispatch compute work groups sized to $\lceil \text{current\_dimension} / 8 \rceil$ in all three dimensions [S1, unofficial].
+-6. Inside the compute shader, calculate the global thread ID, determine source coordinates in the parent level based on the filter mode, and write the computed value to the target image at the current mip level [G].
+-7. Insert memory barriers for texture fetch and shader image access [S1, unofficial].
+-8. Increment `mip_level` and halve the `current_dimension` for the next iteration [S1, unofficial].
++1.  **Initialization:** Set `current_dim` to the base resolution $N_0$ and `mip_level` to 0.
++2.  **Loop Condition:** While `current_dim` $\ge 1$:
++    3.  **Check Existence:** Verify if the current `mip_level` texture exists using `mipmapCheckOrCreate`. If it does not exist, allocate it with the appropriate format (e.g., RGBA8) [S2, unofficial].
++    4.  **Dispatch Compute:**
++        *   Bind the texture at `mip_level - 1` as a read-only image.
++        *   Bind the texture at `mip_level` as a write-only image.
++        *   Dispatch a compute shader with work group size $8 \times 8 \times 8$.
++        *   Number of work groups: $\lceil \text{current\_dim} / 8 \rceil$ in each dimension [S1, unofficial].
++    5.  **Filtering Logic (Compute Shader):**
++        *   For each output voxel at $(x, y, z)$ in the current level, determine the corresponding region in the previous level.
++        *   **Average Mode:** Sample the 8 neighboring voxels from the previous level (forming a $2 \times 2 \times 2$ block) and compute their arithmetic mean [S3, unofficial][S5, unofficial].
++        *   **Halton Mode:** Use Halton sequence sampling to select representative voxels from the previous level region [S2, unofficial].
++        *   **WebGPU Unfilterable Fallback:** If the format is unfilterable (e.g., 32-bit float), use `textureLoad` to read the 8 texels directly and average them, avoiding standard sampler filtering which would cause invalid commands [S5, unofficial].
++    6.  **Synchronization:** Insert memory barriers to ensure texture fetch completion and shader image access validity [S1, unofficial].
++    7.  **Iteration:** Increment `mip_level` by 1. Update `current_dim` to $\lfloor \text{current\_dim} / 2 \rfloor$ [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def generate_mip_chain(base_volume, filter_mode="AVERAGE"):
+-    current_dim = base_volume.size  # Assumes cubic volume for simplicity
++def generate_mipmap_chain(base_texture, filter_mode=AVERAGE):
++    """
++    Generates a mipmap chain for a 3D volume texture.
++    """
++    current_dim = base_texture.width
+     mip_level = 0
+     
++    # Ensure Level 0 exists
++    if not base_texture.has_mip_level(0):
++        base_texture.allocate_mip_level(0)
++        
+     while current_dim >= 1:
+-        # Check if next level exists, create if not [S2, unofficial]
+-        # Implementation detail not given in sources [G]
+-        if not level_exists(mip_level + 1):
+-            create_mipmap_level(mip_level + 1)
++        next_dim = current_dim // 2
++        
++        # If next_dim is 0, we are done (or handle edge case of dim=1)
++        if next_dim == 0:
++            break
+             
+-        # Bind each 3D texture face as a write-only image texture at the next mip level using RGBA8 format [S1, unofficial]
+-        target_image = get_level_image(mip_level + 1)
++        # Allocate next level if not exists
++        if not base_texture.has_mip_level(mip_level + 1):
++            base_texture.allocate_mip_level(mip_level + 1, next_dim)
++            
++        # Bind textures
++        src_tex = base_texture.get_mip_level(mip_level)
++        dst_tex = base_texture.get_mip_level(mip_level + 1)
+         
+-        # Dispatch compute work groups sized to ceil(current_dim / 8) in all three dimensions [S1, unofficial]
+-        group_size = 8
+-        num_groups = (current_dim + group_size - 1) // group_size
+-        # Launch compute shader [G]
+-        launch_compute_shader(num_groups, num_groups, num_groups, group_size, group_size, group_size)
++        # Dispatch compute shader
++        # Work groups: ceil(current_dim / 8)
++        num_groups_x = (current_dim + 7) // 8
++        num_groups_y = (current_dim + 7) // 8
++        num_groups_z = (current_dim + 7) // 8
+         
+-        # Insert memory barriers for texture fetch and shader image access [S1, unofficial]
+-        insert_memory_barrier()
++        dispatch_compute(
++            shader=get_mipmap_shader(filter_mode),
++            work_groups=(num_groups_x, num_groups_y, num_groups_z),
++            src_image=src_tex,
++            dst_image=dst_tex
++        )
+         
+-        # Increment mip level and halve the current dimension for the next iteration [S1, unofficial]
++        # Memory barrier
++        memory_barrier(IMAGE_ACCESS)
++        
+         mip_level += 1
+-        current_dim = current_dim // 2
++        current_dim = next_dim
+ 
+-def compute_shader_downsample(global_id, parent_level, target_image, filter_mode):
+-    x, y, z = global_id
+-    parent_x = x * 2
+-    parent_y = y * 2
+-    parent_z = z * 2
+-    
+-    if filter_mode == "AVERAGE":
+-        sum_val = 0.0
+-        count = 0
+-        for dx in range(2):
+-            for dy in range(2):
+-                for dz in range(2):
+-                    val = parent_level.sample(parent_x + dx, parent_y + dy, parent_z + dz)
+-                    sum_val += val
+-                    count += 1
+-        result = sum_val / count
+-    elif filter_mode == "HALTON":
+-        # Halton sequence sampling to select voxels [S2, unofficial]
+-        # Standard Halton sequence generation [G]
+-        h = (global_id.x + global_id.y + global_id.z) % 8
+-        sample_offset = (h % 2, (h // 2) % 2, (h // 4) % 2)
+-        result = parent_level.sample(parent_x + sample_offset[0], 
+-                                     parent_y + sample_offset[1], 
+-                                     parent_z + sample_offset[2])
++def get_mipmap_shader(filter_mode):
++    if filter_mode == AVERAGE:
++        return """
++        #version 450
++        layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
++        layout(binding = 0, rgba8) uniform image3D srcTex;
++        layout(binding = 1, rgba8) uniform image3D dstTex;
++        
++        void main() {
++            ivec3 coord = ivec3(gl_GlobalInvocationID);
++            // Map to source: 2x2x2 block
++            ivec3 srcCoord = coord * 2;
++            
++            vec4 sum = vec4(0.0);
++            for (int z = 0; z < 2; z++) {
++                for (int y = 0; y < 2; y++) {
++                    for (int x = 0; x < 2; x++) {
++                        sum += imageLoad(srcTex, srcCoord + ivec3(x, y, z));
++                    }
++                }
++            }
++            imageStore(dstTex, coord, sum / 8.0);
++        }
++        """
++    elif filter_mode == HALTON:
++        # Halton sampling implementation details not fully specified in sources [S2, unofficial]
++        return "TODO: Implement Halton sampling logic"
+     else:
+-        result = parent_level.sample(parent_x, parent_y, parent_z)
+-        
+-    target_image.write(x, y, z, result)
++        raise ValueError("Unknown filter mode")
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-- **Precision:** When using `AVERAGE` filtering, accumulation of floating-point values in large neighborhoods can lead to precision loss. Use higher precision accumulators if necessary [G].
+-- **Boundaries:** Ensure that sampling neighborhoods do not exceed the bounds of the parent texture. Clamp coordinates or handle edge cases explicitly [G].
+-- **Degenerate Input:** If the base volume has dimensions that are not powers of two, standard halving may result in non-integer dimensions. The implementation must handle the final levels carefully, possibly using nearest-neighbor or adaptive box sizes [G].
++*   **Odd Dimensions:** If a source dimension is odd, the $2 \times 2 \times 2$ load block shifts, causing spatial bias in the sampling [S5, unofficial]. This affects float textures specifically when using the unfilterable fallback [S5, unofficial].
++*   **Unfilterable Formats:** 32-bit float formats (`RGBA32F`, `R32F`, `RG32F`) are unfilterable on devices without the `float32-filterable` capability. Using standard filtered sampling causes invalid WebGPU commands and zeroed results [S5, unofficial].
++*   **Read-Write Conflicts:** When transitioning from specific memory layouts (like clipmap layers) to a linear mipmap array, intermediate textures may be required to avoid read-write conflicts during generation [S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Atlas Mipmapping](2639-atlas-mipmapping.md)
+-Atlas Mipmapping addresses the undersampling artifacts that occur when a distant surfel covers few pixels but retains its full-resolution texture tile, causing a single pixel to span multiple texels during a bilinear fetch. It focuses on storage layout optimization for atlases rather than the general generation algorithm.
+-
+-### [Voxel Pre-integration](2956-voxel-pre-integration.md)
+-Voxel Pre-integration is a method to generate mipmaps for a voxelized 3D texture using bilinear filtering to create a volumetric sampling function that yields average color and occlusion for cone tracing. It solves the problem of approximating light from areas of various sizes by sampling a 4D texture (3D space + mip levels) using linear interpolation. It differs from sibling methods like Atlas Mipmapping and GPU 3D Mip Chain Generation by specifically targeting the creation of a "volumetric sampling function" for indirect lighting approximation via cone tracing, rather than general texture compression or shadow volume optimization. Trade-offs include potential inaccuracies in appearance when input voxels are very opaque due to the loss of masking and shadowing effects [G].
++Atlas Mipmapping addresses the undersampling artifacts that occur when a distant surfel covers few pixels but retains its full-resolution texture tile, causing a single pixel to span multiple texels during a bilinear fetch.
+ 
+ ### [Mipmap Filtering](4541-mipmap-filtering.md)
+-Mipmap Filtering is a pre-filtering technique that avoids aliasing artifacts when a projected texture's resolution exceeds the sample resolution, and mitigates block-like discontinuities when the projected resolution is lower than the target resolution. It sets itself apart from its siblings by explicitly managing the transition between different levels of detail in the mip-chain during the sampling phase, whereas [Atlas Mipmapping](2639-atlas-mipmapping.md) focuses on storage layout, [Voxel Pre-integration](2956-voxel-pre-integration.md) on radiative transfer approximation, and [GPU 3D Mip Chain Generation](5067-gpu-3d-mip-chain-generation.md) on the creation process itself [G].
++Mipmap filtering is a pre-filtering technique that avoids aliasing artifacts when a projected texture's resolution exceeds the sample resolution, and mitigates block-like discontinuities when the projected resolution is lower than the target resolution. It solves the problem of visual artifacts caused by mismatched sampling rates between the source data and the rendering resolution by selecting and interpolating from a hierarchy of pre-computed, downsampled data levels. It sets itself apart from simple nearest-neighbor sampling by providing continuous interpolation across spatial dimensions and LOD levels, and from pure downsampling by actively managing the transition between levels to prevent visible seams.
+ 
+ ### [GPU 3D Mip Chain Generation](5067-gpu-3d-mip-chain-generation.md)
+@@ -113,28 +142,32 @@
+ 
+ ### [Voxel Mipmap Generation](12422-voxel-mipmap-generation.md)
+-Voxel Mipmap Generation creates a hierarchy of downsampled voxel representations from a primary volume buffer to enable rendering at varying scales or distances. It differs from [Atlas Mipmapping](2639-atlas-mipmapping.md) by operating on a contiguous 3D voxel grid rather than 2D texture atlases, and from [GPU 3D Mip Chain Generation](5067-gpu-3d-mip-chain-generation.md) by often employing specific compute shader passes or CPU-side accumulation loops for the downsampling step.
++Voxel Mipmap Generation creates a hierarchy of downsampled voxel representations from a primary volume buffer to enable rendering at varying scales or distances. It differs from standard texture downsampling by explicitly managing the transition from specific memory layouts (such as clipmap layers or display buffers) to a linear mipmap array, often requiring intermediate textures to avoid read-write conflicts. Unlike [Adaptive Rendering](18776-adaptive-rendering.md) which uses coarse data for masking, or [JPEG-Clear for 3D voxmaps](20067-jpeg-clear-for-3d-voxmaps.md) which stores difference files, this method relies on fixed geometric downsampling across levels.
+ 
+ ### [Clipmap Voxel Storage with Mipmap Generation](13504-clipmap-voxel-storage-with-mipmap-generation.md)
+-This method implements a voxel storage structure using clipmaps that generates mipmaps for inner clipmaps and the largest clipmap via compute shaders, copying regions between textures to handle axis-aligned downsampling. It differs from standard 3D mipmap chains by organizing data into a clipmap layout (concentric rings or layers) and using explicit region copies for downsampling rather than recursive texture sampling, which optimizes memory locality for view-dependent rendering.
++A voxel storage structure using clipmaps that generates mipmaps for inner clipmaps and the largest clipmap via compute shaders, copying regions between textures to handle axis-aligned downsampling.
++
++### [3D Volume Mipmap Generation (Compute Shader)](19092-3d-volume-mipmap-generation-compute-shader.md)
++This method generates a mipmap chain for a 3D voxel texture by applying a 2x2x2 box filter (averaging 8 adjacent texels) via a GPU compute shader. It solves the problem of high-frequency aliasing and performance bottlenecks in ray-marching or cone-tracing algorithms by providing pre-integrated lighting and density data at multiple resolutions. Unlike sibling methods like [Atlas Mipmapping](2639-atlas-mipmapping.md) which pack data into 2D atlases, or [GPU 3D Mip Chain Generation](5067-gpu-3d-mip-chain-generation.md) which may use built-in hardware blits, this approach is specifically designed for sparse 3D textures where hardware mipmap generation is unsupported or insufficient. It differs from [Voxel Mipmap Generation](12422-voxel-mipmap-generation.md) in its explicit reliance on a compute shader dispatch for the downsampling pass rather than a fixed-function pipeline.
+ 
+ ### Multi-Frequency Texture Sampling with LOD
+-A technique to simulate high-frequency noise details using a small 3D texture by sampling it at different frequencies (Fractal Brownian Motion levels), reducing the number of texture lookups for distant objects [S3, unofficial]. It limits the number of frequency levels (LODs) sampled for far-away primary samples to minimize texture lookups, which are a bottleneck, and blends between different LODs to ensure smooth transitions in visual quality [S3, unofficial]. A typical texture resolution is $128 \times 128 \times 128$, which is small enough for fast web loading but large enough for 2-3 FBM levels [S3, unofficial].
++A technique to simulate high-frequency noise details using a small 3D texture by sampling it at different frequencies (Fractal Brownian Motion levels), reducing the number of texture lookups for distant objects [S3, unofficial]. It limits the number of frequency levels (LODs) sampled for far-away primary samples to minimize texture lookups, which are a bottleneck, and blends between different LODs to ensure smooth transitions in visual quality [S3, unofficial]. Typical texture resolution is $128 \times 128 \times 128$, which is small enough for fast web loading but large enough for 2-3 FBM levels [S3, unofficial].
+ 
+ ### Volume Rendering with Mipmapping
+-Applies mipmapping to the retained texture to improve rendering performance in a hybrid CPU-GPU pipeline [S4, unofficial]. The process involves uploading the final 3D texture atlas and lookup tables to the GPU, then rendering the volume slice-by-slice by drawing a proxy polygon for each slice [S4, unofficial]. A fragment shader samples the correct texels from the packed texture using the lookup tables, selecting the appropriate mipmap level based on distance to reduce aliasing and improve speed [S4, unofficial].
++Applies mipmapping to the retained texture to improve rendering performance [S4, unofficial]. The final 3D texture atlas and lookup tables are uploaded to the GPU, and the volume is rendered slice-by-slice by drawing a proxy polygon for each slice. A fragment shader samples the correct texels from the packed texture using the lookup tables [S4, unofficial].
+ 
+ ### WebGPU Volume Mipmap Generation
+-Automatic generation of mipmap chains for volume textures in WebGPU, performed after data upload and after rendering to slices [S5, unofficial]. The shader is created lazily on first use [S5, unofficial]. For unfilterable formats (e.g., 32-bit float formats on devices without the `float32-filterable` capability), it generates mips using a samplerless fallback that reads texels with `textureLoad` and computes the average of the previous mip level's texels [S5, unofficial]. The unfilterable path uses `textureLoad` (no sampler) while the filterable path uses standard `textureSample` [S5, unofficial]. They share a shader per dimension, selected by the `UNFILTERABLE` define [S5, unofficial]. A known pitfall is that if a source dimension is odd, the 2x2x2 load block shifts, causing spatial bias that affects float textures specifically [S5, unofficial].
++Automatic generation of mipmap chains for volume textures in WebGPU, performed after data upload and after rendering to slices. The shader is created lazily on first use [S5, unofficial]. For unfilterable formats, it generates mips using a samplerless fallback that reads texels with `textureLoad` and computes the average of the previous mip level's texels [S5, unofficial]. The unfilterable path uses `textureLoad` (no sampler) while the filterable path uses standard `textureSample`. They share a shader per dimension, selected by the `UNFILTERABLE` define [S5, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Generation is $O(N)$ relative to the total number of voxels in the mip-chain, where $N$ is the volume of the base level. Each level is processed in parallel via compute shaders [G].
+-- **Memory Complexity:** Not given in the sources.
+-- **Strengths:** Reduces aliasing artifacts, improves rendering performance for distant views, and enables efficient traversal in acceleration structures [S4, unofficial].
+-- **Limitations:** Requires additional memory for the mip-chain. The choice of filter (Average vs. Halton) affects visual quality and computational cost [S2, unofficial].
+-- **When to Use:** When rendering large volumes at varying distances or scales, or when using acceleration structures that benefit from multi-resolution data [S2, S4, unofficial].
+-- **When Not to Use:** When memory is extremely constrained and the volume is only viewed at a single resolution, or when the volume is very small and the overhead of managing the mip-chain outweighs the benefits [G].
++*   **Time Complexity:** $O(N^3)$ for the full chain generation, where $N$ is the base resolution. Each level $n$ requires processing $\approx (N/2^n)^3$ voxels. The total work is dominated by Level 0, summing to $\approx \frac{7}{6} N^3$ operations.
++*   **Memory Complexity:** $O(N^3)$ for the base volume plus $\approx \frac{1}{7} N^3$ for the mipmap chain (geometric series sum).
++*   **Performance:** Mipmapping improves rendering speed by reducing the number of texture lookups and cache misses for distant objects [S4, unofficial]. It reduces aliasing artifacts, resulting in a smoother visual result [S4, unofficial].
++*   **Strengths:** Effective for reducing aliasing in ray-marching and cone-tracing [S1, unofficial][S5, unofficial]. Supports various filtering modes (Average, Halton) [S2, unofficial].
++*   **Limitations:** Requires pre-computation time. Unfilterable formats (e.g., 32-bit float) require special handling and may introduce spatial bias if dimensions are odd [S5, unofficial].
++*   **When to Use:** When rendering volumes at varying distances or scales, or when aliasing is a concern in ray-marching [S1, unofficial][S4, unofficial].
++*   **When Not to Use:** When memory bandwidth is extremely constrained and the volume is always viewed at close range, or when dynamic, non-geometric LOD is required (consider [Adaptive Rendering](18776-adaptive-rendering.md) instead).
+ 
+ ## Background
+-Mipmap generation is applied in hybrid CPU-GPU pipelines to improve rendering performance [S4, unofficial]. WebGPU implementations automatically generate mipmap chains for volume textures after data upload and slice rendering [S5, unofficial]. Specific implementation details, such as the use of Halton sampling and non-standard level scaling conventions, appear in specialized libraries and research projects [S1, S2, unofficial].
++Mipmap generation for volume rendering originated from the need to handle multi-resolution data efficiently in 3D visualization. The concept of mipmaps was originally developed for 2D textures to reduce aliasing and improve cache performance [S4, unofficial]. In the context of volume rendering, it has been adapted to handle 3D voxel data, often using compute shaders for flexibility [S3, unofficial][S5, unofficial]. The method is widely used in medical imaging [S4, unofficial], cloud rendering [S3, unofficial], and real-time volume visualization [S1, unofficial].
+ 
+ ## Sources

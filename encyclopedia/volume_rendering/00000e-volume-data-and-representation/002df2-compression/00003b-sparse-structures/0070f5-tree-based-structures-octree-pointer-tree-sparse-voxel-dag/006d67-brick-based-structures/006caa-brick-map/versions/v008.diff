@@ -1,0 +1,271 @@
+--- v007.md
++++ v008.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-A Brick Map is a two-level sparse spatial data structure for managing triangles in real-time ray tracing, designed to handle secondary rays (reflections/refractions) starting from surfaces, supporting dynamic content, and allowing ray bouncing with controlled execution time [S1, unofficial]. It combines a low-resolution full voxel grid with high-resolution sparse 'bricks' to store triangle indices, avoiding the traversal complexity of BVHs and SVOs while skipping free space [S1, unofficial]. It sets itself apart from its siblings by using a fixed two-level hierarchy that allows hard-coded traversal without branching into different code blocks for tree nodes, resulting in less divergence compared to [Sparse Voxel Brick Set](11886-sparse-voxel-brick-set.md) which may involve more complex sparse set management.
++A Brick Map is a two-level sparse spatial data structure for managing triangles in real-time ray tracing, designed to handle secondary rays (reflections/refractions) starting from surfaces, supporting dynamic content, and allowing ray bouncing with controlled execution time [S1, unofficial]. It combines a low-resolution full voxel grid with high-resolution sparse 'bricks' to store triangle indices, avoiding the traversal complexity of BVHs and SVOs while skipping free space [S1, unofficial]. It sets itself apart from its siblings by using a fixed two-level hierarchy that allows hard-coded traversal without branching into different code blocks for tree nodes, resulting in less divergence compared to [Sparse Voxel Brick Set](11886-sparse-voxel-brick-set.md) which may involve more complex sparse set management [S1, unofficial].
+ 
+ ## How it works
+@@ -13,5 +13,5 @@
+ **Data Structures:**
+ 1.  **Low-Resolution Grid:** A volume texture where each cell contains a `uint` index [S1, unofficial].
+-    *   Value `0`: The cell is empty.
++    *   Value `0`: The cell is empty [S1, unofficial].
+     *   Value `>0`: The index points to a brick in the structured buffer [S1, unofficial].
+ 2.  **Brick Data:** A structured buffer (or volume texture) containing `uint` values that point to triangle linked lists [S1, unofficial].
+@@ -27,13 +27,13 @@
+ 
+ **Build Steps:**
+-1.  **Geometry Capture:** Run a first pass to capture all scene triangles into a single structured buffer. This handles skins, deformers, instancing, and generated geometry (e.g., marching cubes) [S1, unofficial].
+-2.  **Low-Res Grid Population:** Render the geometry to the low-resolution voxel grid to mark which cells are filled. This is done using a geometry shader and pixel shader combination [S1, unofficial].
++1.  **Geometry Capture:** Run a first pass to capture all scene triangles into a single structured buffer [S1, unofficial]. This handles skins, deformers, instancing, and generated geometry (e.g., marching cubes) [S1, unofficial].
++2.  **Low-Res Grid Population:** Render the geometry to the low-resolution voxel grid to mark which cells are filled [S1, unofficial]. This is done using a geometry shader and pixel shader combination [S1, unofficial].
+ 3.  **Brick Allocation:** Post-process the low-res grid to allocate bricks for filled cells and store brick indices in the volume texture [S1, unofficial].
+-4.  **High-Res Grid Population:** Render geometry to the high-resolution grid (low-res size $\times$ brick size). For each cell, read the low-res grid to find the brick, locate the position in the brick, and atomically append the triangle index to the cell's linked list [S1, unofficial].
++4.  **High-Res Grid Population:** Render geometry to the high-resolution grid (low-res size $\times$ brick size) [S1, unofficial]. For each cell, read the low-res grid to find the brick, locate the position in the brick, and atomically append the triangle index to the cell's linked list [S1, unofficial]. The rasterizer handles two spatial components while a pixel shader loop handles the third to avoid thread contention [S1, unofficial].
+ 
+ **Ray Traversal Steps:**
+ 1.  **Step along low-res grid:** Use DDA to step along the low-resolution voxel grid [S1, unofficial].
+-2.  **Check for brick:** If the current low-res cell is empty, continue stepping. If filled, read the brick index [S1, unofficial].
+-3.  **Step along brick:** Look up the brick data and step along the high-resolution brick cells. Always read the low-res cell at every iteration to determine if a brick is present [S1, unofficial].
++2.  **Check for brick:** If the current low-res cell is empty, continue stepping [S1, unofficial]. If filled, read the brick index [S1, unofficial].
++3.  **Step along brick:** Look up the brick data and step along the high-resolution brick cells [S1, unofficial]. Always read the low-res cell at every iteration to determine if a brick is present [S1, unofficial].
+ 4.  **Intersect:** When a brick cell contains triangles, trace against the linked list of triangles in that cell [S1, unofficial].
+ 5.  **Ray Bending:** To bounce a ray, change the ray direction and DDA coefficients, then continue stepping through the same two-level structure [S1, unofficial].
+@@ -42,145 +42,98 @@
+ 
+ ```python
+-# Data Structures
++# Data Structures (passed as arguments or global)
+ # low_res_grid: VolumeTexture<uint> of size (Lx, Ly, Lz)
+-# brick_buffer: StructuredBuffer<uint> containing linked list heads
++# brick_buffer: StructuredBuffer<uint> containing linked list heads per brick cell
+ # triangle_list: StructuredBuffer<Triangle>
+ 
+-def build_brick_map(triangles: List[Triangle], low_res_size: int, brick_size: int):
+-    # Step 1: Capture triangles into a structured buffer (handled externally)
+-    # Step 2: Populate low-res grid
+-    # Render triangles to low_res_grid to mark filled cells
+-    # This is typically done via rasterization in a geometry/pixel shader
+-    
+-    # Step 3: Allocate bricks
+-    # Post-process low_res_grid to count filled cells
+-    # Allocate brick_buffer space for filled cells
+-    # Update low_res_grid with brick indices
+-    
+-    # Step 4: Populate high-res grid
+-    # Render triangles to high-res grid
+-    # For each triangle, determine which bricks it intersects
+-    # For each intersected brick cell, atomically append triangle index to linked list
++def compute_dda_initial_t(origin, cell_size, direction):
++    # Returns t values to reach the next cell boundary along each axis
++    t_max = []
++    for i in range(3):
++        if direction[i] > 0:
++            t_max.append((cell_size - (origin[i] % cell_size)) / direction[i])
++        elif direction[i] < 0:
++            t_max.append((- (origin[i] % cell_size)) / direction[i])
++        else:
++            t_max.append(float('inf'))
++    return t_max
++
++def compute_dda_delta_t(cell_size, direction):
++    # Returns t values to cross one cell along each axis
++    t_delta = []
++    for i in range(3):
++        if direction[i] != 0:
++            t_delta.append(cell_size / direction[i])
++        else:
++            t_delta.append(float('inf'))
++    return t_delta
++
++def is_inside(x, y, z, size):
++    return 0 <= x < size and 0 <= y < size and 0 <= z < size
++
++def ray_intersect_triangle(ray, tri):
++    # Standard triangle intersection test (e.g., Möller–Trumbore)
++    # Returns hit distance or None
++    # Implementation details omitted as standard graphics knowledge [G]
+     pass
+ 
+-def trace_brick_map(ray: Ray, low_res_size: int, brick_size: int, max_cells: int):
+-    # Initialize DDA for low-res grid
+-    x, y, z = ray.origin
+-    dx, dy, dz = ray.direction
+-    step_x, step_y, step_z = sign(dx), sign(dy), sign(dz)
+-    t_max_x, t_max_y, t_max_z = compute_dda_initial_t(ray.origin, low_res_size, dx, dy, dz)
+-    t_delta_x, t_delta_y, t_delta_z = compute_dda_delta_t(low_res_size, dx, dy, dz)
++def trace_brick_map(ray, low_res_size, brick_size, low_res_grid, brick_buffer, triangle_list, max_cells):
++    # Initialize DDA for high-resolution grid traversal
++    # We step through the high-res grid, but use the low-res grid to gate brick lookups
++    t_max = compute_dda_initial_t(ray.origin, 1.0, ray.direction) # 1.0 = high-res cell size
++    t_delta = compute_dda_delta_t(1.0, ray.direction)
+     
+-    cell_x, cell_y, cell_z = floor(ray.origin / low_res_size)
++    cell_x, cell_y, cell_z = [int(v) for v in ray.origin]
++    step_x, step_y, step_z = [1 if d > 0 else -1 for d in ray.direction]
+     
+-    for i in range(max_cells):
+-        # Check bounds
+-        if not is_inside(cell_x, cell_y, cell_z, low_res_size):
++    for _ in range(max_cells):
++        # Always read the low-res cell at every iteration
++        lr_x, lr_y, lr_z = cell_x // low_res_size, cell_y // low_res_size, cell_z // low_res_size
++        
++        if not is_inside(lr_x, lr_y, lr_z, low_res_size):
+             break
+             
+-        # Read low-res cell
+-        brick_index = low_res_grid[cell_x, cell_y, cell_z]
++        brick_index = low_res_grid[lr_x, lr_y, lr_z]
+         
+         if brick_index == 0:
+-            # Empty cell, step to next low-res cell
+-            step_dda(x, y, z, dx, dy, dz, t_max_x, t_max_y, t_max_z, t_delta_x, t_delta_y, t_delta_z, step_x, step_y, step_z)
+-            cell_x += step_x
+-            cell_y += step_y
+-            cell_z += step_z
++            # Empty low-res cell: step DDA to the next low-res cell boundary
++            # Find minimum t_max to jump to next low-res cell
++            min_t = min(t_max)
++            if min_t == float('inf'):
++                break
++            # Advance ray to next low-res cell
++            ray.origin += ray.direction * min_t
++            cell_x, cell_y, cell_z = [int(v) for v in ray.origin]
++            # Update DDA for next low-res cell
++            for i in range(3):
++                if t_max[i] == min_t:
++                    t_max[i] += t_delta[i]
+             continue
+             
+-        # Brick present, step within brick
+-        # Calculate local coordinates within the brick
+-        brick_origin_x = cell_x * low_res_size
+-        brick_origin_y = cell_y * low_res_size
+-        brick_origin_z = cell_z * low_res_size
+-        
+-        local_x = (x - brick_origin_x) / brick_size
+-        local_y = (y - brick_origin_y) / brick_size
+-        local_z = (z - brick_origin_z) / brick_size
+-        
+-        local_cell_x, local_cell_y, local_cell_z = floor(local_x), floor(local_y), floor(local_z)
+-        
+-        # Check if local cell is within brick bounds
+-        if not is_inside(local_cell_x, local_cell_y, local_cell_z, brick_size):
+-            # Should not happen if DDA is correct, but handle gracefully
+-            step_dda(x, y, z, dx, dy, dz, t_max_x, t_max_y, t_max_z, t_delta_x, t_delta_y, t_delta_z, step_x, step_y, step_z)
+-            cell_x += step_x
+-            cell_y += step_y
+-            cell_z += step_z
+-            continue
+-            
+-        # Read brick cell
+-        tri_list_head = brick_buffer[brick_index, local_cell_x, local_cell_y, local_cell_z]
++        # Brick present: step through high-res cells within this brick
++        # Check triangles in current high-res cell
++        tri_list_head = brick_buffer[brick_index, cell_x % brick_size, cell_y % brick_size, cell_z % brick_size]
+         
+         if tri_list_head != 0:
+-            # Intersect triangles in the linked list
+-            hit = intersect_triangle_list(ray, tri_list_head)
+-            if hit:
++            hit = ray_intersect_triangle(ray, tri_list_head)
++            if hit is not None:
+                 return hit
+-        
+-        # Step to next cell within brick
+-        # Note: The source implies stepping along the brick cells, but always reading the low-res cell
+-        # This suggests the DDA might need to be adjusted or the loop structure handles both levels
+-        # For simplicity, we assume the DDA continues to the next low-res cell if no hit in brick
+-        # However, the source says "step along that instead until you hit a cell with triangles"
+-        # This implies a nested DDA or a single DDA that accounts for the brick structure.
+-        # Given the "hard-coded" nature, we step to the next low-res cell for simplicity in this pseudocode,
+-        # but a more accurate implementation would step through the brick cells first.
+-        
+-        # Re-reading source: "step along the low res voxel grid exactly as for a regular voxel grid; 
+-        # when you encounter a filled cell you read the brick, and step along that instead"
+-        # This implies a switch in DDA parameters or a nested loop.
+-        # Let's implement a nested step for the brick.
+-        
+-        brick_dda_x, brick_dda_y, brick_dda_z = local_x, local_y, local_z
+-        brick_t_max_x, brick_t_max_y, brick_t_max_z = compute_dda_initial_t((local_x, local_y, local_z), brick_size, dx, dy, dz)
+-        brick_t_delta_x, brick_t_delta_y, brick_t_delta_z = compute_dda_delta_t(brick_size, dx, dy, dz)
+-        brick_step_x, brick_step_y, brick_step_z = sign(dx), sign(dy), sign(dz)
+-        
+-        b_cell_x, b_cell_y, b_cell_z = local_cell_x, local_cell_y, local_cell_z
+-        
+-        for j in range(brick_size * 3): # Max cells in a brick
+-            if not is_inside(b_cell_x, b_cell_y, b_cell_z, brick_size):
+-                break
+                 
+-            # Check for triangles
+-            tri_list_head = brick_buffer[brick_index, b_cell_x, b_cell_y, b_cell_z]
+-            if tri_list_head != 0:
+-                hit = intersect_triangle_list(ray, tri_list_head)
+-                if hit:
+-                    return hit
+-            
+-            # Step within brick
+-            step_dda(brick_dda_x, brick_dda_y, brick_dda_z, dx, dy, dz, 
+-                     brick_t_max_x, brick_t_max_y, brick_t_max_z, 
+-                     brick_t_delta_x, brick_t_delta_y, brick_t_delta_z, 
+-                     brick_step_x, brick_step_y, brick_step_z)
+-            b_cell_x += brick_step_x
+-            b_cell_y += brick_step_y
+-            b_cell_z += brick_step_z
+-            
+-        # After stepping through the brick, move to the next low-res cell
+-        step_dda(x, y, z, dx, dy, dz, t_max_x, t_max_y, t_max_z, t_delta_x, t_delta_y, t_delta_z, step_x, step_y, step_z)
+-        cell_x += step_x
+-        cell_y += step_y
+-        cell_z += step_z
+-        
+-    return None
+-
+-def intersect_triangle_list(ray: Ray, head: uint):
+-    current = head
+-    while current != 0:
+-        tri = triangle_list[current]
+-        hit = ray_intersect_triangle(ray, tri)
+-        if hit:
+-            return hit
+-        current = tri.next_index
++        # Step DDA to next high-res cell
++        min_t = min(t_max)
++        if min_t == float('inf'):
++            break
++        ray.origin += ray.direction * min_t
++        cell_x, cell_y, cell_z = [int(v) for v in ray.origin]
++        for i in range(3):
++            if t_max[i] == min_t:
++                t_max[i] += t_delta[i]
++                
+     return None
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Small/Perpendicular Triangles:** Triangles that are too small (far away in perspective) or perpendicular to the XY plane may not cover any pixels, causing them to be skipped by the fragment shader. This is fixed by expanding triangles in the geometry shader and performing a distance-from-triangle test in the pixel shader [S1, unofficial].
+-*   **Memory Limit:** High-resolution grids consume significant VRAM. Running out of VRAM can occur if managing different allocation sizes dynamically [S1, unofficial].
++*   **Small/Perpendicular Triangles:** Triangles that are too small (far away in perspective) or perpendicular to the XY plane may not cover any pixels, causing them to be skipped by the fragment shader [S1, unofficial]. This is fixed by expanding triangles in the geometry shader and performing a distance-from-triangle test in the pixel shader [S1, unofficial].
++*   **Memory Limit:** High-resolution grids consume significant VRAM [S1, unofficial]. Running out of VRAM can occur if managing different allocation sizes dynamically [S1, unofficial].
+ *   **Concurrency:** Updating triangle linked lists during brick map generation requires atomic operations to handle contention, especially within a wavefront if using mutexes [S1, unofficial].
+ *   **Ray March Limit:** The shader execution loop can be limited by the number of cells marched rather than the number of bounces to prevent infinite loops from quick local bounces [S1, unofficial].
+@@ -188,5 +141,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Build time is typically 2-10 ms per frame for scenes in '5 Faces', depending on triangle count and contention [S1, unofficial]. Geometry capture time is typically 0.3 ms per frame [S1, unofficial].
+-*   **Memory Complexity:** Memory usage is determined by the low-resolution grid size and the number of allocated bricks. The brick buffer is preallocated based on expected fill rate (10-20% of low-res grid cells) [S1, unofficial].
++*   **Memory Complexity:** Memory usage is determined by the low-resolution grid size and the number of allocated bricks [S1, unofficial]. The brick buffer is preallocated based on expected fill rate (10-20% of low-res grid cells) [S1, unofficial].
+ *   **Strengths:**
+     *   Simple and fast to build, much like a regular voxel grid [S1, unofficial].
+@@ -197,7 +150,7 @@
+     *   It’s quite possible to mix dynamic and static content – prebake some of the brick map, update or append dynamic parts [S1, unofficial].
+     *   You can generate the brick map in camera space, world space, a moving grid – doesn’t really matter [S1, unofficial].
+-    *   You can easily bend or bounce the ray in flight just like you could with a regular voxel grid. Very important for multi-bounce reflections and refractions [S1, unofficial].
++    *   You can easily bend or bounce the ray in flight just like you could with a regular voxel grid [S1, unofficial]. Very important for multi-bounce reflections and refractions [S1, unofficial].
+ *   **Limitations:**
+-    *   Hard limited on scene complexity. If there are too many triangles, the grid will either have too many triangles per cell or run out of VRAM [S1, unofficial].
++    *   Hard limited on scene complexity [S1, unofficial]. If there are too many triangles, the grid will either have too many triangles per cell or run out of VRAM [S1, unofficial].
+     *   Not expected to replace structures used in Octane or Optix, as they are tailored to specific use cases (secondary rays, dynamic, solid, low divergence) [S1, unofficial].
+ *   **When to use:** When you need to handle secondary rays (reflections/refractions) starting from surfaces, support dynamic content, and want to bounce rays with controlled execution time and low divergence [S1, unofficial].

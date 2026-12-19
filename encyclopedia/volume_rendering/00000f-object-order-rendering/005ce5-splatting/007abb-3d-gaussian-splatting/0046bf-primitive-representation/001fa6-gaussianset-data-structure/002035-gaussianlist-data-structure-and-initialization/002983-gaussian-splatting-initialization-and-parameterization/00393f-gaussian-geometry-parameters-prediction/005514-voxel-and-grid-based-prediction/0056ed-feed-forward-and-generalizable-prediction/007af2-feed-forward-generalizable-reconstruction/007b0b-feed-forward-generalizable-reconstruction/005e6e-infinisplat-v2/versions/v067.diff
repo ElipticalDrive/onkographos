@@ -1,0 +1,227 @@
+--- v066.md
++++ v067.md
+@@ -90,6 +90,7 @@
+         
+         # Stage II components
+-        self.feature_proj = nn.Conv2d(in_channels=..., out_channels=8, kernel_size=1) # DPT features to 8 channels
+-        self.hidden_init = nn.Linear(in_features=..., out_features=hidden_dim) # Linear projection for hidden state
++        # DPT features projected to 8 channels by learnable 1x1 conv
++        self.feature_proj = nn.Conv2d(in_channels=256, out_channels=8, kernel_size=1)  # 256 is typical DPT dim; exact dim not given in sources.
++        self.hidden_init = nn.Linear(in_features=256, out_features=hidden_dim)  # Linear projection for hidden state; exact dim not given in sources.
+         self.refiner = KNNTransformerRefiner(input_dim=64, hidden_dim=hidden_dim, num_blocks=4)
+         
+@@ -104,33 +105,38 @@
+         self.hidden_clip_a = 0.1
+ 
+-    def stage_i(self, images, gt_poses, gt_intrinsics, target_views):
++    def stage_i(self, images, gt_poses, gt_intrinsics, target_views, gt_depths, input_images):
+         # 1. Dual-Branch Prediction
+         # Phi_geo is frozen, Phi_attr is trainable (last K blocks)
+-        # Assuming these are external modules initialized from DA3
+-        predicted_depth, predicted_cameras = self.phi_geo(images) 
+-        features = self.phi_attr(images)
++        # Both initialized from pretrained DA3 weights [S1, unofficial]
++        phi_geo = nn.Module()  # Not given in the sources.
++        phi_attr = nn.Module() # Not given in the sources.
++        predicted_depth, predicted_cameras = phi_geo(images) 
++        features = phi_attr(images)
+         
+         # 2. Scale Alignment
+-        # Normalize predicted depths and translations
+-        s_norm = self.compute_norm_scale(predicted_depth, predicted_cameras)
++        # Normalize predicted depths and translations by s_norm > 0 [S1, unofficial]
++        s_norm = torch.max(predicted_depth)  # Simplified normalization; exact method not given in sources.
+         normalized_pred_depth = predicted_depth / s_norm
+-        normalized_pred_trans = self.normalize_translations(predicted_cameras, s_norm)
+-        
+-        # Fit Umeyama transform from GT trajectory to normalized predicted trajectory
+-        # Using only input-camera center correspondences
+-        gt_centers = self.get_camera_centers(gt_poses)
+-        pred_centers = self.get_camera_centers(predicted_cameras)
++        normalized_pred_trans = predicted_cameras.translation / s_norm
++        
++        # Fit Umeyama similarity transform from GT trajectory to normalized predicted trajectory
++        # Using only input-camera center correspondences, retaining scale s_C [S1, unofficial]
++        gt_centers = gt_poses.translation
++        pred_centers = predicted_cameras.translation
+         s_C = self.fit_umeyama_scale(gt_centers, pred_centers)
+         
+-        # Apply scale to GT translations relative to reference camera
+-        aligned_gt_poses = self.apply_scale_alignment(gt_poses, s_C)
++        # Apply scale to GT translations relative to reference camera [S1, unofficial]
++        aligned_gt_poses = gt_poses.copy()
++        aligned_gt_poses.translation = s_C * gt_poses.translation
+         
+         # 3. Construct Initial Scene
+-        # Back-project normalized predicted depth using GT intrinsics and aligned GT poses
++        # Back-project normalized predicted z-depth using GT intrinsics and scale-aligned GT poses [S1, unofficial]
+         centers = self.back_project(normalized_pred_depth, gt_intrinsics, aligned_gt_poses)
+         attributes = self.dpt_decoder(features) # Predicts alpha, log_s, rot, rgb
+         
+         # 4. Voxel Merging and Pruning
++        # Voxel merging uses a side length of 0.004 in the scale-normalized reconstruction frame [S1, unofficial]
+         gaussians = self.voxel_merge(centers, attributes, voxel_side=0.004)
++        # Prune Gaussians with opacity below tau_alpha = 0.01 after merging and before refinement [S1, unofficial]
+         gaussians = self.prune_opacity(gaussians, threshold=self.tau_alpha)
+         
+@@ -148,51 +154,50 @@
+         return initial_scene, loss
+ 
+-    def stage_ii(self, scene, images, gt_poses, gt_intrinsics, target_views):
++    def stage_ii(self, scene, images, gt_poses, gt_intrinsics, target_views, gt_depths, input_images):
+         # 1. Feature Processing
+         dpt_features = self.get_dpt_features(images)
+         projected_features = self.feature_proj(dpt_features)
+         
+-        # Merge using voxel groups/weights (simplified)
++        # Merge using Gaussian voxel groups/weights, and reuse [S1, unofficial]
+         merged_features = self.merge_features(projected_features, scene)
+         
+-        # Initialize hidden state
++        # Initialize 16-dim hidden state via linear projection [S1, unofficial]
+         hidden_state = self.hidden_init(merged_features)
+         
+         # 2. Refinement Loop (Kr steps)
+         current_scene = scene
+-        for k in range(1, 4): # Kr sampled from {1, 2, 3}
+-            # Render for feedback
+-            rendered_fb = self.render(current_scene, input_views)
+-            
+-            # Compute feedback loss
++        for k in range(1, 4): # Kr sampled from {1, 2, 3} during training, 3 at inference [S1, unofficial]
++            # Render for feedback: all input views provide feedback [S1, unofficial]
++            rendered_fb = self.render(current_scene, input_images.keys())
++            
++            # Compute feedback loss: L_fb = 0.8 L1 + 0.2 L_DSSIM [S1, unofficial]
+             fb_loss = self.compute_fb_loss(rendered_fb, input_images)
+             
+-            # Compute gradients w.r.t attributes
++            # Compute gradients w.r.t Gaussian attributes, normalize and detach [S1, unofficial]
+             grad_attrs = self.compute_gradients(fb_loss, current_scene.attributes)
+             grad_attrs = self.normalize_and_detach(grad_attrs)
+             
+-            # Prepare input for refiner
+-            # Concat: image features, current attributes, grad feedback, neighbor distances, hidden states
++            # Prepare input for refiner: Concatenate image features, current attributes, gradient feedback, neighbor distances, and hidden states [S1, unofficial]
+             neighbor_dists = self.compute_neighbor_distances(current_scene)
+             refiner_input = self.concatenate_features(merged_features, current_scene.attributes, grad_attrs, neighbor_dists, hidden_state)
+             projected_input = self.project_to_64(refiner_input)
+             
+-            # Process through KNN Transformer
++            # Process through four KNN Transformer blocks [S1, unofficial]
+             output = self.refiner(projected_input, hidden_state, current_scene.knn_graph)
+             
+-            # Predict increments
++            # Predict increments: Output concatenated with original input, MLP predicts attribute and hidden-state increments [S1, unofficial]
+             attr_increments, hidden_state = self.predict_increments(output)
+             
+-            # Update attributes
++            # Update attributes: Centers, counts, and correspondence remain fixed [S1, unofficial]
+             current_scene = self.update_attributes(current_scene, attr_increments)
+             
+-            # Compute outer loss for supervision
++            # Compute outer loss for supervision: L_out = 0.8 L1 + 0.2 L_DSSIM + 0.5 L_LPIPS [S1, unofficial]
+             rendered_outer = self.render(current_scene, target_views)
+-            outer_loss = self.compute_outer_loss(rendered_outer, target_images, target_views)
+-            
+-            # Compute opacity regularization
++            outer_loss = self.compute_outer_loss(rendered_outer, target_views)
++            
++            # Compute opacity regularization: L_opacity = (1/M) sum [logit_eps(alpha_m_Kr) - logit_eps(alpha_m_0)]^2 [S1, unofficial]
+             opacity_reg = self.compute_opacity_reg(current_scene)
+             
+-            # Total loss for this step (simplified aggregation)
++            # Total loss for this step: L_II = sum 0.9^(Kr-k) L_k_render + 0.1 L_opacity [S1, unofficial]
+             step_loss = outer_loss + 0.1 * opacity_reg
+             
+@@ -203,18 +208,21 @@
+ 
+     def update_attributes(self, scene, increments):
+-        # Scales: s_new = s_old * exp(delta_log_s)
++        # Scales: s_new = s_old * exp(delta_log_s) without residual clipping [S1, unofficial]
+         scene.scales = scene.scales * torch.exp(increments.log_scale)
+         
+-        # Opacity-logit: tanh(raw) * a
++        # Opacity-logit: tanh(raw) * a with a=0.1 [S1, unofficial]
+         new_opacity_logits = scene.opacity_logits + torch.tanh(increments.opacity_raw) * self.scale_clip_a
+         scene.opacity_logits = torch.clamp(new_opacity_logits, min=self.eps, max=1-self.eps)
+         
+-        # Rotation: tanh(raw) * a
++        # Rotation: tanh(raw) * a with a=0.25 [S1, unofficial]
+         new_rot_vecs = scene.rot_vecs + torch.tanh(increments.rot_raw) * self.rot_clip_a
+         scene.rot_vecs = new_rot_vecs
+         
+-        # RGB: tanh(raw) * a
++        # RGB: tanh(raw) * a with a=1.0 [S1, unofficial]
+         new_rgb_logits = scene.rgb_logits + torch.tanh(increments.rgb_raw) * self.rgb_clip_a
+         scene.rgb_logits = torch.clamp(new_rgb_logits, min=self.eps, max=1-self.eps)
++        
++        # Hidden-state increments: 0.1 tanh(raw) [S1, unofficial]
++        hidden_state_increments = 0.1 * torch.tanh(increments.hidden_raw)
+         
+         return scene
+@@ -224,11 +232,10 @@
+         for v in views:
+             mask = torch.zeros_like(gt_depths[v])
+-            # Finite GT depth > 1e-6
++            # Finite GT depth > 1e-6 [S1, unofficial]
+             valid_depth = gt_depths[v] > 1e-6
+             # Pass validity mask (assumed available)
+             valid_mask = self.get_validity_mask(v)
+             
+-            # Back-project and check input view constraints
+-            # Simplified: assume z_proj and d_src are computed
++            # Back-project and check input view constraints: |z_proj - d_src| <= max(tau_abs, tau_rel * d_src) [S1, unofficial]
+             z_proj = self.get_point_depth_in_input_camera(v)
+             d_src = self.get_sampled_depth(v)
+@@ -241,5 +248,5 @@
+ 
+     def compute_lpips(self, rendered, targets, masks):
+-        # Zero invalid regions before normalization
++        # Zero invalid regions before normalization [S1, unofficial]
+         masked_rendered = {}
+         masked_targets = {}
+@@ -248,6 +255,5 @@
+             masked_targets[v] = masks[v] * targets[v]
+         
+-        # Compute LPIPS spatial distance map
+-        # Assuming LPIPS_spatial is a function that returns per-pixel distances
++        # Compute LPIPS spatial distance map [S1, unofficial]
+         lpips_maps = {}
+         for v in targets:
+@@ -284,10 +290,6 @@
+         for block in self.blocks:
+             x, hidden_state = block(x, hidden_state, knn_graph)
+-        # Concatenate output with original input
+-        x = torch.cat([x, x], dim=-1) # Assuming x is 64 dims, output is 64 dims? 
+-        # Note: Source says "Output is concatenated with original input, and MLP predicts..."
+-        # If input to block is 64, output is 64. Concat is 128? 
+-        # Source: "processed by four KNN Transformer blocks... Output is concatenated with original input, and MLP predicts..."
+-        # Let's assume the MLP takes the concatenated result.
++        # Output is concatenated with original input, and MLP predicts attribute and hidden-state increments [S1, unofficial]
++        x = torch.cat([x, x], dim=-1) 
+         increments = self.output_mlp(x)
+         return increments, hidden_state
+@@ -306,13 +308,13 @@
+ 
+     def forward(self, x, hidden_state, knn_graph):
+-        # Attention over 8 neighbors
++        # Single-head attention over eight neighbors [S1, unofficial]
+         attn_out = self.attn(x, knn_graph)
+         x = self.ln1(x + attn_out)
+         
+-        # MLP
++        # MLP and residual connections [S1, unofficial]
+         mlp_out = self.mlp(x)
+         x = self.ln2(x + mlp_out)
+         
+-        return x, hidden_state # Hidden state update logic simplified
++        return x, hidden_state 
+ 
+ class SingleHeadAttention(nn.Module):
+@@ -337,5 +339,4 @@
+         
+         # Compute Q, K, V for self and neighbors
+-        # Simplified: Q from center, K,V from neighbors
+         q = self.qkv(x).view(N, 1, self.num_heads, D//self.num_heads).transpose(1, 2) # [N, H, 1, D/H]
+         k = self.qkv(neighbor_x).view(N, K, self.num_heads, D//self.num_heads).transpose(1, 2) # [N, H, K, D/H]

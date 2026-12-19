@@ -1,0 +1,240 @@
+--- v030.md
++++ v031.md
+@@ -3,10 +3,10 @@
+ 
+ ## Overview
+-DONeRF is a training configuration for neural radiance fields that replaces the standard dense raymarching of NeRF with a dual-network architecture: a **depth oracle network** that predicts sample locations and a **shading network** that renders color and density using only a few samples per ray [S4]. It solves the prohibitive computational cost of NeRF by drastically reducing the number of MLP evaluations required per pixel, enabling real-time rendering (e.g., 20 fps at 400×400) while maintaining or exceeding NeRF's image quality [S4]. Unlike standard NeRF, which uses hierarchical uniform/logarithmic sampling, DONeRF relies on supervised depth information (or extracted depth) to guide a classification-based oracle, making it distinct from unsupervised acceleration methods like [NeRF Hyperparameters](3065-nerf-hyperparameters.md) or [AR-NeRF Training Configuration](12407-ar-nerf-training-configuration.md) [S4].
++DONeRF is a training configuration for neural radiance fields that replaces the standard dense raymarching of NeRF with a dual-network architecture: a depth oracle network that predicts sample locations and a shading network that renders color and density using only a few samples per ray [S4]. It solves the prohibitive computational cost of NeRF by drastically reducing the number of MLP evaluations required per pixel, enabling real-time rendering (e.g., 20 fps at 400×400) while maintaining or exceeding NeRF's image quality [S4]. Unlike standard NeRF, which uses hierarchical uniform or logarithmic sampling, DONeRF relies on supervised depth information (or extracted depth) to guide a classification-based oracle, making it distinct from unsupervised acceleration methods like [NeRF Hyperparameters](3065-nerf-hyperparameters.md) or [AR-NeRF Training Configuration](12407-ar-nerf-training-configuration.md) [S4].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Camera pose (origin and direction), ground truth depth maps (or extracted depth maps for the no-GT variant), and RGB images.
+-*   **Outputs:** Rendered RGB color and accumulated opacity for each pixel.
++*   **Inputs:** Camera pose (origin and direction), ground truth depth maps (or extracted depth maps for the no-GT variant), and RGB images [S4].
++*   **Outputs:** Rendered RGB color and accumulated opacity for each pixel [S4].
+ 
+ **Data Structures:**
+@@ -19,13 +19,8 @@
+ 
+ 1.  **Ray Unification:** Transform ray origins and directions into a unified space relative to the view cell. This ensures that identical rays have identical depth values regardless of the camera's absolute position within the cell [S4].
+-2.  **Depth Oracle Inference:**
+-    *   Input to Oracle: Concatenated position $\mathbf{x} \in \mathbb{R}^3$ and direction $\mathbf{d} \in S^2$. Additionally, provide $I$ 3D positions along the ray (typically $I=128$) placed at the centers of the discretized depth ranges [S4].
+-    *   The oracle outputs a classification probability distribution over $K$ depth bins [S4].
+-    *   The bins are logarithmically spaced to match the shading network's sampling strategy [S4].
++2.  **Depth Oracle Inference:** Input to Oracle: Concatenated position $\mathbf{x} \in \mathbb{R}^3$ and direction $\mathbf{d} \in S^2$. Additionally, provide $I$ 3D positions along the ray (typically $I=128$) placed at the centers of the discretized depth ranges [S4]. The oracle outputs a classification probability distribution over $K$ depth bins [S4]. The bins are logarithmically spaced to match the shading network's sampling strategy [S4].
+ 3.  **Sample Selection:** Select $N_s$ sample locations along the ray based on the oracle's classification (e.g., the centers of the highest-probability bins) [S2, S4].
+ 4.  **Space Warping:** Warp the selected sample positions towards the view cell to better capture high-frequency details in the foreground and background [S4].
+-5.  **Shading Network Evaluation:**
+-    *   Input to Shading: Positional encoding of the warped sample positions $\gamma(\mathbf{x})$ and directions $\gamma(\mathbf{d})$ [S2].
+-    *   Output: Volume density $\sigma$ and color $\mathbf{c}$ for each of the $N_s$ samples [S2].
++5.  **Shading Network Evaluation:** Input to Shading: Positional encoding of the warped sample positions $\gamma(\mathbf{x})$ and directions $\gamma(\mathbf{d})$ [S2]. Output: Volume density $\sigma$ and color $\mathbf{c}$ for each of the $N_s$ samples [S2].
+ 6.  **Volume Rendering:** Perform standard differentiable volume rendering (raymarching accumulation) using the $\sigma$ and $\mathbf{c}$ from the shading network to produce the final pixel color $\hat{C}$ and opacity $\alpha$ [S4].
+ 
+@@ -38,5 +33,5 @@
+     \end{cases}
+     $$
+-    where $X$ is the number of samples per ray and $\delta_i$ is the transmittance contribution of sample $i$ [S4].
++    where $X$ is the number of samples per ray and $\delta_i = T_i (1 - e^{-\sigma_i \Delta_i})$ is the opacity contribution of sample $i$ [G].
+ *   **Total Loss:**
+     $$
+@@ -61,71 +56,95 @@
+ 
+ ```python
++import math
++import numpy as np
++
++class MLP:
++    def __init__(self, layer_sizes, activation=math.relu):
++        self.weights = [np.random.randn(layer_sizes[i], layer_sizes[i+1]) for i in range(len(layer_sizes)-1)]
++        self.bias = [np.zeros(layer_sizes[i+1]) for i in range(len(layer_sizes)-1)]
++        self.activation = activation
++
++    def forward(self, x):
++        for w, b in zip(self.weights, self.bias):
++            x = x @ w + b
++            if self.activation is not None:
++                x = self.activation(x)
++        return x
++
++def positional_encoding(x, num_freqs=10):
++    freqs = np.logspace(0, num_freqs-1, num_freqs)
++    x_expanded = np.expand_dims(x, axis=-1)
++    freqs_expanded = np.expand_dims(freqs, axis=0)
++    encoded = np.concatenate([np.sin(x_expanded * freqs_expanded), np.cos(x_expanded * freqs_expanded)], axis=-1)
++    return np.concatenate([x, encoded], axis=-1)
++
++def softmax(logits):
++    exp_logits = np.exp(logits - np.max(logits, axis=-1, keepdims=True))
++    return exp_logits / np.sum(exp_logits, axis=-1, keepdims=True)
++
++def select_topk(probs, k):
++    return np.argsort(probs, axis=-1)[:, -k:]
++
++def generate_log_positions(ray_origin, ray_direction, k_bins, num_inputs=128):
++    # Generate I positions along ray at log-spaced depths corresponding to bin centers
++    depths = np.logspace(-2, 2, num_inputs)
++    return ray_origin + ray_direction * depths[:, np.newaxis]
++
++def warp_samples(samples, view_cell_center):
++    return samples + (view_cell_center - samples) * 0.5
++
++def volume_render(samples, sigma, color):
++    delta = 0.1
++    transmittance = 1.0
++    accumulated_color = np.zeros(3)
++    opacity_contributions = []
++    for i in range(len(samples)):
++        alpha = 1.0 - np.exp(-sigma[i] * delta)
++        transmittance *= (1.0 - alpha)
++        accumulated_color += transmittance * color[i]
++        opacity_contributions.append(transmittance * alpha)
++    return accumulated_color, np.array(opacity_contributions)
++
++def opacity_loss(opacity_contributions):
++    s = np.sum(opacity_contributions)
++    return 0.0 if s >= 1.0 else (s - 1.0)**2
++
+ def train_donerrf(view_cell, images, depths, num_iterations_oracle=300000, num_iterations_shading=300000):
+-    # Initialize networks
+-    oracle_net = MLP(layers=[3+3+128, 256, 256, 256, 256, 256, 256, 256, K]) # K bins
+-    shading_net = MLP(layers=[63+27, 256, 256, 256, 256, 256, 256, 256, 4]) # RGB + sigma
+-    
+-    # Phase 1: Train Oracle
++    oracle_net = MLP([3+3+128, 256, 256, 256, 256, 256, 256, 256, 5])
++    shading_net = MLP([63+27, 256, 256, 256, 256, 256, 256, 256, 4])
++
+     optimizer_oracle = Adam(oracle_net.parameters(), lr=0.0005)
+     for i in range(num_iterations_oracle):
+         batch_rays = sample_rays_from_view_cell(view_cell, images)
+         batch_depths = get_depths_for_rays(depths, batch_rays)
+-        
+-        # Ray Unification
+         unified_rays = unify_rays(batch_rays, view_cell)
+-        
+-        # Generate I input positions (logarithmically spaced centers of K bins)
+-        input_positions = generate_log_positions(unified_rays, K, I=128)
+-        
+-        # Oracle Forward Pass
+-        # Input: x, d, and input_positions
+-        oracle_logits = oracle_net(unified_rays.x, unified_rays.d, input_positions)
+-        oracle_probs = softmax(oracle_logits, dim=-1)
+-        
+-        # Oracle Loss: BCE against discretized ground truth depth bins
+-        gt_bin_indices = discretize_depth(batch_depths, K)
++        input_positions = generate_log_positions(unified_rays.origin, unified_rays.direction, k_bins=5, num_inputs=128)
++        oracle_logits = oracle_net(np.concatenate([unified_rays.origin, unified_rays.direction, input_positions], axis=-1))
++        oracle_probs = softmax(oracle_logits)
++        gt_bin_indices = discretize_depth(batch_depths, k_bins=5)
+         loss_oracle = binary_cross_entropy(oracle_probs, gt_bin_indices)
+-        
+         optimizer_oracle.zero_grad()
+         loss_oracle.backward()
+         optimizer_oracle.step()
+ 
+-    # Phase 2: Train Shading
+     optimizer_shading = Adam(shading_net.parameters(), lr=0.0005)
+     for i in range(num_iterations_shading):
+         batch_rays = sample_rays_from_view_cell(view_cell, images)
+         unified_rays = unify_rays(batch_rays, view_cell)
+-        
+-        # Oracle Inference for Sample Selection
+-        input_positions = generate_log_positions(unified_rays, K, I=128)
+-        oracle_logits = oracle_net(unified_rays.x, unified_rays.d, input_positions)
+-        oracle_probs = softmax(oracle_logits, dim=-1)
+-        
+-        # Select Ns samples based on oracle probabilities
+-        # In practice, this involves selecting indices from the K bins
+-        sample_indices = select_samples(oracle_probs, Ns=4) 
+-        sample_depths = get_depths_from_bins(sample_indices, K)
+-        
+-        # Warp samples towards view cell
+-        warped_samples = warp_samples(sample_depths, view_cell)
+-        
+-        # Shading Network Forward Pass
+-        # Apply positional encoding
+-        gamma_x = positional_encoding(warped_samples, num_freqs=10) # 63-dim
+-        gamma_d = positional_encoding(unified_rays.d, num_freqs=6)   # 27-dim
+-        
+-        # Concatenate gamma_x at first layer, gamma_d before last layer
+-        shading_outputs = shading_net(gamma_x, gamma_d)
+-        sigma = shading_outputs[..., 3:4]
+-        color = shading_outputs[..., 0:3]
+-        
+-        # Volume Rendering
+-        rendered_color, accumulated_opacity = volume_render(warped_samples, sigma, color)
+-        
+-        # Loss Calculation
++        input_positions = generate_log_positions(unified_rays.origin, unified_rays.direction, k_bins=5, num_inputs=128)
++        oracle_logits = oracle_net(np.concatenate([unified_rays.origin, unified_rays.direction, input_positions], axis=-1))
++        oracle_probs = softmax(oracle_logits)
++        sample_indices = select_topk(oracle_probs, k=4)
++        sample_depths = get_depths_from_bins(sample_indices, k_bins=5)
++        warped_samples = warp_samples(sample_depths, view_cell.center)
++        gamma_x = positional_encoding(warped_samples, num_freqs=10)
++        gamma_d = positional_encoding(unified_rays.direction, num_freqs=4)
++        shading_outputs = shading_net(np.concatenate([gamma_x, gamma_d], axis=-1))
++        sigma = shading_outputs[:, 3:4]
++        color = shading_outputs[:, 0:3]
++        rendered_color, opacity_contributions = volume_render(warped_samples, sigma, color)
+         loss_mse = mean_squared_error(rendered_color, batch_rays.gt_color)
+-        loss_opacity = opacity_loss(accumulated_opacity) # Eq 9
++        loss_opacity = opacity_loss(opacity_contributions)
+         loss = 1.0 * loss_mse + 10.0 * loss_opacity
+-        
+         optimizer_shading.zero_grad()
+         loss.backward()
+@@ -134,36 +153,17 @@
+ def render_donerrf(ray, view_cell, oracle_net, shading_net, Ns=4):
+     unified_ray = unify_ray(ray, view_cell)
+-    input_positions = generate_log_positions(unified_ray, K=5, I=128)
+-    
+-    oracle_logits = oracle_net(unified_ray.x, unified_ray.d, input_positions)
+-    oracle_probs = softmax(oracle_logits, dim=-1)
+-    
+-    sample_indices = select_samples(oracle_probs, Ns=Ns)
+-    sample_depths = get_depths_from_bins(sample_indices, K)
+-    warped_samples = warp_samples(sample_depths, view_cell)
+-    
++    input_positions = generate_log_positions(unified_ray.origin, unified_ray.direction, k_bins=5, num_inputs=128)
++    oracle_logits = oracle_net(np.concatenate([unified_ray.origin, unified_ray.direction, input_positions], axis=-1))
++    oracle_probs = softmax(oracle_logits)
++    sample_indices = select_topk(oracle_probs, k=Ns)
++    sample_depths = get_depths_from_bins(sample_indices, k_bins=5)
++    warped_samples = warp_samples(sample_depths, view_cell.center)
+     gamma_x = positional_encoding(warped_samples, num_freqs=10)
+-    gamma_d = positional_encoding(unified_ray.d, num_freqs=6)
+-    
+-    shading_outputs = shading_net(gamma_x, gamma_d)
+-    sigma = shading_outputs[..., 3:4]
+-    color = shading_outputs[..., 0:3]
+-    
+-    rendered_color, accumulated_opacity = volume_render(warped_samples, sigma, color)
++    gamma_d = positional_encoding(unified_ray.direction, num_freqs=4)
++    shading_outputs = shading_net(np.concatenate([gamma_x, gamma_d], axis=-1))
++    sigma = shading_outputs[:, 3:4]
++    color = shading_outputs[:, 0:3]
++    rendered_color, _ = volume_render(warped_samples, sigma, color)
+     return rendered_color
+-
+-def opacity_loss(accumulated_opacity):
+-    # Eq 9: Penalty if sum of delta (opacity contribution) < 1
+-    # Note: accumulated_opacity is usually sum(T_i * (1-exp(-sigma_i * delta_i)))
+-    # The loss in [S4] uses sum(delta_i) which implies sum of transmittance weights?
+-    # Actually, [S4] says "accumulated ray opacity delta". 
+-    # In standard volume rendering, opacity = 1 - T_final.
+-    # The formula in [S4] uses sum(delta_i). Let's assume delta_i is the opacity contribution (1-exp(-sigma*dist)).
+-    # If sum(opacity_contributions) < 1, penalize.
+-    sum_opacity_contributions = accumulated_opacity # Assuming this represents the sum of (1-exp(-sigma*dist))
+-    if sum_opacity_contributions >= 1.0:
+-        return 0.0
+-    else:
+-        return (sum_opacity_contributions - 1.0)**2
+ ```
+ 
+@@ -184,5 +184,5 @@
+ 
+ ## Background
+-DONeRF was introduced by Nüchter et al. in 2021 [S4]. It was developed to address the computational bottleneck of NeRF, which requires dozens of petaFLOPS for high-quality rendering [S4]. The method builds on the idea of using depth supervision to guide sampling, a concept also explored in Depth-Supervised NeRF [S1, unofficial]. DONeRF was implemented using custom CUDA kernels and TensorRT for real-time performance [S4].
++DONeRF was developed to address the computational bottleneck of NeRF, which requires dozens of petaFLOPS for high-quality rendering [S4]. The method builds on the idea of using depth supervision to guide sampling, a concept also explored in Depth-Supervised NeRF [S1, unofficial]. DONeRF was implemented using custom CUDA kernels and TensorRT for real-time performance [S4].
+ 
+ ## Sources

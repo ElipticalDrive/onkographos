@@ -1,0 +1,244 @@
+--- v019.md
++++ v020.md
+@@ -4,93 +4,182 @@
+ 
+ ## Overview
+-Locality-preserving densification addresses the memory layout bottleneck introduced during the densification phase of 3D Gaussian Splatting, where adding new primitives to the end of parameter buffers causes spatially close Gaussians to be stored far apart in memory [S1, unofficial]. By reordering Gaussians in parameter buffers based on their 3D spatial proximity using Z-ordering (Morton order), the method ensures that neighboring Gaussians in 3D space are also close in memory, thereby improving memory access coalescing [S1, unofficial]. This technique sets itself apart from standard densification by optimizing the data structure layout rather than the primitive generation logic, specifically targeting the reduction of warp divergence and cache misses during rendering [S1, unofficial].
++Locality-preserving densification addresses the memory access throttling caused by spatially disordered Gaussian parameters in buffers during training [S1, unofficial]. By reordering Gaussians based on 3D spatial proximity using Z-ordering (Morton order), it ensures that spatially close primitives are stored contiguously in memory, thereby improving memory access coalescing [S1, unofficial]. It sets itself apart from sibling methods by focusing on hardware-level memory efficiency rather than geometric or photometric quality metrics, specifically targeting the bottleneck of uncoalesced memory accesses and warp divergence [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** The current set of $N$ 3D Gaussians with their parameter buffers [S1, unofficial].
+-*   **Output:** A permuted set of Gaussians where the indices in the parameter buffers are reordered such that spatial locality is preserved [S1, unofficial].
++*   **Input:** The current set of $N$ Gaussians, each defined by position $\mathbf{p}_k$, covariance $\Sigma_k$, opacity $\alpha_k$, and spherical harmonics coefficients.
++*   **Output:** A reordering of the Gaussian parameter buffers such that the spatial locality of the Gaussians is preserved in the linear memory layout.
+ 
+ **Data Structures:**
+-*   **Gaussian Buffer:** The existing contiguous parameter buffer storing Gaussian attributes (position, scale, rotation, opacity, SH coefficients) [S1, unofficial].
++The method operates on the existing parameter buffers used by the rasterizer. No new data structures are introduced; instead, indices or pointers into the existing buffers are permuted. The core data required for ordering is the 3D position $\mathbf{p}_k = (x_k, y_k, z_k)$ of each Gaussian.
+ 
+ **Steps:**
+-1.  **Trigger Check:** Determine if the current training iteration $t$ is a multiple of the Z-ordering frequency $\tau$ [S1, unofficial].
+-2.  **Key Generation:** For each Gaussian $i$, compute a Z-order (Morton) key from its 3D position [S1, unofficial].
+-3.  **Sorting:** Sort the Gaussians based on their Z-order keys [S1, unofficial].
+-4.  **Buffer Reorganization:** Reorder the entries in the Gaussian parameter buffers according to the sorted order [S1, unofficial].
+-5.  **Backward Pass Compatibility:** Ensure the rendering pipeline uses a per-Gaussian backward pass to avoid heightened atomic contention [S1, unofficial].
++1.  **Trigger Check:** Determine if the current training iteration $t$ satisfies the periodicity condition for Z-ordering. The standard interval is every 5,000 iterations [S1, unofficial].
++2.  **Coordinate Quantization:** For each Gaussian $k$, quantize its 3D position $\mathbf{p}_k$ into a fixed number of bits. Let $b$ be the number of bits per dimension. The position is mapped to an integer coordinate $(X_k, Y_k, Z_k)$ within a bounded spatial range. The range must be determined based on the scene bounds or the bounding box of the current Gaussian set [G].
++3.  **Z-Order Encoding:** Compute the Morton code (Z-order) for each Gaussian. The Morton code $M_k$ is formed by interleaving the bits of the quantized coordinates:
++    $$ M_k = \text{interleave}(X_k, Y_k, Z_k) $$
++    Specifically, if $X_k = \sum x_i 2^i$, $Y_k = \sum y_i 2^i$, and $Z_k = \sum z_i 2^i$, then:
++    $$ M_k = \sum_{i=0}^{b-1} (x_i 2^{3i} + y_i 2^{3i+1} + z_i 2^{3i+2}) $$
++4.  **Sorting:** Sort the Gaussians based on their Morton codes $M_k$. This can be done using a radix sort or a standard comparison sort, leveraging the integer nature of the codes for efficiency.
++5.  **Buffer Reordering:** Apply the permutation derived from the sort to all associated Gaussian attributes (position, covariance, opacity, SH coefficients, etc.) in the parameter buffers. This ensures that Gaussians with similar Morton codes (and thus similar 3D locations) are adjacent in memory.
++6.  **Backward Pass Compatibility:** Ensure the rasterizer's backward pass is implemented as a per-Gaussian backward pass. The method is ineffective and may degrade performance if used with the original backward pass that relies on numerous atomic operations, as the reordering would heighten atomic contention [S1, unofficial].
++
++**Parameters:**
++*   **Frequency:** 5,000 iterations [S1, unofficial].
++*   **Bit Depth:** Not explicitly specified in sources, but typically 10-12 bits per dimension is sufficient for standard scene scales [G].
++*   **Computational Cost:** Approximately 4 ms per million Gaussians [S1, unofficial].
++
++**Edge Cases and Pitfalls:**
++*   **Small Gaussian Counts:** Repeated Z-ordering slows down training when the number of Gaussians is small. The overhead of reordering outweighs the memory access benefits, and it can cause a massive increase in atomic contention in the alpha blending backward pass due to false sharing [S1, unofficial].
++*   **Backward Pass Dependency:** The technique performs effectively *only* when used with the per-Gaussian backward pass. Using it with the original backward pass increases atomic contention, negating the benefits [S1, unofficial].
++*   **Precision:** Quantization of coordinates must be handled carefully to avoid collisions or loss of precision that could affect rendering quality, though the primary goal is memory layout, not geometric precision [G].
+ 
+ **Pseudocode:**
+ ```python
+-def morton_encode(x, y, z):
+-    """Interleave bits of three 10-bit coordinates to form a Morton code [G]."""
+-    def spread(n):
+-        n = (n | (n << 16)) & 0x0000000000FF0000000000FF
+-        n = (n | (n << 8))  & 0x000000000000FF0000000000FF
+-        n = (n | (n << 4))  & 0x00000000000F00F00000000F
+-        n = (n | (n << 2))  & 0x000000000030C30C00000003
+-        n = (n | (n << 1))  & 0x000000000092492400000009
+-        return n
+-    return spread(x) | (spread(y) << 1) | (spread(z) << 2)
+-
+ def apply_z_ordering(gaussians, iteration, frequency=5000):
+     """
+-    Reorders Gaussians in the buffer based on 3D spatial locality using Z-ordering.
++    Reorders Gaussian parameters based on 3D spatial proximity using Z-ordering.
+     
+     Args:
+-        gaussians: List of Gaussian objects with attributes:
+-                   - pos: tuple of 3 floats normalized to [0, 1]
+-                   - scale: tuple of 3 floats
+-                   - rotation: tuple of 4 floats (quaternion)
+-                   - opacity: float
+-                   - sh: tuple of SH coefficients
++        gaussians: Object containing arrays for positions, covariances, opacities, etc.
+         iteration: Current training iteration number.
+         frequency: Interval in iterations to apply Z-ordering.
+         
+     Returns:
+-        None (modifies gaussians list in place)
++        None (modifies gaussians in place)
+     """
++    # Step 1: Trigger Check
+     if iteration % frequency != 0:
+         return
+ 
+-    n = len(gaussians)
+-    if n == 0:
+-        return
++    # Step 2: Coordinate Quantization
++    # Determine bounds from current Gaussian positions
++    min_pos = np.min(gaussians.positions, axis=0)
++    max_pos = np.max(gaussians.positions, axis=0)
++    range_vec = max_pos - min_pos
++    # Avoid division by zero
++    range_vec[range_vec == 0] = 1.0
++    
++    # Quantize to 12 bits per dimension (4096 levels)
++    bits = 12
++    scale = (2**bits - 1) / range_vec
++    quantized = ((gaussians.positions - min_pos) * scale).astype(np.int32)
++    
++    # Clip to valid range
++    quantized = np.clip(quantized, 0, 2**bits - 1)
++    
++    # Step 3: Z-Order Encoding
++    # Interleave bits of x, y, z coordinates
++    x = quantized[:, 0]
++    y = quantized[:, 1]
++    z = quantized[:, 2]
++    
++    morton_codes = interleave_bits(x, y, z, bits)
++    
++    # Step 4: Sorting
++    # Get sorting indices
++    sort_indices = np.argsort(morton_codes)
++    
++    # Step 5: Buffer Reordering
++    # Apply permutation to all Gaussian attributes
++    gaussians.positions = gaussians.positions[sort_indices]
++    gaussians.covariances = gaussians.covariances[sort_indices]
++    gaussians.opacities = gaussians.opacities[sort_indices]
++    gaussians.sh_coefficients = gaussians.sh_coefficients[sort_indices]
++    # Note: Other attributes like view-dependent coefficients should also be reordered
+ 
+-    # Step 1: Generate Z-order keys for all Gaussians
+-    # Positions are assumed to be normalized to [0, 1] range for consistent key generation [G]
+-    keys = []
+-    for g in gaussians:
+-        ix = int(g.pos[0] * 1023)
+-        iy = int(g.pos[1] * 1023)
+-        iz = int(g.pos[2] * 1023)
+-        keys.append(morton_encode(ix, iy, iz))
+-
+-    # Step 2: Sort indices based on keys
+-    indices = sorted(range(n), key=lambda i: keys[i])
+-
+-    # Step 3: Reorder Gaussian attributes in-place
+-    gaussians[:] = [gaussians[i] for i in indices]
++def interleave_bits(x, y, z, bits):
++    """
++    Interleaves the bits of x, y, and z to create a Morton code.
++    """
++    morton = np.zeros_like(x, dtype=np.uint64)
++    for i in range(bits):
++        morton |= (x & (1 << i)) << (2 * i)
++        morton |= (y & (1 << i)) << (2 * i + 1)
++        morton |= (z & (1 << i)) << (2 * i + 2)
++    return morton
+ ```
+ 
+-**Parameters:**
+-*   **Frequency ($\tau$):** The number of iterations between Z-ordering applications. The recommended value is 5000 iterations [S1, unofficial].
+-*   **Bit Depth:** Not given in the sources.
++## Subtopics
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Atomic Contention:** Z-ordering is effective only when used with a per-Gaussian backward pass. If the original backward pass with numerous atomic operations is used, Z-ordering heightens atomic contention, negating benefits [S1, unofficial].
+-*   **Small Scene Size:** Repeated Z-ordering slows down training when the number of Gaussians is small due to a massive increase in atomic contention in the alpha blending backward pass (false sharing) [S1, unofficial].
++### GroupFlow
++Focuses on grouping Gaussians for efficient processing, differing in its approach to memory management by grouping rather than strictly ordering by spatial locality [6351-groupflow.md].
++
++### 3DGS-MCMC
++Uses Markov Chain Monte Carlo for densification, differing by using probabilistic sampling rather than deterministic memory reordering [7852-3dgs-mcmc.md].
++
++### VS-Splat Voxel Selection
++Selects voxels for splatting based on visibility, differing by focusing on voxel selection rather than Gaussian buffer ordering [9132-vs-splat-voxel-selection.md].
++
++### Progressive and Multi-stage Training
++Manages training stages, differing by focusing on the training schedule rather than memory layout optimization [9966-progressive-and-multi-stage-training.md].
++
++### Hyperparameter Settings
++Defines default values, differing by being a configuration guide rather than a specific algorithm [11076-hyperparameter-settings.md].
++
++### Adaptive Gaussian Refinement
++Adjusts Gaussians based on error metrics, differing by using error-based refinement rather than memory locality [11448-adaptive-gaussian-refinement.md].
++
++### Hybrid and Diffusion Representations
++Combines Gaussians with other representations, differing by using a hybrid model rather than pure Gaussian densification [11473-hybrid-and-diffusion-representations.md].
++
++### Termination entropy criterion
++Stops training based on entropy, differing by being a stopping criterion rather than a densification method [12065-termination-entropy-criterion.md].
++
++### Pruning and Sparsification
++Removes low-opacity Gaussians, differing by focusing on reduction rather than reordering [12354-pruning-and-sparsification.md].
++
++### Texel Size Adaptation and Primitive Management
++Adjusts primitive size based on texel size, differing by focusing on geometric adaptation rather than memory layout [12592-texel-size-adaptation-and-primitive-management.md].
++
++### Momentum Consistency-Guided Densification
++Uses momentum for densification decisions, differing by using optimization dynamics rather than memory locality [14457-momentum-consistency-guided-densification.md].
++
++### GSGEN Appearance Refinement
++Refines appearance, differing by focusing on color/appearance rather than geometry or memory [15753-gsgen-appearance-refinement.md].
++
++### Multi-view Consistency and Scoring
++Scores Gaussians based on multi-view consistency, differing by using consistency metrics rather than memory layout [15793-multi-view-consistency-and-scoring.md].
++
++### Guided Sampling
++Guides sampling for densification, differing by using sampling strategies rather than memory reordering [16326-guided-sampling.md].
++
++### 3D Gaussian Splatting Optimization Heuristics
++General heuristics, differing by being a broader set of rules rather than a specific memory optimization [16882-3d-gaussian-splatting-optimization-heuristics.md].
++
++### Multi-view Consistent Densification
++Ensures multi-view consistency, differing by using consistency constraints rather than memory locality [17168-multi-view-consistent-densification.md].
++
++### Hyper-3DG
++A specific implementation variant, differing by being a specific codebase rather than a general method [17300-hyper-3dg.md].
++
++### Selective Gaussian Densification
++Selectively densifies based on criteria, differing by using selection criteria rather than memory reordering [18688-selective-gaussian-densification.md].
++
++### PSCD-GS
++Perception-Structure Collaborative Densification, differing by using perception and structure metrics rather than memory locality [18905-pscd-gs-perception-structure-collaborative-densification.md].
++
++### Parallel Grid Sorting Algorithm
++A sorting algorithm, differing by being a general sorting method rather than a densification strategy [19021-parallel-grid-sorting-algorithm.md].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The Z-ordering step itself has a computational cost of approximately 4 ms per million Gaussians [S1, unofficial].
+-*   **Memory Complexity:** Not given in the sources.
+-*   **Performance:** Reduces warp divergence and cache misses, resulting in faster training when scenes contain many Gaussians [S1, unofficial]. It is particularly effective in outdoor scenes where the number of Gaussians can reach 3.8M compared to 1.3M in indoor scenes [S1, unofficial].
+-*   **Strengths:** Improves memory access coalescing, reduces cache misses, and accelerates training for large-scale scenes [S1, unofficial].
+-*   **Limitations:** Ineffective or detrimental for small scenes due to overhead and atomic contention. Requires a per-Gaussian backward pass to avoid increased atomic contention [S1, unofficial].
+-*   **When to Use:** Use when training scenes with a large number of Gaussians and when using a per-Gaussian backward pass [S1, unofficial].
+-*   **When Not to Use:** Avoid for small scenes or when using the original backward pass with atomic operations [S1, unofficial].
++**Time and Memory Complexity:**
++The computational cost of Z-ordering is approximately 4 ms per million Gaussians [S1, unofficial]. The memory complexity is $O(N)$ for storing the Morton codes and sorting indices, where $N$ is the number of Gaussians.
++
++**Measured Performance:**
++The method reduces warp divergence and cache misses, resulting in faster training when scenes contain many Gaussians [S1, unofficial]. It is particularly effective in reducing memory access bottlenecks in large-scale scenes.
++
++**Scaling:**
++The benefit scales with the number of Gaussians. For small numbers of Gaussians, the overhead of Z-ordering and the resulting false sharing in the backward pass can slow down training [S1, unofficial].
++
++**Strengths and Limitations:**
++*   **Strengths:** Significantly improves memory access coalescing, reduces warp divergence, and accelerates training for large scenes [S1, unofficial].
++*   **Limitations:** Ineffective and potentially harmful for small scenes due to false sharing and atomic contention in the backward pass [S1, unofficial]. Requires a per-Gaussian backward pass to be effective [S1, unofficial].
++
++**When to Use:**
++Use when training large scenes with millions of Gaussians and a per-Gaussian backward pass is implemented. Avoid when the number of Gaussians is small or when using the original backward pass with atomic operations [S1, unofficial].
+ 
+ ## Background
+-Locality-preserving densification, also known as Z-ordering for Gaussians, was introduced in the context of optimizing 3D Gaussian Splatting training [S1, unofficial]. It addresses the memory layout issues that arise during the densification process, where new Gaussians are added to the end of parameter buffers, leading to uncoalesced memory accesses [S1, unofficial]. The method leverages Z-ordering (Morton order) to spatially sort Gaussians, ensuring that neighboring Gaussians in 3D space are also close in memory [S1, unofficial]. This optimization is part of a broader effort to improve the training efficiency of 3D Gaussian Splatting, including fusing backward and optimizer steps [S1, unofficial].
++Locality-preserving densification, also known as Z-ordering for Gaussians, was introduced in the "Faster-GS" paper to address memory layout issues in 3D Gaussian Splatting training [S1, unofficial]. The authors observed that adding new Gaussians at the end of parameter buffers during densification caused spatially close Gaussians to be far apart in memory, leading to uncoalesced memory accesses [S1, unofficial]. The method was developed as part of a broader effort to optimize the training speed and memory efficiency of 3D Gaussian Splatting, including fusing backward and optimizer steps [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,311 @@
+--- v025.md
++++ v026.md
+@@ -4,164 +4,102 @@
+ 
+ ## Overview
+-Back-face rasterized volume rendering is a GPU-accelerated technique that determines the entry and exit points of viewing rays by rasterizing the back and front faces of the volume's bounding box into texture buffers, followed by a front-to-back ray marching pass [S1, unofficial][S2, unofficial][S4, unofficial]. It solves the problem of efficiently identifying which pixels correspond to rays intersecting the volume and correctly defining the ray start and end positions in world or texture space, thereby avoiding the computational waste of marching rays through empty space outside the volume [S1, unofficial][S2, unofficial][S3, unofficial][S8, unofficial]. It sets itself apart from standard texture slicing by performing integration along rays completely inside a fragment shader rather than in the vertex stage, and from [Entry Point Buffer with Back-to-Front Projection](13565-entry-point-buffer-with-back-to-front-projection.md) by explicitly storing the back-face coordinates in a dedicated texture buffer during a pre-pass rather than relying solely on depth buffer comparisons or entry-point buffers [S1, unofficial][S2, unofficial][S6, unofficial][S8, unofficial].
++Back-face rasterized volume rendering is a GPU-accelerated technique that determines ray entry and exit points by rasterizing the back and front faces of the volume's bounding box into textures, then performing front-to-back ray marching in a fragment shader [S2, S7, S8, unofficial]. It solves the problem of efficiently identifying which pixels correspond to rays intersecting the volume and correctly defining the ray start and end positions in world or texture space, thereby avoiding the computational waste of marching rays through empty space outside the volume [S1, S2, S3, S8, unofficial]. It sets itself apart from standard texture slicing by performing integration along rays completely inside a fragment shader rather than in the vertex stage, and from [Entry Point Buffer with Back-to-Front Projection](13565-entry-point-buffer-with-back-to-front-projection.md) by explicitly storing the back-face coordinates in a dedicated texture buffer during a pre-pass rather than relying solely on depth buffer comparisons or entry-point buffers [S1, S2, S6, S8, unofficial].
+ 
+ ## How it works
+-The method relies on two rendering passes to establish the ray segment for each pixel, followed by a compositing loop in the fragment shader.
++**Inputs and Outputs:**
++*   **Inputs:** 3D volume texture ($V$), transfer function texture ($T$), camera view/projection matrices, bounding box geometry (unit cube or scaled), number of steps ($N$).
++*   **Outputs:** 2D color buffer with rendered volume image.
+ 
+-### Inputs and Outputs
+-*   **Inputs:**
+-    *   Volume data: Stored in a 3D texture (`sampler3D`) or a 2D texture array (`sampler2DArray`) representing the scalar field [S2, unofficial][S7, unofficial].
+-    *   Transfer function: A 1D or 2D texture mapping scalar values to RGBA color and opacity [S2, unofficial][S7, unofficial][S8, unofficial].
+-    *   Bounding Box Geometry: A unit cube (vertices in $[0,1]^3$) or a scaled cube representing the volume extent [S3, unofficial][S7, unofficial].
+-    *   Camera parameters: View matrix, projection matrix, and eye position [S3, unofficial][S9, unofficial].
+-*   **Outputs:**
+-    *   Final color buffer: The composited image with front-to-back blending [S2, unofficial][S7, unofficial].
++**Data Structures:**
++1.  **Bounding Box Geometry:** A cube defined by 8 vertices in object coordinates $[0,1]^3$ and 36 indices (12 triangles) [S7, S8, unofficial].
++2.  **Back-Face Coordinate Texture ($uBackCoord$):** A 2D texture (e.g., `GL_RGBA16F`) of resolution $W \times H$ storing the 3D world-space or texture-space coordinates of the back-face intersection for each pixel [S2, S7, unofficial].
++3.  **Volume Texture ($uVolume$):** A 3D texture storing scalar field data [S7, S8, unofficial].
++4.  **Transfer Function Texture ($uTF$):** A 1D or 2D texture mapping scalar values to RGBA color and opacity [S7, S8, unofficial].
+ 
+-### Data Structures
+-1.  **Back-Face Coordinate Texture (`g_bfTexObj` / `u_ExitPoints`):**
+-    *   Type: 2D texture (`sampler2D`).
+-    *   Format: `GL_RGBA16F` or `GL_RGBA` with `GL_FLOAT` type [S2, unofficial][S7, unofficial].
+-    *   Dimensions: Matches viewport resolution ($W \times H$) [S7, unofficial].
+-    *   Content: Stores the 3D world-space or object-space coordinates of the back-face intersection for each pixel. The RGB components hold the position; the W component is typically 1.0 [S2, unofficial][S7, unofficial].
+-2.  **Front-Face Coordinate Texture (Optional/Implicit):**
+-    *   In some implementations, the front-face position is passed directly from the vertex shader as a varying or rendered to a separate texture (`u_TexCoordToRayOrigin`) [S4, unofficial][S8, unofficial]. In others, it is computed on the fly or derived from the back-face texture and ray direction [S5].
+-3.  **Volume Texture:**
+-    *   Type: 3D texture (`sampler3D`) or 2D texture array [S2, unofficial][S7, unofficial].
+-    *   Content: Scalar voxel data [S8, unofficial].
+-4.  **Transfer Function Texture:**
+-    *   Type: 1D (`sampler1D`) or 2D (`sampler2D`) texture [S2, unofficial][S7, unofficial].
+-    *   Content: RGBA color and opacity values indexed by scalar intensity [S8, unofficial].
++**Numbered Steps:**
+ 
+-### Numbered Steps
++1.  **Pass 1: Back-Face Rasterization (Exit Point Calculation)**
++    *   Bind a Framebuffer Object (FBO) attached to $uBackCoord$.
++    *   Enable face culling with `GL_BACK` (to render front faces) or `GL_FRONT` (to render back faces). *Note: Sources vary on which face is rendered first. Commonly, the back face is rendered to store the "exit" or "far" point, and the front face is rendered in Pass 2 to store the "entry" or "near" point, or vice versa depending on culling direction [S2, S6, S7, S8, unofficial]. A consistent approach is: Render Back Faces to store Exit Points.*
++    *   Draw the bounding box using a vertex shader that outputs the vertex position (object or world coordinates) as the fragment color.
++    *   The fragment shader writes this position to the FBO's color attachment.
++    *   Unbind FBO.
+ 
+-1.  **Initialize Framebuffer Object (FBO):**
+-    Create an FBO attached to a 2D texture (`g_bfTexObj`) with format `GL_RGBA16F` and a depth renderbuffer [S7, unofficial]. Bind this FBO as the draw target [S2, unofficial].
++2.  **Pass 2: Front-Face Rasterization and Ray Marching (Entry Point and Integration)**
++    *   Bind the default framebuffer.
++    *   Enable face culling with the opposite mode (e.g., `GL_FRONT` if Pass 1 used `GL_BACK`).
++    *   Draw the bounding box using the raycasting shader program.
++    *   **Vertex Shader:** Outputs the current vertex position (Entry Point) as a varying color (`frontColor`).
++    *   **Fragment Shader:**
++        *   Sample $uBackCoord$ at the current fragment's texture coordinates to retrieve the Back Point (Exit Point) (`backColor`) [S2, S7, unofficial].
++        *   Calculate Ray Direction: $\vec{d} = \text{backColor}.rgb - \text{frontColor}.rgb$ [S2, S4, S8, unofficial].
++        *   Calculate Ray Length: $L = \|\vec{d}\|$ [S8, unofficial].
++        *   If $L \approx 0$, discard fragment (ray misses or is tangent) [S7, unofficial].
++        *   Normalize Direction: $\hat{d} = \vec{d} / L$.
++        *   Calculate Step Size: $\Delta s = L / N$ (or fixed step size) [S2, unofficial][S5][S8, unofficial].
++        *   Initialize Accumulators: $C_{acc} = (0,0,0,0)$, $\alpha_{acc} = 0$, $pos = \text{frontColor}.rgb$ [S2, S4, S8, unofficial].
++        *   **Marching Loop:** For $i = 0$ to $N-1$:
++            1.  Sample Volume: $v = \text{texture}(uVolume, pos)$.
++            2.  Apply Transfer Function: $rgba = \text{texture}(uTF, v)$.
++            3.  Compute Sampled Color/Alpha: $C_{sample} = rgba.rgb$, $\alpha_{sample} = rgba.a \cdot \alpha_{scale}$ [S2, S8, unofficial].
++            4.  Composite:
++                $$ C_{acc} = C_{acc} + (1 - \alpha_{acc}) \cdot \alpha_{sample} \cdot C_{sample} $$
++                $$ \alpha_{acc} = \alpha_{acc} + (1 - \alpha_{acc}) \cdot \alpha_{sample} $$
++            5.  Advance Position: $pos = pos + \hat{d} \cdot \Delta s$ [S2, S8, unofficial].
++            6.  **Termination:** If $\alpha_{acc} \ge 1.0$ or $pos$ is outside volume bounds, break loop [S2, S7, S8, unofficial].
++        *   Output $C_{acc}$ to framebuffer.
+ 
+-2.  **Pass 1: Render Back Faces (Exit Points):**
+-    *   Set viewport to $(0, 0, W, H)$ [S2, unofficial].
+-    *   Enable face culling and set `glCullFace(GL_FRONT)` to render only the back faces of the bounding box [S2, unofficial][S7, unofficial].
+-    *   Render the bounding box geometry (unit cube scaled by `volume_scale`) using a vertex/fragment shader pair [S2, unofficial].
+-    *   **Vertex Shader:** Transform vertices using the projection-view matrix. Compute the ray direction in eye or unit cube space [S3, unofficial].
+-    *   **Fragment Shader:** Output the vertex position (object or world coordinates) as the fragment color. This color is written to `g_bfTexObj` [S2, unofficial][S7, unofficial]. This texture now contains the exit point for every pixel covered by the back face [S7, unofficial].
+-    *   Unbind the FBO [S2, unofficial].
+-
+-3.  **Pass 2: Render Front Faces and Ray March (Entry Points and Compositing):**
+-    *   Bind the default framebuffer [S2, unofficial].
+-    *   Bind `g_bfTexObj` as a uniform sampler (e.g., `uBackCoord`) [S2, unofficial].
+-    *   Enable face culling and set `glCullFace(GL_BACK)` to render only the front faces of the bounding box [S2, unofficial].
+-    *   Render the bounding box geometry using the ray-casting shader [S2, unofficial].
+-    *   **Vertex Shader:** Output the vertex position (front face coordinate) as a varying (e.g., `frontColor`) [S2, unofficial].
+-    *   **Fragment Shader:**
+-        1.  **Retrieve Entry/Exit Points:** Sample `uBackCoord` using the interpolated front-face UV coordinates (or `gl_FragCoord`) to get the back-face position (`backColor`) [S2, unofficial][S7, unofficial]. The front-face position (`frontColor`) is available from the vertex shader output [S4, unofficial].
+-        2.  **Compute Ray Direction:** Calculate the ray direction vector: $\vec{d} = \text{backColor.rgb} - \text{frontColor.rgb}$ [S2, unofficial][S4, unofficial].
+-        3.  **Compute Ray Length:** Calculate the length of the ray segment: $L = \|\vec{d}\|$ [S8, unofficial].
+-        4.  **Normalize Direction:** $\hat{d} = \vec{d} / L$ [S8, unofficial].
+-        5.  **Initialize Accumulators:** Set accumulated color $C_{acc} = (0,0,0,0)$ and accumulated alpha $\alpha_{acc} = 0$ [S2, unofficial][S4, unofficial]. Set current position $\vec{p} = \text{frontColor.rgb}$ [S2, unofficial].
+-        6.  **Marching Loop:** Iterate for a fixed number of steps $N$ (e.g., 256–512) or until termination conditions are met [S2, unofficial][S8, unofficial].
+-            *   **Sample Volume:** Get scalar value $v = \text{texture}(u_{VolumeTex}, \vec{p})$ [S7, unofficial].
+-            *   **Transfer Function:** Map $v$ to color $C_{sample}$ and opacity $\alpha_{sample}$ using the transfer function texture [S7, unofficial].
+-            *   **Adjust Alpha:** Apply alpha correction factor if needed: $\alpha_{sample} = \alpha_{sample} \cdot \alpha_{correction}$ [S4, unofficial].
+-            *   **Composite:** Update accumulators using front-to-back blending:
+-                $$C_{acc} = C_{acc} + (1.0 - \alpha_{acc}) \cdot \alpha_{sample} \cdot C_{sample}$$
+-                $$\alpha_{acc} = \alpha_{acc} + (1.0 - \alpha_{acc}) \cdot \alpha_{sample}$$
+-                [S2, unofficial][S8, unofficial]
+-            *   **Advance Position:** $\vec{p} = \vec{p} + \hat{d} \cdot \frac{L}{N}$ [S2, unofficial].
+-            *   **Termination Check:** Break if $\alpha_{acc} \ge 1.0$ (Early Ray Termination) or if the accumulated length exceeds $L$ [S2, unofficial][S7, unofficial].
+-        7.  **Output:** Write $C_{acc}$ to the frame buffer [S2, unofficial].
+-
+-### Formulas
+-*   **Ray Direction:** $\vec{d} = \vec{p}_{back} - \vec{p}_{front}$ [S2, unofficial].
+-*   **Step Size:** $\Delta \vec{p} = \frac{\vec{d}}{N}$, where $N$ is the number of steps [S2, unofficial].
+-*   **Front-to-Back Compositing:**
+-    $$C_{out} = C_{in} + (1 - \alpha_{in}) \cdot \alpha(x) \cdot C(x)$$
+-    $$\alpha_{out} = \alpha_{in} + (1 - \alpha_{in}) \cdot \alpha(x)$$
+-    Where $C(x)$ and $\alpha(x)$ are the color and opacity at the current sample location $x$ [S5].
+-*   **Number of Steps:** $N = \frac{\|\vec{p}_{back} - \vec{p}_{front}\|}{\text{step\_size}}$ [S5].
+-
+-### Parameters
+-*   **uSteps:** Number of sampling steps along the ray. Typical values: 256 [S2, unofficial], 512 [S8, unofficial], or 320 [S4, unofficial].
+-*   **alpha_correction:** Scalar multiplier for alpha values. Typical value: 0.15 [S4, unofficial] or 0.5 [S8, unofficial].
+-*   **threshold:** Minimum sample value to contribute to color. Typical value: 0.5 [S4, unofficial].
+-*   **uMinGrayVal / uMaxGrayVal:** Volume value range for scaling. Typical: 0.001 to 1.0 [S2, unofficial].
+-
+-### Edge Cases and Pitfalls
+-*   **Precision/Interpolation Error:** Points along the ray may not align with texel centers, requiring 3D interpolation to avoid artifacts [S4, unofficial].
+-*   **Division by Zero:** If the entry point equals the exit point (ray misses or is tangent), the ray length is zero. The shader should discard the fragment or handle this to avoid division by zero [S7, unofficial].
+-*   **Loop Termination Bugs:** Some implementations use a large constant (e.g., 4095) instead of the uniform step count in the loop condition due to GLSL limitations, breaking explicitly when `i == uSteps` [S2, unofficial]. Mismatch between `MAX_STEPS` and `u_Steps` can lead to incorrect step sizes [S8, unofficial].
+-*   **Boundary Checks:** The loop must break if the current position goes outside the $[0,1]$ range to prevent out-of-bounds texture access [S2, unofficial].
+-*   **Zooming Issues:** Rendering only front faces causes clipping when the user zooms in, as front faces project behind the camera. Rendering back faces avoids this [S3, unofficial].
+-
+-### Pseudocode
++**Pseudocode:**
+ 
+ ```python
+-# Pass 1: Render Back Faces to Texture
+-def render_back_faces(fbo, volume_scale, proj_view, eye_pos):
+-    bind_framebuffer(fbo)
+-    set_cull_face(GL_FRONT) # Cull front faces, render back faces
+-    draw_bounding_box(volume_scale, proj_view, eye_pos)
+-    unbind_framebuffer()
++# Pass 1: Back-Face Shader (Vertex)
++def backface_vertex_shader(pos, proj_view, volume_scale):
++    # Transform vertex to clip space
++    gl_Position = proj_view * (pos * volume_scale)
++    # Output position as color for fragment shader to write to texture
++    return pos
+ 
+-# Vertex Shader for Pass 1 (Simplified)
+-def vertex_shader_back(pos, proj_view, volume_scale, eye_pos):
+-    # Transform vertex to clip space
+-    gl_Position = proj_view * (pos * volume_scale + volume_translation)
+-    # Output position as color for fragment shader to write to texture
+-    return pos # Object coordinates
++# Pass 1: Back-Face Shader (Fragment)
++def backface_fragment_shader(front_color):
++    # Write the back-face coordinate to the texture
++    return front_color
+ 
+-# Fragment Shader for Pass 1
+-def fragment_shader_back():
+-    # Output the vertex position (object coordinates) as color
+-    # This is stored in the 2D texture g_bfTexObj
+-    return vec4(gl_FragCoord.xy, 0.0, 1.0) # Or actual world/object pos depending on implementation
++# Pass 2: Raycasting Shader (Vertex)
++def raycast_vertex_shader(pos, proj_view, volume_scale):
++    gl_Position = proj_view * (pos * volume_scale)
++    # Output front-face position as varying
++    return pos
+ 
+-# Pass 2: Render Front Faces and Ray March
+-def render_front_faces_and_march(default_fbo, back_face_texture, volume_texture, transfer_func, u_steps):
+-    bind_framebuffer(default_fbo)
+-    set_cull_face(GL_BACK) # Cull back faces, render front faces
+-    draw_bounding_box(volume_scale, proj_view, eye_pos)
+-    unbind_framebuffer()
+-
+-# Vertex Shader for Pass 2
+-def vertex_shader_front(pos, proj_view, volume_scale, eye_pos):
+-    gl_Position = proj_view * (pos * volume_scale + volume_translation)
+-    # Output front face position as varying
+-    return pos # Object coordinates
+-
+-# Fragment Shader for Pass 2
+-def fragment_shader_front(front_pos, back_face_texture, volume_texture, transfer_func, u_steps):
++# Pass 2: Raycasting Shader (Fragment)
++def raycast_fragment_shader(front_pos, uBackCoord, uVolume, uTF, uSteps):
+     # 1. Get Exit Point from Back-Face Texture
+-    # Sample the texture at the current pixel's coordinates
+-    back_pos = texture(back_face_texture, gl_FragCoord.xy / viewport_size).rgb
++    back_pos = texture(uBackCoord, gl_FragCoord.xy / viewport_resolution).rgb
+     
+-    # 2. Get Entry Point from Varying
+-    front_pos = front_pos.rgb
++    # 2. Calculate Ray Vector
++    ray_vec = back_pos - front_pos
++    ray_length = length(ray_vec)
+     
+-    # 3. Compute Ray Direction and Length
+-    ray_dir = back_pos - front_pos
+-    ray_len = length(ray_dir)
+-    
+-    # Handle degenerate case (ray length is zero)
+-    if ray_len < 1e-6:
++    # 3. Handle Degenerate Rays
++    if ray_length < 1e-6:
+         discard()
+         
+-    ray_dir_norm = ray_dir / ray_len
++    # 4. Normalize and Step
++    ray_dir = ray_vec / ray_length
++    step_size = ray_length / uSteps
+     
+-    # 4. Initialize Accumulators
+-    acc_color = vec4(0.0, 0.0, 0.0, 0.0)
++    # 5. Initialize Accumulators
++    acc_color = vec4(0.0)
+     acc_alpha = 0.0
+     current_pos = front_pos
+     
+-    # 5. Ray Marching Loop
+-    step_size = ray_len / u_steps
+-    
+-    for i in range(u_steps):
++    # 6. Marching Loop
++    for i in range(int(uSteps)):
+         # Sample Volume
+-        vol_val = texture(volume_texture, current_pos).r
++        vol_val = texture(uVolume, current_pos).r
+         
+-        # Transfer Function Lookup
+-        # Assuming transfer_func maps scalar to RGBA
+-        tf_result = texture(transfer_func, vec2(vol_val, 0.5))
+-        sample_color = tf_result.rgb
+-        sample_alpha = tf_result.a * alpha_correction # Apply correction factor
++        # Apply Transfer Function
++        tf_rgba = texture(uTF, vec2(vol_val, 0.5))
++        sample_color = tf_rgba.rgb
++        sample_alpha = tf_rgba.a * alpha_correction # e.g., 0.15 or 0.5
+         
+         # Front-to-Back Compositing
+@@ -170,42 +108,48 @@
+         
+         # Advance Position
+-        current_pos += ray_dir_norm * step_size
++        current_pos += ray_dir * step_size
+         
+         # Termination Conditions
+         if acc_alpha >= 1.0:
+             break
+-        if length(current_pos - front_pos) >= ray_len:
++        if not (0.0 <= current_pos.x <= 1.0 and 
++                0.0 <= current_pos.y <= 1.0 and 
++                0.0 <= current_pos.z <= 1.0):
+             break
+             
+-    # 6. Output Final Color
+     return acc_color
+ ```
++
++**Parameters:**
++*   `uSteps`: Number of sampling steps along the ray. Typical values: 256–512 [S2, S8, unofficial].
++*   `alpha_correction`: Scalar multiplier for alpha values. Typical value: 0.15–0.5 [S4, S8, unofficial].
++*   `volume_scale`: Vec3 scaling the unit cube to the volume's dimensions [S3, unofficial].
++
++**Edge Cases and Pitfalls:**
++*   **Precision/Interpolation Error:** Points along the ray may not align with texel centers, requiring 3D interpolation to avoid artifacts [S4, unofficial].
++*   **Tangent/Miss Rays:** If the entry point equals the exit point (ray misses or is tangent), the ray length is zero. The shader must discard the fragment to avoid division by zero [S7, unofficial].
++*   **Loop Termination Mismatch:** Using a constant `MAX_STEPS` in the loop condition while calculating step size based on `uSteps` can lead to mismatches if `MAX_STEPS != uSteps` [S8, unofficial].
++*   **Zooming Issues:** Rendering only front faces causes clipping when the user zooms in, as front faces project behind the camera. Rendering back faces avoids this [S3, unofficial].
++*   **Compositing Mode Bugs:** Some implementations report issues with specific compositing modes like 'mida' [S6, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Bounding Box Raymarching](2071-bounding-box-raymarching.md)
+-Bounding Box Raymarching is a GPU-accelerated volume rendering technique that determines ray segment endpoints by rasterizing the back faces of the volume's bounding box into a texture, then performing front-to-back ray marching in a second pass using those endpoints. It solves the problem of efficiently identifying which pixels correspond to rays intersecting the volume and correctly defining the ray start and end positions in world or texture space, thereby avoiding the computational waste of marching rays through empty space outside the volume. It sets itself apart from standard texture slicing by performing integration along rays completely inside a fragment shader rather than in the vertex stage, and from [Entry Point Buffer with Back-to-Front Projection](13565-entry-point-buffer-with-back-to-front-projection.md) by explicitly storing the back-face coordinates in a dedicated texture buffer during a pre-pass rather than relying solely on depth buffer comparisons or entry-point buffers.
++A variant that explicitly rasterizes the back faces of the bounding box into a texture to store entry/exit points, then marches in the fragment shader. It sets itself apart by storing coordinates in a dedicated texture buffer during a pre-pass.
+ 
+ ### [Entry Point Buffer with Back-to-Front Projection](13565-entry-point-buffer-with-back-to-front-projection.md)
+-This method determines the first intersection of each viewing ray with the visible volume to skip transparent data during raycasting. It establishes an entry point buffer storing depth values and block indices, populated by projecting non-transparent blocks back-to-front. It sets itself apart from standard bounding box raymarching by using block-level visibility culling and hidden surface removal to initialize rays precisely at the volume surface rather than the bounding box.
++Determines the first intersection of each viewing ray with the visible volume to skip transparent data. It sets itself apart by using block-level visibility culling and hidden surface removal to initialize rays precisely at the volume surface rather than the bounding box.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(N \cdot W \cdot H)$, where $N$ is the number of steps per ray, and $W \times H$ is the resolution. The two-pass setup adds a constant overhead proportional to the bounding box surface area (constant number of triangles).
+-*   **Memory Complexity:** $O(W \cdot H)$ for the back-face coordinate texture (and optionally front-face texture). The volume data itself is $O(V)$ where $V$ is the number of voxels.
+-*   **Measured Performance:** Performance depends heavily on the number of steps ($N$) and the density of the volume. Typical step counts range from 256 to 512 [S2, unofficial][S8, unofficial]. Early Ray Termination (ERT) significantly improves performance for sparse or opaque volumes by breaking the loop when $\alpha_{acc} \ge 1.0$ [S2, unofficial][S3, unofficial].
+-*   **Strengths:**
+-    *   Avoids explicit ray-box intersection calculations in the fragment shader for determining bounds, simplifying the shader logic [S4, unofficial][S6, unofficial].
+-    *   Efficiently culls pixels outside the volume by rasterizing the bounding box [S3, unofficial].
+-    *   Handles zooming correctly by rendering back faces, which remain visible even when the camera is inside or very close to the volume [S3, unofficial].
+-*   **Limitations:**
+-    *   Requires two rendering passes (or more if front-face coordinates are not passed as varyings), increasing overhead [S8, unofficial].
+-    *   Uses additional texture memory for the coordinate buffers [S8, unofficial].
+-    *   Fixed step size may lead to aliasing if not adjusted for view distance or volume resolution [S3, unofficial].
+-    *   Does not handle complex, non-convex, or internal structures as well as hierarchical methods like [Entry Point Buffer with Back-to-Front Projection](13565-entry-point-buffer-with-back-to-front-projection.md) which can skip empty blocks [S1, unofficial].
+-*   **When to Use:** Suitable for real-time volume rendering of convex bounding volumes where simplicity and GPU compatibility are prioritized over complex traversal optimizations. Ideal for WebGL or older OpenGL contexts where advanced traversal algorithms are difficult to implement [S1, unofficial][S3, unofficial].
+-*   **When Not to Use:** For very large, sparse, or hierarchical datasets where skipping empty regions is critical, methods like [Bounding Box Raymarching](2071-bounding-box-raymarching.md) with block culling or [Entry Point Buffer with Back-to-Front Projection](13565-entry-point-buffer-with-back-to-front-projection.md) are preferred.
++*   **Time Complexity:** $O(N \cdot W \cdot H)$, where $N$ is the number of steps per ray, and $W \times H$ is the screen resolution. The two-pass setup adds a constant overhead of $O(W \cdot H)$ for rasterizing the bounding box.
++*   **Memory Complexity:** $O(W \cdot H)$ for the back-face coordinate texture (typically `RGBA16F` or `RGBA32F`) [S2, S7, unofficial]. Plus standard volume and transfer function textures.
++*   **Measured Performance:** Typical step counts range from 256 to 512 [S2, S8, unofficial]. Performance scales linearly with resolution and step count. Early exit conditions (opacity $\ge 1.0$) can significantly reduce average step count for opaque volumes [S2, S3, unofficial].
++*   **Strengths:** Efficiently culls pixels outside the volume. Avoids explicit ray-box intersection math in the fragment shader by leveraging hardware rasterization [S4, S6, S7, unofficial]. Simple to implement on standard OpenGL/WebGL pipelines.
++*   **Limitations:** Requires two render passes. The bounding box may include empty space if the volume does not fill the box, leading to wasted steps (mitigated by chunking/SVOs [S1, unofficial]). Precision issues with interpolation [S4, unofficial].
++*   **When to Use:** Real-time direct volume rendering where the volume is convex or approximated by a bounding box. Suitable for WebGL and older OpenGL contexts [S1, S3, unofficial][S5].
++*   **When Not to Use:** Volumes with complex, non-convex shapes where the bounding box contains significant empty space (consider [Bounding Box Raymarching](2071-bounding-box-raymarching.md) variants or SVO traversal). High-precision scientific visualization requiring exact ray traversal (consider [Entry Point Buffer with Back-to-Front Projection](13565-entry-point-buffer-with-back-to-front-projection.md)).
+ 
+ ## Background
+-The method originated as a practical solution for implementing volume ray casting on early programmable GPUs, particularly in the context of WebGL and OpenGL 2.0/3.0 where explicit ray-box intersection in shaders was computationally expensive or limited by precision [S1, unofficial][S3, unofficial]. It was popularized in tutorials and open-source implementations (e.g., [S2, unofficial][S3, unofficial][S8, unofficial]) as a way to leverage the graphics pipeline's rasterization hardware to determine ray bounds implicitly. The technique builds on the principles of direct volume rendering [S5] and hardware-accelerated volume rendering [G], specifically utilizing the two-pass approach to decouple ray setup from compositing.
++The method originated as a practical solution for implementing volume ray casting on programmable GPUs (Shader Model 3.0 and later) where explicit ray-box intersection was computationally expensive or verbose [S1, unofficial][S5]. It leverages the GPU's rasterization hardware to determine ray boundaries, a technique popularized in WebGL tutorials and open-source implementations around 2011–2019 [S1, S2, S3, S4, S7, S8, unofficial]. It is a foundational technique in hardware-accelerated volume rendering, building on the principles of texture slicing and front-to-back compositing [S2, S7, unofficial].
+ 
+ ## Sources

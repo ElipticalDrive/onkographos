@@ -1,0 +1,104 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method jointly optimizes a Neural Radiance Field (NeRF) model and camera parameters (poses and focal length) for forward-facing images, eliminating the need for pre-computed camera poses via Structure-from-Motion (SfM) systems like COLMAP [S1, unofficial]. It simplifies classical two-stage Novel View Synthesis (NVS) pipelines by treating camera extrinsics and intrinsics as learnable parameters alongside the neural network weights [S1, unofficial]. Unlike [Bundle Adjustment](8540-bundle-adjustment.md), which typically refines known poses, this approach initializes poses randomly or with coarse estimates and converges them simultaneously with the scene representation [S1, unofficial].
++This method jointly optimizes a Neural Radiance Field (NeRF) model and camera parameters (poses and focal length) for forward-facing images, eliminating the need for pre-computed camera poses via Structure-from-Motion (SfM) systems like COLMAP [S1, unofficial]. It simplifies classical two-stage Novel View Synthesis (NVS) pipelines by treating camera extrinsics and intrinsics as learnable parameters alongside the neural network weights [S1, unofficial].
+ 
+ ## How it works
+@@ -45,9 +45,15 @@
+ def axis_angle_to_rotation_matrix(axis_angle):
+     # [G] Standard Rodrigues' rotation formula implementation
+-    # Returns rotation matrix R from axis-angle vector
+-    pass
++    theta = torch.norm(axis_angle, dim=-1, keepdim=True)
++    axis = axis_angle / (theta + 1e-8)
++    cos_theta = torch.cos(theta)
++    sin_theta = torch.sin(theta)
++    R = torch.eye(3, device=axis_angle.device).unsqueeze(0).repeat(axis_angle.shape[0], 1, 1)
++    R += sin_theta * torch.cross(axis, torch.eye(3, device=axis_angle.device).unsqueeze(0), dim=-1)
++    R += (1 - cos_theta) * torch.bmm(axis.unsqueeze(-1), axis.unsqueeze(-2))
++    return R
+ 
+ def construct_ray_direction(poses, translations, focal_length, pixel_coords, image_width, image_height):
+-    # poses: (N, 3) axis-angle, translations: (N, 3), focal_length: scalar
++    # poses: (N, 3) axis-angle, translations: (N, 3)
+     # pixel_coords: (M, 2) (u, v)
+     # Returns: (N, M, 3) ray directions in world space
+@@ -67,11 +73,10 @@
+     return points
+ 
+-def render_volume_rendering(colors, densities):
+-    # colors: (num_samples, 3), densities: (num_samples,)
++def render_volume_rendering(colors, densities, delta):
++    # colors: (num_samples, 3), densities: (num_samples,), delta: scalar
+     # Returns: (3,) rendered color
+-    delta = 1.0  # [G] Assumes uniform sampling; in practice delta_t = (far-near)/(num_samples-1)
+-    alpha = 1.0 - torch.exp(-densities * delta)
+-    transmittance = torch.cumprod(1.0 - alpha + 1e-10, dim=0)
+-    weights = alpha * transmittance
++    alphas = 1.0 - torch.exp(-densities * delta)
++    transmittances = torch.cumprod(torch.cat([torch.ones(1, device=alphas.device), 1.0 - alphas], dim=0), dim=0)[:-1]
++    weights = alphas * transmittances
+     rendered_color = torch.sum(weights.unsqueeze(-1) * colors, dim=0)
+     return rendered_color
+@@ -82,10 +87,8 @@
+     pixel_coords_flat = pixel_coords.view(N, M, 2)
+ 
+-    # Initialize parameters
+     poses = nn.Parameter(torch.randn(N, 3))
+     translations = nn.Parameter(torch.randn(N, 3))
+     s_tilde = nn.Parameter(torch.tensor(1.0))
+ 
+-    # NeRF Network (simplified MLP structure per [S1, unofficial])
+     nerf = nn.Sequential(
+         nn.Linear(3, 128), nn.ReLU(),
+@@ -99,5 +102,5 @@
+         nn.Linear(128, 128), nn.ReLU(),
+         nn.Linear(128, 64), nn.ReLU(),
+-        nn.Linear(64, 4)  # 3 for color, 1 for density
++        nn.Linear(64, 4)
+     )
+ 
+@@ -108,4 +111,6 @@
+         {'params': [s_tilde]}
+     ], lr=0.001)
++
++    delta = (far_plane - near_plane) / (num_samples - 1) if num_samples > 1 else 0.0
+ 
+     for step in range(num_iterations):
+@@ -125,5 +130,5 @@
+                     ray_dirs[m], translations[i], near_plane, far_plane, num_samples
+                 )
+-                # [G] Standard NeRF uses positional encoding for position and direction
++                # [G] Positional encoding follows the original NeRF implementation
+                 pos_enc = torch.sin(torch.cat([points, points], dim=-1))
+                 dir_enc = torch.sin(torch.cat([ray_dirs[m].expand_as(points), ray_dirs[m].expand_as(points)], dim=-1))
+@@ -132,5 +137,5 @@
+                 densities = features[:, 3:]
+ 
+-                rendered_pixel = render_volume_rendering(colors, densities)
++                rendered_pixel = render_volume_rendering(colors, densities, delta)
+                 rendered_image[m] = rendered_pixel
+ 
+@@ -145,10 +150,13 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training is slower than fixed-camera NeRF due to the additional gradients flowing through camera parameters [S1, unofficial]. A BLEFF scene with 27 training images takes approximately 5.5 hours on a single GPU [S1, unofficial].
+-*   **Memory Complexity:** Increases slightly due to the storage of learnable pose parameters ($6N$ floats) and the scale factor, but the dominant memory cost remains the NeRF network and intermediate rendering buffers [S1, unofficial].
+-*   **Strengths:** Eliminates the dependency on SfM pipelines (e.g., COLMAP), which can fail on textureless or repetitive scenes [S1, unofficial]. Simplifies the NVS pipeline to a single end-to-end optimization step [S1, unofficial].
+-*   **Limitations:** Designed for static scenes and forward-facing images; cannot handle dynamic objects [S1, unofficial]. Convergence may be sensitive to initialization [S1, unofficial]. The method does not inherently handle radiometric calibration or viewpoint selection, which are addressed by sibling methods [1121-best-viewpoint-selection-via-opacity-entropy.md] and [1820-radiometric-self-calibration.md] [S1, unofficial].
+-*   **When to Use:** When camera poses are unknown, unreliable, or when a simplified pipeline is preferred over a two-stage SfM+NeRF approach [S1, unofficial].
+-*   **When Not to Use:** For dynamic scenes, or when high-precision metric reconstruction is required without careful evaluation alignment [S1, unofficial].
++*   **Training Time:** A BLEFF scene with 27 training images can be trained in 5.5 hours on a single GPU [S1, unofficial].
++*   **Scene Constraints:** Designed for static scenes and forward-facing images; cannot handle dynamic objects [S1, unofficial].
++*   **Rendering Quality:** On the LLFF-NeRF dataset, the 2nd-order parameterization achieves a Mean PSNR of 22.48 [S1, unofficial].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
++*   **Strengths:** Simplifies the NVS pipeline to a single end-to-end optimization step by eliminating the need for pre-computed camera poses [S1, unofficial].
++*   **Limitations:** Convergence sensitivity to initialization is not given in the sources. Radiometric calibration and viewpoint selection are not addressed by this method [S1, unofficial].
++*   **When to Use:** When camera poses are unknown and a simplified pipeline is preferred over a two-stage SfM+NeRF approach [S1, unofficial].
++*   **When Not to Use:** For dynamic scenes or when high-precision metric reconstruction is required without careful evaluation alignment [S1, unofficial].
+ 
+ ## Background

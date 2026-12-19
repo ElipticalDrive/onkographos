@@ -1,0 +1,210 @@
+--- v011.md
++++ v012.md
+@@ -1,109 +1,123 @@
+ # BlitzGS
+ 
++Also called: BlitzGS: City-Scale Gaussian Splatting at Lightning Speed
++
+ ## Overview
+-BlitzGS is a distributed 3D Gaussian Splatting framework that accelerates city-scale reconstruction by reducing the active Gaussian workload at system, model, and view levels [S1, unofficial]. It avoids the redundancy and imbalance of spatial block partitioning by sharding Gaussians across GPUs via index parity, achieving nearly an order-of-magnitude faster training times compared to baselines like Momen.GS and CityGS-X while maintaining high reconstruction quality [S1, unofficial].
++BlitzGS is a distributed 3D Gaussian Splatting (3DGS) framework designed to accelerate city-scale reconstruction by reducing the active Gaussian workload at system, model, and view levels [S1, unofficial]. Unlike spatial block partitioning which suffers from cross-block redundancy and imbalance, BlitzGS shards Gaussians by index parity and applies importance-based filtering to prune redundant primitives and veto non-surviving candidates before spawning [S1, unofficial]. It achieves nearly an order-of-magnitude training speedup over baselines like Momen.GS and CityGS-X while maintaining high reconstruction quality [S1, unofficial].
++
+ ## How it works
+-### Inputs and Outputs
+-*   **Inputs:** A set of $N$ 3D Gaussians $\mathcal{G}$, a set of $C$ camera views, and $M$ GPUs [S1, unofficial].
+-*   **Outputs:** Rendered images for the camera views and optimized Gaussian parameters (position, covariance, opacity, spherical harmonics coefficients) [S1, unofficial].
++**Inputs and Outputs:**
++*   **Input:** A set of calibrated images, initial 3D Gaussian primitives $\mathcal{G}$, and $M$ GPUs.
++*   **Output:** Optimized 3D Gaussian parameters (position, covariance, opacity, spherical harmonics) and rendered novel views.
+ 
+-### Data Structures
+-*   **Global Gaussian Set $\mathcal{G}$:** The complete set of Gaussians [S1, unofficial].
+-*   **Shard $\mathcal{G}^{(m)}$:** The subset of Gaussians assigned to GPU $m$, where $m \in \{0, \dots, M-1\}$ [S1, unofficial].
+-*   **Tile Ownership:** A mapping that assigns each image tile to a specific GPU for load balancing [S1, unofficial].
++**Data Structures:**
++*   **Global Gaussian Set $\mathcal{G}$:** The complete set of 3D Gaussians.
++*   **Shard $\mathcal{G}^{(m)}$:** The subset of Gaussians assigned to GPU $m$.
++*   **Tile Ownership:** The image plane is divided into tiles, each assigned to a specific GPU.
+ 
+-### Algorithm Steps
++**Algorithm Steps:**
+ 
+ 1.  **System-Level Sharding (Index Parity):**
+-    Instead of partitioning Gaussians by spatial location, BlitzGS shards the global set $\mathcal{G}$ across $M$ GPUs based on index parity (even/odd indices) [S1, unofficial].
+-    *   GPU $m$ stores $\mathcal{G}^{(m)} \approx |\mathcal{G}|/M$ Gaussians and their optimizer states [S1, unofficial].
+-    *   This avoids cross-block visibility waste and imbalanced shards associated with spatial partitioning [S1, unofficial].
++    Partition the global Gaussian set $\mathcal{G}$ into $M$ shards $\mathcal{G}^{(m)}$ based on the parity of their indices. Gaussians with even indices are assigned to even-numbered GPUs, and odd indices to odd-numbered GPUs [S1, unofficial]. Each GPU $m$ stores its shard $\mathcal{G}^{(m)}$ and the corresponding optimizer state [S1, unofficial]. This avoids the cross-block visibility waste and imbalance associated with spatial partitioning [S1, unofficial].
+ 
+-2.  **Model-Level Population Control:**
+-    *   **Importance Scoring:** A scoring pass evaluates the importance of each Gaussian [S1, unofficial]. This signal is used to prune redundant Gaussians and reweight density control gradients [S1, unofficial].
+-    *   **Spawn Gating:** A lightweight gate predicts whether a candidate Gaussian (from densification) will survive [S1, unofficial]. Candidates predicted not to survive are withheld before spawning, limiting peak population [S1, unofficial].
++2.  **Distributed Rendering Communication:**
++    For each training iteration:
++    a. Each GPU $m$ projects its local shard $\mathcal{G}^{(m)}$ into the camera space [S1, unofficial].
++    b. Perform a single **all-to-all** communication step to route projected Gaussians to the GPUs responsible for the tiles they cover [S1, unofficial].
++    c. Each GPU composites the pixels for its assigned tiles using the received Gaussians [S1, unofficial].
+ 
+-3.  **View-Level Filtering:**
+-    *   **Distance-based LOD Gate:** Gaussians that are too fine-grained for the current camera distance are dropped [S1, unofficial].
+-    *   **Importance Mask:** Gaussians with negligible cross-view contribution are skipped, trimming the active set for each camera [S1, unofficial].
++3.  **Model-Level Population Control:**
++    a. **Importance Scoring:** Compute an importance score for each Gaussian based on its contribution to the loss [S1, unofficial].
++    b. **Pruning:** Remove redundant Gaussians with low importance scores [S1, unofficial].
++    c. **Spawn Gating:** Before spawning new Gaussians during densification, evaluate a lightweight gate to predict if the candidate will survive. Withhold candidates predicted not to survive [S1, unofficial].
++    d. **Gradient Reweighting:** Use the importance signal to reweight density control gradients [S1, unofficial].
+ 
+-4.  **Distributed Rendering Loop:**
+-    *   **Projection:** Each GPU $m$ projects its local shard $\mathcal{G}^{(m)}$ to screen space [S1, unofficial].
+-    *   **Tiling and Routing:** The image is tiled, with each tile assigned to a specific GPU [S1, unofficial]. An all-to-all communication step routes every projected Gaussian to the GPUs owning the tiles it covers [S1, unofficial].
+-    *   **Rasterization:** Each GPU composites pixels for its owned tiles using the received Gaussians [S1, unofficial].
+-    *   **Exchange:** A single cross-GPU exchange ensures each device holds the necessary data for its assigned tiles, producing an output identical to a single-GPU renderer [S1, unofficial].
++4.  **View-Level Filtering:**
++    a. **Distance-based LOD Gate:** Drop Gaussians that are too fine (small covariance) for the current camera distance [S1, unofficial].
++    b. **Importance-based Mask:** Skip Gaussians with negligible cross-view contribution [S1, unofficial].
+ 
+-### Pseudocode
++**Pseudocode:**
+ 
+ ```python
+-def blitzgs_training(gaussians, cameras, num_gpus, max_iterations, num_tiles):
+-    # 1. System-Level Sharding by Index Parity
+-    shards = [g[i::num_gpus] for i in range(num_gpus)]
+-    tile_owners = {t: t % num_gpus for t in range(num_tiles)}  # Load balancer assigns tiles to GPUs
++# Initialization
++M = number_of_gpus
++G = initial_gaussian_set
++shards = {m: [] for m in range(M)}
++
++# Step 1: Index Parity Sharding
++for i, gaussian in enumerate(G):
++    shard_id = i % M
++    shards[shard_id].append(gaussian)
++
++# Distributed Training Loop
++for iteration in range(max_iterations):
++    # Step 2: Distributed Rendering
++    projected_gaussians = {}
++    for m in range(M):
++        # Project local shard
++        projected_gaussians[m] = project_gaussians(shards[m], camera_params)
++        
++    # All-to-all communication: route to tile owners
++    received_gaussians = all_to_all(projected_gaussians, tile_ownership_map)
+     
+-    for iteration in range(max_iterations):
+-        # 2. Model-Level Population Control
+-        # [G] Standard importance scoring computes per-Gaussian contribution to loss
+-        importance_scores = [compute_loss_contribution(g, cameras) for g in gaussians]
+-        # [G] Prune Gaussians with score below threshold
+-        gaussians = [g for g, s in zip(gaussians, importance_scores) if s > prune_threshold]
++    # Composite pixels
++    rendered_images = {}
++    for m in range(M):
++        rendered_images[m] = composite_tiles(received_gaussians[m], tile_ownership_map[m])
+         
+-        # [G] Standard densification clones/splits Gaussians
+-        candidates = densify_gaussians(gaussians)
+-        # [G] Lightweight gate predicts survival probability
+-        surviving_candidates = [c for c in candidates if predict_survival(c) > spawn_threshold]
+-        gaussians = gaussians + surviving_candidates
++    # Compute loss
++    loss = compute_loss(rendered_images, ground_truth_images)
++    
++    # Step 3: Model-Level Population Control
++    # Importance scoring
++    importance_scores = compute_importance(loss, shards)
++    
++    # Pruning
++    for m in range(M):
++        shards[m] = [g for g in shards[m] if importance_scores[g] > prune_threshold]
+         
+-        # [G] Reweight density control gradients by importance_scores before optimizer update
+-        
+-        # 3. View-Level Filtering
+-        active_gaussians = []
+-        for cam in cameras:
+-            # Distance-based LOD gate
+-            lod_filtered = [g for g in gaussians if distance(cam.center, g.center) < lod_max_dist]
+-            # Importance-based mask
+-            view_filtered = [g for g in lod_filtered if importance_scores[g.id] > view_min_score]
+-            active_gaussians.append(view_filtered)
+-            
+-        # 4. Distributed Rendering
+-        projected_shards = []
+-        for shard in shards:
+-            projected_shards.append([project_to_screen(g, cam) for g in shard])
+-            
+-        # All-to-all exchange: route projected Gaussians to tile owners
+-        received_gaussians = [[] for _ in range(num_gpus)]
+-        for gpu_id in range(num_gpus):
+-            for proj_g in projected_shards[gpu_id]:
+-                owner = tile_owners[tile_id_from_proj(proj_g)]
+-                received_gaussians[owner].append(proj_g)
+-                
+-        # Rasterize tiles owned by each GPU
+-        for gpu_id in range(num_gpus):
+-            tiles = [t for t, o in tile_owners.items() if o == gpu_id]
+-            composite_pixels(tiles, received_gaussians[gpu_id])
+-            
+-        # Backpropagation and optimization step
+-        loss = compute_rendering_loss(rendered_images, ground_truth)
+-        loss.backward()
+-        optimizer.step()
++    # Spawn Gating (during densification step)
++    candidates = generate_candidates(shards)
++    surviving_candidates = []
++    for c in candidates:
++        if spawn_gate_predicts_survival(c, importance_scores):
++            surviving_candidates.append(c)
++    shards = merge_shards(shards, surviving_candidates)
++    
++    # Gradient Reweighting
++    gradients = compute_gradients(loss, shards)
++    reweighted_gradients = reweight_gradients(gradients, importance_scores)
++    
++    # Update parameters
++    update_parameters(shards, reweighted_gradients)
++    
++    # Step 4: View-Level Filtering
++    for m in range(M):
++        # Distance-based LOD
++        shards[m] = [g for g in shards[m] if is_valid_lod(g, camera_distance)]
++        # Importance-based Mask
++        shards[m] = [g for g in shards[m] if importance_scores[g] > view_threshold]
+ ```
+ 
+-### Parameters
++**Parameters:**
+ *   **Hardware:** 4x NVIDIA A6000 GPUs [S1, unofficial].
+-*   **Sharding Factor:** $M$ (number of GPUs) [S1, unofficial].
++*   **Prune Threshold:** Not given in the sources.
++*   **View Threshold:** Not given in the sources.
+ 
+-### Edge Cases and Pitfalls
+-*   **Imbalanced Shards:** Index parity sharding is chosen specifically to avoid the imbalanced shards common in spatial partitioning [S1, unofficial].
+-*   **Cross-Block Redundancy:** By sharding by index rather than space, cross-block visibility waste is avoided [S1, unofficial].
+-*   **Merge Step:** Unlike spatial partitioning, BlitzGS does not require a final merge step [S1, unofficial].
++**Edge Cases and Pitfalls:**
++*   **Index Parity Imbalance:** If the number of Gaussians is not evenly divisible by $M$, shards may differ by one element. This is negligible for large-scale scenes [S1, unofficial].
++*   **Spawn Gate Accuracy:** If the spawn gate incorrectly predicts survival, it may lead to suboptimal geometry or unnecessary computation. The gate is described as "lightweight" [S1, unofficial].
++
+ ## Operating characteristics
+-*   **Training Time:** BlitzGS trains city-scale scenes in tens of minutes [S1, unofficial]. For the Residence scene, it takes 38 minutes (PSNR 24.66 dB) [S1, unofficial]. For the Rubble scene, it takes 39 minutes (PSNR 33.79 dB) [S1, unofficial].
+-*   **Comparison:** It trains nearly an order of magnitude faster than baselines like Momen.GS (5h 03min, PSNR 31.81) and CityGS-X (4h 45min, PSNR 20.12) [S1, unofficial].
+-*   **Quality:** Matches recent baselines in rendering quality on large-scale benchmarks (Mill-19, UrbanScene3D, MatrixCity) [S1, unofficial].
+-*   **Scalability:** Storage and per-step compute scale with the GPU count $M$ [S1, unofficial].
+-*   **Strengths:** Significant speedup, no merge step, balanced shards [S1, unofficial].
+-*   **Limitations:** Requires distributed infrastructure; relies on importance scoring and spawn gating which may have overhead if not lightweight [S1, unofficial].
++*   **Time Complexity:** Training time is significantly reduced compared to baselines. On the Rubble scene, BlitzGS takes 39 minutes (PSNR 33.79 dB) compared to Momen.GS (5h 03min, PSNR 31.81 dB) and CityGS-X (4h 45min, PSNR 20.12 dB) [S1, unofficial]. On the Residence scene, it takes 38 minutes (PSNR 24.66 dB) [S1, unofficial].
++*   **Memory Complexity:** Memory usage is reduced by sharding Gaussians by index parity and pruning redundant primitives [S1, unofficial].
++*   **Strengths:** Near-order-of-magnitude speedup on city-scale scenes; avoids cross-block redundancy; maintains high quality [S1, unofficial].
++*   **Limitations:** Requires careful tuning of importance thresholds and spawn gate; relies on index parity which may not account for spatial locality [S1, unofficial].
++*   **When to Use:** Large-scale, city-scale 3DGS reconstruction where training time is a critical bottleneck [S1, unofficial].
++*   **When Not to Use:** Small-scale scenes where the overhead of distributed communication and complex filtering may not be justified [S1, unofficial].
++
+ ## Background
+-BlitzGS was introduced by Zhongtao Wang, Huishan Au, Yisong Chen, Meng Gai, Yilong Li, Fei Zhu, Mai Su, Haojie Jin, and Guoping Wang in the paper "BlitzGS: City-Scale Gaussian Splatting at Lightning Speed" (arXiv:2605.13794, 2026) [S1, unofficial]. It addresses the challenge of city-scale 3D reconstruction, which requires building scenes quickly, using multiple GPUs efficiently, and rendering high-quality free-viewpoint novel views from thousands of calibrated images [S1, unofficial]. The method builds on insights from prior work on distributed 3DGS [S1, unofficial].
++BlitzGS was introduced by Zhongtao Wang, Huishan Au, Yisong Chen, Meng Gai, Yilong Li, Fei Zhu, Mai Su, Haojie Jin, and Guoping Wang in the paper "BlitzGS: City-Scale Gaussian Splatting at Lightning Speed" [S1, unofficial]. The paper was published on arXiv in August 2026 [S1, unofficial]. It addresses the high computational cost of city-scale 3DGS training by unifying sharding, importance-based simplification, and LOD filtering [S1, unofficial].
++
+ ## Sources
+ [S1] BlitzGS: City-Scale Gaussian Splatting at Lightning Speed, https://doi.org/10.48550/arXiv.2605.13794, fetched 2026-10-29 (unofficial)

@@ -1,0 +1,347 @@
+--- v001.md
++++ v002.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-LiteVoxel is a self-tuning training framework for sparse-voxel rasterization that addresses edgedominated gradients, depth-coupled sampling bias, and unstable sparsity updates without adding neural modules or heavy priors [S1, unofficial]. It replaces fixed thresholds and myopic refinement with low-frequency-aware loss reweighting, depth-quantile pruning, and priority-driven subdivision to bound VRAM and improve low-frequency fidelity and boundary stability [S1, unofficial]. It matches SVRaster’s perceptual quality at 40–60% of peak VRAM, with less than 1% loss in PSNR, SSim, or LPIPS [S2, unofficial].
++LiteVoxel is a self-tuning training framework for sparse-voxel rasterization that addresses edge-dominated gradients, depth-coupled sampling bias, and unstable sparsity updates without adding neural modules or heavy priors [S1, unofficial]. It replaces fixed thresholds and myopic refinement with low-frequency-aware loss reweighting, depth-quantile pruning, and priority-driven subdivision to bound VRAM and improve low-frequency fidelity and boundary stability [S1, unofficial]. It matches SVRaster’s perceptual quality at 40–60% of peak VRAM, with less than 1% loss in PSNR, SSIM, or LPIPS [S2, unofficial].
+ 
+ ## How it works
+@@ -17,5 +17,5 @@
+ **Outputs:**
+ - Optimized voxel field (centers, half-sizes, colors, opacities).
+-- Rendered images $\hat{C}(x, y)$.
++- Rendered images $\hat{C}(x, y)$ [S1, unofficial].
+ 
+ ### Data Structures
+@@ -99,5 +99,5 @@
+ h_v > \kappa \delta_v, \quad \kappa \approx 1.
+ $$
+-This prevents refining regions that the camera cannot resolve [S1, unofficial].
++This restricts splits to voxels where resolution is warranted [S1, unofficial].
+ 2. **Priority:** Rank eligible voxels by depth-aware priority $p_v = u_v b(z_v)$, favoring far geometry [S1, unofficial].
+ 3. **Selection:** Select splits under a global growth budget [S1, unofficial].
+@@ -112,184 +112,162 @@
+     """
+     LiteVoxel training loop.
+-    
+-    Args:
+-        voxels: List of voxel objects with attributes:
+-            - center: np.array (3,)
+-            - half_size: float
+-            - color: np.array (3,)
+-            - opacity: float
+-            - level: int (octree level)
+-        cameras: List of camera objects with attributes:
+-            - origin: np.array (3,)
+-            - direction: np.array (3,) for each pixel
+-            - intrinsics
+-        images: List of ground-truth images (H, W, 3)
+-        config: Dictionary with hyperparameters:
+-            - epsilon: float (default 1e-3)
+-            - kappa: float (default 1.0)
+-            - tau_b: float (quantile cutoff)
+-            - gamma_t: function of training step t
+-            - max_level: int
+-            - growth_budget: int
+-            - ema_alpha: float
+-            - step_cap: int
++    voxels: list of dicts with keys: center, half_size, color, opacity, level, ema_w_max
++    cameras: list of dicts with keys: origin, directions (H, W, 3)
++    images: list of np.arrays (H, W, 3)
++    config: dict with hyperparameters
+     """
+-    # Initialize optimizer state for voxels
+-    optimizer = Adam(voxels.parameters())
+-    
++    epsilon = config.get('epsilon', 1e-3)
++    kappa = config.get('kappa', 1.0)
++    tau_b = config.get('tau_b', 0.5)
++    max_level = config.get('max_level', 10)
++    growth_budget = config.get('growth_budget', 100)
++    ema_alpha = config.get('ema_alpha', 0.9)
++    step_cap = config.get('step_cap', 50)
++    adapt_interval = config.get('adapt_interval', 100)
++    lr = config.get('lr', 1e-3)
++
+     for step in range(config.max_steps):
+-        # 1. Render
+         rendered_images = []
+-        voxel_stats = {}  # Store w_max and delta_v for each voxel
+-        
++        voxel_stats = {id(v): {'w_max': 0.0, 'delta_v': 0.0} for v in voxels}
++
+         for cam, gt_image in zip(cameras, images):
+-            # Trace rays and rasterize
+-            ray_origins = cam.origin
+-            ray_directions = cam.direction  # Shape (H, W, 3)
+-            
+-            # Get intersected voxels for each ray, ordered front-to-back
+-            # This is handled by the differentiable tile rasterizer
+-            # For pseudocode, we assume a function that returns sorted voxels per ray
+-            ray_voxels = rasterize(voxels, ray_origins, ray_directions)
+-            
+-            # Alpha compositing
++            H, W, _ = gt_image.shape
++            ray_origins = cam['origin']
++            ray_directions = cam['directions']
+             rendered_image = np.zeros_like(gt_image)
++
+             for i in range(H):
+                 for j in range(W):
++                    ray_o = ray_origins
++                    ray_d = ray_directions[i, j]
++                    intersected_voxels = get_intersected_voxels(voxels, ray_o, ray_d)
++
+                     T = 1.0
+-                    for v in ray_voxels[i, j]:
+-                        w_k = T * v.opacity
+-                        T = T * (1 - v.opacity)
+-                        rendered_image[i, j] += w_k * v.color
+-                        
+-                        # Gather stats for w_max
+-                        if v not in voxel_stats:
+-                            voxel_stats[v] = {'w_max': 0.0, 'delta_v': 0.0}
+-                        current_w = T * v.opacity  # T_{k-1} * alpha_v
+-                        voxel_stats[v]['w_max'] = max(voxel_stats[v]['w_max'], current_w)
+-                        
+-                        # Compute delta_v (local inter-ray spacing)
+-                        # Approximate as footprint size at voxel depth
+-                        # delta_v = h_v / t_v * (pixel_size)
+-                        # For simplicity, assume delta_v is precomputed or approximated
+-                        voxel_stats[v]['delta_v'] = compute_delta_v(v, ray_directions[i, j])
+-                        
+-                    rendered_image[i, j] /= T if T > 0 else 1.0  # Normalize if T=0
+-            
++                    for v in intersected_voxels:
++                        alpha = v['opacity']
++                        w_k = T * alpha
++                        T = T * (1.0 - alpha)
++                        rendered_image[i, j] += w_k * v['color']
++
++                        vid = id(v)
++                        if w_k > voxel_stats[vid]['w_max']:
++                            voxel_stats[vid]['w_max'] = w_k
++
++                        depth = np.dot(ray_o - v['center'], ray_d)
++                        if depth > 0:
++                            voxel_stats[vid]['delta_v'] = v['half_size'] / depth * (1.0 / W)
++                        else:
++                            voxel_stats[vid]['delta_v'] = v['half_size']
++
+             rendered_images.append(rendered_image)
+-        
+-        # 2. Loss Computation with Inverse-Sobel Reweighting
+-        loss = 0.0
++
++        total_loss = 0.0
+         for rendered, gt in zip(rendered_images, images):
+-            # Compute Sobel magnitude on ground truth
+             sobel_mag = compute_sobel_magnitude(gt)
+-            s_p = normalize_percentile(sobel_mag)  # Percentile-normalized, stop-grad
+-            
+-            # Compute inverse-Sobel weight
+-            epsilon = config.epsilon
++            s_p = normalize_percentile(sobel_mag)
+             gamma = config.gamma_t(step)
+-            w_p = (epsilon + 1 - s_p) ** gamma
+-            
+-            # Mean normalization
++            w_p = (epsilon + 1.0 - s_p) ** gamma
+             w_p_mean = np.mean(w_p)
+-            w_p_normalized = w_p / (w_p_mean + epsilon)
+-            
+-            # Photometric loss
+-            mse_loss = np.mean((rendered - gt) ** 2)
+-            weighted_mse = np.mean(w_p_normalized * (rendered - gt) ** 2)
+-            loss += weighted_mse
+-        
+-        # 3. Back-propagate
+-        optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
+-        
+-        # 4. Adaptation (Pruning and Subdivision)
+-        if step % config.adapt_interval == 0:
+-            adapt_voxels(voxels, voxel_stats, config)
+-    
++            w_p_norm = w_p / (w_p_mean + epsilon)
++            diff = rendered - gt
++            total_loss += np.mean(w_p_norm * diff * diff)
++
++        for v in voxels:
++            v['center'] -= lr * v['grad']['center']
++            v['color'] -= lr * v['grad']['color']
++            v['opacity'] -= lr * v['grad']['opacity']
++
++        if step % adapt_interval == 0:
++            adapt_voxels(voxels, voxel_stats, config, ema_alpha, tau_b, kappa, max_level, growth_budget, step_cap)
++
+     return voxels
+ 
+-def adapt_voxels(voxels, voxel_stats, config):
+-    """
+-    Perform depth-quantile pruning and priority-driven subdivision.
+-    """
+-    # Group voxels by depth proxy into bins
+-    depth_bins = group_by_depth(voxels)
+-    
+-    # Depth-Quantile Pruning
++def get_intersected_voxels(voxels, ray_o, ray_d):
++    hits = []
++    for v in voxels:
++        t_min = (v['center'] - v['half_size'] - ray_o) / ray_d
++        t_max = (v['center'] + v['half_size'] - ray_o) / ray_d
++        t_enter = np.max(np.minimum(t_min, t_max))
++        t_exit = np.min(np.maximum(t_min, t_max))
++        if t_enter < t_exit and t_enter > 0:
++            hits.append((t_enter, v))
++    hits.sort(key=lambda x: x[0])
++    return [v for _, v in hits]
++
++def compute_sobel_magnitude(image):
++    gx = np.array([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]])
++    gy = np.array([[-1, -2, -1], [0, 0, 0], [1, 2, 1]])
++    mag = np.zeros_like(image)
++    for c in range(3):
++        ch = image[:, :, c]
++        sx = np.convolve(ch.flatten(), gx.flatten(), mode='same').reshape(ch.shape)
++        sy = np.convolve(ch.flatten(), gy.flatten(), mode='same').reshape(ch.shape)
++        mag[:, :, c] = np.sqrt(sx**2 + sy**2)
++    return mag
++
++def normalize_percentile(mag):
++    flat = mag.flatten()
++    p0, p100 = np.percentile(flat, 1), np.percentile(flat, 99)
++    norm = np.clip((mag - p0) / (p100 - p0 + 1e-6), 0, 1)
++    return norm
++
++def adapt_voxels(voxels, voxel_stats, config, ema_alpha, tau_b, kappa, max_level, growth_budget, step_cap):
++    depth_bins = {}
++    for v in voxels:
++        z = v['center'][2]
++        bin_idx = int(z * 10)
++        depth_bins.setdefault(bin_idx, []).append(v)
++
+     voxels_to_prune = []
+-    for bin_voxels in depth_bins:
+-        w_max_values = [voxel_stats[v]['w_max'] for v in bin_voxels if v in voxel_stats]
+-        if not w_max_values:
+-            continue
+-        
+-        # Compute quantile cutoff
+-        cutoff = np.quantile(w_max_values, config.tau_b)
+-        
++    for bin_idx, bin_voxels in depth_bins.items():
++        w_vals = [voxel_stats[id(v)]['w_max'] for v in bin_voxels if id(v) in voxel_stats]
++        if not w_vals: continue
++        cutoff = np.quantile(w_vals, tau_b)
+         for v in bin_voxels:
+-            if v in voxel_stats and voxel_stats[v]['w_max'] < cutoff:
+-                # Apply EMA-hysteresis guard
+-                if should_prune_with_hysteresis(v, config.ema_alpha):
++            vid = id(v)
++            if vid in voxel_stats:
++                current_w = voxel_stats[vid]['w_max']
++                if 'ema_w_max' not in v:
++                    v['ema_w_max'] = current_w
++                v['ema_w_max'] = ema_alpha * current_w + (1 - ema_alpha) * v['ema_w_max']
++                if v['ema_w_max'] < cutoff * 0.9:
+                     voxels_to_prune.append(v)
+-    
+-    # Apply per-step cap
+-    voxels_to_prune = voxels_to_prune[:config.step_cap]
++
++    voxels_to_prune = voxels_to_prune[:step_cap]
+     for v in voxels_to_prune:
+-        remove_voxel(v)
+-    
+-    # Priority-Driven Subdivision
+-    eligible_voxels = []
+-    for v in voxels:
+-        if v.level < config.max_level:
+-            delta_v = voxel_stats[v]['delta_v'] if v in voxel_stats else 0.0
+-            if v.half_size > config.kappa * delta_v:
+-                # Compute priority
+-                priority = compute_priority(v)
+-                eligible_voxels.append((v, priority))
+-    
+-    # Sort by priority (descending)
+-    eligible_voxels.sort(key=lambda x: x[1], reverse=True)
+-    
+-    # Select splits under growth budget
+-    voxels_to_subdivide = [v for v, _ in eligible_voxels[:config.growth_budget]]
+-    for v in voxels_to_subdivide:
+-        subdivide_voxel(v)
+-    
+-    # Re-initialize optimizer
+-    reinitialize_optimizer()
+-
+-def compute_priority(v):
+-    """
+-    Compute depth-aware priority.
+-    """
+-    # u_v: visibility or contribution proxy
+-    # b(z_v): depth-based weight favoring far geometry
+-    u_v = voxel_stats[v]['w_max'] if v in voxel_stats else 0.0
+-    z_v = v.center[2]  # Depth proxy
+-    b_z_v = 1.0 / (1.0 + z_v)  # Example: favor far geometry
+-    return u_v * b_z_v
+-
+-def should_prune_with_hysteresis(v, ema_alpha):
+-    """
+-    EMA-hysteresis guard for pruning stability.
+-    """
+-    # Maintain EMA of w_max for each voxel
+-    if not hasattr(v, 'ema_w_max'):
+-        v.ema_w_max = voxel_stats[v]['w_max'] if v in voxel_stats else 0.0
+-    
+-    current_w_max = voxel_stats[v]['w_max'] if v in voxel_stats else 0.0
+-    v.ema_w_max = ema_alpha * current_w_max + (1 - ema_alpha) * v.ema_w_max
+-    
+-    # Hysteresis: prune only if EMA is significantly below cutoff
+-    # This prevents flickering
+-    return v.ema_w_max < 0.9 * np.quantile([voxel_stats[u]['w_max'] for u in group_by_depth([v])[0]], 0.5)
+-
+-def reinitialize_optimizer():
+-    """
+-    Re-initialize optimizer state after subdivision.
+-    """
+-    # Clear optimizer states for new voxels
+-    pass
++        voxels.remove(v)
++
++    eligible = []
++    for v in voxels:
++        if v['level'] < max_level:
++            delta_v = voxel_stats.get(id(v), {}).get('delta_v', 0.0)
++            if v['half_size'] > kappa * delta_v:
++                u_v = voxel_stats.get(id(v), {}).get('w_max', 0.0)
++                z_v = v['center'][2]
++                b_z = 1.0 / (1.0 + z_v)
++                p_v = u_v * b_z
++                eligible.append((v, p_v))
++
++    eligible.sort(key=lambda x: x[1], reverse=True)
++    to_subdivide = [v for v, _ in eligible[:growth_budget]]
++    for v in to_subdivide:
++        new_voxels = []
++        for dx in [-1, 1]:
++            for dy in [-1, 1]:
++                for dz in [-1, 1]:
++                    child = {
++                        'center': v['center'] + np.array([dx, dy, dz]) * v['half_size'] / 2.0,
++                        'half_size': v['half_size'] / 2.0,
++                        'color': v['color'].copy(),
++                        'opacity': v['opacity'],
++                        'level': v['level'] + 1,
++                        'ema_w_max': 0.0
++                    }
++                    new_voxels.append(child)
++        voxels.remove(v)
++        voxels.extend(new_voxels)
++
++    for v in voxels:
++        v['grad'] = {'center': np.zeros(3), 'color': np.zeros(3), 'opacity': 0.0}
+ ```
+ 

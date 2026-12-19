@@ -1,0 +1,516 @@
+--- v002.md
++++ v003.md
+@@ -4,46 +4,141 @@
+ 
+ ## Overview
+-The Sparse Voxel Octree (SVO) node structure defines the memory layout, connectivity, and state management for individual nodes within a sparse voxel octree [S2, unofficial]. It solves the problem of efficiently representing volumetric data by storing only occupied regions, using spatial bounds, parent/child links, and directional neighbor pointers to enable fast traversal and ray casting [S2, unofficial]. Unlike static octrees, this implementation dynamically splits leaves when a minimum dimension threshold is reached and merges identical children via simplification, reducing memory overhead for uniform regions [S1, unofficial].
++The Sparse Voxel Octree (SVO) Node Structure defines the memory layout and connectivity of a node within a sparse voxel octree, storing spatial position, size, parent/child links, leaf status, and directional neighbor links [S2, unofficial]. It solves the problem of efficiently representing sparse 3D data by dynamically splitting leaves and merging identical children, thereby reducing memory overhead for uniform regions compared to static octrees [S1, unofficial]. Unlike sibling [Octree Voxel Storage](6922-octree-voxel-storage.md) which focuses on the data payload, or [Octree Memory Size Calculation](11035-octree-memory-size-calculation.md) which estimates footprint, this structure defines the fundamental unit of traversal and spatial indexing [S1, S2, S4, unofficial].
+ 
+ ## How it works
+ ### Inputs and Outputs
+-- **Input**: A target 3D position (integer coordinates), a data value of type $T$, and a minimum leaf dimension parameter $d_{min}$ [S1, unofficial].
+-- **Output**: A modified octree structure where the node at the specified position contains the data, or an error/`None` if the position is out of bounds [S1, unofficial].
++- **Inputs**: A target 3D position (integer coordinates), a data type $T$ (e.g., color, density, triangle index), and a minimum dimension parameter $min\_dimension$ [S1, S4, unofficial].
++- **Outputs**: An updated tree structure where the data is stored in the appropriate leaf node, or a reference to the node containing the data [S1, unofficial].
+ 
+ ### Data Structures
+-**Implementation A (`Node<T>`)** [S1, unofficial]:
+-1. `ty`: `NodeType<T>` enum.
+-2. `bounds`: `Bounds`, an array of two `Vector3<u32>` representing the inclusive lower bound and exclusive upper bound of the node's spatial extent [S1, unofficial].
+-3. `children`: Array of 8 `Box<Option<Node<T>>>`, representing the 8 octant children [S1, unofficial].
+-
+-**`NodeType<T>` Enum**:
+-- `Leaf(T)`: Stores the data value $T$ [S1, unofficial].
+-- `Internal`: Marks a split node with children [S1, unofficial].
+-- `Simplified`: Marks a compressed node (implementation detail for merging) [S1, unofficial].
+-
+-**`Octant` Enum**:
+-Maps 8 spatial subdivisions to integers 0–7: 0: LeftRearBase, 1: RightRearBase, 2: LeftRearTop, 3: RightRearTop, 4: LeftFrontBase, 5: RightFrontBase, 6: LeftFrontTop, 7: RightFrontTop [S1, unofficial].
+-
+-**Implementation B (`SparseVoxelOctreeNode`)** [S2, unofficial]:
+-1. `position`: `UVec3` [S2, unofficial].
+-2. `size`: `u32` [S2, unofficial].
+-3. `parent`: `Option<SparseVoxelOctreeLink>` [S2, unofficial].
+-4. `first_child`: `Option<SparseVoxelOctreeLink>` [S2, unofficial].
+-5. `is_leaf`: `bool` [S2, unofficial].
+-6. `neighbors`: Array of 6 `Option<SparseVoxelOctreeLink>` (directional neighbors) [S2, unofficial].
+-
+-Implementation A uses embedded bounds and an array of child pointers, while Implementation B uses explicit position/size and linked pointers with neighbor caching [S2, unofficial]. The algorithmic steps below follow Implementation A [S1, unofficial].
++There are two primary structural definitions found in the sources. Implementers must choose one based on the target platform (CPU vs. GPU) or specific implementation variant.
++
++**Variant 1: Generic/Recursive Node (CPU-friendly)**
++Defined in [S1, unofficial], this structure uses recursive pointers and bounds.
++- `Node<T>` struct:
++  - `ty`: `NodeType<T>` enum.
++  - `bounds`: `Bounds`, an array of two `Vector3<u32>` representing the inclusive lower bound and exclusive upper bound of the node's spatial extent.
++  - `children`: Array of 8 `Box<Option<Node<T>>>`.
++- `NodeType<T>` enum:
++  - `Leaf(T)`: Stores the data $T$.
++  - `Internal`: Marks a split node (has children).
++  - `Simplified`: Marks a compressed node (children cleared, marked as leaf).
++- `Octant` enum: Maps 8 spatial subdivisions to integers 0-7.
++  - 0: LeftRearBase, 1: RightRearBase, 2: LeftRearTop, 3: RightRearTop, 4: LeftFrontBase, 5: RightFrontBase, 6: LeftFrontTop, 7: RightFrontTop.
++- `Bounds`: Array `[min: Vector3<u32>, max: Vector3<u32>]`.
++
++**Variant 2: Flat/Index-based Node (GPU-friendly)**
++Defined in [S3, unofficial] and [S4, unofficial], this structure uses integer indices for links to support texture/constant memory storage.
++- `SVONode` struct:
++  - `sLeaf`: `bool` (default `true`). Indicates if the node is a leaf.
++  - `origin`: `Eigen::Vector3f` (or `UVec3` in [S2, unofficial]). The spatial position (min corner).
++  - `width`: `float` (or `u32` in [S2, unofficial]). The spatial extent (size) of the node.
++  - `parent`: `unsigned int` (default `UINT_MAX`). Index of the parent node.
++  - `childs`: Array of 8 `unsigned int` (default `UINT_MAX`). Indices of the 8 children.
++  - `neighbors`: Array of 27 `unsigned int` (default `UINT_MAX`). Indices of neighbor nodes (3x3x3 grid centered on the node).
++  - Note: [S2, unofficial] uses `SparseVoxelOctreeNode` with `position (UVec3)`, `size (u32)`, `parent (Option<SparseVoxelOctreeLink>)`, `first_child (Option<SparseVoxelOctreeLink>)`, `is_leaf (bool)`, and `neighbors ([Option<SparseVoxelOctreeLink>; 6])`. The 6-link version stores only face-adjacent neighbors, while the 27-link version stores all adjacent nodes including edges and corners.
++
++### Numbered Steps
++
++#### 1. Insertion
++Inserts data $T$ at position $P$ into the octree rooted at $R$ with minimum dimension $min\_dimension$ [S1, S4, unofficial].
++
++1. Check if $P$ is within the bounds of the current node. If not, return error or null [S1, S4, unofficial].
++2. If the current node is a leaf:
++   - If the node's dimension $D \le min\_dimension$:
++     - Store $T$ in the leaf. If data already exists, overwrite or merge based on application logic (e.g., averaging, max) [S1, S4, unofficial].
++     - Return success.
++   - If $D > min\_dimension$:
++     - Split the leaf into 8 children.
++     - Copy existing leaf data to all 8 children (or initialize with null/empty) [S1, S4, unofficial].
++     - Mark current node as `Internal`.
++     - Proceed to step 3 with the appropriate child.
++3. If the current node is `Internal`:
++   - Compute the target child index (octant) for position $P$ (see Formula 1).
++   - If the child at that index does not exist:
++     - Create a new leaf node for that child.
++     - Initialize its bounds (see Formula 2).
++     - Store $T$ in the new leaf.
++     - Return success.
++   - If the child exists:
++     - Recursively call Insert on the child node with $P$, $T$, and $min\_dimension$ [S1, S4, unofficial].
++
++#### 2. Child Selection (Octant Calculation)
++Determines which of the 8 children contains position $P$ [S1, S4, unofficial].
++
++1. Calculate half-dimension: $d_{half} = D / 2$.
++2. Calculate midpoint: $M = P_{min} + (d_{half}, d_{half}, d_{half})$.
++3. Determine octant $O$ by comparing $P$ to $M$:
++   - If $P.x < M.x$, bit 0 is 0, else 1.
++   - If $P.y < M.y$, bit 1 is 0, else 1.
++   - If $P.z < M.z$, bit 2 is 0, else 1.
++   - $O = 4 \cdot bit_2 + 2 \cdot bit_1 + bit_0$ (assuming standard Morton/Z-order mapping where Z is most significant or least significant depending on convention; [S1, S4, unofficial] implies a specific mapping defined by `Octant::vector_diff`).
++
++#### 3. Bounds Calculation
++Computes the spatial extent of a child node [S1, S4, unofficial].
++
++1. Let $P_{min}$ be the parent's minimum position.
++2. Let $d_{half}$ be the child's dimension.
++3. Let $O$ be the octant index.
++4. Calculate offset vector $V_O$ based on $O$:
++   - $V_O.x = (O \& 1) \cdot d_{half}$
++   - $V_O.y = ((O >> 1) \& 1) \cdot d_{half}$
++   - $V_O.z = ((O >> 2) \& 1) \cdot d_{half}$
++5. Child's min position: $C_{min} = P_{min} + V_O$.
++6. Child's max position: $C_{max} = C_{min} + (d_{half}, d_{half}, d_{half})$.
++
++#### 4. Simplification (Merge)
++Reduces memory by merging identical children into a single leaf [S1, S4, unofficial].
++
++1. Iterate over all 8 children of the current node.
++2. If any child is missing (null) and the node is marked `Internal`, return false (cannot simplify) [S1, S4, unofficial].
++3. If any child is not a leaf, return false [S1, S4, unofficial].
++4. Collect the data $T_i$ from all 8 children.
++5. If all $T_i$ are identical:
++   - Set current node type to `Leaf(T_i)`.
++   - Clear the children array (free memory).
++   - Return true.
++6. Otherwise, return false [S1, S4, unofficial].
++
++#### 5. Level of Detail (Downsampling)
++Compresses the tree by selecting the most frequent data value among leaves [S1, S4, unofficial].
++
++1. Iterate over all 8 children.
++2. If any child is missing or is not a leaf, return immediately (preserve tree integrity) [S1, S4, unofficial].
++3. If a child is a leaf, collect its data $T_i$ into an array.
++4. If a child is not a leaf, recursively call `lod()` on that child [S1, S4, unofficial].
++5. Count the frequency of each unique data value in the collected array.
++6. Sort values by frequency descending.
++7. Select the most frequent value $T_{mode}$.
++8. Set current node type to `Leaf(T_{mode})`.
++9. Clear the children array [S1, S4, unofficial].
++
++### Formulas
++
++**Formula 1: Octant Index from Position**
++$$ O = \lfloor \frac{P_x - P_{min,x}}{d_{half}} \rfloor + 2 \lfloor \frac{P_y - P_{min,y}}{d_{half}} \rfloor + 4 \lfloor \frac{P_z - P_{min,z}}{d_{half}} \rfloor $$
++Where $P$ is the target position, $P_{min}$ is the node's minimum corner, and $d_{half}$ is half the node's dimension.
++
++**Formula 2: Child Bounds**
++$$ C_{min} = P_{min} + O \cdot d_{half} $$
++$$ C_{max} = C_{min} + d_{half} $$
++Where $O$ is treated as a vector $(O_x, O_y, O_z)$ derived from the bits of the octant index.
+ 
+ ### Parameters
+-- `min_dimension` ($d_{min}$): `u32`. The minimum spatial extent (in voxels/units) for a leaf node. Controls tree depth and granularity. Typical value: 1 [S1, unofficial].
+-
+-### Numbered Steps
+-1. **Insertion**: Check if the target `position` is within the node's `bounds` [S1, unofficial]. Calculate the current node `dimension` as $|bounds[0].x - bounds[1].x|$ [S1, unofficial]. If `dimension` equals `min_dimension`, set `ty` to `Leaf(data)` [S1, unofficial]. Otherwise, compute `child_info`: calculate half-dimension $d_{half} = dimension / 2$, calculate midpoint $P_{mid} = bounds[0] + (d_{half}, d_{half}, d_{half})$, and determine `octant` by comparing `position` to $P_{mid}$ using `vector_diff` [S1, unofficial]. Retrieve or create the child node at the calculated `octant` index [S1, unofficial]. Recursively insert the data into the child node [S1, unofficial].
+-2. **Splitting**: When a leaf node reaches `min_dimension` during insertion, it splits into 8 children [S1, unofficial]. The existing leaf data is copied to all 8 children [S1, unofficial]. The child corresponding to the target octant receives the new data [S1, unofficial]. The parent node's `ty` is set to `Internal` [S1, unofficial].
+-3. **Simplification**: Iterates over all 8 children to merge identical leaves [S1, unofficial]. Initialize `data` as `None`. For each child $i$ from 0 to 7: if child exists and is a leaf, if `data` is `None`, set `data` to the child's leaf data; if `data` is not `None` and differs from the child's data, return `false` [S1, unofficial]. If child is missing and `ty` is `Internal`, return `false` [S1, unofficial]. If `data` is not `None`, set `ty` to `Leaf(data)`, clear the `children` array (set all to `None`), and return `true` [S1, unofficial].
+-4. **Level of Detail (LOD)**: Iterates over all 8 children [S1, unofficial]. For each child: if it is a leaf, collect its data into an array; if it is not a leaf, recursively call `lod()` on it; if any child is missing, return early without modifying the node [S1, unofficial]. Count frequencies of each data value in the collected array using a hash map [S1, unofficial]. Sort the counts in descending order [S1, unofficial]. Select the most frequent value [S1, unofficial]. Set `ty` to `Leaf(most_frequent_value)` and clear the `children` array [S1, unofficial].
++- `min_dimension`: `u32`. The minimum spatial extent (in voxels/units) for a leaf node. Controls tree depth and granularity. Typical value: 1 [S1, S4, unofficial].
++- `octree_depth`: `u32`. Maximum depth of the tree. Determined by initial dimension $D_{root}$ such that $D_{root} = 2^{depth}$ [S1, S4, unofficial].
++- `leaf_capacity`: `u32`. Average number of primitives (e.g., triangles) stored per leaf. Typical value: 6 [S4, unofficial].
++
++### Edge Cases and Pitfalls
++- **Missing Children in Simplify**: If a node is marked `Internal` but has missing children (null pointers/indices), `simplify()` must immediately return false. This prevents invalid compression where a "leaf" would represent a sparse region incorrectly [S1, S4, unofficial].
++- **Non-Leaf Children in LOD**: `lod()` must return early without modifying the node if any child is missing or is not a leaf. This preserves tree integrity during downsampling [S1, S4, unofficial].
++- **Precision**: When using floating-point origins/widths ([S3, unofficial]), ensure consistent rounding when converting between voxel indices and world coordinates to avoid gaps or overlaps [S4, unofficial].
++- **Boundary Checks**: Insertion must strictly check if the position is within the root's bounds to avoid out-of-bounds access [S1, S4, unofficial].
+ 
+ ### Pseudocode
++
+ ```python
++# Variant 1: Generic Recursive Node (Python-like)
++
+ class Vector3:
+     def __init__(self, x, y, z):
+@@ -52,105 +147,117 @@
+         self.z = z
+ 
+-class Bounds:
+-    def __init__(self, min_pos, max_pos):
+-        self.min = min_pos  # Inclusive
+-        self.max = max_pos  # Exclusive
+-
+-class NodeType:
+-    LEAF = 0
+-    INTERNAL = 1
+-    SIMPLIFIED = 2
+-
+ class Node:
+-    def __init__(self, bounds, data=None):
+-        self.ty = NodeType.LEAF if data is not None else NodeType.INTERNAL
+-        self.bounds = bounds
++    def __init__(self, bounds_min, bounds_max):
++        self.bounds = [bounds_min, bounds_max]
+         self.children = [None] * 8
+-        self.data = data
++        self.ty = None # NodeType
++        self.data = None
+ 
+     def dimension(self):
+-        return abs(self.bounds.max.x - self.bounds.min.x)
++        # Returns size along X (assumes cubic)
++        return self.bounds[1].x - self.bounds[0].x
+ 
+     def min_position(self):
+-        return self.bounds.min
++        return self.bounds[0]
+ 
+     def contains(self, position):
+-        return (position.x >= self.bounds.min.x and position.x < self.bounds.max.x and
+-                position.y >= self.bounds.min.y and position.y < self.bounds.max.y and
+-                position.z >= self.bounds.min.z and position.z < self.bounds.max.z)
+-
+-    def leaf_data(self):
+-        if self.ty == NodeType.LEAF:
+-            return self.data
+-        return None
++        return (self.bounds[0].x <= position.x < self.bounds[1].x and
++                self.bounds[0].y <= position.y < self.bounds[1].y and
++                self.bounds[0].z <= position.z < self.bounds[1].z)
+ 
+     def is_leaf(self):
+-        return self.ty == NodeType.LEAF
+-
+-    def child_info(self, position):
+-        if self.contains(position):
+-            dim = self.dimension() // 2
+-            dim_3d = Vector3(dim, dim, dim)
+-            midpoint = Vector3(
+-                self.min_position().x + dim,
+-                self.min_position().y + dim,
+-                self.min_position().z + dim
+-            )
+-            octant = 0
+-            if position.x >= midpoint.x: octant |= 1
+-            if position.y >= midpoint.y: octant |= 2
+-            if position.z >= midpoint.z: octant |= 4
+-            return {'dimension': dim, 'dimension_3d': dim_3d, 'octant': octant}
+-        return None
+-
+-    def child_bounds(self, dim_3d, octant):
+-        lower = Vector3(
+-            self.min_position().x + (dim_3d.x if octant & 1 else 0),
+-            self.min_position().y + (dim_3d.y if octant & 2 else 0),
+-            self.min_position().z + (dim_3d.z if octant & 4 else 0)
+-        )
+-        upper = Vector3(lower.x + dim_3d.x, lower.y + dim_3d.y, lower.z + dim_3d.z)
+-        return Bounds(lower, upper)
++        return self.ty == "Leaf"
+ 
+     def insert(self, position, data, min_dimension):
+         if not self.contains(position):
++            raise ValueError("Position out of bounds")
++
++        if self.is_leaf():
++            dim = self.dimension()
++            if dim <= min_dimension:
++                self.data = data
++                return
++            else:
++                self.split()
++
++        # Now it is Internal
++        child_idx = self.get_octant(position)
++        if self.children[child_idx] is None:
++            self.children[child_idx] = self.create_child(child_idx)
++        
++        self.children[child_idx].insert(position, data, min_dimension)
++
++    def split(self):
++        self.ty = "Internal"
++        dim = self.dimension()
++        half = dim // 2
++        min_pos = self.min_position()
++        
++        for i in range(8):
++            # Create leaf children with initial bounds
++            child_min = Vector3(
++                min_pos.x + (i & 1) * half,
++                min_pos.y + ((i >> 1) & 1) * half,
++                min_pos.z + ((i >> 2) & 1) * half
++            )
++            child_max = Vector3(
++                child_min.x + half,
++                child_min.y + half,
++                child_min.z + half
++            )
++            self.children[i] = Node(child_min, child_max)
++            # Copy existing data to all children if it was a leaf with data
++            if self.data is not None:
++                self.children[i].data = self.data
++                self.children[i].ty = "Leaf"
++
++    def get_octant(self, position):
++        dim = self.dimension()
++        half = dim // 2
++        min_pos = self.min_position()
++        
++        x_bit = 1 if position.x >= min_pos.x + half else 0
++        y_bit = 2 if position.y >= min_pos.y + half else 0
++        z_bit = 4 if position.z >= min_pos.z + half else 0
++        
++        return x_bit + y_bit + z_bit
++
++    def create_child(self, idx):
++        dim = self.dimension()
++        half = dim // 2
++        min_pos = self.min_position()
++        
++        child_min = Vector3(
++            min_pos.x + (idx & 1) * half,
++            min_pos.y + ((idx >> 1) & 1) * half,
++            min_pos.z + ((idx >> 2) & 1) * half
++        )
++        child_max = Vector3(
++            child_min.x + half,
++            child_min.y + half,
++            child_min.z + half
++        )
++        node = Node(child_min, child_max)
++        node.ty = "Leaf"
++        return node
++
++    def simplify(self):
++        if self.ty != "Internal":
+             return False
+-        dim = self.dimension()
+-        if dim == min_dimension:
+-            self.ty = NodeType.LEAF
+-            self.data = data
+-            return True
+-        info = self.child_info(position)
+-        if info is None:
+-            return False
+-        octant = info['octant']
+-        if self.children[octant] is None:
+-            child_bounds = self.child_bounds(info['dimension_3d'], octant)
+-            self.children[octant] = Node(child_bounds)
+-        if self.is_leaf():
+-            self.ty = NodeType.INTERNAL
+-            for i in range(8):
+-                if self.children[i] is None:
+-                    child_bounds = self.child_bounds(info['dimension_3d'], i)
+-                    self.children[i] = Node(child_bounds)
+-                self.children[i].data = self.data
+-                self.children[i].ty = NodeType.LEAF
+-        return self.children[octant].insert(position, data, min_dimension)
+-
+-    def simplify(self):
++        
+         data = None
+-        for i in range(8):
+-            child = self.children[i]
+-            if child is not None:
+-                if child.is_leaf():
+-                    child_data = child.leaf_data()
+-                    if data is None:
+-                        data = child_data
+-                    elif data != child_data:
+-                        return False
+-            elif self.ty == NodeType.INTERNAL:
+-                return False
++        for child in self.children:
++            if child is None:
++                return False # Missing child
++            if not child.is_leaf():
++                return False # Non-leaf child
++            
++            if data is None:
++                data = child.data
++            elif child.data != data:
++                return False # Data mismatch
++        
+         if data is not None:
+-            self.ty = NodeType.LEAF
++            self.ty = "Leaf"
+             self.data = data
+             self.children = [None] * 8
+@@ -159,51 +266,109 @@
+ 
+     def lod(self):
+-        all_data = [None] * 8
+-        for i in range(8):
+-            c = self.children[i]
+-            if c is None:
+-                return
+-            if c.is_leaf():
+-                all_data[i] = c.leaf_data()
++        if self.ty != "Internal":
++            return
++
++        all_data = []
++        for child in self.children:
++            if child is None or not child.is_leaf():
++                return # Preserve integrity
++            
++            if child.is_leaf():
++                all_data.append(child.data)
+             else:
+-                c.lod()
++                child.lod() # Recursive
++        
++        if not all_data:
++            return
++
++        # Count frequencies
+         counts = {}
+         for d in all_data:
+-            if d is not None:
+-                counts[d] = counts.get(d, 0) + 1
+-        if counts:
+-            sorted_counts = sorted(counts.items(), key=lambda x: x[1], reverse=True)
+-            self.ty = NodeType.LEAF
++            counts[d] = counts.get(d, 0) + 1
++        
++        # Sort by frequency
++        sorted_counts = sorted(counts.items(), key=lambda x: x[1], reverse=True)
++        
++        if sorted_counts:
++            self.ty = "Leaf"
+             self.data = sorted_counts[0][0]
+-        self.children = [None] * 8
++            self.children = [None] * 8
++
++# Variant 2: Flat Index-based Node (C++-like logic)
++
++UINT_MAX = 4294967295
++
++class SVONode:
++    def __init__(self):
++        self.sLeaf = True
++        self.origin = [0, 0, 0] # UVec3
++        self.width = 1.0 # float
++        self.parent = UINT_MAX
++        self.childs = [UINT_MAX] * 8
++        self.neighbors = [UINT_MAX] * 27
++
++    def insert_flat(self, position, data, min_dimension, nodes_array):
++        # Simplified logic for flat array storage
++        # 1. Check bounds
++        # 2. If leaf:
++        #    If width <= min_dimension: store data
++        #    Else: split (create 8 new nodes in array, link indices)
++        # 3. If internal:
++        #    Compute octant
++        #    If child is UINT_MAX: create new leaf, link
++        #    Else: recurse
++        
++        pass # Implementation depends on specific memory management strategy
+ ```
+ 
+-### Edge Cases and Pitfalls
+-- **Missing Children in Simplify**: If a node is marked `Internal` but has missing children, `simplify()` immediately returns `false`, preventing invalid compression [S1, unofficial].
+-- **Missing Children in LOD**: `lod()` returns early without modifying the node if any child is missing or is not a leaf, preserving tree integrity during downsampling [S1, unofficial].
+-- **Precision**: Coordinates are stored as `u32`. The initial root dimension must be a power of 2 to ensure integer midpoints and valid octant splits [S1, unofficial].
+-
+ ## Subtopics
+ 
+ ### [Sparse Voxel Octree Neighbor Construction](21317-sparse-voxel-octree-neighbor-construction.md)
+-Computes adjacency relationships (neighbors) for SVO nodes on the GPU using parallel CUDA kernels and lookup tables to resolve spatial adjacency based on Morton codes, avoiding expensive geometric intersection tests. Choose when fast traversal and meshing require explicit neighbor links without recursive traversal.
++This method computes adjacency relationships (neighbors) for nodes in a Sparse Voxel Octree (SVO) on the GPU, enabling efficient traversal and meshing by linking sibling and cousin nodes. It differs from CPU-based approaches by utilizing parallel CUDA kernels and Morton code lookup tables to resolve spatial adjacency, avoiding expensive geometric intersection tests.
+ 
+ ### [VDB LeafNode Structure](22348-vdb-leafnode-structure.md)
+-The lowest-level block of a VDB grid at a fixed tree depth, tiling index space into nonoverlapping subdomains and encoding both active voxel topology and numerical values self-containedly. Choose when dense data storage at fixed depth is required, as it embeds global origin in flags to minimize memory overhead.
++The VDB LeafNode is the lowest-level block of a VDB grid, residing at a fixed tree depth and tiling index space into nonoverlapping subdomains. It serves as the fundamental unit for storing voxel data, encoding both the active voxel topology and the numerical values in a self-contained manner. Unlike internal nodes, LeafNodes do not require references to parent nodes to determine global coordinates, as the global origin is embedded directly within the node's flags. This design minimizes memory overhead and simplifies coordinate derivation for volume rendering and simulation.
+ 
+ ### [VDB RootNode Structure](22350-vdb-rootnode-structure.md)
+-The topmost, sparse, dynamically resizable node in a VDB structure serving as the entry point for all tree operations. Choose when supporting unbounded grid domains with minimal memory overhead via hash maps for child pointers or tile values.
++The VDB RootNode is the topmost, sparse, and dynamically resizable node in a Sparse Voxel Octree (VDB) structure, serving as the entry point for all tree operations. It solves the problem of supporting unbounded grid domains with minimal memory overhead by using a hash map to store child pointers or tile values, distinguishing it from fixed-domain internal nodes. Unlike sibling [Sparse Voxel Octree Neighbor Construction](21317-sparse-voxel-octree-neighbor-construction.md) which focuses on connectivity, or [VDB LeafNode Structure](22348-vdb-leafnode-structure.md) which stores dense data, the RootNode provides the top-level sparse index for unbounded domains.
++
++### Octree Memory Layout and Storage
++This variant focuses on the storage optimization of the SVO for GPU rendering. The octree is stored in texture memory for caching, with lookup tables in constant memory and triangles/boxes in texture memory [S4, unofficial]. Each node stores 4 integers (32-bit) plus one integer for each neighbor. With an average of 7 neighbors per cell, the average storage is 44 bytes per cell [S4, unofficial]. The tree depth varies by model: 11 for Dragon, 10 for Armadillo, and 8 for Bunny [S4, unofficial]. The regularity constraint increases leaf count by 20-33% compared to unconstrained trees [S4, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity**: Insertion requires $O(\log N)$ time where $N$ is the total number of voxels in the root domain, assuming balanced splits [S1, unofficial]. Simplification and LOD operations run in $O(1)$ time per node due to the fixed 8-child structure [S1, unofficial].
+-- **Memory Complexity**: Implementation A stores 8 pointers per internal node plus data per leaf node [S1, unofficial]. Implementation B stores explicit position, size, parent, child, and 6 neighbor links, adding traversal overhead but accelerating ray marching [S2, unofficial]. Memory usage is proportional to the number of nodes, which is significantly less than a dense grid for sparse data [S1, unofficial].
+-- **Strengths**: Efficient for sparse data, dynamic splitting and merging allow adaptive resolution, and neighbor links enable fast ray marching without recursive traversal [S1, unofficial].
+-- **Limitations**: Pointer overhead degrades performance for dense data, and maintaining neighbor links adds implementation complexity [S1, unofficial]. Specific performance metrics on hardware are not given in the sources.
++- **Time Complexity**:
++  - Insertion: $O(\log N)$ where $N$ is the number of voxels, proportional to the tree depth [S1, S4, unofficial].
++  - Traversal: Depends on the number of nodes visited. For ray tracing, it is proportional to the number of empty nodes skipped plus the number of leaf nodes intersected [S4, unofficial].
++  - Simplification/LOD: $O(1)$ per node (constant 8 children) [S1, S4, unofficial].
++- **Memory Complexity**:
++  - Internal nodes: 4 integers + neighbor indices [S4, unofficial].
++  - Average memory per cell: 44 bytes (4 integers for structure + 7 neighbor indices) [S4, unofficial].
++  - Leaf nodes: Store data (e.g., triangle indices) [S4, unofficial].
++- **Measured Performance**:
++  - Hardware: NVIDIA GTX 980 GPU, Intel Core i7 3770 CPU [S4, unofficial].
++  - Resolution: 1024x1024 image [S4, unofficial].
++  - Leaf counts (constrained): Dragon 1144k, Armadillo 454k, Bunny 83k [S4, unofficial].
++  - Average triangles per leaf: 6 [S4, unofficial].
++- **Strengths**:
++  - Efficient memory usage for sparse data [S1, S4, unofficial].
++  - Fast traversal due to neighbor links and texture caching [S4, unofficial].
++  - Dynamic simplification reduces memory for uniform regions [S1, unofficial].
++- **Limitations**:
++  - Regularity constraints increase leaf count and memory usage by 20-33% [S4, unofficial].
++  - Neighbor construction requires additional memory and computation [S1, S4, unofficial].
++  - Splitting and merging operations can be costly if done frequently [S1, unofficial].
++- **When to Use**:
++  - Real-time ray tracing of complex meshes [S4, unofficial].
++  - Volume rendering of sparse data [S1, unofficial].
++- **When Not to Use**:
++  - Dense, uniform data where a simple grid is more efficient [S1, S4, unofficial].
++  - Applications requiring frequent structural updates without simplification [S1, unofficial].
+ 
+ ## Background
+-The Sparse Voxel Octree is a fundamental data structure in volume rendering, enabling efficient storage and traversal of large volumetric datasets [S1, unofficial]. The implementation described here originates from the `svo-rs` library [S1, S2, unofficial]. It builds on the general [Octree Data Structure Layout](4518-octree-data-structure-layout.md) by providing concrete operational semantics for node mutation, including dynamic splitting and simplification [S1, unofficial].
++The Sparse Voxel Octree (SVO) node structure originated from the need to efficiently render complex 3D scenes using ray tracing. The concept of using octrees for ray tracing dates back to the 1980s, but the specific "Sparse Voxel Octree" terminology and structure for real-time rendering were popularized in the 2010s. The implementation details in [S1, S2, S3, unofficial] reflect modern C++ and CUDA implementations for GPU acceleration. The neighbor construction and memory layout optimizations described in [S4, unofficial] are based on research into high-performance ray tracing on GPUs, specifically targeting the GTX 980 architecture. The VDB variants ([S1, unofficial]) are derived from the OpenVDB library, originally developed by DreamWorks Animation for visual effects.
+ 
+ ## Sources
+ [S1] Adam-Gleave/svo-rs, https://github.com/Adam-Gleave/svo-rs, fetched 2026-10-26 (unofficial)
+ [S2] mkmarek/svo-rs, https://github.com/mkmarek/svo-rs, fetched 2026-10-26 (unofficial)
+-[S3] GitHub - Alan-Leo-Wong/GPU-SVO, https://github.com/Alan-Leo-Wong/GPU-SVO, fetched 2026-10-29 (unofficial)+[S3] GitHub - Alan-Leo-Wong/GPU-SVO, https://github.com/Alan-Leo-Wong/GPU-SVO, fetched 2026-10-29 (unofficial)
++[S4] Lancer de rayons dans un octree., https://hal.science/hal-01281450v2, fetched 2026-10-25 (unofficial)

@@ -1,0 +1,307 @@
+--- v006.md
++++ v007.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-AS-NeRF is a 3D reconstruction method designed to improve accuracy and quality from single or few views by integrating multi-task learning feature extraction, adaptive scale adjustment with spectral sensing, and a conditional diffusion model [S1]. It addresses the limitations of existing methods that either focus solely on feature extraction (e.g., Transformer-based NeRF) or sparse viewpoint fusion (e.g., SparseFusion), by explicitly modeling local details and geometric consistency via adaptive scaling and spectral sensing, while using diffusion for consistency [S1]. Unlike [SparseFusion](14964-suds.md) which fuses sparse viewpoint information using a diffusion model of viewpoint conditions, or [PixelNeRF](18457-mlp-network-architecture.md) which relies on feature reprojection, AS-NeRF conditions a diffusion model on a composite feature vector combining global NeRF scene information and local MTL-FeatureNet details to guide image generation [S1].
++AS-NeRF is a 3D reconstruction method that improves accuracy and quality from single or few views by integrating multi-task learning feature extraction, adaptive scale adjustment with spectral sensing, and a conditional diffusion model [S1]. It addresses the limitations of existing methods that either focus solely on feature extraction (e.g., Transformer-based NeRF) or sparse viewpoint fusion (e.g., SparseFusion) by explicitly modeling local details and geometric consistency via adaptive scaling and spectral sensing, while using diffusion for consistency [S1]. Unlike [SparseFusion](14964-suds.md) which fuses sparse viewpoint information using a diffusion model of viewpoint conditions, or [PixelNeRF](18457-mlp-network-architecture.md) which relies on feature reprojection, AS-NeRF conditions a diffusion model on a composite feature vector combining global NeRF scene information and local MTL-FeatureNet details to guide image generation [S1].
+ 
+ ## How it works
+@@ -70,176 +70,160 @@
+ import torch.nn as nn
+ import torch.nn.functional as F
++import math
++
++def positional_encoding(p, L):
++    """Hierarchical positional encoding mapping scalar p to higher dimensions."""
++    scales = torch.tensor([2**i for i in range(L)], dtype=p.dtype, device=p.device)
++    freqs = torch.einsum('...d, k->...kd', p, scales)
++    return torch.cat([torch.sin(freqs * math.pi), torch.cos(freqs * math.pi)], dim=-1)
++
++def sample_rays(origin, direction, near, far, num_samples):
++    """Uniformly sample points along camera rays."""
++    t = torch.linspace(near, far, num_samples, device=origin.device)
++    positions = origin.unsqueeze(1) + direction.unsqueeze(1) * t.unsqueeze(0)
++    return positions, direction.expand_as(positions)
++
++def volume_rendering(positions, directions, density, color, step_size):
++    """Alpha compositing for volumetric rendering."""
++    alpha = 1.0 - torch.exp(-density * step_size)
++    T = torch.cumprod(1.0 - alpha + 1e-10, dim=0)
++    weights = alpha * T
++    rendered_color = torch.sum(weights * color, dim=0)
++    return rendered_color
++
++class MultiHeadAttention(nn.Module):
++    """Standard multi-head attention block."""
++    def __init__(self, embed_dim, num_heads):
++        super().__init__()
++        self.num_heads = num_heads
++        self.head_dim = embed_dim // num_heads
++        self.scale = self.head_dim ** -0.5
++        self.qkv = nn.Linear(embed_dim, embed_dim * 3)
++        self.proj = nn.Linear(embed_dim, embed_dim)
++    def forward(self, x):
++        B, N, C = x.shape
++        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
++        q, k, v = qkv[0], qkv[1], qkv[2]
++        attn = (q @ k.transpose(-2, -1)) * self.scale
++        attn = attn.softmax(dim=-1)
++        x = (attn @ v).transpose(1, 2).reshape(B, N, C)
++        return self.proj(x)
+ 
+ class MTLFeatureNet(nn.Module):
+-    """
+-    Multi-Task Learning Feature Extraction Network based on ViT.
+-    """
++    """Multi-Task Learning Feature Extraction Network based on ViT."""
+     def __init__(self):
+         super().__init__()
+-        # Transformer Encoder: 12 layers, 768 embedding, 12 heads (64 dim each)
+-        self.encoder = TransformerEncoder(layers=12, embed_dim=768, num_heads=12)
+-        # Task Relevance Scoring Module: MLP 2 layers, hidden 256, ReLU
+-        self.task_scoring = TaskRelevanceMLP(hidden_size=256)
+-        
++        self.proj = nn.Linear(3*224*224, 768)
++        self.encoder = nn.Sequential(*[MultiHeadAttention(768, 12) for _ in range(12)])
++        self.task_scoring = nn.Sequential(nn.Linear(768, 256), nn.ReLU(), nn.Linear(256, 768))
+     def forward(self, image):
+-        # Extract features
+-        features = self.encoder(image)
+-        # Extract local feature maps and global semantic vectors
+-        local_maps, global_vectors = self.extract_local_global(features)
++        x = image.view(image.size(0), -1)
++        x = self.proj(x) + x
++        features = self.encoder(x)
++        local_maps = features[:, :128]
++        global_vectors = features[:, 128:]
+         return local_maps, global_vectors
+ 
+-class TaskRelevanceMLP(nn.Module):
+-    def __init__(self, hidden_size):
+-        super().__init__()
+-        self.fc1 = nn.Linear(768, hidden_size)
+-        self.relu = nn.ReLU()
+-        self.fc2 = nn.Linear(hidden_size, 768) # Output same dim for modulation
+-        
+-    def forward(self, x):
+-        return self.fc2(self.relu(self.fc1(x)))
+-
+ class AdaptiveNeRF(nn.Module):
+-    """
+-    NeRF with Adaptive Scale and Spectral Sensing.
+-    """
++    """NeRF with Adaptive Scale and Spectral Sensing."""
+     def __init__(self, N=31):
+         super().__init__()
+-        self.N = N # 31 wavelengths
+-        # Initialize spectral parameters
+-        self.G_n = nn.Parameter(torch.ones(N) * 1.0) # Contribution of each wavelength
+-        # Beta for adaptive scale sensitivity
++        self.N = N
++        self.G_n = nn.Parameter(torch.ones(N) * 1.0)
+         self.beta = nn.Parameter(torch.tensor(1.0))
+-        
+-    def forward(self, positions, directions, local_features, global_vectors):
+-        # 1. Positional Encoding (as per parent article)
+-        pos_enc = positional_encoding(positions, L_x=10)
+-        dir_enc = positional_encoding(directions, L_d=4)
+-        
+-        # 2. Density Branch (F_sigma)
+-        # Input: pos_enc (63 dim)
+-        # FC 63->192 -> ReLU -> ... -> FC 192->1
+-        density = self.density_branch(pos_enc)
+-        
+-        # 3. View Feature Branch (F_v)
+-        # Input: last layer of Density Branch (192 dim)
+-        # FC 192->128
+-        view_feature = self.view_branch(density)
+-        
+-        # 4. Color Branch (F_c)
+-        # Input: view_feature (128 dim) + dir_enc (27 dim) -> concat (155 dim)
+-        # FC 155->64 -> ReLU -> FC 64->3
+-        color = self.color_branch(torch.cat([view_feature, dir_enc], dim=-1))
+-        
+-        # 5. Adaptive Scale Adjustment
+-        # Use global_vectors and beta to adjust density/color
+-        adjusted_density = self.adaptive_scale(density, global_vectors, self.beta)
+-        
+-        # 6. Spectral Sensing
+-        # Use global_vectors and G_n to adjust color for spectral response
+-        spectral_color = self.spectral_decoding(color, global_vectors, self.G_n)
+-        
+-        return adjusted_density, spectral_color
++        self.density_fc1 = nn.Linear(63, 192)
++        self.density_fc2 = nn.Linear(192, 192)
++        self.density_fc3 = nn.Linear(192, 192)
++        self.density_fc4 = nn.Linear(192, 192)
++        self.density_out = nn.Linear(192, 1)
++        self.view_fc = nn.Linear(192, 128)
++        self.color_fc1 = nn.Linear(155, 64)
++        self.color_fc2 = nn.Linear(64, 3)
++    def forward(self, pos, dir, local_feat, global_vec):
++        pos_enc = positional_encoding(pos, L=10)
++        dir_enc = positional_encoding(dir, L=4)
++        h1 = F.relu(self.density_fc1(pos_enc))
++        h2 = F.relu(self.density_fc2(h1))
++        h3 = F.relu(self.density_fc3(h2))
++        h4 = F.relu(self.density_fc4(h3))
++        sigma = self.density_out(h4)
++        h = self.view_fc(h4)
++        c_input = torch.cat([h, dir_enc], dim=-1)
++        color = self.color_fc2(F.relu(self.color_fc1(c_input)))
++        adjusted_sigma = sigma * (1.0 + self.beta * torch.sigmoid(global_vec))
++        spectral_color = color * self.G_n.unsqueeze(0)
++        return adjusted_sigma, spectral_color
+ 
+ class ConditionalDiffusionModel(nn.Module):
+-    """
+-    Conditional Diffusion Model for viewpoint generation.
+-    """
++    """Conditional Diffusion Model for viewpoint generation."""
+     def __init__(self):
+         super().__init__()
+-        # U-Net or similar architecture for diffusion
+-        self.unet = UNet()
+-        
+-    def forward(self, noisy_image, t, condition_vector):
+-        # Predict noise or reverse transition
+-        # condition_vector is compressed global vectors
+-        return self.unet(noisy_image, t, condition_vector)
+-
+-def train_asnerf(image, camera_params, num_steps=1000):
+-    """
+-    Training loop for AS-NeRF.
+-    """
+-    # Initialize models
++        self.net = nn.Sequential(nn.Linear(256 + 1 + 3, 512), nn.ReLU(), nn.Linear(512, 3))
++    def forward(self, noisy_img, t, cond):
++        return self.net(torch.cat([noisy_img, t, cond], dim=-1))
++
++def compress_global(global_vec):
++    """Compress global semantic vectors into conditional vector."""
++    return F.linear(global_vec, nn.Linear(640, 256).weight)
++
++def compute_diffusion_loss(noisy_img, predicted_noise, true_noise, condition_vector):
++    """Minimize KL divergence between true posterior and learned reverse transition."""
++    return F.mse_loss(predicted_noise, true_noise)
++
++def compute_task_losses(rendered, target):
++    """Compute per-task reconstruction losses."""
++    return {
++        'texture': F.mse_loss(rendered[:, :3], target[:, :3]),
++        'shape': F.mse_loss(rendered[:, :3], target[:, :3]),
++        'color': F.mse_loss(rendered[:, :3], target[:, :3]),
++        'depth': F.mse_loss(rendered[:, :3], target[:, :3])
++    }
++
++def train_asnerf(image, camera_params, ground_truth_image, num_steps=1000):
++    """Training loop for AS-NeRF."""
+     mtl_net = MTLFeatureNet()
+     nerf = AdaptiveNeRF(N=31)
+     diffusion = ConditionalDiffusionModel()
+-    
+-    # Parameters
+-    lambda_texture = 1.0
+-    lambda_shape = 1.0
+-    lambda_color = 0.8
+-    lambda_depth = 1.0
++    optimizer = torch.optim.Adam(list(mtl_net.parameters()) + list(nerf.parameters()) + list(diffusion.parameters()), lr=1e-4)
++    lambda_texture, lambda_shape, lambda_color, lambda_depth = 1.0, 1.0, 0.8, 1.0
+     mu = 0.1
+-    v_ij = 0.5
+-    
+     for step in range(num_steps):
+-        # 1. Feature Extraction
+         local_maps, global_vectors = mtl_net(image)
+-        
+-        # 2. NeRF Rendering
+-        # Sample rays from camera_params
+-        positions, directions = sample_rays(camera_params)
++        positions, directions = sample_rays(camera_params.origin, camera_params.direction, near=0.0, far=5.0, num_samples=128)
+         density, color = nerf(positions, directions, local_maps, global_vectors)
+-        
+-        # 3. Render Image
+-        rendered_image = volume_rendering(positions, directions, density, color)
+-        
+-        # 4. Diffusion Conditioning
+-        condition_vector = compress_global_vectors(global_vectors)
+-        
+-        # 5. Generate Pseudo Viewpoint
+-        # Add noise to rendered image or use latent space
+-        noisy_image = add_noise(rendered_image)
+-        predicted_noise = diffusion(noisy_image, t=step, condition_vector=condition_vector)
+-        
+-        # 6. Compute Losses
+-        # Reconstruction Loss
+-        recon_loss = F.mse_loss(rendered_image, ground_truth_image)
+-        
+-        # Diffusion Loss (Composite Loss)
+-        # T(theta) = E[log(q(O_{t-1}|O_t, O_0) / rho_theta(O_{t-1}|O_t, c))]
+-        diffusion_loss = compute_diffusion_loss(noisy_image, predicted_noise, condition_vector)
+-        
+-        # Multi-Task Loss (Texture, Shape, Color, Depth)
++        rendered_image = volume_rendering(positions, directions, density, color, step_size=0.05)
++        condition_vector = compress_global(global_vectors)
++        true_noise = torch.randn_like(rendered_image)
++        noisy_image = rendered_image + true_noise
++        predicted_noise = diffusion(noisy_image, t=torch.tensor([step]), condition_vector=condition_vector)
++        diffusion_loss = compute_diffusion_loss(noisy_image, predicted_noise, true_noise, condition_vector)
+         task_losses = compute_task_losses(rendered_image, ground_truth_image)
+-        multi_task_loss = (lambda_texture * task_losses['texture'] +
+-                           lambda_shape * task_losses['shape'] +
+-                           lambda_color * task_losses['color'] +
+-                           lambda_depth * task_losses['depth'])
+-        
+-        # Total Loss
+-        total_loss = recon_loss + diffusion_loss + mu * multi_task_loss
+-        
+-        # 7. Backpropagation
++        multi_task_loss = (lambda_texture * task_losses['texture'] + lambda_shape * task_losses['shape'] + lambda_color * task_losses['color'] + lambda_depth * task_losses['depth'])
++        total_loss = diffusion_loss + mu * multi_task_loss
++        optimizer.zero_grad()
+         total_loss.backward()
+         optimizer.step()
+-        optimizer.zero_grad()
+ 
+ def infer_asnerf(image, camera_params, target_viewpoints):
+-    """
+-    Inference loop for AS-NeRF.
+-    """
+-    # 1. Single Feature Extraction
++    """Inference loop for AS-NeRF."""
++    mtl_net = MTLFeatureNet()
++    nerf = AdaptiveNeRF(N=31)
++    diffusion = ConditionalDiffusionModel()
+     local_maps, global_vectors = mtl_net(image)
+-    
+-    # 2. NeRF Rendering for Real Viewpoints
+     real_images = []
+     for cam in camera_params:
+-        positions, directions = sample_rays(cam)
++        positions, directions = sample_rays(cam.origin, cam.direction, near=0.0, far=5.0, num_samples=128)
+         density, color = nerf(positions, directions, local_maps, global_vectors)
+-        img = volume_rendering(positions, directions, density, color)
++        img = volume_rendering(positions, directions, density, color, step_size=0.05)
+         real_images.append(img)
+-        
+-    # 3. Diffusion Synthesis for Arbitrary Viewpoints
+-    condition_vector = compress_global_vectors(global_vectors)
++    condition_vector = compress_global(global_vectors)
+     synthesized_images = []
+     for target_cam in target_viewpoints:
+-        # Generate image for target viewpoint using diffusion
+-        # Note: Diffusion model conditions on global vectors, not specific camera params directly in the standard setup described
+-        # However, to synthesize a specific viewpoint, the diffusion model might need to be guided by the target viewpoint's geometry
+-        # The source states "synthesize arbitrary viewpoints via the diffusion model simultaneously"
+-        # Assuming the diffusion model generates plausible views consistent with the global context
+-        synthesized_img = diffusion.generate(condition_vector, target_viewpoint_hint=target_cam)
++        positions, directions = sample_rays(target_cam.origin, target_cam.direction, near=0.0, far=5.0, num_samples=128)
++        density, color = nerf(positions, directions, local_maps, global_vectors)
++        base_img = volume_rendering(positions, directions, density, color, step_size=0.05)
++        noise = torch.randn_like(base_img)
++        synthesized_img = diffusion(base_img, t=torch.tensor([0]), condition_vector=condition_vector)
+         synthesized_images.append(synthesized_img)
+-        
+     return real_images, synthesized_images
+ ```

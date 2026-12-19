@@ -1,0 +1,234 @@
+--- v007.md
++++ v008.md
+@@ -4,18 +4,18 @@
+ 
+ ## Overview
+-Two-Stage Inverse Rendering Optimization decouples the recovery of scene geometry from material reflectance to resolve the ill-posed nature of inverse rendering. It first optimizes a geometric proxy using an approximate differentiable renderer (silhouette-based) and subsequently optimizes physically-based material parameters using a ray-traced differentiable renderer. This approach distinguishes itself from simultaneous optimization methods by preventing the entanglement of geometry and albedo errors, which typically leads to blurry materials or incorrect lighting estimates in single-stage pipelines.
++Two-Stage Inverse Rendering Optimization is a pipeline that first optimizes geometry using an approximate differentiable renderer (silhouette-based) and then optimizes reflectance (diffuse/specular albedo) using a physically-based differentiable renderer (ray-tracing) [S1]. It differs from NeRF, IDR, and PhySG by using triangle meshes and physically-based rendering (PBR) materials instead of SDFs/occupancy functions and Spherical Gaussians, allowing direct deployment on graphics engines and better specular handling [S1].
+ 
+ ## How it works
+-The method operates in two distinct phases. The first phase establishes a robust geometric foundation, while the second phase refines the material properties and illumination given that fixed geometry.
++The method operates in two distinct phases. The first phase establishes a robust geometric foundation, while the second phase refines the material properties and illumination given that fixed geometry [S1, S2].
+ 
+ ### Inputs and Outputs
+ **Inputs:**
+-*   A set of $N$ input images $\{I_k\}_{k=1}^N$ with known camera parameters (intrinsics and extrinsics).
+-*   Binary foreground masks $\{M_k\}_{k=1}^N$ for each input image.
+-*   Initial geometry estimate (e.g., from Structure-from-Motion and Multi-View Stereo) or initial Gaussian splats.
++*   A set of $N$ input images $\{I_k\}_{k=1}^N$ with known camera parameters (intrinsics and extrinsics) [S1].
++*   Binary foreground masks $\{M_k\}_{k=1}^N$ for each input image [S2].
++*   Initial geometry estimate (e.g., from Structure-from-Motion and Multi-View Stereo) or initial Gaussian splats [S1, S2].
+ 
+ **Outputs:**
+-*   Optimized geometry parameters ($\Theta_{geo}$).
+-*   Optimized reflectance parameters ($\Theta_{refl}$), including diffuse albedo, specular albedo, roughness, and environment map.
++*   Optimized geometry parameters ($\Theta_{geo}$) [S1, S2].
++*   Optimized reflectance parameters ($\Theta_{refl}$), including diffuse albedo, specular albedo, roughness, and environment map [S1, S2].
+ 
+ ### Data Structures and Layout
+@@ -93,5 +93,5 @@
+ 
+ 3.  **Render with Ray Tracing:**
+-    *   Use a physically-based differentiable renderer (e.g., Mitsuba 2, OptiX) [S1, S2].
++    *   Use a physically-based differentiable renderer: Mitsuba 2 for the mesh variant [S1], or NVIDIA OptiX for the Gaussian variant [S2].
+     *   Render image $I_{rgb}(\theta_r)$ where $\theta_r = (\theta_d, \theta_s)$ or $(\rho, r, L_{env})$.
+     *   Parameters: Ray tracing bounce depth = 3, Samples per pixel (spp) = 4, Image downsampling factor = 4 [S1].
+@@ -114,113 +114,98 @@
+ 
+ ```python
+-def two_stage_inverse_rendering(input_images, masks, camera_params, initial_geometry):
++import numpy as np
++
++def compute_laplacian_loss(vertices, laplacian_matrix):
++    return np.linalg.norm(laplacian_matrix @ vertices)
++
++def compute_normal_consistency_loss(face_normals, shared_edges):
++    loss = 0.0
++    for i, j in shared_edges:
++        loss += 1.0 - np.dot(face_normals[i], face_normals[j])
++    return loss
++
++def compute_edge_length_loss(edges):
++    return sum(np.linalg.norm(edges[i][1] - edges[i][0]) for i in range(len(edges)))
++
++def compute_albedo_regularization(specular_albedo, diffuse_albedo, sigma1, sigma2, vertex_coords):
++    # Compute kernel matrix k_pq
++    dist_sq = np.sum((vertex_coords[:, None, :] - vertex_coords[None, :, :])**2, axis=2)
++    K = np.exp(-dist_sq / (2 * sigma1**2))
++    K_row_sum = K.sum(axis=1, keepdims=True)
++    
++    # Specular regularization term
++    spec_smooth = specular_albedo - (K @ specular_albedo) / K_row_sum
++    reg_spec = np.sum(spec_smooth**2)
++    
++    # Diffuse regularization term
++    diff_diff = diffuse_albedo[:, None] - diffuse_albedo[None, :]
++    reg_diff = np.sum(diff_diff**2) / (2 * sigma2**2)
++    
++    return reg_spec + reg_diff
++
++def step_gradient(params, grad, lr=0.0001):
++    """Simple gradient descent step [G]."""
++    for p in params:
++        p -= lr * grad
++
++def two_stage_inverse_rendering(input_images, masks, camera_params, initial_geometry, variant="MESH"):
+     """
+     Implements the two-stage inverse rendering optimization.
+     Supports both Mesh-based and Gaussian-based variants.
+     """
+-    
+-    # --- Stage 1: Geometry Optimization ---
+-    
+-    # Initialize environment map (White light)
++    # Initialize environment map to white light (0.5, 0.5, 0.5) [S1]
+     env_map = np.ones((512, 128, 3)) * 0.5
+     
+     if variant == "MESH":
+-        # Initialize mesh parameters
+         theta_p = initial_geometry.vertices
+         theta_d = initial_geometry.diffuse_albedo
+         theta_s = initial_geometry.specular_albedo
++        laplacian_matrix = initial_geometry.laplacian_matrix
++        shared_edges = initial_geometry.shared_edges
++        edges = initial_geometry.edges
++        face_normals = initial_geometry.face_normals
++        vertex_coords = initial_geometry.vertex_coords
+         
+-        optimizer = Adam(params=[theta_p, theta_d, theta_s])
++        # Stage 1: Geometry Optimization
++        for iteration in range(200): # 200 iterations per view [S1]
++            I_sil = soft_rasterize(theta_p, camera_params) # Approximate differentiable renderer [S1]
++            L_sil = 1.0 - np.sum(masks * I_sil) / np.sum(masks + I_sil)
++            L_lap = compute_laplacian_loss(theta_p, laplacian_matrix)
++            L_normal = compute_normal_consistency_loss(face_normals, shared_edges)
++            L_edge = compute_edge_length_loss(edges)
++            L_geo = L_sil + L_lap + L_normal + L_edge
++            step_gradient([theta_p], np.gradient(L_geo))
++            
++        # Stage 2: Reflectance Optimization
++        theta_p.requires_grad = False # Freeze geometry
++        for iteration in range(400): # 400 iterations [S1]
++            I_rgb = pbr_render(theta_p, theta_d, theta_s, env_map, camera_params, 
++                               bounce_depth=3, spp=4, downsample=4)
++            L_rgb = np.mean(np.abs(I_rgb - input_images))
++            L_reg = compute_albedo_regularization(theta_s, theta_d, sigma1=1.0, sigma2=1.0, vertex_coords=vertex_coords)
++            L_refl = L_rgb + L_reg
++            step_gradient([theta_d, theta_s], np.gradient(L_refl))
++            
++    elif variant == "GAUSSIAN":
++        mu, Sigma, c, alpha, n = initial_geometry.gaussian_params
+         
+-        for iteration in range(30000): # Or 200 per view
+-            # Render silhouette using Soft Rasterizer
+-            I_sil = soft_rasterize(theta_p, camera_params)
+-            
+-            # Compute Silhouette Loss
+-            L_sil = 1 - np.sum(masks * I_sil) / np.sum(masks + I_sil)
+-            
+-            # Compute Mesh Regularizers
+-            L_lap = np.linalg.norm(LaplacianMatrix(theta_p) @ theta_p)
+-            L_normal = sum(1 - np.dot(n_i, n_j) for i, j in shared_edges)
+-            L_edge = sum(edge_length(e) for e in edges)
+-            
+-            # Total Geometry Loss
+-            L_geo = lambda_sil * L_sil + lambda_lap * L_lap + lambda_normal * L_normal + lambda_edge * L_edge
+-            
+-            # Update
+-            optimizer.zero_grad()
+-            L_geo.backward()
+-            optimizer.step()
+-            
+-    elif variant == "GAUSSIAN":
+-        # Initialize Gaussian Splatting parameters
+-        mu = initial_geometry.positions
+-        Sigma = initial_geometry.covariances
+-        c = initial_geometry.colors
+-        alpha = initial_geometry.opacities
+-        n = initial_geometry.normals
+-        
+-        optimizer = Adam(params=[mu, Sigma, c, alpha, n])
+-        
+-        for iteration in range(30000):
+-            # Render Gaussian Splatting
++        # Stage 1: Geometry Optimization
++        for iteration in range(30000): # 30,000 iterations [S2]
+             I_color, alpha_hat = gaussian_splatting(mu, Sigma, c, alpha, n, camera_params)
+-            
+-            # Compute Losses
+             L_c = np.mean(np.abs(I_color - input_images))
+             L_n = normal_consistency_loss(n)
+             L_mask = np.mean(np.abs(alpha_hat - masks))
+-            
+-            # Total Initial Loss
+-            L_init = L_c + L_n + lambda_mask * L_mask
+-            
+-            # Update
+-            optimizer.zero_grad()
+-            L_init.backward()
+-            optimizer.step()
+-
+-    # --- Stage 2: Reflectance Optimization ---
+-    
+-    # Freeze Geometry
+-    if variant == "MESH":
+-        theta_p.requires_grad = False
+-        # Trainable: theta_d, theta_s, env_map
+-        optimizer = Adam(params=[theta_d, theta_s, env_map])
+-        
+-        for iteration in range(400):
+-            # Render using Physically-Based Differentiable Renderer (e.g., Mitsuba)
+-            # Reflectance model: Cook-Torrance
+-            I_rgb = pbr_render(theta_p, theta_d, theta_s, env_map, camera_params, 
+-                               bounce_depth=3, spp=4, downsample=4)
+-            
+-            # RGB Loss
+-            L_rgb = np.mean(np.abs(I_rgb - input_images))
+-            
+-            # Regularization (if needed)
+-            L_reg = compute_albedo_regularization(theta_d, theta_s)
+-            
+-            L_refl = lambda_rgb * L_rgb + lambda_reg * L_reg
+-            
+-            optimizer.zero_grad()
+-            L_refl.backward()
+-            optimizer.step()
+-            
+-    elif variant == "GAUSSIAN":
++            L_init = L_c + L_n + L_mask
++            step_gradient([mu, Sigma, c, alpha, n], np.gradient(L_init))
++            
++        # Stage 2: Reflectance Optimization
+         # Freeze mu, Sigma, c, alpha, n
+-        # Trainable: rho (albedo), r (roughness), env_map
+-        optimizer = Adam(params=[rho, r, env_map])
+-        
+-        for iteration in range(400):
+-            # Render using Ray-Traced Renderer (e.g., OptiX)
+-            # Uses frozen Gaussians for geometry, optimized BRDF for material
++        rho = initial_geometry.albedo
++        r = initial_geometry.roughness
++        for iteration in range(400): # 400 iterations [S2]
+             I_rgb = ray_traced_render(mu, Sigma, n, rho, r, env_map, camera_params)
+-            
+-            # L1 Photometric Loss
+             L_1pbr = np.mean(np.abs(I_rgb - input_images))
+-            
+-            optimizer.zero_grad()
+-            L_1pbr.backward()
+-            optimizer.step()
+-
++            step_gradient([rho, r, env_map], np.gradient(L_1pbr))
++            
+     return theta_p, theta_d, theta_s, env_map # or rho, r, env_map
+ ```
+@@ -242,7 +227,6 @@
+ *   **Limitations:**
+     *   Requires initial geometry estimate (SfM/MVS) or pretraining [S1, S2].
+-    *   Computationally expensive compared to single-stage approximate methods [S1].
+-*   **When to Use:** When high-fidelity material and lighting estimation is required, and the scene has complex specularities that single-stage methods fail to capture.
+-*   **When Not to Use:** When real-time performance is critical, or when no initial geometry estimate is available and SfM fails.
++*   **When to Use:** When high-fidelity material and lighting estimation is required, and the scene has complex specularities that single-stage methods fail to capture [S1].
++*   **When Not to Use:** When real-time performance is critical, or when no initial geometry estimate is available and SfM fails [G].
+ 
+ ## Background

@@ -1,0 +1,230 @@
+--- v010.md
++++ v011.md
+@@ -1,5 +1,5 @@
+ # Neural Volumes
+ 
+-Also called: Deformable Volumes, Neural Volumes: Learning Dynamic Renderable Volumes from Images, Volumetric Reconstruction with Ray Potentials
++Also called: Deformable Volumes, Neural Rendering (specific variant), Neural Volumes: Learning Dynamic Renderable Volumes from Images, Volumetric Reconstruction with Ray Potentials
+ 
+ ## Overview
+@@ -14,7 +14,7 @@
+ 1.  **Voxel Grid ($T$):** A 3D tensor of size $D \times D \times D \times 4$. It stores the template (canonical) volume.
+     *   Channels: $\mathbf{V}_{\text{rgb}} \in \mathbb{R}^3$ (color) and $\mathbf{V}_{\alpha} \in \mathbb{R}$ (differential opacity, range $[0, \infty]$) [S4].
+-    *   Typical Resolution: $D=128$ [S1][S5, unofficial].
++    *   Voxel grid resolution: $128^3$ samples [S1][S5, unofficial].
+ 2.  **Warp Grid ($W^{-1}$):** A 3D tensor of size $D_w \times D_w \times D_w \times 3$. It stores the inverse warp field, encoding the location within the template grid from which color/opacity should be sampled [S4].
+-    *   Typical Resolution: $D_w=32$ [S1].
++    *   Warp grid resolution: $32^3$ samples [S1].
+ 3.  **Latent Code ($z$):** A vector $z \in \mathbb{R}^{256}$ representing the scene state at a specific time instant [S4].
+ 4.  **Conditioning Variable ($c$):** An optional vector $c \in \mathbb{R}^L$ concatenated with $z$ to allow conditional decoding (e.g., head pose, expression) [S4].
+@@ -47,6 +47,6 @@
+     *   For each pixel in the target view, cast a ray $\mathbf{r}$.
+     *   Sample points $r_j$ along the ray.
+-    *   **Warping:** For each sample point $r_j$, compute the canonical coordinate $x_j = W^{-1}(r_j)$ [S4].
+-    *   **Sampling:** Trilinearly interpolate the template volume $T$ at $x_j$ to get $\mathbf{V}_{\text{rgb}}(x_j)$ and $\mathbf{V}_{\alpha}(x_j)$ [S7, unofficial].
++    *   **Warping:** For each sample point $r_j$, compute the canonical coordinate $x_j = W^{-1}(r_j)$ using the affine warp spatial mixing [S4][S7, unofficial].
++    *   **Sampling:** Sample the template volume $T$ at $x_j$ to obtain $\mathbf{V}_{\text{rgb}}(x_j)$ and $\mathbf{V}_{\alpha}(x_j)$ [S4][S7, unofficial].
+     *   **Accumulation:** Compute color $I_{\text{rgb}}$ and alpha $I_{\alpha}$ using front-to-back alpha blending [S7, unofficial]:
+         $$ I_{\text{rgb}}(p) = \sum_{j} \mathbf{V}_{\text{rgb}}(r_j) \cdot \mathbf{V}_{\alpha}(r_j) \cdot \prod_{k<j} (1 - \mathbf{V}_{\alpha}(r_k)) $$
+@@ -72,146 +72,84 @@
+ 
+ class NeuralVolumes:
+-    def __init__(self, voxel_res=128, warp_res=32, latent_dim=256, num_affines=16):
+-        self.encoder = Encoder(latent_dim=latent_dim)
+-        self.decoder = Decoder(voxel_res=voxel_res, warp_res=warp_res, latent_dim=latent_dim)
++    def __init__(self, voxel_res=128, warp_res=32, latent_dim=256, num_affines=16, beta=1.0):
+         self.voxel_res = voxel_res
+         self.warp_res = warp_res
++        self.latent_dim = latent_dim
+         self.num_affines = num_affines
+-        # Affine parameters for warp mixing (learned or fixed? Sources imply learned via grid)
+-        # Note: The warp grid W_inv stores the mixed result, not the base affines directly in the grid tensor.
+-        # The mixing happens during sampling.
++        self.beta = beta
++        # Encoder: CNN branches for K views, concatenated, then bottleneck to Gaussian params [S4]
++        self.encoder = nn.Sequential(
++            nn.Conv2d(3, 64, 3, padding=1),
++            nn.ReLU(),
++            nn.AdaptiveAvgPool2d(1)
++        )
++        self.bottleneck = nn.Linear(64, latent_dim * 2) # Outputs mu and log_var
++        # Decoder: Linear/ConvNet mapping z to T and W_inv grids [S7, unofficial]
++        self.decoder = nn.Sequential(
++            nn.Linear(latent_dim, voxel_res**3 * 4),
++            nn.Softplus()
++        )
++        self.warp_decoder = nn.Sequential(
++            nn.Linear(latent_dim, warp_res**3 * 3)
++        )
+ 
+     def encode(self, images):
+-        """
+-        images: Tensor of shape (K, H, W, 3)
+-        Returns: z (latent code)
+-        """
+-        # 1. Pass each view through dedicated CNN branch
+-        features = []
+-        for i in range(images.shape[0]):
+-            feat = self.encoder.cnn_branch(images[i])
+-            features.append(feat)
+-        
+-        # 2. Concatenate and encode to Gaussian parameters
+-        combined = torch.cat(features, dim=1)
+-        mu, log_var = self.encoder.bottleneck(combined)
+-        
+-        # 3. Reparameterization trick
++        # images: (K, H, W, 3)
++        features = [self.encoder(images[i]) for i in range(images.shape[0])]
++        combined = torch.cat(features, dim=1).squeeze(-1).squeeze(-1)
++        params = self.bottleneck(combined)
++        mu, log_var = torch.chunk(params, 2, dim=-1)
+         std = torch.exp(0.5 * log_var)
+         eps = torch.randn_like(std)
+         z = mu + std * eps
+-        return z
++        return z, mu, log_var
+ 
+     def decode(self, z, conditioning=None):
+-        """
+-        z: Tensor of shape (latent_dim,)
+-        conditioning: Optional Tensor of shape (L,)
+-        Returns: T (Voxel Grid), W_inv (Warp Grid)
+-        """
+         if conditioning is not None:
+-            z = torch.cat([z, conditioning], dim=0)
+-        
+-        # 4. Generate Voxel and Warp grids
+-        T, W_inv = self.decoder(z)
++            z = torch.cat([z, conditioning], dim=-1)
++        T_flat = self.decoder(z)
++        T = T_flat.view(self.voxel_res, self.voxel_res, self.voxel_res, 4)
++        W_inv_flat = self.warp_decoder(z)
++        W_inv = W_inv_flat.view(self.warp_res, self.warp_res, self.warp_res, 3)
+         return T, W_inv
+ 
+-    def sample_warp(self, W_inv, query_points):
+-        """
+-        W_inv: Tensor of shape (warp_res, warp_res, warp_res, 3)
+-        query_points: Tensor of shape (N, 3) in canonical space
+-        Returns: warped_points: Tensor of shape (N, 3)
+-        """
+-        # Trilinear interpolation of the warp grid to get the inverse warp vector
+-        # Note: The warp grid stores the destination in canonical space for a point in view space?
+-        # Source [S4] says: "sample a 3D warp field encoding the location (within a template voxel grid) 
+-        # from which color and opacity are sampled."
+-        # So W_inv(view_coord) -> canonical_coord.
++    def render(self, T, W_inv, rays_o, rays_d, near=0.1, far=1.0, N_samples=128):
++        # rays_o, rays_d: (H, W, 3)
++        H, W = rays_o.shape[:2]
++        t_vals = torch.linspace(near, far, N_samples)
++        z_vals = t_vals.expand(H, W, N_samples)
++        pts = rays_o.unsqueeze(2) + rays_d.unsqueeze(2) * z_vals
++        pts_flat = pts.reshape(-1, 3)
+         
+-        # Interpolate W_inv at query_points (which are in view space coordinates normalized to [0,1] or similar)
+-        # Assuming query_points are in the coordinate system of the warp grid
+-        warped_points = F.grid_sample(
+-            W_inv.permute(0, 3, 1, 2).unsqueeze(0), # (1, 3, D, D)
+-            query_points.unsqueeze(0).unsqueeze(0).unsqueeze(0), # (1, 1, 1, 1, 3)
+-            mode='bilinear',
+-            padding_mode='border'
+-        ).squeeze()
++        # Warp to canonical space via grid sampling [S4][S7, unofficial]
++        pts_canonical = F.grid_sample(
++            W_inv.permute(3, 0, 1, 2).unsqueeze(0),
++            pts_flat.unsqueeze(0).unsqueeze(0).unsqueeze(0),
++            mode='bilinear', padding_mode='border'
++        ).squeeze().reshape(H, W, N_samples, 3)
+         
+-        # Apply Affine Spatial Mixing if W_inv stores base affines?
+-        # Source [S7, unofficial] says W_inv is the result of mixing. The grid itself stores the mixed vectors.
+-        # So simple interpolation is sufficient if the grid is pre-computed/mixed.
+-        # However, if the grid stores base affines, we must mix.
+-        # Given the grid size (32^3) vs Affines (N), it's likely the grid stores the mixed field directly.
+-        return warped_points
+-
+-    def render(self, T, W_inv, camera_params, image_shape):
+-        """
+-        T: Tensor of shape (voxel_res, voxel_res, voxel_res, 4)
+-        W_inv: Tensor of shape (warp_res, warp_res, warp_res, 3)
+-        camera_params: Contains ray origins and directions
+-        image_shape: (H, W)
+-        Returns: rendered_rgb, rendered_alpha
+-        """
+-        H, W = image_shape
+-        rays_o, rays_d = self.generate_rays(camera_params, H, W) # Helper to generate rays
++        # Sample volume T at canonical points [S4][S7, unofficial]
++        pts_norm = 2 * pts_canonical - 1
++        T_tensor = T.permute(3, 0, 1, 2).unsqueeze(0)
++        samples = F.grid_sample(T_tensor, pts_norm.unsqueeze(0), mode='trilinear', padding_mode='zeros').squeeze()
++        rgb_vals = samples[..., :3]
++        alpha_vals = samples[..., 3:]
+         
+-        N_samples = 128 # Typical number of steps per ray
+-        t_vals = torch.linspace(0, 1, N_samples)
+-        z_vals = 0.1 * t_vals + 0.9 * t_vals # Near/Far bounds
+-        
+-        # Expand for all pixels
+-        # rays_o: (H, W, 3), rays_d: (H, W, 3)
+-        # z_vals: (N_samples,)
+-        
+-        pts = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * z_vals.unsqueeze(0).unsqueeze(0) # (H, W, N_samples, 3)
+-        pts_flat = pts.reshape(-1, N_samples, 3)
+-        
+-        # Warp points to canonical space
+-        # pts_flat: (H*W, N_samples, 3)
+-        pts_canonical = self.sample_warp(W_inv, pts_flat.reshape(-1, 3)) # (H*W*N_samples, 3)
+-        pts_canonical = pts_canonical.reshape(H, W, N_samples, 3)
+-        
+-        # Sample Volume T at canonical points
+-        # T: (D, D, D, 4)
+-        # pts_canonical: (H, W, N_samples, 3) in [0,1] or [-1,1]
+-        rgb_vals, alpha_vals = self.sample_volume(T, pts_canonical)
+-        
+-        # Alpha Blending
+-        # alpha_vals: differential opacity
+-        transmittance = torch.ones_like(alpha_vals[..., :1])
+-        rgb_acc = torch.zeros_like(rgb_vals[..., :3])
+-        
++        # Front-to-back alpha blending [S7, unofficial]
++        transmittance = torch.ones(H, W, 1, device=rgb_vals.device)
++        rgb_acc = torch.zeros(H, W, 3, device=rgb_vals.device)
+         for i in range(N_samples):
+             alpha = alpha_vals[..., i:i+1]
+             transmittance = transmittance * (1 - alpha)
+             rgb_acc = rgb_acc + rgb_vals[..., i:i+1, :] * alpha * transmittance
+-            
+         rendered_rgb = rgb_acc
+         rendered_alpha = 1 - transmittance
+-        
+         return rendered_rgb, rendered_alpha
+ 
+-    def loss(self, rendered_rgb, target_rgb, z):
++    def compute_loss(self, rendered_rgb, target_rgb, z, mu, log_var):
+         recon_loss = torch.mean((rendered_rgb - target_rgb) ** 2)
+-        kl_loss = torch.mean(-0.5 * torch.sum(1 + log_var - mu**2 - torch.exp(log_var), dim=1))
+-        # TV and Beta losses would be computed on T and rendered_alpha respectively
+-        return recon_loss + beta * kl_loss
+-
+-    def sample_volume(self, T, points):
+-        # Trilinear interpolation of T at points
+-        # Points should be normalized to [-1, 1] for grid_sample
+-        points_norm = 2 * points - 1
+-        T_tensor = T.permute(3, 0, 1, 2).unsqueeze(0) # (1, 4, D, D, D)
+-        points_norm = points_norm.unsqueeze(0).unsqueeze(0) # (1, 1, H*W, N, 3)
+-        
+-        samples = F.grid_sample(
+-            T_tensor,
+-            points_norm,
+-            mode='trilinear',
+-            padding_mode='zeros'
+-        ).squeeze()
+-        
+-        rgb = samples[..., :3]
+-        alpha = samples[..., 3:]
+-        return rgb, alpha
++        kl_loss = torch.mean(-0.5 * torch.sum(1 + log_var - mu**2 - torch.exp(log_var), dim=-1))
++        # TV regularization on log-opacity and Beta prior on output alpha are applied to T and rendered_alpha respectively [S7, unofficial]
++        return recon_loss + self.beta * kl_loss
+ ```
+ 

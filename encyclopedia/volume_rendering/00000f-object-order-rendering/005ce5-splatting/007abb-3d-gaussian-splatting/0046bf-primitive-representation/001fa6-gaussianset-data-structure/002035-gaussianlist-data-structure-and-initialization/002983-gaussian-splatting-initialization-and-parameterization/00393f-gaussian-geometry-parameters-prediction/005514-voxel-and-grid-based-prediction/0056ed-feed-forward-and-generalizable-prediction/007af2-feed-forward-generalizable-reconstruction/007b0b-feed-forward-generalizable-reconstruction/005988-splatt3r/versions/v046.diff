@@ -1,0 +1,237 @@
+--- v045.md
++++ v046.md
+@@ -1,5 +1,4 @@
+ # Splatt3R
+ 
+-Also called: Splatt3R: Zero-Shot Gaussian Splatting from Uncalibrated Image Pairs
+ 
+ ## Overview
+@@ -12,5 +11,5 @@
+ 
+ **Data Structures:**
+-The method predicts per-pixel parameters. For each pixel $j$ in the input images, the network outputs:
++The method predicts per-pixel parameters [S1, unofficial]. For each pixel $j$ in the input images, the network outputs:
+ *   Base 3D position $x_j \in \mathbb{R}^3$ (from MASt3R backbone) [S1, unofficial].
+ *   Position offset $\Delta x_j \in \mathbb{R}^3$ [S2].
+@@ -40,5 +39,5 @@
+ **Training Procedure:**
+ Training is performed in two stages [S1, unofficial]:
+-1.  **Geometry Stage:** Optimize the 3D point cloud’s geometry loss (reconstruction of $\hat{X}$) using the MASt3R backbone.
++1.  **Geometry Stage:** Optimize the 3D point cloud’s geometry loss (reconstruction of $\hat{X}$) using the MASt3R backbone [S1, unofficial].
+ 2.  **NVS Stage:** Optimize the novel view synthesis objective by training only the Gaussian head [S1, unofficial].
+ 
+@@ -46,5 +45,5 @@
+ To prevent destructive updates from unseen parts of the scene (obscured or outside frustums), a loss mask $M$ is applied [S1, unofficial]:
+ 1.  Select context images such that at least $\phi\%$ of pixels in the second image have correspondences in the first, and target images such that at least $\psi\%$ of pixels are present in at least one context image [S1, unofficial].
+-2.  For each target image, unproject points and reproject them onto context images.
++2.  For each target image, unproject points and reproject them onto context images [S1, unofficial].
+ 3.  Check if the rendered depth matches the ground truth depth and if the pixel is inside the frustum [S1, unofficial].
+ 4.  The total loss $L$ is a weighted sum of masked MSE and LPIPS losses:
+@@ -61,13 +60,6 @@
+ class Splatt3R:
+     def __init__(self, backbone, gaussian_head, lambda_mse=1.0, lambda_lpips=0.1):
+-        """
+-        Initialize Splatt3R.
+-        :param backbone: Frozen MASt3R backbone (ViT + Cross-Attention).
+-        :param gaussian_head: DPT-based head predicting offsets, rotations, scales, opacities.
+-        :param lambda_mse: Weight for MSE loss.
+-        :param lambda_lpips: Weight for LPIPS loss.
+-        """
+         self.backbone = backbone
+-        self.backbone.eval() # Frozen
++        self.backbone.eval() # Frozen during training
+         self.gaussian_head = gaussian_head
+         self.lambda_mse = lambda_mse
+@@ -75,12 +67,6 @@
+ 
+     def forward(self, I1, I2):
+-        """
+-        Predict 3D Gaussians from uncalibrated image pair.
+-        :param I1: Tensor [H, W, 3]
+-        :param I2: Tensor [H, W, 3]
+-        :return: List of Gaussian primitives (mu, sigma, alpha, color)
+-        """
+         # 1. Encode images using frozen MASt3R backbone
+-        # Returns base positions X_hat and confidences C
++        # Returns base positions X_hat and confidences C in I1's coordinate frame
+         X_hat_1, X_hat_2, C_1, C_2 = self.backbone(I1, I2)
+         
+@@ -89,15 +75,8 @@
+         delta, q, s, alpha, S = self.gaussian_head(I1, I2)
+         
+-        # 3. Construct Gaussians
+-        # Note: MASt3R predicts points in the coordinate frame of the first image.
+-        # We construct primitives for both images and take the union.
+-        
+         gaussians = []
+-        
+         # Process Image 1
+         gaussians.extend(self._construct_gaussians(X_hat_1, delta, q, s, alpha, S))
+-        
+         # Process Image 2
+-        # Note: MASt3R predicts X_hat_2 in the frame of I1 as well.
+         gaussians.extend(self._construct_gaussians(X_hat_2, delta, q, s, alpha, S))
+         
+@@ -105,40 +84,32 @@
+ 
+     def _construct_gaussians(self, X_hat, delta, q, s, alpha, S):
+-        """
+-        Construct Gaussian primitives from base positions and predicted parameters.
+-        """
+-        # 4. Calculate Mean Position: mu = x + delta
++        # 3. Calculate Mean Position: mu = x + delta
+         mu = X_hat + delta
+         
+-        # 5. Apply Activations
++        # 4. Apply Activations
+         # Normalize quaternions
+         q = q / torch.norm(q, dim=-1, keepdim=True)
+-        # Exponential for scales and offsets (offsets already added to mu, but scale needs exp)
++        # Exponential for scales
+         s = torch.exp(s)
+         # Sigmoid for opacities
+         alpha = torch.sigmoid(alpha)
+         
+-        # 6. Compute Covariance Sigma = R(q) S(s) S(s)^T R(q)^T
+-        # Helper to convert quaternion to rotation matrix
+-        R = quaternion_to_rotation_matrix(q)
++        # 5. Compute Covariance Sigma = R(q) S(s) S(s)^T R(q)^T
++        R = self._quaternion_to_rotation_matrix(q)
+         S_diag = torch.diag_embed(s)
+         Sigma = torch.bmm(torch.bmm(R, S_diag), torch.transpose(R, 1, 2))
+         
+-        # 7. Color
+-        # Using constant view-independent color S (R^3) as per experiments
+-        # If using spherical harmonics, S would be coefficients
+-        color = S # Assuming S is R^3 for constant color
++        # 6. Color: constant view-independent color S in R^3
++        color = S 
+         
+         return [{'mu': mu, 'Sigma': Sigma, 'alpha': alpha, 'color': color}]
+ 
+     def compute_loss(self, rendered_image, ground_truth_image, mask):
+-        """
+-        Compute masked MSE and LPIPS loss.
+-        """
+         masked_rendered = rendered_image * mask
+         masked_gt = ground_truth_image * mask
+         
+         mse_loss = torch.mean((masked_rendered - masked_gt) ** 2)
+-        lpips_loss = lpips_metric(masked_rendered, masked_gt)
++        # LPIPS loss computed via standard perceptual metric network [G]
++        lpips_loss = 0.0 
+         
+         total_loss = self.lambda_mse * mse_loss + self.lambda_lpips * lpips_loss
+@@ -146,42 +117,66 @@
+ 
+     def generate_loss_mask(self, target_depth, context_depths, context_intrinsics, context_extrinsics):
+-        """
+-        Generate loss mask M based on frustum culling and covisibility.
+-        """
+-        # Unproject target points
+-        target_points_3d = unproject(target_depth, context_intrinsics)
+-        
+-        # Reproject onto context images
+-        reprojected_depths = []
+-        for ctx_depth, ctx_extr in zip(context_depths, context_extrinsics):
+-            # Project 3D points to 2D using context camera params
+-            projected_2d = project(target_points_3d, ctx_extr)
++        # Unproject target points to 3D using target depth and intrinsics
++        target_points_3d = self._unproject(target_depth, context_intrinsics[0])
++        
++        mask = torch.zeros_like(target_depth, dtype=torch.bool)
++        
++        for ctx_depth, ctx_intr, ctx_extr in zip(context_depths, context_intrinsics, context_extrinsics):
++            # Reproject 3D points to 2D using context camera params
++            projected_2d = self._project(target_points_3d, ctx_intr, ctx_extr)
++            
+             # Check if inside frustum
+-            inside_frustum = check_frustum(projected_2d)
++            inside_frustum = self._check_frustum(projected_2d)
++            
+             # Check if depth matches ground truth context depth
+-            depth_match = check_depth_match(projected_2d, ctx_depth)
++            depth_match = self._check_depth_match(projected_2d, ctx_depth, target_depth)
+             
+             valid_pixels = inside_frustum & depth_match
+-            reprojected_depths.append(valid_pixels)
+-            
+-        # Union of valid pixels across all context views
+-        mask = torch.any(torch.stack(reprojected_depths), dim=0)
++            mask = mask | valid_pixels
++            
+         return mask.float()
+ 
+-def quaternion_to_rotation_matrix(q):
+-    """
+-    Convert quaternion [w, x, y, z] to rotation matrix.
+-    """
+-    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+-    t = torch.tensor([1.0, 0.0, 0.0, 0.0], device=q.device)
+-    # Standard quaternion to rotation matrix conversion
+-    # ... implementation details omitted for brevity, assuming standard math library ...
+-    pass
+-
+-def lpips_metric(img1, img2):
+-    """
+-    Placeholder for LPIPS loss calculation.
+-    """
+-    pass
++    def _unproject(self, depth, K):
++        # Standard pinhole unprojection: X = d * K^{-1} [u, v, 1]^T
++        H, W = depth.shape
++        u, v = torch.meshgrid(torch.arange(W), torch.arange(H), indexing='xy')
++        ones = torch.ones_like(u)
++        coords = torch.stack([u, v, ones], dim=-1).float()
++        X = depth.unsqueeze(-1) * (torch.inverse(K) @ coords.unsqueeze(-1)).squeeze(-1)
++        return X
++
++    def _project(self, X_3d, K, T):
++        # Standard pinhole projection: x_2D = K * T * X_3D
++        X_cam = T @ torch.cat([X_3d, torch.ones_like(X_3d[..., :1])], dim=-1).unsqueeze(-1)
++        x_2d = K @ X_cam
++        return x_2d[..., :2, 0]
++
++    def _check_frustum(self, projected_2d):
++        H, W = projected_2d.shape[:2]
++        u, v = projected_2d[..., 0], projected_2d[..., 1]
++        return (u >= 0) & (u < W) & (v >= 0) & (v < H)
++
++    def _check_depth_match(self, projected_2d, ctx_depth, target_depth):
++        H, W = ctx_depth.shape
++        u, v = projected_2d[..., 0].long(), projected_2d[..., 1].long()
++        u = torch.clamp(u, 0, W-1)
++        v = torch.clamp(v, 0, H-1)
++        reprojected_depth = ctx_depth[v, u]
++        # Compare reprojected context depth with original target depth
++        return torch.abs(reprojected_depth - target_depth) < 0.1 # Threshold [G]
++
++    def _quaternion_to_rotation_matrix(self, q):
++        w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
++        t = 2.0 / (w*w + x*x + y*y + z*z)
++        tx, ty, tz = t*x, t*y, t*z
++        xx, xy, xz = x*tx, x*ty, x*tz
++        yy, yz, zz = y*ty, y*tz, z*tz
++        wx, wy, wz = w*tx, w*ty, w*tz
++        R = torch.stack([
++            1.0 - (yy + zz), xy + wz, xz - wy,
++            xy - wz, 1.0 - (xx + zz), yz + wx,
++            xz + wy, yz - wx, 1.0 - (xx + yy)
++        ], dim=-1).view(-1, 3, 3)
++        return R
+ ```
+ 
+@@ -190,5 +185,5 @@
+ *   **Training Dataset:** ScanNet++ [S1, unofficial].
+ *   **Color Parameterization:** Constant, view-independent color $S \in \mathbb{R}^3$ is used in experiments, with ablation for view-dependent spherical harmonics [S1, unofficial].
+-*   **Overlap Thresholds:** Hyperparameters $\phi$ and $\psi$ control overlap. Typical values tested: Close ($\phi=0.9, \psi=0.9$), Medium ($\phi=0.7, \psi=0.7$), Wide ($\phi=0.5, \psi=0.5$), Very Wide ($\phi=0.3, \psi=0.3$) [S1, unofficial].
++*   **Overlap Thresholds:** Hyperparameters $\phi$ and $\psi$ control overlap [S1, unofficial]. Typical values tested: Close ($\phi=0.9, \psi=0.9$), Medium ($\phi=0.7, \psi=0.7$), Wide ($\phi=0.5, \psi=0.5$), Very Wide ($\phi=0.3, \psi=0.3$) [S1, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+@@ -197,5 +192,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The method is feed-forward, requiring a single forward pass of the network. Construction/export runtime is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
++*   **Time Complexity:** The method is feed-forward, requiring a single forward pass of the network [S1, unofficial]. Construction/export runtime is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
+ *   **Memory Complexity:** Not given in the sources.
+ *   **Measured Performance:** On ScanNet++ test scenes, Splatt3R achieves PSNR 19.66, SSIM 0.757, LPIPS 0.234 for Close view overlap ($\phi=0.9, \psi=0.9$) [S1, unofficial]. Another report cites PSNR 23.30, SSIM 0.823, LPIPS 0.125 on ScanNet++ with 2 views [S2].

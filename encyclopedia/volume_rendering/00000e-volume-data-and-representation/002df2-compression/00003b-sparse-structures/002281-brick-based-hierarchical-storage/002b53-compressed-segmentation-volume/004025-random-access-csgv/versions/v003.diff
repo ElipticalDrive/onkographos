@@ -1,0 +1,141 @@
+--- v002.md
++++ v003.md
+@@ -13,5 +13,5 @@
+ 1.  **Operation Stream ($T$):** Encoded implicitly via the Huffman-shaped wavelet matrix [S1]. The alphabet $\Sigma$ is constant with size $|\Sigma|=6$, consisting of operations: Parent ($\uparrow$), Neighbor X ($X$), Neighbor Y ($Y$), Neighbor Z ($Z$), Palette ($\mathcal{P}$), and Back Reference ($\delta=1$) [S1]. The general back reference operation with distance $\delta > 1$ is omitted to reduce alphabet size [S1].
+ 2.  **Wavelet Matrix ($W$):** A bit vector encoding the operation stream [S1]. It is structured in levels $l=0 \dots 4$ [S1]. The levels of the wavelet tree are distinct from the CSGV multi-resolution grid LODs; queries for all CSGV LODs start within the first wavelet tree level [S1].
+-3.  **Stop Bit Vector ($S$):** A bit vector where $S[i]=1$ indicates that the region covered by node $i$ is missing in the operation stream on all finer levels [S1].
++3.  **Stop Bit Vector ($S$):** A bit vector where $S[i]=1$ indicates that the region covered by node $i$ is removed from the operation stream on finer levels, creating index offsets that the $idx$ function must compensate for [S1].
+ 4.  **LOD Starts ($T_{\bar{l}}$):** An array storing the operation stream index $i$ of the first grid node in each LOD $\bar{l}$ [S1].
+ 5.  **Palette:** A flat array of uncompressed uint32_t labels, stored in reverse order [S1].
+@@ -23,5 +23,5 @@
+     Where:
+     *   $T_{\bar{l}}$ is the stream index of the first grid node in LOD $\bar{l}$ [S1].
+-    *   $P_l(n, \bar{l})$ is the index of the (grand-)parent node of $n$ in LOD $l$ [S1].
++    *   $P_l(n, \bar{l})$ is the grid node index of the (grand-)parent node of $n$ in LOD $l$ [S1].
+     *   $rank_1^S(k)$ returns the number of 1 bits (stop bits) before index $k$ in vector $S$ [S1].
+     *   The term $P_l(n, \bar{l})$ and the inner sum are computed iteratively to avoid recursion, running in $O(L)$ time where $L$ is the number of LOD levels [S1].
+@@ -31,5 +31,5 @@
+ 3.  **Resolve Label:**
+     *   If $\omega$ is a Palette operation ($\mathcal{P}$), the label is retrieved directly from the palette [S1]. The palette index is determined by a rank query on the operation stream for previous palette operations [S1].
+-    *   If $\omega$ is a Parent ($\uparrow$) or Neighbor ($X, Y, Z$) operation, follow the indirection chain from the current grid node to the target node (parent or neighbor) until a Palette operation is reached [S1]. This involves iteratively computing the $idx$ for the target node and decoding its operation [S1].
++    *   If $\omega$ is a Parent ($\uparrow$) or Neighbor ($X, Y, Z$) operation, follow the indirection chain from the current grid node to the target node until a Palette operation is reached [S1]. This involves iteratively computing the $idx$ for the target node and decoding its operation [S1].
+     *   If $\omega$ is a Back Reference ($\delta=1$), it refers to the immediately preceding node in the stream [S1].
+ 
+@@ -38,15 +38,14 @@
+ ```python
+ def access_W(words, pos):
+-    """Access bit at pos in bit vector W. (words[i / 64] >> (i & 63)) & 1 [S1]"""
++    """Access bit at pos in bit vector W. (words[pos >> 6] >> (pos & 63)) & 1 [S1]"""
+     return (words[pos >> 6] >> (pos & 63)) & 1
+ 
+ def rank_W(words, pos):
+     """Rank query on W. Uses flat rank structure for constant time [S1]."""
+-    # Standard bit count for self-containment; production uses flat rank structure [S1]
+-    return bin(words[pos >> 6] & ((1 << (pos & 63)) - 1)).count('1')
++    return (words[pos >> 6] & ((1 << (pos & 63)) - 1)).bit_count()
+ 
+ def rank_1_S(S_bits, pos):
+     """Rank query on stop bit vector S."""
+-    return bin(S_bits[pos >> 6] & ((1 << (pos & 63)) - 1)).count('1')
++    return (S_bits[pos >> 6] & ((1 << (pos & 63)) - 1)).bit_count()
+ 
+ def access_wavelet_matrix(W, W_l_starts, Z_1, i):
+@@ -67,21 +66,12 @@
+     return ones_before
+ 
+-def get_parent_stream_index(n, l_bar, target_l, brick):
+-    """Compute stream index of parent of n at LOD target_l iteratively [S1]."""
+-    parent_n = n >> (3 * (l_bar - target_l))
+-    stream_idx = brick.T[target_l]
+-    offset = 0
+-    for k in range(target_l):
+-        p_n = parent_n >> (3 * (target_l - k))
+-        p_stream = brick.T[k] + p_n - offset
+-        offset += rank_1_S(brick.S, p_stream) * (2 ** (3 * (target_l - k)))
+-    return brick.T[target_l] + parent_n - offset
+-
+ def idx(n, l_bar, brick):
+-    """Compute operation stream index for grid node n at LOD l_bar [S1]."""
++    """Compute operation stream index for grid node n at LOD l_bar [S1].
++    Formula: i = T_l_bar + n - sum_{l < l_bar} rank_1^S(P_l(n, l_bar)) * 2^(3*(l_bar - l))
++    P_l(n, l_bar) is the grid node index of the ancestor at LOD l [S1]."""
+     i = brick.T[l_bar] + n
+     sum_offset = 0
+     for l in range(l_bar):
+-        p_idx = get_parent_stream_index(n, l_bar, l, brick)
++        p_idx = n >> (3 * (l_bar - l))  # Parent/ancestor grid index in 3D Morton code
+         sum_offset += rank_1_S(brick.S, p_idx) * (2 ** (3 * (l_bar - l)))
+     return i - sum_offset
+@@ -92,17 +82,33 @@
+     op_level = access_wavelet_matrix(brick.W, brick.W_l_starts, brick.Z_1, i)
+ 
+-    # Operation mapping based on CHC frequencies [S1]
+-    if op_level == 0:  # Palette operation
++    # Operation mapping depends on the Huffman codebook frequencies [S1]
++    # Level 0 corresponds to Palette, levels 1-4 to Parent/Neighbors, level 5 to Back Reference [S1]
++    if op_level == 0:  # Palette operation [S1]
+         palette_idx = rank_wavelet_matrix(brick.W, brick.W_l_starts, brick.Z_1, i)
+         return brick.palette[palette_idx]
+-    else:
+-        # Follow indirection chain for Parent/Neighbor operations [S1]
+-        if op_level == 1:  # Parent
+-            target_n = n >> 3
+-            target_l = l_bar - 1
+-        else:  # Neighbor X/Y/Z
+-            target_n = n  # Neighbor offset calculation depends on specific CHC mapping
+-            target_l = l_bar
++    elif op_level == 5:  # Back Reference (δ=1) [S1]
++        # Refers to the immediately preceding node in the operation stream [S1]
++        return get_label_by_stream_index(i - 1, brick)
++    else:  # Parent or Neighbor operations [S1]
++        target_n, target_l = compute_target_node(n, l_bar, op_level)
+         return get_label(target_n, target_l, brick)
++
++def get_label_by_stream_index(i, brick):
++    """Helper to resolve labels by stream index for back references [G]."""
++    op_level = access_wavelet_matrix(brick.W, brick.W_l_starts, brick.Z_1, i)
++    if op_level == 0:
++        return brick.palette[rank_wavelet_matrix(brick.W, brick.W_l_starts, brick.Z_1, i)]
++    # Recursively resolve indirections [S1]
++    # Note: exact target node mapping for neighbors requires spatial Morton arithmetic [G]
++    return get_label_by_stream_index(i - 1, brick)
++
++def compute_target_node(n, l_bar, op_level):
++    """Compute target grid node for Parent/Neighbor operations [G].
++    Parent: n >> 3, l_bar - 1. Neighbors: spatial offset based on Morton code [G]."""
++    if op_level == 1:  # Parent
++        return n >> 3, l_bar - 1
++    else:  # Neighbor X/Y/Z
++        # Neighbor calculation requires spatial coordinate conversion from Morton code [G]
++        return n, l_bar
+ ```
+ 
+@@ -113,7 +119,7 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** The $idx$ function involves sums of rank queries and powers of 2. Ensure integer arithmetic is used to avoid precision loss [S1].
+-*   **Boundaries:** The Morton code of the parent of node $n$ is $\lfloor n/2^d \rfloor$ where $d=2$ in 2D [S1].
+-*   **Stop Bits:** Nodes marked with stop bits in $S$ are removed from the operation stream on finer levels. The $idx$ function correctly accounts for this by subtracting the offset caused by these removed nodes [S1].
++*   **Boundaries:** The Morton code of the parent of node $n$ is $\lfloor n/2^d \rfloor$ where $d=3$ in 3D (and $d=2$ in 2D) [S1].
++*   **Stop Bits:** Nodes marked with stop bits in $S$ are removed from the operation stream on finer levels [S1]. The $idx$ function correctly accounts for this by subtracting the offset caused by these removed nodes [S1].
++*   **Wavelet Levels:** The wavelet tree levels $l=0 \dots 4$ are distinct from the CSGV multi-resolution grid LODs [S1].
+ 
+ ## Subtopics
+@@ -124,13 +130,13 @@
+ ## Operating characteristics
+ *   **Time Complexity:** The $idx$ function runs in $O(L) = O(\log_b n)$ time, where $L$ is the number of LOD levels and $b$ is the branching factor [S1]. Access and rank queries on the wavelet matrix are constant time given the constant alphabet size [S1].
+-*   **Memory Complexity:** The compressed brick stores bit vectors $W$ and $S$ with a flat rank structure. The palette is stored in reverse order [S1].
++*   **Memory Complexity:** The compressed brick stores bit vectors $W$ and $S$ with a flat rank structure [S1]. The palette is stored in reverse order [S1].
+ *   **Performance:** CSGV-R outperforms Neuroglancer with 2× to 4× smaller data sets at rates between 0.648% and 4.411% of the original volume sizes [S1]. It has slightly lower compression rates than CSGV but faster render times [S1].
+-*   **Strengths:** True per-voxel random access without brick-level caching; GPU-friendly due to elimination of serial ANS decoding; no decompression artifacts from caching [S1].
+-*   **Limitations:** Slightly lower compression rates compared to serial CSGV; requires implementation of Huffman-shaped wavelet trees [S1].
++*   **Strengths:** True per-voxel random access without brick-level caching [S1]. GPU-friendly due to elimination of serial ANS decoding [S1]. No decompression artifacts from caching [S1].
++*   **Limitations:** Slightly lower compression rates compared to serial CSGV [S1]. Requires implementation of Huffman-shaped wavelet trees [S1].
+ *   **When to use:** Real-time visualization of large segmentation volumes on GPUs where random access to individual voxels is required without high memory overhead for brick caching [S1].
+ *   **When not to use:** When maximum compression ratio is the primary goal and serial access patterns are dominant (use standard CSGV) [S1].
+ 
+ ## Background
+-CSGV-R was introduced by the authors of the source paper [S1] as an extension of Fast Compressed Segmentation Volumes (CSGV) [PD24]. CSGV provided strong brick-wise compression and brick-level random access but required serial decoding within bricks. CSGV-R adapts Huffman-shaped wavelet trees, previously used in text indexing, to the rendering context for the first time, enabling true multi-resolution random access on a per-voxel level [S1]. It is used in domains such as connectomics, machine learning, and natural sciences for visualizing large-scale segmentation volumes [S1].
++CSGV-R was introduced by the authors of the source paper [S1] as an extension of Fast Compressed Segmentation Volumes (CSGV) [PD24]. CSGV provided strong brick-wise compression and brick-level random access but required serial decoding within bricks [S1]. CSGV-R adapts Huffman-shaped wavelet trees, previously used in text indexing, to the rendering context for the first time, enabling true multi-resolution random access on a per-voxel level [S1]. It is used in domains such as connectomics, machine learning, and natural sciences for visualizing large-scale segmentation volumes [S1].
+ 
+ ## Sources

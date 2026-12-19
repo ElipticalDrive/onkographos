@@ -1,0 +1,99 @@
+--- v028.md
++++ v029.md
+@@ -27,8 +27,8 @@
+ **Data Structures:**
+ *   The rasterizer operates on a tile-based structure [S14, unofficial].
+-*   The image is divided into fixed-size tiles (typically $16 \times 16$ pixels) [Child](3543-speedy-splat-rendering-pipeline.md).
++*   The image is divided into fixed-size tiles (typically $16 \times 16$ pixels) [S14, unofficial].
+ *   Gaussian attributes are stored in contiguous tensors for cache efficiency [S14, unofficial].
+ *   For each tile, a list of Gaussians that intersect the tile’s bounding box is maintained [S14, unofficial].
+-*   A sorting buffer stores Gaussian indices sorted by depth within each tile [Child](3543-speedy-splat-rendering-pipeline.md).
++*   A sorting buffer stores Gaussian indices sorted by depth within each tile [S14, unofficial].
+ 
+ **Steps:**
+@@ -50,5 +50,5 @@
+ 
+ 3.  **Depth Sorting:**
+-    *   Sort the Gaussians in each tile’s list by their depth ($z$ coordinate in camera space) in descending order (back-to-front) or ascending (front-to-back) depending on the compositing implementation. Standard 3DGS uses front-to-back compositing, so sorting is typically back-to-front to process nearest first, or the list is iterated in reverse [S10][S13, unofficial].
++    *   Sort the Gaussians in each tile’s list by their depth ($z$ coordinate in camera space) in descending order (back-to-front) or ascending (front-to-back) depending on the compositing implementation [S10][S13, unofficial].
+ 
+ 4.  **Rasterization (Alpha Compositing):**
+@@ -77,5 +77,4 @@
+ ```python
+ import torch
+-import math
+ 
+ def rasterize_gaussians(means3D, cov3D, opacities, colors, viewmatrix, projmatrix, 
+@@ -106,5 +105,5 @@
+     # 1. Project to Camera Space
+     means3D_h = torch.cat([means3D, torch.ones(N, 1, device=device)], dim=1)
+-    means_cam_h = (viewmatrix @ means3D_h.T).T
++    means_cam_h = means3D_h @ viewmatrix.T
+     means_cam = means_cam_h[:, :3]
+     
+@@ -121,13 +120,14 @@
+     # 3. Compute 2D Covariance
+     R = viewmatrix[:3, :3]
+-    cov_cam = R @ cov3D @ R.transpose(1, 2)
++    cov_cam = torch.einsum('ij,njk,lk->nil', R, cov3D, R)
+     
+     J = torch.zeros(N, 2, 3, device=device)
+-    J[:, 0, 0] = fx / z_cam.squeeze()
+-    J[:, 0, 2] = -fx * means_cam[:, 0] / (z_cam.squeeze() ** 2)
+-    J[:, 1, 1] = fy / z_cam.squeeze()
+-    J[:, 1, 2] = -fy * means_cam[:, 1] / (z_cam.squeeze() ** 2)
+-    
+-    Sigma2D = J @ cov_cam @ J.transpose(1, 2)
++    z = z_cam.squeeze()
++    J[:, 0, 0] = fx / z
++    J[:, 0, 2] = -fx * means_cam[:, 0] / (z ** 2)
++    J[:, 1, 1] = fy / z
++    J[:, 1, 2] = -fy * means_cam[:, 1] / (z ** 2)
++    
++    Sigma2D = torch.bmm(torch.bmm(J, cov_cam), J.transpose(1, 2))
+     
+     # 4. Culling and Binning
+@@ -199,5 +199,5 @@
+ 
+ **Parameters:**
+-*   `tile_size`: Typically $16 \times 16$ pixels [Child](3543-speedy-splat-rendering-pipeline.md).
++*   `tile_size`: Typically $16 \times 16$ pixels [S14, unofficial].
+ *   `scaling_modifier`: Scalar multiplier for Gaussian scales. Default is 1.0 [S11, unofficial][S12, unofficial].
+ *   `sh_degree`: Spherical harmonic degree for color representation. Default is 3 [S12, unofficial].
+@@ -210,5 +210,5 @@
+ *   **Undefined Alpha Gradient:** If the alpha channel is not used in the loss, `v_outAlpha` may be undefined. Handle by initializing to `zeros_like(finalTs)` [S7, unofficial].
+ *   **Frustum Culling:** Gaussians outside the frustum or with zero radius are invisible and excluded from gradient updates [S12, unofficial].
+-*   **Memory Constraints:** Iterating over all Gaussians in a Python loop is slow and memory-intensive for large $N$. CUDA kernels are required for real-time performance [S13, unofficial].
++*   **Memory Constraints:** Iterating over all Gaussians in a Python loop is slow and memory-intensive for large $N$ [S13, unofficial].
+ *   **Normalization:** Derivatives of splat weights need normalization by accumulated weights to match the forward pass, especially at boundaries [S1].
+ 
+@@ -248,4 +248,22 @@
+ Depth and Normal Estimation methods extract dense geometric information (surface normals and depth maps) from 3D Gaussian Splatting representations by extending the differentiable rasterization pipeline. Unlike standard color-only rendering, these methods treat geometric attributes as additional channels in the alpha-compositing accumulation, allowing gradients to flow back to the 3D Gaussian parameters for geometry-aware training. They set themselves apart from sibling methods by providing explicit geometric supervision without requiring additional learnable parameters or external neural networks, relying instead on the intrinsic geometry of the Gaussians themselves.
+ 
++### Gaussian Rasterization Kernel Fusion
++Skips concatenation of SH coefficient buffers and passes them separately to the rasterization backend, fusing concatenation into the kernel [S16, unofficial]. Fuses activation functions for scales, rotations, and opacities into the rasterizer to avoid PyTorch overhead [S16, unofficial]. Fuses gradient computations for added benefits during training [S16, unofficial].
++
++### Isotropic Loss
++A regularization term applied during RGB-D optimization to prevent Gaussians from over-stretching along the viewing axis, particularly in textureless regions [S17, unofficial]. Standard rasterization does not account for elongation along the viewing axis, causing over-stretching without it [S17, unofficial]. On TUM RGB-D, ATE RMSE changes from 1.43 cm to 1.47 cm; on Replica RGB-D, it achieves 2.25 cm average ATE RMSE [S17, unofficial]. Yields marginal performance difference on TUM RGB-D but significantly improves camera tracking on Replica RGB-D [S17, unofficial].
++
++### Parallel N-Dimensional Gaussian Rasterization
++A point-based alpha-blending technique for rasterizing feature maps alongside RGB, maintaining matching sizes to mitigate inconsistent spatial resolution in tile-based rasterization [S18]. Rasterizes features using ParallelRasterizer with inputs X, C, Σ, A, F, V to produce rendered feature map Fs [S18]. If refinement step, iterates over Gaussians and removes those with opacity < ε or too large [S18]. Uses Adam optimizer for feature rendering and Speed-up Module decoder networks [S18]. Renders at 4x lower resolution and upsamples twice after 250 and 500 iterations, with standard exponential decay scheduling [S18].
++
++### Simplified Gaussian Rasterization
++Rasterizes Gaussians to compute accumulated weights and max counts without full color/SH evaluation [S19, unofficial]. Packs args (omits `flag_max_count`, includes `culling`), calls `_C.rasterize_gaussians_simp(*args)`, and returns `color, radii, accum_weights_ptr, accum_weights_count, accum_max_count` [S19, unofficial].
++
++### Differentiable Bilinear Point Splatting
++A rasterization technique where each point is splatted to the closest 2x2 pixels after projection, avoiding aliasing and approximate gradients associated with one-pixel point rendering [S20]. Blends all N points in depth order using computed opacities and weights following standard alpha-compositing [S20]. Projection: $p = P \cdot V \cdot p_w$, where $p_w$ is world coordinates, P and V are intrinsic/extrinsic matrices, yielding image coordinates $p = (u, v, d)^T$ [S20]. Opacity weighting: $\alpha = \alpha_h \cdot (1 - |u - u_i|) \cdot (1 - |v - v_i|)$, weighting contribution based on projected position to closest 2x2 pixels [S20]. Differs from TRIPS which uses trilinear interpolation into an image pyramid [S20].
++
++### 3DGS Optimization with Dual Loss
++End-to-end adjustment of Gaussian primitive attributes using differentiable rasterization and a combined loss function to match enhanced synthetic views [S21]. Projects 3D Gaussians onto 2D view plane, performs alpha blending using efficient tile-based rasterizer, backpropagates gradients, and updates parameters using Adam optimizer [S21]. Loss: $L = (1 - \lambda)L_{L1} + \lambda L_{D-SSIM}$, where $\lambda = 0.2$ [S21].
++
+ ## Operating characteristics
+ 
+@@ -254,5 +272,5 @@
+ ## Background
+ 
+-The method was introduced as a differentiable rasterization technique for 3D Gaussian Splatting, projecting 3D Gaussians onto a 2D image plane and accumulating colors via alpha blending [S11, unofficial][S14, unofficial]. It enables end-to-end optimization of Gaussian parameters using gradient descent [S15, unofficial]. The method has since become a standard for real-time 3D scene reconstruction and novel view synthesis.
++The method was introduced as a differentiable rasterization technique for 3D Gaussian Splatting, projecting 3D Gaussians onto a 2D image plane and accumulating colors via alpha blending [S11, unofficial][S14, unofficial]. It enables end-to-end optimization of Gaussian parameters using gradient descent [S15, unofficial].
+ 
+ ## Sources

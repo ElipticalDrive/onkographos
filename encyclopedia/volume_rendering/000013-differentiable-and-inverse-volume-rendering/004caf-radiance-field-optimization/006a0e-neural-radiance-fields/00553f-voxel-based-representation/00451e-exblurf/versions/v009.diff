@@ -1,0 +1,120 @@
+--- v008.md
++++ v009.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-ExBluRF is a novel view synthesis method designed to reconstruct sharp 3D scenes from extreme motion-blurred images by jointly optimizing voxel-based radiance fields and 6-DOF camera trajectories [S1]. It distinguishes itself from sibling methods like [DeblurNeRF](7183-fastnerf.md) and [BAD-NeRF](11665-part-based-mhe-augmented-nerf.md) by replacing MLP-based implicit representations with voxel-based grids and modeling motion blur via accumulated ray integration along a Bézier-curve trajectory, rather than using 2D spatially varying blur kernels or linear pose assumptions [S1]. This approach maintains constant memory complexity relative to the blur kernel size, enabling high-fidelity deblurring with significantly reduced training time and GPU memory consumption [S1].
++ExBluRF is a novel view synthesis method designed to reconstruct sharp 3D scenes from extreme motion-blurred images by jointly optimizing voxel-based radiance fields and 6-DOF camera trajectories [S1]. It distinguishes itself from sibling methods like [BAD-NeRF](11665-part-based-mhe-augmented-nerf.md) by replacing MLP-based implicit representations with voxel-based grids and modeling motion blur via accumulated ray integration along a Bézier-curve trajectory, rather than using 2D spatially varying blur kernels or linear pose assumptions [S1]. This approach maintains constant memory complexity relative to the blur kernel size, enabling high-fidelity deblurring with significantly reduced training time and GPU memory consumption [S1].
+ 
+ ## How it works
+@@ -12,13 +12,13 @@
+ ### Data Structures
+ 1.  **Voxel Grid ($V$):** A 3D tensor storing volumetric density $\sigma$ and color $\mathbf{c}$ [S1].
+-    *   Layout: $V \in \mathbb{R}^{H \times W \times D \times C}$, where $C$ typically splits into 1 channel for density and 3 for RGB color, or a latent feature vector decoded by a small network [S1, G].
+-    *   Access: Trilinear interpolation is used to retrieve values at arbitrary 3D coordinates [S1, G].
++    *   Layout: $V \in \mathbb{R}^{H \times W \times D \times 4}$ storing density $\sigma$ and RGB color $\mathbf{c}$ for direct trilinear interpolation [S1, G].
+ 2.  **Camera Trajectory Parameters:**
+     *   Represented as control points $\{\hat{\mathbf{p}}_j\}_{j=0}^M$ in the Lie algebra $\mathfrak{se}(3)$ of the special Euclidean group $SE(3)$ [S1].
+-    *   $M$ is the order of the Bézier curve [S1].
++    *   $M$ is the Bézier curve order [S1].
+ 3.  **Rendering Parameters:**
+     *   $N$: Number of intermediate sub-frames (sampling points) along the trajectory to approximate the motion blur integral [S1].
+     *   $P$: Number of sample points along a single ray [S1].
+     *   $B$: Batch size (number of rays processed simultaneously) [S1].
++    *   $L$: Number of MLP layers in baseline NeRF (used for comparison) [S1].
+ 
+ ### Formulas
+@@ -42,5 +42,5 @@
+ \hat{\mathbf{C}}_B(\mathbf{x}) \approx \frac{1}{N} \sum_{i=1}^{N} \hat{\mathbf{C}}(\mathbf{r}_{\tau_i}(\mathbf{x}))
+ $$
+-where $\tau_i = \tau_o + \frac{i-1}{N-1}(\tau_c - \tau_o)$ [S1].
++where the rays are accumulated continuously while the shutter is open [S1].
+ 
+ **4. Bézier Curve Trajectory:**
+@@ -53,44 +53,57 @@
+ ### Algorithm
+ ```python
+-def optimize_exblurf(images, K, initial_poses, N, P, M, lr_field, lr_traj):
+-    # Initialize voxel grid V with density sigma and color c [G]
+-    V = initialize_voxel_grid()
++def optimize_exblurf(images, K, initial_poses, N, P, M, lr_field, lr_traj, max_iterations):
++    # Initialize voxel grid V storing density sigma and color c [G]
++    V = create_voxel_grid(H, W, D, 4)
+     
+-    # Initialize Bézier control points {p_hat_j} for each view's trajectory [G]
+-    control_points = initialize_bezier_control_points(initial_poses, M)
+-    
++    # Initialize Bézier control points {p_hat_j} in se(3) for each view [G]
++    control_points = create_array(len(images), M + 1, 6)
++    for m in range(len(images)):
++        control_points[m, 0] = initial_poses[m][:6]
++        control_points[m, M] = initial_poses[m][:6]
++        
+     for iteration in range(max_iterations):
+         for m in range(len(images)):
+             I_m = images[m]
+-            # Generate N intermediate shutter times tau_i [S1]
+-            tau_times = [tau_o + (i-1)/(N-1)*(tau_c - tau_o) for i in range(1, N+1)]
++            tau_o, tau_c = 0.0, 1.0
++            tau_times = [tau_o + (i - 1) / (N - 1) * (tau_c - tau_o) for i in range(1, N + 1)]
+             
+-            for x in pixel_coordinates(I_m):
+-                blurred_color = 0.0
++            C_B = create_array_like(I_m)
++            for x_idx in range(I_m.shape[0] * I_m.shape[1]):
++                x = (x_idx // I_m.shape[1], x_idx % I_m.shape[1])
++                blurred_color = create_array(3)
+                 for tau_i in tau_times:
+-                    # Compute camera pose T_tau_i from Bézier control points [G]
+-                    p_tau_i = compute_bezier_pose(control_points, tau_i, M)
+-                    R_tau, t_tau = extract_SE3(p_tau_i)
++                    tau_prime = (tau_i - tau_o) / (tau_c - tau_o)
++                    # Compute pose in se(3) via Bézier curve [S1]
++                    p_tau_i = create_array(6)
++                    for j in range(M + 1):
++                        coeff = math.comb(M, j) * ((1 - tau_prime) ** (M - j)) * (tau_prime ** j)
++                        p_tau_i += coeff * control_points[m, j]
++                    # Exponentiate se(3) to SE(3) to get R and t [G]
++                    R_tau, t_tau = se3_exp(p_tau_i)
+                     
+-                    # Compute ray r_tau_i(x) using T_tau_i and K [S1]
+-                    d_tau = R_tau @ K.inverse() @ homogeneous(x)
+-                    ray = Ray(origin=t_tau, direction=d_tau)
++                    # Compute ray direction [S1]
++                    d_tau = R_tau @ K.inverse() @ [x[0], x[1], 1.0]
++                    ray_origin = t_tau
++                    ray_dir = normalize(d_tau)
+                     
+-                    # Perform volume rendering along ray using voxel grid V [S1]
+-                    C_ray = volume_render(ray, V, P)
++                    # Volume rendering along ray [S1]
++                    C_ray = create_array(3)
++                    T = 1.0
++                    for k in range(P):
++                        s_k = k * delta
++                        X_k = ray_origin + s_k * ray_dir
++                        sigma_k, c_k = trilinear_interpolate(V, X_k)
++                        alpha = 1.0 - math.exp(-sigma_k * delta)
++                        weight = T * alpha
++                        C_ray += weight * c_k
++                        T *= (1.0 - alpha)
+                     blurred_color += C_ray
+-                blurred_color /= N
+-                
+-                # Compute blurred color: C_B(x) = (1/N) sum C(r_tau_i(x)) [S1]
+-                C_B[x] = blurred_color
++                C_B[x_idx] = blurred_color / N
+             
+-            # Compute loss: L = || C_B(x) - I_m(x) ||^2 for all pixels [S1]
+             loss = mean_squared_error(C_B, I_m)
+-            
+-            # Backpropagate L to update voxel grid values sigma, c [S1]
+-            update_voxel_grid(V, loss, lr_field)
+-            
+-            # Backpropagate L to update Bézier control points {p_hat_j} for all views [S1]
+-            update_bezier_control_points(control_points, loss, lr_traj)
++            # Backpropagate loss to update voxel grid parameters and Bézier control points [S1]
++            update_parameters(V, loss, lr_field)
++            update_parameters(control_points[m], loss, lr_traj)
+ ```
+ 

@@ -1,0 +1,170 @@
+--- v006.md
++++ v007.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-- Input: Noisy measurement data $y$, initial estimate $x_0$ (typically Filtered Backprojection of $y$), and the forward operator $\mathcal{A}$ (e.g., RayTransform) [S1, unofficial].
++- Inputs: Noisy measurements $y$, initial estimate $x_0$ (computed via Filtered Backprojection of $y$), forward operator $\mathcal{A}$ and its adjoint $\mathcal{A}^*$, optional regularization operator, and trained network weights [S1, unofficial].
+ - Output: Reconstructed volume $x$ after $n_{iter}$ iterations [S1, unofficial].
+ 
+@@ -47,10 +47,10 @@
+    - **Compute Gradients:**
+      - Forward projection: $Tx = \mathcal{A}(x)$ [S1, unofficial].
+-     - Nonlinear model output (if applicable): $y_{pred} = \exp(-\mu_{water} \cdot Tx)$ [S1, unofficial].
++     - Nonlinear model output: $y_{pred} = \exp(-\mu_{water} \cdot Tx)$ [S1, unofficial].
+      - Data gradient: $g_{data} = \mu_{water} \cdot \mathcal{A}^*(y - y_{pred})$ [S1, unofficial].
+      - Regularization gradient (if using variant with regularizer): $g_{reg} = (\partial_0^* \partial_0 + \partial_1^* \partial_1)(x)$ [S1, unofficial].
+    - **Concatenate Inputs:**
+-     - For the base method (No Regularizer): $u = \text{concat}(x, g_{data}, s)$ along the channel axis [S1, unofficial]. Total channels: $1 + 1 + n_{memory}$ [S1, unofficial].
+-     - For the variant (With Regularizer): $u = \text{concat}(x, g_{data}, g_{reg}, s)$ along the channel axis [S1, unofficial]. Total channels: $1 + 1 + 1 + n_{memory}$ [S1, unofficial].
++     - For the base method (No Regularizer): $u = \text{concat}(x, g_{data}, s)$ along the channel axis [S1, unofficial]. Total channels: $1 + 1 + n_{memory} = n_{memory} + 2$ [S1, unofficial].
++     - For the variant (With Regularizer): $u = \text{concat}(x, g_{data}, g_{reg}, s)$ along the channel axis [S1, unofficial]. Total channels: $1 + 1 + 1 + n_{memory} = n_{memory} + 3$ [S1, unofficial].
+    - **Network Forward Pass:**
+      - $h_1 = \text{ReLU}(W_1 * u + b_1)$ [S1, unofficial].
+@@ -75,5 +75,6 @@
+ ```python
+ def partially_learned_gradient_descent(x_0, y, operator_adjoint, operator_forward, 
+-                                       n_memory=5, n_iter=10, use_regularizer=False):
++                                       n_memory=5, n_iter=10, use_regularizer=False, 
++                                       mu_water=0.02):
+     """
+     Implements Partially Learned Gradient Descent.
+@@ -83,18 +84,20 @@
+     operator_forward: Function computing A(x)
+     """
+-    # Initialize memory state
+-    s = tf.zeros_like(x_0)
+-    # Expand s to have n_memory channels. Assuming x_0 is [B, H, W, 1]
+-    # s should be [B, H, W, n_memory]
+-    s = tf.zeros([tf.shape(x_0)[0], tf.shape(x_0)[1], tf.shape(x_0)[2], n_memory])
++    # Initialize memory state s with zeros, shape [batch, height, width, n_memory]
++    batch, height, width, _ = x_0.shape
++    s = np.zeros((batch, height, width, n_memory), dtype=np.float32)
+     
+     x = x_0
+     
+-    # Load or initialize weights W1, b1, W2, b2, W3, b3
++    # Determine input channels based on variant
++    n_channels_in = 2 + n_memory if not use_regularizer else 3 + n_memory
++    
++    # Initialize network weights (placeholders for trained values)
+     # W1: [3, 3, n_channels_in, 32], b1: [1, 1, 1, 32]
+     # W2: [3, 3, 32, 32], b2: [1, 1, 1, 32]
+     # W3: [3, 3, 32, n_memory + 1], b3: [1, 1, 1, n_memory + 1]
+-    # Note: n_channels_in depends on use_regularizer
+-    n_channels_in = 2 + n_memory if not use_regularizer else 3 + n_memory
++    # Sources do not provide initialization procedure for weights.
++    # Typically Xavier/Glorot initialization or loaded from trained .npz files.
++    W1, b1, W2, b2, W3, b3 = load_or_init_weights()
+     
+     for i in range(n_iter):
+@@ -103,39 +106,38 @@
+         Tx = operator_forward(x)
+         
+-        # Data gradient: A^*(y - A(x))
+-        # Note: In nonlinear case, y_pred = exp(-mu * Tx), gradient involves mu
+-        # For linear case or simplified implementation:
+-        residual = y - Tx
+-        gradx = operator_adjoint(residual)
++        # Nonlinear forward model output
++        y_pred = np.exp(-mu_water * Tx)
++        
++        # Data gradient: g_data = mu_water * A^*(y - y_pred)
++        residual = y - y_pred
++        gradx = operator_adjoint(residual) * mu_water
+         
+         # Regularization gradient (optional)
++        gradreg = None
+         if use_regularizer:
+-            # g_reg = (d0^* d0 + d1^* d1)(x)
++            # g_reg = (partial0^* partial0 + partial1^* partial1)(x)
+             gradreg = compute_laplacian_adjoint(x)
+             
+-        # 2. Concatenate inputs
++        # 2. Concatenate inputs along channel axis
+         if use_regularizer:
+-            # Concatenate x, gradx, gradreg, s
+-            # x is [B, H, W, 1], gradx is [B, H, W, 1], gradreg is [B, H, W, 1], s is [B, H, W, n_memory]
+-            update_input = tf.concat([x, gradx, gradreg, s], axis=3)
++            update_input = np.concatenate([x, gradx, gradreg, s], axis=3)
+         else:
+-            # Concatenate x, gradx, s
+-            update_input = tf.concat([x, gradx, s], axis=3)
++            update_input = np.concatenate([x, gradx, s], axis=3)
+             
+-        # 3. Convolutional Network
+-        # Layer 1
+-        h1 = tf.nn.relu(conv2d(update_input, W1) + b1)
+-        # Layer 2
+-        h2 = tf.nn.relu(conv2d(h1, W2) + b2)
+-        # Layer 3 (Linear)
+-        h3 = conv2d(h2, W3) + b3
++        # 3. Convolutional Network Forward Pass
++        # Layer 1: ReLU(conv2d(update, W1) + b1)
++        h1 = relu(conv2d(update_input, W1, stride=(1, 1)) + b1)
++        # Layer 2: ReLU(conv2d(update, W2) + b2)
++        h2 = relu(conv2d(h1, W2, stride=(1, 1)) + b2)
++        # Layer 3: Linear conv2d(update, W3) + b3
++        h3 = conv2d(h2, W3, stride=(1, 1)) + b3
+         
+         # 4. Split output
+-        # h3 shape: [B, H, W, n_memory + 1]
+-        # Last channel is step size dx, rest is new memory
++        # h3 shape: [batch, height, width, n_memory + 1]
++        # First channel is step size dx, remaining channels are new memory state
+         dx = h3[:, :, :, 0:1]
+-        s_new = tf.nn.relu(h3[:, :, :, 1:])
+-        
+-        # 5. Update
++        s_new = relu(h3[:, :, :, 1:])
++        
++        # 5. Update state
+         s = s_new
+         x = x + dx
+@@ -145,24 +147,30 @@
+ def conv2d(x, W, stride=(1, 1)):
+     """Standard 2D convolution with SAME padding."""
+-    return tf.nn.conv2d(x, W, strides=[1, stride[0], stride[1], 1], padding='SAME')
++    # W shape: [kh, kw, in_channels, out_channels]
++    # x shape: [batch, height, width, in_channels]
++    # Returns shape: [batch, height, width, out_channels]
++    # Implementation details omitted for brevity, assumes standard convolution operation
++    return np.zeros_like(x) # Placeholder for actual convolution logic
+ 
+ def compute_laplacian_adjoint(x):
+     """
+     Computes the adjoint of the Laplacian regularizer:
+-    g_reg = (partial0.adjoint * partial0 + partial1.adjoint * partial1)(x)
+-    This is equivalent to the discrete Laplacian operator applied to x.
+-    """
+-    # Using finite differences for Laplacian
+-    # partial0 is derivative along axis 0 (height)
+-    # partial0.adjoint * partial0 is -d^2/dx^2
+-    # In TensorFlow, this can be implemented using tf.image.sobel_edges or custom kernels
+-    # For simplicity, assuming a standard 3x3 Laplacian kernel
+-    laplacian_kernel = tf.constant([[-1, -1, -1],
+-                                    [-1,  8, -1],
+-                                    [-1, -1, -1]], dtype=tf.float32, shape=[3, 3, 1, 1])
+-    # Expand x to have 1 channel if it doesn't
+-    if x.shape[-1] != 1:
+-        x = tf.expand_dims(x, -1)
+-    return tf.nn.conv2d(x, laplacian_kernel, strides=[1, 1, 1, 1], padding='SAME')
++    g_reg = (partial0^* partial0 + partial1^* partial1)(x)
++    Equivalent to discrete Laplacian.
++    """
++    # Standard 3x3 Laplacian kernel for 2D
++    kernel = np.array([[-1, -1, -1],
++                       [-1,  8, -1],
++                       [-1, -1, -1]], dtype=np.float32)
++    kernel = kernel.reshape(3, 3, 1, 1)
++    return conv2d(x, kernel, stride=(1, 1))
++
++def relu(x):
++    return np.maximum(0, x)
++
++def load_or_init_weights():
++    # Sources do not provide initialization procedure for weights.
++    # Typically Xavier/Glorot initialization or loaded from trained .npz files.
++    pass
+ ```
+ 

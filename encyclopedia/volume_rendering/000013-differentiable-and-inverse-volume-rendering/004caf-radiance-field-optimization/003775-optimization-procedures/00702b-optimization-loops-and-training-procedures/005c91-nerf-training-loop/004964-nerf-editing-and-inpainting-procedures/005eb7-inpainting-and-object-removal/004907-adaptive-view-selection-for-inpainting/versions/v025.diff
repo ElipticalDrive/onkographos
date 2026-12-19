@@ -1,0 +1,132 @@
+--- v024.md
++++ v025.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Adaptive View Selection for Inpainting is a method for removing objects or de-occluding areas in a pre-trained NeRF representation $f_\theta: (\mathbf{x}, \mathbf{d}) \to (\sigma, \mathbf{c})$ as defined in [Parent](17712-inpainting-and-object-removal.md). It solves the problem that single-view 2D inpainting (e.g., LaMa) often produces results inconsistent with the 3D geometry when viewed from other angles [S1]. Unlike methods that rely solely on diffusion guidance or semantic priors, this approach explicitly selects which training views provide reliable supplementary information for occluded regions based on texture richness (gradient magnitude), adaptively weighting the reconstruction loss between the 2D prior and the multi-view NeRF representation [S1].
++Adaptive View Selection for Inpainting is a method for removing objects or de-occluding areas in a pre-trained NeRF representation $f_\theta: (\mathbf{x}, \mathbf{d}) \to (\sigma, \mathbf{c})$ as defined in [Parent](17712-inpainting-and-object-removal.md) [S1]. It solves the problem that single-view 2D inpainting (e.g., LaMa) often produces results inconsistent with the 3D geometry when viewed from other angles [S1]. Unlike methods that rely solely on diffusion guidance or semantic priors, this approach explicitly selects which training views provide reliable supplementary information for occluded regions based on texture richness (gradient magnitude), adaptively weighting the reconstruction loss between the 2D prior and the multi-view NeRF representation [S1].
+ 
+ ## How it works
+@@ -26,5 +26,5 @@
+ 
+ **Parameters:**
+-*   $\tau$: Threshold factor for gradient comparison. Not given in the sources.
++*   $\tau$: Threshold factor for gradient comparison. Not given in the sources. [G]
+ *   $\lambda_1, \lambda_2, \lambda_3$: Weights for the segmentation network losses (region encoding, RGB, depth) [S1].
+ 
+@@ -72,14 +72,15 @@
+     return torch.mean(magnitude)
+ 
+-def adaptive_view_selection_step(nerf_coarse, nerf_fine, rays, masks, inpainted_colors, tau, H, W):
++def adaptive_view_selection_step(nerf_coarse, nerf_fine, rays, masks, inpainted_colors, tau, H, W, patch_size=32):
+     """
+     Single optimization step for Adaptive View Selection for Inpainting.
+     Args:
+         nerf_coarse, nerf_fine: NeRF models returning color for rays.
+-        rays: Batch of rays with .gt_colors attribute.
++        rays: Batch of rays with .u, .v (pixel coordinates) and .gt_colors attributes.
+         masks: Binary mask tensor (1=occluded, 0=visible) for rays.
+         inpainted_colors: 2D inpainted color prior for occluded regions.
+         tau: Threshold for gradient comparison.
+-        H, W: Image height and width for ray-to-pixel mapping.
++        H, W: Image height and width.
++        patch_size: Size of sub-regions for gradient evaluation. Not given in the sources. [G]
+     Returns:
+         Total loss scalar.
+@@ -91,11 +92,11 @@
+ 
+     # 2. Map rays to image grid for sub-region gradient computation
+-    img_coarse = torch.zeros(H, W, 3)
+-    img_fine = torch.zeros(H, W, 3)
+-    img_inpainted = torch.zeros(H, W, 3)
+-    img_mask = torch.zeros(H, W)
+-    
+-    for i, r in enumerate(rays):
+-        py, px = int(r.y), int(r.x)
++    img_coarse = torch.zeros(H, W, 3, device=C_hat_c.device)
++    img_fine = torch.zeros(H, W, 3, device=C_hat_c.device)
++    img_inpainted = torch.zeros(H, W, 3, device=C_hat_c.device)
++    img_mask = torch.zeros(H, W, device=masks.device)
++
++    for i in range(len(rays)):
++        py, px = int(rays.v[i]), int(rays.u[i])
+         img_coarse[py, px] = C_hat_c[i]
+         img_fine[py, px] = C_hat_f[i]
+@@ -103,32 +104,47 @@
+         img_mask[py, px] = masks[i]
+ 
+-    # 3. Isolate occluded regions for gradient evaluation
++    # 3. Isolate occluded regions
+     occluded_coarse = img_coarse * img_mask.unsqueeze(-1)
+     occluded_fine = img_fine * img_mask.unsqueeze(-1)
+     occluded_inpainted = img_inpainted * img_mask.unsqueeze(-1)
+ 
+-    # 4. Compute adaptive weight lambda
+-    grad_rendered = compute_average_gradient(occluded_fine)
+-    grad_inpainted = compute_average_gradient(occluded_inpainted)
++    # 4. Compute average gradients per sub-region and average them
++    # The sources specify dividing the occluded area into sub-regions and evaluating gradients individually [S1].
++    # The exact partitioning strategy is not specified. [G]
++    grad_rendered_sum = torch.tensor(0.0, device=C_hat_c.device)
++    grad_inpainted_sum = torch.tensor(0.0, device=C_hat_c.device)
++    num_patches = 0
++
++    for y in range(0, H, patch_size):
++        for x in range(0, W, patch_size):
++            y_end = min(y + patch_size, H)
++            x_end = min(x + patch_size, W)
++            patch_mask = img_mask[y:y_end, x:x_end]
++            if torch.sum(patch_mask) > 0:
++                grad_rendered_sum += compute_average_gradient(occluded_fine[y:y_end, x:x_end])
++                grad_inpainted_sum += compute_average_gradient(occluded_inpainted[y:y_end, x:x_end])
++                num_patches += 1
++
++    grad_rendered = grad_rendered_sum / (num_patches + 1e-6)
++    grad_inpainted = grad_inpainted_sum / (num_patches + 1e-6)
++
++    # 5. Compute adaptive weight lambda
+     lam = torch.where(grad_rendered > tau * grad_inpainted, torch.tensor(1.0), torch.tensor(0.0))
+ 
+-    # 5. Compute Losses per ray
++    # 6. Compute Losses per ray matching the source formulas
+     visible_mask = 1 - masks
+-    loss_non_occ_c = torch.mean(visible_mask * (C_hat_c - C_gt)**2)
+-    loss_non_occ_f = torch.mean(visible_mask * (C_hat_f - C_gt)**2)
+-    L_NonOcc = loss_non_occ_c + loss_non_occ_f
++    # L_NonOcc = sum over r in R of (1 - P_hat(r)) * [||C_hat_c - C||^2 + ||C_hat_f - C||^2]
++    loss_non_occ = torch.sum(visible_mask * ((C_hat_c - C_gt)**2 + (C_hat_f - C_gt)**2)) / len(rays)
++    # L_Occ = sum over r in R of P_hat(r) * [||C_hat_c - C_l||^2 + ||C_hat_f - C_l||^2]
++    loss_occ = torch.sum(masks * ((C_hat_c - inpainted_colors)**2 + (C_hat_f - inpainted_colors)**2)) / len(rays)
+ 
+-    loss_occ_c = torch.mean(masks * (C_hat_c - inpainted_colors)**2)
+-    loss_occ_f = torch.mean(masks * (C_hat_f - inpainted_colors)**2)
+-    L_Occ = loss_occ_c + loss_occ_f
+-
+-    # 6. Total Loss
+-    L = lam * L_NonOcc + (1 - lam) * L_Occ
++    # 7. Total Loss
++    L = lam * loss_non_occ + (1 - lam) * loss_occ
+     return L
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Uniform Strategy Misjudgment:** Applying a single gradient threshold to the entire occluded area can lead to misjudgment. The method mitigates this by dividing the occluded area into sub-regions and evaluating gradients individually [S1].
+-*   **2D Inpainter Artifacts:** Single 2D inpainting does not consider 3D consistency. Relying on it blindly causes multi-view inconsistencies [S1].
++*   **Uniform Strategy Misjudgment:** Applying a single gradient threshold to the entire occluded area can lead to misjudgment [S1]. The method mitigates this by dividing the occluded area into sub-regions and evaluating gradients individually [S1].
++*   **2D Inpainter Artifacts:** Single 2D inpainting does not consider 3D consistency [S1]. Relying on it blindly causes multi-view inconsistencies [S1].
+ 
+ ## Subtopics
+@@ -138,10 +154,10 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Depends on the number of views, rays, and sub-regions. The gradient computation adds overhead compared to standard NeRF training [S1].
+-*   **Memory Complexity:** Not given in the sources.
++*   **Time Complexity:** Not given in the sources. [G]
++*   **Memory Complexity:** Not given in the sources. [G]
+ *   **Strengths:** Effectively reduces the disturbing effect of 2D inpainters on 3D editing by leveraging multi-view correlation [S1]. Improves fidelity of de-occluded results by selecting training views based on texture richness [S1].
+ *   **Limitations:** Requires a pre-trained 2D inpainter (e.g., LaMa) [S1]. Performance depends on the accuracy of the initial mask segmentation [S1].
+ *   **When to use:** When object removal or de-occlusion is required in scenes with wide multi-view coverage, and 2D inpainting priors are available [S1].
+-*   **When not to use:** Not given in the sources.
++*   **When not to use:** Not given in the sources. [G]
+ 
+ ## Background

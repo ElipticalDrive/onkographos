@@ -1,0 +1,334 @@
+--- v009.md
++++ v010.md
+@@ -4,84 +4,107 @@
+ 
+ ## Overview
+-The 3D Gaussian Data Layout defines the in-memory representation of a single 3D Gaussian primitive for differentiable rendering. It stores the geometric parameters (position, scale, rotation), photometric parameters (opacity, spherical harmonics coefficients), and often a precomputed covariance matrix. It differs from sibling methods by specifying the exact field types, sizes, and ordering required to initialize the primitive, whereas [GaussianSet Data Structure](2074-gaussianset-data-structure.md) manages the collection, and [Gaussian Data Packing](3257-gaussian-data-packing.md) handles the serialization for GPU consumption.
++The 3D Gaussian Data Layout defines the in-memory representation and field organization of a single 3D Gaussian primitive for differentiable rendering [S1, S2, S3, S4, unofficial]. It solves the problem of efficiently storing and accessing per-primitive attributes—such as position, scale, rotation, opacity, and spherical harmonics coefficients—during the rasterization pipeline [S1, S2, unofficial]. It is distinct from sibling methods by defining the logical schema of the primitive itself, whereas [Gaussian Data Structure](2273-gaussian-data-structure.md) focuses on the contiguous SoA buffer management and [Gaussian Data Packing](3257-gaussian-data-packing.md) handles the serialization into fixed-width integer arrays for GPU consumption [S1, S4, unofficial].
+ 
+ ## How it works
++The layout varies slightly depending on the implementation framework (Python/PyTorch vs. Rust/CUDA), but all variants store the same fundamental geometric and photometric properties. The layout supports both training-time parameterization (e.g., log-space scales, log-odds opacity) and runtime evaluation (linear scales, sigmoid opacity).
++
+ ### Inputs and Outputs
+-- **Input**: Raw parameters for a single Gaussian primitive: position $\mathbf{p} \in \mathbb{R}^3$, scale $\mathbf{s} \in \mathbb{R}^3$, rotation $\mathbf{q} \in \mathbb{R}^4$ (quaternion), opacity $\alpha \in [0, 1]$, and spherical harmonics coefficients $\mathbf{c} \in \mathbb{R}^{3 \times K}$ (where $K$ is the number of SH degrees).
+-- **Output**: A structured object or memory block containing these fields, potentially with derived fields like the 3D covariance matrix $\Sigma$.
+-
+-### Data Structures
+-The layout varies slightly by implementation language and framework, but the core fields are consistent.
+-
+-#### Python/PyTorch Layout (GaussianModel)
+-Used in the original 3DGS implementation and many derivatives [S4, unofficial]. The parameters are stored in tensors with shape $(N, \dots)$ for $N$ Gaussians, but the per-primitive layout is:
+-- `_xyz`: `torch.Tensor`, shape `(3,)`, dtype `float32`. Stores position $(x, y, z)$.
+-- `_features_dc`: `torch.Tensor`, shape `(1, 3)` or `(3,)`, dtype `float32`. Stores 0th-degree spherical harmonics coefficients (base color).
+-- `_scaling`: `torch.Tensor`, shape `(3,)`, dtype `float32`. Stores **log-space** scales $(\log s_x, \log s_y, \log z)$.
+-- `_rotation`: `torch.Tensor`, shape `(4,)`, dtype `float32`. Stores quaternion $(w, x, y, z)$.
+-- `_opacity`: `torch.Tensor`, shape `(1,)`, dtype `float32`. Stores **log-odds** opacity.
+-- `_features_rest`: `torch.Tensor`, shape `(3 \times (K-1),)` or `(3, K-1)`, dtype `float32`. Stores higher-degree SH coefficients.
+-
+-#### Rust/Nalgebra Layout (Gaussian Struct)
+-Used in standalone renderers [S2, unofficial]. The struct is defined as:
+-```rust
+-pub struct Gaussian {
+-    pub position: na::Vector3<f32>,  // x, y, z
+-    pub scale: na::Vector3<f32>,    // scale_0, scale_1, scale_2
+-    pub opacity: f32,               // opacity in [0, 1]
+-    pub rotation: na::Quaternion<f32>, // w, x, y, z
+-    pub sh: na::SVector<f32, 48>,   // 48 coefficients (DC + 45 rest)
+-    pub cov3d: na::Matrix3<f32>,    // 3x3 symmetric covariance matrix
+-}
+-```
+-- `sh` stores 48 coefficients: 3 for DC (degree 0) and 45 for degree 1-3 [S2, unofficial].
+-- `cov3d` is a precomputed $3 \times 3$ symmetric matrix.
+-
+-#### Generic Dataclass Layout (GaussianPoint)
+-Used in some reconstruction pipelines [S1, unofficial]:
+-- `position`: `np.ndarray`, shape `(3,)`, `float32`.
+-- `color`: `np.ndarray`, shape `(3,)`, `float32`.
+-- `scale`: `np.ndarray`, shape `(3,)`, `float32`.
+-- `opacity`: `float`, clipped to $[0.0, 1.0]$.
+-- `rotation`: `np.ndarray`, shape `(4,)`, `float32`, default `[1.0, 0.0, 0.0, 0.0]`.
+-- `sh_coeffs`: Optional array for higher-degree SH.
+-
+-### Numbered Steps for Initialization
+-1. **Position Initialization**: Load or generate $\mathbf{p} = (x, y, z)$. Convert to `float32`.
+-2. **Scale Initialization**:
+-   - If input is linear scale $\mathbf{s}_{lin}$, convert to log-space: $\mathbf{s}_{log} = \log(\mathbf{s}_{lin})$.
+-   - If input is log-space, use directly.
+-   - [G] Ensure no NaN or Inf values.
+-3. **Rotation Initialization**:
+-   - If input is a rotation matrix, convert to quaternion $\mathbf{q} = (w, x, y, z)$.
+-   - Normalize $\mathbf{q}$ to unit length: $\mathbf{q} \leftarrow \mathbf{q} / \|\mathbf{q}\|$.
+-   - Default to identity quaternion $[1.0, 0.0, 0.0, 0.0]$ if not provided [S1, unofficial].
+-4. **Opacity Initialization**:
+-   - If input is probability $\alpha \in [0, 1]$, convert to log-odds: $\alpha_{log} = \log(\alpha / (1 - \alpha))$.
+-   - If input is already log-odds, use directly.
+-   - Clip final opacity to $[0.0, 1.0]$ if storing in linear space [S1, unofficial].
+-5. **Spherical Harmonics Initialization**:
+-   - Load or compute coefficients $\mathbf{c}$.
+-   - For degree $D$, total coefficients $K = (D+1)^2$.
+-   - Store as flat array or matrix. Common degrees: $D=0$ (3 coeffs), $D=1$ (12 coeffs), $D=3$ (48 coeffs) [S2, unofficial].
+-6. **Covariance Computation** (Optional but common):
+-   - Compute $\Sigma$ from $\mathbf{s}$ and $\mathbf{q}$ using [3D Covariance Computation](2231-3d-covariance-computation.md).
+-   - Store $\Sigma$ if required by the renderer [S2, unofficial].
++- **Input**: Raw initialization data (e.g., COLMAP point cloud XYZ/RGB, or embedding vectors).
++- **Output**: A structured object or memory block containing the normalized, clipped, and converted parameters ready for covariance computation and splatting.
++
++### Data Structures and Layouts
++Different implementations use different container types, but the logical fields are consistent.
++
++#### 1. Python/PyTorch Layout (`GaussianModel`)
++Used in the standard 3DGS implementation [S4, unofficial]. Parameters are stored as PyTorch tensors with specific shapes for batched operations.
++
++| Field | Internal Name | Shape | Data Type | Description |
++|-------|---------------|-------|-----------|-------------|
++| Position | `_xyz` | $(N, 3)$ | `float32` | 3D centroid coordinates. |
++| Color (DC) | `_features_dc` | $(N, 1, 3)$ | `float32` | 0th-degree spherical harmonics coefficients (RGB). |
++| Scale | `_scaling` | $(N, 3)$ | `float32` | Log-space scaling factors. |
++| Rotation | `_rotation` | $(N, 4)$ | `float32` | Quaternion components $(w, x, y, z)$. |
++| Opacity | `_opacity` | $(N, 1)$ | `float32` | Log-odds opacity values. |
++
++*Note: Higher-degree SH coefficients (`_features_rest`) are stored separately if used, but the core layout often initializes with DC only [S4, unofficial].*
++
++#### 2. Rust/Nalgebra Layout (`Gaussian`)
++Used in standalone Rust renderers [S2, unofficial]. Uses a Structure-of-Fields (SoF) struct for a single primitive.
++
++| Field | Type | Description |
++|-------|------|-------------|
++| `position` | `na::Vector3<f32>` | $(x, y, z)$ |
++| `scale` | `na::Vector3<f32>` | $(s_0, s_1, s_2)$ |
++| `opacity` | `f32` | Linear opacity $[0, 1]$. |
++| `rotation` | `na::Quaternion<f32>` | $(w, x, y, z)$. |
++| `sh` | `na::SVector<f32, 48>` | Precomputed SH coefficients (DC + 45 rest). |
++| `cov3d` | `na::Matrix3<f32>` | Precomputed 3x3 symmetric covariance matrix. |
++
++#### 3. Generic Dataclass Layout (`GaussianPoint`)
++Used in modular Python pipelines [S1, unofficial].
++
++| Field | Type | Shape/Default | Description |
++|-------|------|---------------|-------------|
++| `position` | `np.ndarray` | $(3,)$, `float32` | Centroid. |
++| `color` | `np.ndarray` | $(3,)$, `float32` | 0th-degree SH (RGB). |
++| `scale` | `np.ndarray` | $(3,)$, `float32` | Linear scale. |
++| `opacity` | `float` | Scalar, clipped $[0, 1]$ | Opacity. |
++| `rotation` | `np.ndarray` | $(4,)$, `float32` | Quaternion, default $[1, 0, 0, 0]$. |
++| `sh_coeffs` | `np.ndarray` | Optional | Higher-degree SH. |
++
++#### 4. List-Based Layout (`Gaussian`)
++Used in embedding-based conversion pipelines [S3, unofficial]. Concatenated flat arrays.
++
++| Index Range | Field | Description |
++|-------------|-------|-------------|
++| $0:3$ | `centroid` | Position. |
++| $3:6$ | `scale` | Scale. |
++| $6:10$ | `rotation` | Quaternion. |
++| $10$ | `opacity` | Scalar. |
++| $11:14$ | `feat_dc` | DC SH. |
++| $14:$ | `feat_extra` | Higher-degree SH. |
++
++### Numbered Steps: Initialization and Normalization
++The following steps describe the standard initialization process, primarily derived from the PyTorch implementation [S4, unofficial] and the Rust implementation [S2, unofficial], with Python adaptations [S1, unofficial].
++
++1. **Initialize Raw Parameters**: Load position $\mathbf{x} \in \mathbb{R}^3$, color $\mathbf{c} \in \mathbb{R}^3$, scale $\mathbf{s} \in \mathbb{R}^3$, rotation $\mathbf{q} \in \mathbb{R}^4$, and opacity $\alpha \in \mathbb{R}$.
++2. **Convert to Float32**: Ensure all arrays are `float32` [S1, unofficial].
++3. **Handle Rotation**:
++   - If rotation is `None`, set to identity quaternion $\mathbf{q} = [1.0, 0.0, 0.0, 0.0]$ [S1, unofficial].
++   - Normalize the quaternion: $\mathbf{q} \leftarrow \frac{\mathbf{q}}{\|\mathbf{q}\|_2}$ [S4, unofficial].
++4. **Process Scale**:
++   - If stored in log-space (PyTorch), convert to linear space: $\mathbf{s}_{linear} = \text{clamp}(\exp(\mathbf{s}_{log}), \max=10.0)$ [S4, unofficial].
++   - If stored as linear (Rust/Python Dataclass), use directly [S1, S2, unofficial].
++5. **Process Opacity**:
++   - If stored as log-odds (PyTorch), convert to probability: $\alpha = \sigma(\alpha_{log}) = \frac{1}{1 + e^{-\alpha_{log}}}$ [S4, unofficial].
++   - If stored as linear (Rust/Python Dataclass), clip to $[0.0, 1.0]$ [S1, S2, unofficial].
++6. **Process Spherical Harmonics**:
++   - Extract DC coefficients (RGB) [S1, S3, S4, unofficial].
++   - Store higher-degree coefficients if present. The total number of coefficients depends on the max SH degree $D$: $N_{SH} = (D+1)^2 \times 3$ [S2, unofficial]. Common values: $D=0 \rightarrow 3$, $D=1 \rightarrow 12$, $D=2 \rightarrow 27$, $D=3 \rightarrow 48$ [S2, unofficial].
++7. **Precompute Covariance (Optional)**:
++   - Compute the 3D covariance matrix $\Sigma$ from $\mathbf{s}_{linear}$ and $\mathbf{q}$ using [3D Covariance Computation](2231-3d-covariance-computation.md). This is stored in `cov3d` in Rust implementations [S2, unofficial] but often computed on-the-fly in PyTorch implementations [S4, unofficial].
+ 
+ ### Formulas
+-- **Log-scale to linear scale**: $s_{lin} = \exp(s_{log})$ [S4, unofficial].
+-- **Log-odds to opacity**: $\alpha = \sigma(\alpha_{log}) = \frac{1}{1 + e^{-\alpha_{log}}}$ [S4, unofficial].
+-- **Opacity to log-odds**: $\alpha_{log} = \log(\frac{\alpha}{1 - \alpha})$ [S3, unofficial].
+-- **Quaternion normalization**: $\mathbf{q}_{norm} = \frac{\mathbf{q}}{\sqrt{w^2 + x^2 + y^2 + z^2}}$ [S4, unofficial].
++- **Quaternion Normalization**:
++  $$ \mathbf{q}_{norm} = \frac{\mathbf{q}}{\sqrt{q_w^2 + q_x^2 + q_y^2 + q_z^2}} $$
++- **Log-Scale to Linear**:
++  $$ s_i = \min(\exp(s_{i,log}), 10.0), \quad i \in \{0,1,2\} $$
++- **Log-Odds to Sigmoid**:
++  $$ \alpha = \frac{1}{1 + e^{-\alpha_{log}}} $$
++- **SH Coefficient Count**:
++  $$ N_{coeffs} = 3 \times (D+1)^2 $$
++  where $D$ is the maximum spherical harmonics degree [S2, unofficial].
+ 
+ ### Parameters
+-- `sh_dim`: Number of SH coefficients. Typical values: 3 (DC only), 12 (degree 1), 27 (degree 2), 48 (degree 3) [S2, unofficial].
+-- `max_scaling`: Upper bound for linear scale. In PyTorch implementation, scales are clamped to 10.0 after exp [S4, unofficial].
++- **`sh_dim`**: Number of SH coefficients. Typical values: 3 (DC only), 12 (Degree 1), 27 (Degree 2), 48 (Degree 3) [S2, unofficial].
++- **`max_scale`**: Upper bound for linear scale. Default: 10.0 [S4, unofficial].
++- **`identity_rotation`**: Default quaternion if not provided. Default: $[1.0, 0.0, 0.0, 0.0]$ [S1, unofficial].
+ 
+ ### Edge Cases and Pitfalls
+-- **Quaternion Sign Ambiguity**: Quaternions $\mathbf{q}$ and $-\mathbf{q}$ represent the same rotation. Ensure consistent sign convention if comparing or interpolating.
+-- **Log-odds Singularity**: Opacity $\alpha = 0$ or $1$ leads to $-\infty$ or $+\infty$ in log-odds. Clip opacity to $[\epsilon, 1-\epsilon]$ before conversion [G].
+-- **Covariance Symmetry**: The 3D covariance matrix must be symmetric. Ensure numerical stability when computing from scale and rotation [S2, unofficial].
+-- **Memory Alignment**: In Rust, `na::Quaternion<f32>` may have different memory layout than `Vector4<f32>`. Check alignment for GPU transfers [S2, unofficial].
++- **Unnormalized Quaternions**: If quaternions are not normalized, the resulting rotation matrix will introduce scaling artifacts. Always normalize [S4, unofficial].
++- **Log-Space Overflow**: Exponentiating large log-scale values can overflow. The clamp at 10.0 prevents this [S4, unofficial].
++- **Opacity Clipping**: Opacity must be strictly within $[0, 1]$. Sigmoid naturally bounds this, but direct assignment requires explicit clipping [S1, S4, unofficial].
++- **SH Dimension Mismatch**: Ensure the number of stored SH coefficients matches the expected dimension for the chosen degree. Mismatched dimensions cause indexing errors during color evaluation [S2, S3, unofficial].
++- **Memory Alignment**: In Rust, `na::Quaternion` and `na::Vector3` have specific memory layouts. When packing into GPU buffers, ensure alignment to 4-byte or 16-byte boundaries as required by the GPU architecture [S2, S4, unofficial].
+ 
+ ### Pseudocode
+@@ -90,60 +113,70 @@
+ import numpy as np
+ 
+-def initialize_gaussian(position, scale, rotation, opacity, sh_coeffs, sh_dim=3):
++def initialize_gaussian_data_layout(
++    positions: np.ndarray,       # (N, 3)
++    colors: np.ndarray,          # (N, 3) or (N, 1, 3)
++    scales: np.ndarray,          # (N, 3) or log-scale (N, 3)
++    rotations: np.ndarray,       # (N, 4) or None
++    opacities: np.ndarray,       # (N,) or (N, 1) or log-odds (N, 1)
++    sh_coeffs: np.ndarray = None, # (N, K) or None
++    use_log_scale: bool = True,  # If True, scales are log-space
++    use_log_opacity: bool = True # If True, opacities are log-odds
++) -> dict:
+     """
+-    Initialize a 3D Gaussian primitive.
++    Initializes the 3D Gaussian Data Layout.
++    Returns a dictionary with normalized tensors ready for rendering.
++    """
++    N = positions.shape[0]
+     
+-    Args:
+-        position: np.ndarray or torch.Tensor, shape (3,), float32.
+-        scale: np.ndarray or torch.Tensor, shape (3,), float32. Linear or log-scale.
+-        rotation: np.ndarray or torch.Tensor, shape (4,), float32. Quaternion (w, x, y, z).
+-        opacity: float or np.ndarray, shape (1,), float32. Linear [0,1] or log-odds.
+-        sh_coeffs: np.ndarray or torch.Tensor, shape (3, K) or (3*K,), float32. SH coefficients.
+-        sh_dim: int, number of SH coefficients per color channel. Default 3 (DC only).
++    # 1. Position
++    xyz = torch.tensor(positions, dtype=torch.float32) # (N, 3)
+     
+-    Returns:
+-        dict: Initialized Gaussian parameters.
+-    """
+-    # 1. Position
+-    pos = torch.as_tensor(position, dtype=torch.float32).reshape(3)
++    # 2. Color (DC SH)
++    if colors.ndim == 2:
++        features_dc = torch.tensor(colors, dtype=torch.float32).unsqueeze(1) # (N, 1, 3)
++    else:
++        features_dc = torch.tensor(colors, dtype=torch.float32) # (N, 1, 3)
++        
++    # 3. Scale
++    if use_log_scale:
++        # Clamp exp to prevent overflow, max scale 10.0
++        scaling = torch.clamp(torch.exp(torch.tensor(scales, dtype=torch.float32)), max=10.0)
++    else:
++        scaling = torch.tensor(scales, dtype=torch.float32)
++        scaling = torch.clamp(scaling, max=10.0) # Ensure upper bound
++        
++    # 4. Rotation
++    if rotations is None:
++        rotation = torch.ones(N, 4, dtype=torch.float32)
++        rotation[:, 0] = 1.0 # Identity quaternion [1, 0, 0, 0]
++    else:
++        rotation = torch.tensor(rotations, dtype=torch.float32)
++        
++    # Normalize quaternion
++    rotation = torch.nn.functional.normalize(rotation, p=2, dim=1)
+     
+-    # 2. Scale: Assume input is linear scale, convert to log-space
+-    scale_tensor = torch.as_tensor(scale, dtype=torch.float32).reshape(3)
+-    # Clamp to avoid exp overflow
+-    scale_tensor = torch.clamp(scale_tensor, min=-10.0, max=10.0)
+-    log_scale = torch.log(scale_tensor)
+-    
+-    # 3. Rotation: Normalize quaternion
+-    rot_tensor = torch.as_tensor(rotation, dtype=torch.float32).reshape(4)
+-    rot_tensor = torch.nn.functional.normalize(rot_tensor)
+-    
+-    # 4. Opacity: Assume input is linear opacity, convert to log-odds
+-    alpha = torch.as_tensor(opacity, dtype=torch.float32).reshape(1)
+-    # Clip to avoid log(0)
+-    alpha = torch.clamp(alpha, min=1e-6, max=1-1e-6)
+-    log_opacity = torch.log(alpha / (1 - alpha))
+-    
+-    # 5. SH Coefficients
+-    sh_tensor = torch.as_tensor(sh_coeffs, dtype=torch.float32)
+-    if sh_tensor.dim() == 1:
+-        sh_tensor = sh_tensor.reshape(3, -1)
+-    
++    # 5. Opacity
++    if use_log_opacity:
++        opacity = torch.sigmoid(torch.tensor(opacities, dtype=torch.float32))
++    else:
++        opacity = torch.clamp(torch.tensor(opacities, dtype=torch.float32), min=0.0, max=1.0)
++    if opacity.ndim == 1:
++        opacity = opacity.unsqueeze(1) # (N, 1)
++        
++    # 6. SH Coefficients
++    if sh_coeffs is not None:
++        features_rest = torch.tensor(sh_coeffs, dtype=torch.float32)
++    else:
++        # Default to zeros if not provided
++        features_rest = torch.zeros(N, 0, dtype=torch.float32)
++        
+     return {
+-        'xyz': pos,
+-        'features_dc': sh_tensor[:, :sh_dim],  # 0th degree
+-        'features_rest': sh_tensor[:, sh_dim:], # Higher degrees
+-        'scaling': log_scale,
+-        'rotation': rot_tensor,
+-        'opacity': log_opacity
++        "_xyz": xyz,
++        "_features_dc": features_dc,
++        "_scaling": scaling,
++        "_rotation": rotation,
++        "_opacity": opacity,
++        "_features_rest": features_rest
+     }
+-
+-def get_linear_scale(log_scale):
+-    """Convert log-scale to linear scale with upper bound."""
+-    scale = torch.exp(log_scale)
+-    return torch.clamp(scale, max=10.0)
+-
+-def get_opacity(log_opacity):
+-    """Convert log-odds to linear opacity."""
+-    return torch.sigmoid(log_opacity)
+ ```
+ 
+@@ -151,22 +184,21 @@
+ 
+ ### [Gaussian Data Structure](2273-gaussian-data-structure.md)
+-The primary in-memory container for 3D Gaussian primitives, organizing per-primitive attributes into column-major arrays for GPU batch processing. It separates logical definition from physical memory layout.
++Defines the in-memory layout and runtime management of 3D Gaussian primitives for differentiable rendering. It solves the problem of cache-unfriendly access patterns and high memory bandwidth usage by organizing primitive attributes into contiguous, structure-of-arrays (SoA) buffers. It is distinct from sibling methods by focusing on the fundamental in-memory representation and lifecycle management of the data, whereas [Spherical Harmonics Representation](10084-spherical-harmonics-representation.md) defines the mathematical encoding of color, and [Covariance Splat Reading](6840-covariance-splat-reading.md) handles the specific runtime decoding of geometric properties from compressed storage.
+ 
+ ### [Gaussian Data Packing](3257-gaussian-data-packing.md)
+-Serializes 3D Gaussian Splatting primitives into a contiguous array of 32-bit unsigned integers for GPU consumption. Stores position, scale, rotation, color, and precomputed covariance in a fixed interleaved layout.
++Serializes 3D Gaussian Splatting primitives into a contiguous array of 32-bit unsigned integers for GPU consumption. It stores position, scale, rotation, color, and precomputed covariance attributes in a fixed interleaved layout.
+ 
+ ### [GeometryState Allocation](5166-geometrystate-allocation.md)
+-Reserves and initializes contiguous device memory buffers for intermediate rendering states (projected coordinates, covariances, tile occupancy). Focuses on allocation query and buffer initialization.
++Reserves and initializes contiguous device memory buffers required by the 3D Gaussian Splatting rasterizer to process $P$ Gaussian primitives. It solves the problem of dynamic memory management for intermediate rendering states, such as projected coordinates, covariances, and tile occupancy, ensuring alignment and correct sizing for subsequent parallel processing steps. It differs from sibling methods by focusing specifically on the *allocation query* and *buffer initialization* phase, whereas [Gaussian Data Structure](2273-gaussian-data-structure.md) defines the logical fields and [Gaussian Data Packing](3257-gaussian-data-packing.md) handles the serialization of input attributes.
+ 
+ ## Operating characteristics
+-- **Time Complexity**: Initialization is $O(1)$ per Gaussian.
+-- **Memory Complexity**: $O(1)$ per Gaussian. For PyTorch layout: $3 \times 4 + 3 \times 4 + 3 \times 4 + 4 \times 4 + 1 \times 4 + 3 \times K \times 4$ bytes. For $K=3$ (DC only): $12+12+12+16+4+12 = 68$ bytes. For $K=48$ (degree 3): $12+12+12+16+4+576 = 632$ bytes.
+-- **Strengths**: Simple, flexible, supports differentiable operations via PyTorch.
+-- **Limitations**: Log-space parameters require conversion for rendering. Memory overhead for high-degree SH.
+-- **When to use**: When implementing a differentiable renderer or training pipeline.
+-- **When not to use**: When memory bandwidth is critical and fixed-point packing is preferred ([Gaussian Data Packing](3257-gaussian-data-packing.md)).
++- **Time Complexity**: Initialization is $O(N)$ where $N$ is the number of Gaussians, involving tensor conversions and normalizations [S4, unofficial].
++- **Memory Complexity**: $O(N \times C)$ where $C$ is the number of coefficients per Gaussian. For DC only: $3+3+3+4+1 = 14$ floats. For Degree 3: $14 + 48 = 62$ floats per Gaussian [S2, S4, unofficial].
++- **Strengths**: Flexible parameterization (log-space for optimization) with easy conversion to runtime values. Clear separation of geometric and photometric attributes.
++- **Limitations**: PyTorch implementation uses separate tensors for each attribute, which can lead to scattered memory access if not packed into SoA buffers for GPU rendering [S1, S4, unofficial]. Rust implementation uses SoF, which may be less cache-friendly for batched operations compared to SoA [S2, unofficial].
++- **When to Use**: Use this layout as the foundational data structure for any 3DGS implementation. Choose PyTorch layout for training, Rust/SoA for high-performance inference, and Packing for GPU kernel input.
+ 
+ ## Background
+-The 3D Gaussian Data Layout originates from the 3D Gaussian Splatting paper [S4, unofficial] and has been adapted in various open-source implementations [S1, S2, S3, unofficial]. The PyTorch implementation [S4, unofficial] uses log-space parameters for optimization stability. The Rust implementation [S2, unofficial] uses a struct-based layout for performance. The layout has evolved to support higher-degree spherical harmonics and precomputed covariances.
++The 3D Gaussian Data Layout originates from the 3D Gaussian Splatting paper [S4, S1, unofficial]. It was designed to support differentiable rendering by storing parameters in a way that allows efficient gradient computation during training (e.g., log-space scales and opacities) while maintaining a straightforward representation for rasterization. The Rust implementation [S2, unofficial] and embedding-based approaches [S3, unofficial] have adapted this layout to fit their respective performance and compression requirements.
+ 
+ ## Sources

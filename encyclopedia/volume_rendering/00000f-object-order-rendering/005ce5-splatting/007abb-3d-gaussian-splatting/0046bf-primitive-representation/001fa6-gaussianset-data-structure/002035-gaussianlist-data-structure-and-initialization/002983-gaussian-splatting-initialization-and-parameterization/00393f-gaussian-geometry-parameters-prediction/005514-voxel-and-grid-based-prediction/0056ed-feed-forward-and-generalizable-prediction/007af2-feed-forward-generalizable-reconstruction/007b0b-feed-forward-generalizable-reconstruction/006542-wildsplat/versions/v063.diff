@@ -1,0 +1,176 @@
+--- v062.md
++++ v063.md
+@@ -1,5 +1,4 @@
+ # WildSplat
+ 
+-Also called: WildSplat: Feedforward Gaussian Splatting from Unposed In-the-Wild Images
+ 
+ ## Overview
+@@ -34,6 +33,6 @@
+     *   Modulate the content features:
+         $$ \tilde{\mathbf{T}}_i^{(k)} = \gamma \cdot \mathbf{F}_{content} + \beta $$
+-        (Note: The source formula is truncated as `\tilde {\mathbf {T}}_i^{(k)} = \gamma \…`; standard AdaLN-Zero applies scale and shift to the input features before attention [S1, G]).
+-    *   **Cross-Attention:** Use the modulated features $\tilde{\mathbf{T}}_i^{(k)}$ as queries ($Q$) and the reference tokens $T_{ref}$ as keys ($K$) and values ($V$) to inject target appearance cues into the content features [S1].
++        [G]
++    *   **Cross-Attention:** Use the modulated content features $\tilde{\mathbf{T}}_i^{(k)}$ as queries ($Q$) and the reference tokens $T_{ref}$ as keys ($K$) and values ($V$) to inject target appearance cues into the content features [S1].
+ 
+ 3.  **Joint Multi-Reference Supervision (Training Strategy):**
+@@ -48,10 +47,10 @@
+     *   Filter valid view pairs where $S \ge \tau_s$ and $R \ge \tau_r$ [S1].
+     *   Select starting rows $C$ where the sum of valid columns $> \tau_n$ [S1].
+-    *   Initialize a queue with a uniform sample from $C$. Iteratively pop $u$, sample up to $K$ neighbors from valid unvisited views, push to queue, and add to index set $I$ until $N$ views are selected [S1].
++    *   Initialize a queue with a uniform sample from $C$ [S1]. Iteratively pop $u$, sample up to $K$ neighbors from valid unvisited views, push to queue, and add to index set $I$ until $N$ views are selected [S1].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-def wildsplat_forward(context_images, reference_image):
++def wildsplat_forward(context_images, reference_image, num_layers=12, extract_layers=[3, 7, 11]):
+     """
+     Performs a single feedforward pass to generate 3D Gaussians and poses.
+@@ -60,4 +59,6 @@
+         context_images: List of N images {I_i}
+         reference_image: Single image I_ref for target appearance
++        num_layers: Number of alternating attention blocks L
++        extract_layers: Subset of transformer layers K for multi-scale aggregation
+         
+     Returns:
+@@ -67,51 +68,44 @@
+     """
+     N = len(context_images)
++    D = 768  # Feature dimension [G]
++    P = 256  # Patch count [G]
+     
+     # 1. Geometry Branch
+-    # Encode context images
+-    patch_tokens = []
+-    for i in range(N):
+-        T_i_0 = dino_v2_encoder(context_images[i]) # R^{PxD}
+-        patch_tokens.append(T_i_0)
+-        
++    # Encode context images independently
++    patch_tokens = [dino_v2_encoder(img) for img in context_images]  # R^{PxD} [G]
+     # Initialize learnable camera tokens
+-    camera_tokens = [learnable_camera_token() for _ in range(N)] # R^{5xD}
++    camera_tokens = [torch.zeros(5, D) for _ in range(N)]  # R^{5xD} [G]
+     
+-    # Refine through L attention blocks
+-    for k in range(L):
++    for k in range(num_layers):
+         new_patch_tokens = []
+         new_camera_tokens = []
+         for i in range(N):
+-            combined = concat(patch_tokens[i], camera_tokens[i])
+-            # Alternating attention block
+-            refined = attention_block(combined)
+-            new_patch_tokens.append(refined.patch_tokens)
+-            new_camera_tokens.append(refined.camera_tokens)
++            combined = torch.cat([patch_tokens[i], camera_tokens[i]], dim=0)
++            # Refine through alternating attention blocks
++            refined = transformer_block(combined)  # Self-attention on combined tokens [G]
++            new_patch_tokens.append(refined[:P, :])
++            new_camera_tokens.append(refined[P:, :])
+         patch_tokens = new_patch_tokens
+         camera_tokens = new_camera_tokens
+         
+-    # Extract content features from specific layers K
+-    F_content = aggregate_multi_scale(patch_tokens, layers=K)
++    # Extract and aggregate multi-scale content features
++    F_content = torch.cat([patch_tokens[l] for l in extract_layers], dim=-1)
+     
+     # 2. Appearance Branch & Injection
+-    # Encode reference image
+-    T_ref = appearance_encoder(reference_image) # R^{Pa x D}
++    # Extract reference appearance tokens
++    T_ref = appearance_encoder(reference_image)  # R^{Pa x D} [G]
+     
+     # Global pre-modulation using AdaLN-Zero
+-    T_CLS = global_descriptor(F_content)
+-    gamma, beta, eta = adaln_zero(T_CLS)
++    T_CLS = F_content[:, 0, :]  # Global descriptor [G]
++    gamma, beta, eta = adaln_zero_layer(T_CLS)  # MLP decoding T_CLS into scale, shift, gating [G]
+     F_content_modulated = gamma * F_content + beta
+     
+-    # Cross-attention to inject appearance
+-    # Q = F_content_modulated, K = V = T_ref
+-    F_conditioned = cross_attention(Q=F_content_modulated, K=T_ref, V=T_ref)
++    # Cross-attention: Q = F_content_modulated, K = V = T_ref
++    F_conditioned = scaled_dot_product_attention(F_content_modulated, T_ref, T_ref)
+     
+     # 3. Decode Gaussians and Poses
+-    # The decoder maps F_conditioned and camera_tokens to Gaussian attributes
+-    G = gaussian_decoder(F_conditioned, camera_tokens)
+-    poses = pose_decoder(camera_tokens)
+-    
+-    # Decode conditioned SH coefficients
+-    C_ref = sh_decoder(F_conditioned, reference_image)
++    G = gaussian_decoder(F_conditioned)  # Predicts mu, q, s, alpha [G]
++    poses = pose_decoder(camera_tokens)  # Predicts camera poses {p_i} [G]
++    C_ref = sh_decoder(F_conditioned)  # Predicts SH coefficients C_ref [G]
+     
+     return G, C_ref, poses
+@@ -121,7 +115,7 @@
+     Selects N views with sufficient overlap for training.
+     """
+-    # Construct matrices S (overlap) and R (scale ratio)
+-    S = compute_overlap_matrix(images, sfm_points)
+-    R = compute_scale_matrix(images, sfm_points)
++    # Construct matrices S (overlap ratio) and R (scale ratio) from SfM points
++    S = compute_overlap_matrix(images, sfm_points)  # R^{NxN} [G]
++    R = compute_scale_matrix(images, sfm_points)    # R^{NxN} [G]
+     
+     # Valid mask
+@@ -132,7 +126,7 @@
+     
+     if not C:
+-        return list(range(N)) # Fallback
++        return list(range(N))  # Fallback [G]
+         
+-    # Initialize queue
++    # Initialize queue with uniform sample from C
+     import random
+     start_node = random.choice(C)
+@@ -159,5 +153,5 @@
+     rendered_images = []
+     for ref_img in reference_images_batch:
+-        C_ref_m = sh_decoder_from_ref(ref_img) # Extract conditioned SH for this ref
++        C_ref_m = sh_decoder_from_ref(ref_img)  # Extract conditioned SH for this ref [G]
+         # Render using geometry G, conditioned SH C_ref_m, and poses
+         I_hat = tile_based_rasterization(G, C_ref_m, poses)
+@@ -165,5 +159,5 @@
+         
+     # Photometric loss
+-    L_rgb = 0
++    L_rgb = 0.0
+     for I_hat, I_gt in zip(rendered_images, reference_images_batch):
+         L_rgb += lambda_2 * mse_loss(I_hat, I_gt)
+@@ -172,5 +166,5 @@
+         
+     # Pose distillation loss
+-    L_pose = pose_distillation_loss(poses)
++    L_pose = pose_distillation_loss(poses)  # Regularization loss [G]
+     
+     L_total = L_rgb + lambda_1 * L_pose
+@@ -181,5 +175,5 @@
+ *   $\lambda_1 = 10$ (pose loss weight)
+ *   $\lambda_2 = 1.0$ (MSE loss weight)
+-*   $\lambda_3 = 0.05$ (SSIM loss weight)
++*   $\lambda_3 = 0.05$ (SSIM loss weight) [S1]
+ *   $\lambda_4 = 0.05$ (LPIPS loss weight) [S1]
+ 
+@@ -190,5 +184,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Single feedforward pass, significantly faster than optimization-based methods (e.g., NeRF-W, GS-W) which require per-scene optimization [S1].
+-*   **Memory Complexity:** Depends on the number of Gaussians $G$ and the feature dimensions of the transformer backbone. Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Measured Performance:**
+     *   On MegaScenes with 12 views: PSNR 19.20, SSIM 0.683, LPIPS 0.210 [S1].
+@@ -196,6 +190,6 @@
+ *   **Strengths:** Handles sparse, unposed, in-the-wild images; decouples geometry from appearance to handle inconsistent photometric conditions; enables appearance editing [S1].
+ *   **Limitations:** Requires a reference image for appearance conditioning; performance depends on the quality of SfM points for view sampling [S1].
+-*   **When to use:** When rapid novel-view synthesis is required for scenes with varying lighting/weather and camera poses are unknown.
+-*   **When not to use:** When dense, posed input is available and optimization-based methods are feasible for higher quality; when appearance conditioning is not required.
++*   **When to use:** Not given in the sources.
++*   **When not to use:** Not given in the sources.
+ 
+ ## Background

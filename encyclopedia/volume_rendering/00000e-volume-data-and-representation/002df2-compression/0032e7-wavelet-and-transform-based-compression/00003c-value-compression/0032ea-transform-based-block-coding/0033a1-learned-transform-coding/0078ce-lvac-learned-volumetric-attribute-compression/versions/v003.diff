@@ -1,0 +1,150 @@
+--- v002.md
++++ v003.md
+@@ -25,6 +25,6 @@
+ **Numbered Steps:**
+ 
+-1.  **Tree Construction:** Partition the bounding box of the point cloud into cube blocks hierarchically using a binary tree. The root is level 0; leaves are at level $L$. Split axis is determined by $\ell \mod 3$ [S1].
+-2.  **Learnable Coefficients Initialization:** Initialize learnable transform coefficients $V$ for the tree nodes. These coefficients are optimized end-to-end rather than computed via a fixed analysis transform [S1].
++1.  **Tree Construction:** Partition the bounding box of the point cloud into cube blocks hierarchically using a binary tree [S1]. The root is level 0; leaves are at level $L$ [S1]. Split axis is determined by $\ell \mod 3$ [S1].
++2.  **Learnable Coefficients Initialization:** Initialize learnable transform coefficients $V$ for the tree nodes [S1]. These coefficients are optimized end-to-end rather than computed via a fixed analysis transform [S1].
+ 3.  **Orthonormalization:** Ensure coefficients $V$ are orthonormalized prior to quantization to prevent quantization error accumulation across channels [S1].
+ 4.  **Quantization Proxy:**
+@@ -34,6 +34,6 @@
+     *   Actual Quantization (for bitstream): $\hat{U} = \lfloor U \rceil$ (rounding to nearest integer) [S1].
+ 5.  **De-orthonormalization:** De-orthonormalize the quantized coefficients to prepare for synthesis [S1].
+-6.  **Synthesis Transform:** Reconstruct the quantized latent vectors $\hat{Z}$ using the linear synthesis matrix $T_s = T_a^{-1}$: $\hat{Z} = T_s \hat{V}$, where $\hat{V}$ is derived from $\hat{U}$ via $\hat{V} = T_s S \hat{U} \Delta$ (conceptually, the pipeline applies $T_s$ to the quantized and scaled coefficients) [S1].
+-7.  **CBN Query:** For a query point $x$, identify the block $B_n(x)$ at level $L$ by traversing the binary tree. Compute the reconstructed attribute $\hat{y} = f_\theta(x - n; \hat{z}_n)$, where $n$ is the block offset [S1].
++6.  **Synthesis Transform:** Reconstruct the quantized latent vectors $\hat{Z}$ by transforming $\hat{U}$ through $\Delta$, $S$, and $T_s$ in sequence: $\hat{Z} = T_s S \hat{U} \Delta$, where $T_s = T_a^{-1}$ is the linear synthesis matrix [S1].
++7.  **CBN Query:** For a query point $x$, identify the block $B_n(x)$ at level $L$ by traversing the binary tree [S1]. Compute the reconstructed attribute $\hat{y} = f_\theta(x - n; \hat{z}_n)$, where $n$ is the block offset [S1].
+ 8.  **Rate Estimation:** Compute the rate proxy $R(U)$ using the entropy model CDFs:
+     $$ R(U) = -\sum_{m,c} \log_2 p_{\phi_{\ell,c}}(u_{m,c}) $$
+@@ -63,5 +63,5 @@
+         self.tree_depth = tree_depth
+         
+-        # CBN: Two-layer MLP y = sigma(b3 + W3*sigma(bH + WH*[x, z]))
++        # CBN: Two-layer MLP y = sigma(b3 + W3 * sigma(bH + WH * [x, z])) [S1]
+         self.cbn = nn.Sequential(
+             nn.Linear(3 + latent_dim, hidden_units),
+@@ -70,35 +70,40 @@
+         )
+         
+-        # Learnable transform coefficients V
++        # Learnable transform coefficients V [S1]
+         self.V = nn.Parameter(torch.randn(num_blocks, latent_dim))
+         
+-        # Quantizer step sizes per channel
++        # Quantizer step sizes per channel [S1]
+         self.step_sizes = nn.Parameter(torch.ones(latent_dim))
+         
+-        # Entropy model parameters (simplified per channel)
++        # Entropy model parameters phi (simplified) [S1]
+         self.entropy_params = nn.Parameter(torch.randn(latent_dim))
+         
+-        # Synthesis transform matrix T_s (fixed, geometry-dependent)
+-        # In practice, this is constructed from the binary tree topology.
+-        self.T_s = torch.eye(num_blocks) # Placeholder for fixed linear operator
++        # Scaling factor S [S1]
++        self.S = nn.Parameter(torch.ones(latent_dim))
++        
++        # T_s is a fixed linear operator derived from the binary tree topology (synthesis transform T_s = T_a^{-1}) [S1]
++        self.T_s = torch.eye(num_blocks)
+ 
+     def orthonormalize(self, V):
+-        # Gram-Schmidt or QR decomposition to ensure orthonormality across channels
+-        # Simplified: normalize each channel independently for demonstration
+-        return V / (torch.norm(V, dim=1, keepdim=True) + 1e-8)
++        # Orthonormalize coefficients prior to quantization to prevent error accumulation [S1]
++        # Sources do not specify the exact linear algebra routine; standard QR decomposition is used [G].
++        Q, R = torch.linalg.qr(V)
++        return Q
++
++    def de_orthonormalize(self, V):
++        # De-orthonormalize after quantization [S1]
++        # Sources do not specify the exact inverse routine; standard QR inverse is used [G].
++        return V @ torch.linalg.inv(torch.linalg.qr(V)[1])
+ 
+     def quantize_proxy(self, U):
+-        # Differentiable proxy: Q(U) = U + W, W ~ Uniform(-0.5, 0.5)
++        # Differentiable proxy: Q(U) = U + W, W ~ Uniform(-0.5, 0.5) [S1]
+         W = torch.rand_like(U) - 0.5
+         return U + W
+ 
+     def entropy_rate(self, U):
+-        # Rate proxy using CDF difference
+-        # p(u) = CDF(u+0.5) - CDF(u-0.5)
+-        # Using a simple Gaussian CDF approximation for the proxy
+-        mean = 0.0
+-        std = 1.0
+-        cdf_plus = torch.sigmoid((U + 0.5 - mean) / std)
+-        cdf_minus = torch.sigmoid((U - 0.5 - mean) / std)
++        # Rate proxy using CDF difference [S1]
++        # Neural CDF parameters phi_{l,c} are not given in sources; using a standard Gaussian CDF proxy [G].
++        cdf_plus = torch.sigmoid(U + 0.5)
++        cdf_minus = torch.sigmoid(U - 0.5)
+         p = cdf_plus - cdf_minus
+         p = torch.clamp(p, min=1e-7)
+@@ -106,35 +111,36 @@
+ 
+     def forward(self, points, attributes, lambda_param):
+-        # 1. Normalize and apply step sizes
+-        V_tilde = self.orthonormalize(self.V)
++        # 1. Orthonormalize V [S1]
++        V_ortho = self.orthonormalize(self.V)
++        # 2. Normalize: V_tilde = S^{-1} V [S1]
++        V_tilde = V_ortho / self.S
++        # 3. Apply step sizes: U = V_tilde * Delta^{-1} [S1]
+         U = V_tilde / self.step_sizes
+-        # 2. Differentiable quantization
++        # 4. Differentiable quantization proxy [S1]
+         U_quant = self.quantize_proxy(U)
+-        # 3. De-orthonormalize and scale back to get V_hat proxy
+-        V_hat_proxy = U_quant * self.step_sizes
+-        # 4. Synthesis transform
+-        Z_hat = torch.matmul(self.T_s, V_hat_proxy.t()).t()
+-        # 5. CBN reconstruction (simplified batch query)
+-        # Assume points are already grouped by block or we query a representative point per block
+-        # For loss computation, we query at target level L
++        # 5. De-orthonormalize and scale back: V_hat = S * U_quant * Delta [S1]
++        V_hat = self.S * U_quant * self.step_sizes
++        # 6. Synthesis transform: Z_hat = T_s * V_hat [S1]
++        Z_hat = torch.matmul(self.T_s, V_hat.t()).t()
++        # 7. CBN reconstruction [S1]
+         input_vec = torch.cat([points, Z_hat], dim=1)
+         Y_hat = self.cbn(input_vec)
+-        # 6. Distortion
++        # 8. Distortion D [S1]
+         D = torch.mean((Y_hat - attributes) ** 2)
+-        # 7. Rate
++        # 9. Rate R [S1]
+         R = self.entropy_rate(U)
+-        # 8. Loss
++        # 10. Loss L = D + lambda * R [S1]
+         loss = D + lambda_param * R
+         return loss, D, R
+ 
+     def query(self, x_query, block_indices):
+-        # 1. Get quantized coefficients (from bitstream)
+-        # Standard decoding step: reconstruct V_hat from bitstream
+-        V_hat = self.get_quantized_coefficients_from_bitstream() # Standard decoding step
+-        # 2. Synthesis
++        # Decode quantized coefficients from bitstream [S1]
++        # Sources do not specify bitstream decoding routine; assume V_hat is provided [G].
++        V_hat = torch.zeros_like(self.V)
++        # Synthesis transform [S1]
+         Z_hat = torch.matmul(self.T_s, V_hat.t()).t()
+-        # 3. Gather latents for query points
++        # Gather latents for query points [S1]
+         z_n = Z_hat[block_indices]
+-        # 4. CBN query
++        # CBN query [S1]
+         input_vec = torch.cat([x_query, z_n], dim=1)
+         return self.cbn(input_vec)
+@@ -162,6 +168,6 @@
+ **Edge Cases and Pitfalls:**
+ *   **Quantization Error Accumulation:** Quantization errors in latents can map into large quantization errors in reconstructions if orthonormalization is not applied before quantization and de-orthonormalization after [S1].
+-*   **Non-differentiability:** Quantization and entropy coding are non-differentiable. Differentiable proxies (e.g., adding uniform noise for quantization, CDF-based rate estimation) must be used during training [S1].
+-*   **Geometry Dependency:** The transform $T_s$ is a fixed function of the geometry. Changes in geometry require updates to the transform matrices [S1].
++*   **Non-differentiability:** Quantization and entropy coding are non-differentiable [S1]. Differentiable proxies (e.g., adding uniform noise for quantization, CDF-based rate estimation) must be used during training [S1].
++*   **Geometry Dependency:** The transform $T_s$ is a fixed function of the geometry [S1]. Changes in geometry require updates to the transform matrices [S1].
+ 
+ ## Subtopics

@@ -1,0 +1,275 @@
+--- v018.md
++++ v019.md
+@@ -10,13 +10,13 @@
+ 
+ ### Inputs and Outputs
+-*   **Input:** A set of $N$ 3D Gaussians, each defined by a centroid $\mu \in \mathbb{R}^3$, a scale $s \in \mathbb{R}^3$, a rotation $q \in \mathbb{R}^4$ (quaternion), an opacity $\alpha \in \mathbb{R}$, and spherical harmonic (SH) coefficients for color.
+-*   **Output:** A 2D image with color and alpha channels, composited via front-to-back alpha blending.
++*   **Input:** A set of $N$ 3D Gaussians, each defined by a centroid $\mu \in \mathbb{R}^3$, a scale $s \in \mathbb{R}^3$, a rotation $q \in \mathbb{R}^4$ (quaternion), an opacity $\alpha \in \mathbb{R}$, and spherical harmonic (SH) coefficients for color [S1, S6, unofficial].
++*   **Output:** A 2D image with color and alpha channels, composited via front-to-back alpha blending [S1, unofficial].
+ 
+ ### Data Structures
+ 
+ **CPU Side:**
+-1.  **Splat Data:** Arrays of centroid, scale, rotation, opacity, and SH coefficients.
++1.  **Splat Data:** Arrays of centroid, scale, rotation, opacity, and SH coefficients [S6, unofficial].
+ 2.  **Sort Entries:** A struct `SplatSortEntry` containing `cameraZ` (float, 4 bytes) and `splatIndex` (size_t, 8 bytes) [S1, unofficial].
+-3.  **Instance Index VBO:** A dynamic write-only vertex buffer of size $N \times 4$ bytes (or $N \times 8$ bytes depending on implementation, typically storing indices $0 \dots N-1$) [S2, unofficial].
++3.  **Instance Index VBO:** A dynamic write-only vertex buffer of size $N \times 4$ bytes storing indices $0 \dots N-1$ [S2, unofficial].
+ 
+ **GPU Side:**
+@@ -25,5 +25,5 @@
+     *   `splatPositionScale`: Layout `xyz` = center position (model space), `w` = billboard half-extent/scale [S5, S6, unofficial].
+     *   `splatColorOpacity`: Layout `rgb` = SH0 color (linear), `a` = straight opacity [S5, S6, unofficial].
+-    *   For SH1 or higher, additional TBOs store coefficients. SH0 requires ~28 bytes/splat in RGBA16F textures (~14 MB VRAM for 500k splats) [S5, unofficial].
++    *   For SH1 or higher, additional TBOs store coefficients [S2, unofficial].
+ 3.  **Per-Instance VBO:** Contains the sorted indices of the splats to be drawn [S2, unofficial].
+ 
+@@ -36,5 +36,5 @@
+     *   Compute axis-aligned bounding boxes (AABB) in image space using the projected mean, 2D covariance, and a sigma multiplier (typically 3.0) [S4, unofficial].
+     *   Cull Gaussians outside the image bounds and near/far planes (with a FOV margin ratio of 0.3) [S4, unofficial].
+-    *   Filter out Gaussians with opacity below a threshold (e.g., 0.01 or 0.05) [S4, unofficial].
++    *   Filter out Gaussians with opacity below a threshold (e.g., 0.05) [S1, S4, unofficial].
+ 
+ 2.  **CPU Depth Sorting:**
+@@ -56,22 +56,95 @@
+     *   If $N > 65535$ (16-bit index limit), split into multiple batches [S5, unofficial].
+ 
++### Pseudocode
++
++```python
++import math
++
++def render_cpu_sorted_instanced(gaussians, view_matrix, proj_matrix, viewport_width, viewport_height):
++    visible_splats = []
++    for i, g in enumerate(gaussians):
++        # 1. Transform to camera space
++        pos_cam = transform_point(view_matrix, g.mean)
++        z_cam = pos_cam[2]
++        if z_cam > 0: continue  # Behind camera
++
++        # 2. Project to NDC and screen space
++        pos_clip = transform_point(proj_matrix, pos_cam)
++        pos_ndc = (pos_clip[0] / pos_clip[3], pos_clip[1] / pos_clip[3])
++        u_mean = pos_ndc[0] * (viewport_width / 2) + (viewport_width / 2)
++        v_mean = pos_ndc[1] * (viewport_height / 2) + (viewport_height / 2)
++        if not (0 <= u_mean < viewport_width and 0 <= v_mean < viewport_height): continue
++
++        # 3. Compute 2D covariance and eigenvalues [S1, unofficial]
++        cov_2d = compute_cov_2d(g, view_matrix, proj_matrix)
++        a = cov_2d[0][0] + 0.3
++        b = cov_2d[1][0]
++        d = cov_2d[1][1] + 0.3
++        det = a * d - b * b
++        mid = 0.5 * (a + d)
++        rad = math.sqrt(max(mid * mid - det, 0.0))
++        lambda1 = max(mid + rad, 0.01)
++        lambda2 = max(mid - rad, 0.01)
++
++        # 4. Compute radius and bounding box [S1, unofficial]
++        radius = 3.0 * math.sqrt(max(lambda1, lambda2))
++        u_min, u_max = int(u_mean - radius), int(u_mean + radius)
++        v_min, v_max = int(v_mean - radius), int(v_mean + radius)
++        if u_max < 0 or u_min >= viewport_width or v_max < 0 or v_min >= viewport_height: continue
++
++        # 5. Filter by opacity [S1, S4, unofficial]
++        if g.opacity < 0.05: continue
++
++        visible_splats.append({'index': i, 'z_cam': z_cam, 'u_mean': u_mean, 'v_mean': v_mean, 'data': g})
++
++    # 6. Sort back-to-front (increasing camera Z) [S1, unofficial]
++    visible_splats.sort(key=lambda x: x['z_cam'])
++
++    # 7. Upload to GPU textures and instance buffer [S2, S5, unofficial]
++    upload_to_tbo(visible_splats)
++    build_instance_vbo(visible_splats)
++
++    # 8. Issue draw calls [S1, S5, unofficial]
++    composite_image()
++    return visible_splats
++
++def transform_point(M, p):
++    return [M[0][0]*p[0] + M[0][1]*p[1] + M[0][2]*p[2] + M[0][3],
++            M[1][0]*p[0] + M[1][1]*p[1] + M[1][2]*p[2] + M[1][3],
++            M[2][0]*p[0] + M[2][1]*p[1] + M[2][2]*p[2] + M[2][3],
++            M[3][0]*p[0] + M[3][1]*p[1] + M[3][2]*p[2] + M[3][3]]
++
++def compute_cov_2d(g, view_matrix, proj_matrix):
++    # Project 3D covariance to 2D screen space using Jacobian [S1, unofficial]
++    # Sigma_2D = J * M * Sigma_3D * (J * M)^T + epsilon * I
++    cov_3d = build_covariance_3d(g.scale, g.rotation)
++    # Jacobian J of projection, M is view matrix. Combined linear transform L = J @ M.
++    cov_2d = project_covariance_to_screen(cov_3d, view_matrix, proj_matrix)
++    return cov_2d
++
++def composite_image():
++    # Disable depth test, enable front-to-back alpha blending [S1, unofficial]
++    gl_disable(GL_DEPTH_TEST)
++    gl_enable(GL_BLEND)
++    gl_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
++    # Draw instanced quads [S1, unofficial]
++    gl_draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, len(visible_splats))
++```
++
+ ### Vertex Shader
+ 
+-The vertex shader computes the screen-space position and size of each splat.
++The vertex shader computes the screen-space position and size of each splat [S1, unofficial].
+ 
+ ```glsl
+-// Inputs
+ layout(location = 0) in vec2 quadCorner; // Unit quad: (-1,-1), (1,-1), (-1,1), (1,1)
+-layout(location = 1) in vec3 splatCentroid; // Instance data: centroid
+-layout(location = 2) in float opacity; // Instance data: opacity
+-layout(location = 3) in vec3 scale; // Instance data: scale
+-layout(location = 4) in vec4 rotation; // Instance data: rotation
+-
+-// Uniforms
++layout(location = 1) in vec3 splatCentroid;
++layout(location = 2) in float opacity;
++layout(location = 3) in vec3 scale;
++layout(location = 4) in vec4 rotation;
++
+ uniform mat4 view;
+ uniform mat4 projection;
+-uniform vec2 viewportSize; // (width, height) in pixels
+-
+-// Outputs to Fragment Shader
++uniform vec2 viewportSize;
++
+ out vec2 splatCoord;
+ out vec3 splatColor;
+@@ -79,47 +152,31 @@
+ 
+ void main() {
+-    // 1. Compute clip space position and camera space centroid
+     vec4 clip = projection * view * vec4(splatCentroid, 1.0);
+     vec3 centerCamera = vec3(view * vec4(splatCentroid, 1.0));
+     vec3 ndc = clip.xyz / clip.w;
+ 
+-    // 2. Build 3D covariance from scale and rotation
+-    // Sigma_3D = R * S * S^T * R^T
+-    mat3 cov3D = buildCovariance3D(scale, rotation);
+-
+-    // 3. Project 3D covariance to 2D screen space
+-    // Sigma_2D = J * M * Sigma_3D * (J * M)^T
+-    mat3 covariance2D = projectCovarianceToScreen(centerCamera, cov3D);
+-
+-    // 4. Extract 2x2 covariance components with jitter for stability
++    mat3 covariance2D = projectCovarianceToScreen(centerCamera, buildCovariance3D(scale, rotation));
+     float a = covariance2D[0][0] + 0.3;
+     float b = covariance2D[1][0];
+     float d = covariance2D[1][1] + 0.3;
+ 
+-    // 5. Closed-form eigen-decomposition of 2x2 covariance
+     float determinant = a * d - b * b;
+     float mid = 0.5 * (a + d);
+     float radius = sqrt(max(mid * mid - determinant, 0.0));
+-    float lam1 = max(mid + radius, 0.01); // Clamp min eigenvalue
++    float lam1 = max(mid + radius, 0.01);
+     float lam2 = max(mid - radius, 0.01);
+-    
+-    vec2 e1 = abs(b) > 0.00001 ? normalize(vec2(b, lam1 - a)) 
+-                               : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
++
++    vec2 e1 = abs(b) > 0.00001 ? normalize(vec2(b, lam1 - a)) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+     vec2 e2 = vec2(-e1.y, e1.x);
+ 
+-    // 6. Compute 3-sigma principal half-axes in pixels
+     vec2 b1 = 3.0 * sqrt(lam1) * e1;
+     vec2 b2 = 3.0 * sqrt(lam2) * e2;
+ 
+-    // 7. Compute vertex offset in NDC
+     vec2 deltaPixel = quadCorner.x * b1 + quadCorner.y * b2;
+     vec2 deltaNdc = deltaPixel / (viewportSize * 0.5);
+ 
+-    // 8. Set final position
+     gl_Position = vec4(ndc.xy + deltaNdc, ndc.z, 1.0);
+-
+-    // 9. Pass varying data to fragment shader
+     splatCoord = quadCorner;
+-    splatOpacity = 1.0 / (1.0 + exp(-opacity)); // Sigmoid activation
++    splatOpacity = 1.0 / (1.0 + exp(-opacity));
+     splatColor = evaluateSphericalHarmonics(centerCamera, splatCentroid);
+ }
+@@ -128,5 +185,5 @@
+ ### Fragment Shader
+ 
+-The fragment shader computes the Gaussian falloff and applies alpha blending.
++The fragment shader computes the Gaussian falloff and applies alpha blending [S1, unofficial].
+ 
+ ```glsl
+@@ -138,17 +195,8 @@
+ 
+ void main() {
+-    // 1. Compute power term: G(px, py) = exp(-4.5(px^2 + py^2))
+     float power = -4.5 * dot(splatCoord, splatCoord);
+-
+-    // 2. Discard if power is too low (corners/nearly transparent)
+-    if (power < -9.0) discard; // exp(-9) approx 0
+-
+-    // 3. Compute final alpha with clamping
++    if (power < -9.0) discard;
+     float alpha = min(0.99, splatOpacity * exp(power));
+-
+-    // 4. Discard if alpha is too low
+     if (alpha < 0.001) discard;
+-
+-    // 5. Output premultiplied color
+     FragColor = vec4(splatColor, alpha);
+ }
+@@ -177,39 +225,39 @@
+ 
+ ### [Tiled 2D Gaussian Splatting Rasterization](2061-tiled-2d-gaussian-splatting-rasterization.md)
+-Moves sorting and blending to the GPU using CUDA tiles for real-time performance.
++A GPU-optimized method that partitions the image into macro-tiles for parallel, memory-efficient alpha blending. It sets itself apart by moving sorting and blending entirely to the GPU, enabling real-time frame rates for training and inference. Choose it when hardware supports CUDA and high-frequency updates are required.
+ 
+ ### [Gaussian Splat Rendering (Screen-Space Quad)](2075-gaussian-splat-rendering-screen-space-quad.md)
+-A display-only technique focusing on CPU-side sorting for client-side visualization.
++A display-only technique that projects Gaussians into 2D quads, sorts them by depth, and renders them with instanced drawing. It sets itself apart by relying on explicit per-splat CPU sorting rather than tile-based accumulation. Choose it for client-side visualization without neural network inference.
+ 
+ ### [Depth-First Splat Sorting](2850-depth-first-splat-sorting.md)
+-Optimizes sorting by only sorting visible splats before expansion.
++A preprocessing step that sorts visible Gaussian splats by camera-space depth before expanding them into per-tile fragments. It sets itself apart by reducing the sorting overhead by a factor of 1.5 to 4 compared to sorting all fragments. Choose it to optimize large scenes where fragment count exceeds splat count.
+ 
+ ### [Splatapult Gaussian Splat Renderer](6749-splatapult-gaussian-splat-renderer.md)
+-Supports VR and mobile with configurable CPU/GPU sorting backends.
++A renderer supporting VR, camera navigation, and optional SH rendering with configurable CPU/GPU sorting backends. It sets itself apart by supporting both desktop and mobile XR environments with sRGB framebuffer conversion. Choose it for cross-platform XR deployment.
+ 
+ ### [SortFree Weighting](8006-sortfree-weighting.md)
+-Eliminates sorting by using commutative weighted-sum blending.
++An Order-Independent Transparency approximation that replaces non-commutative alpha blending with a commutative weighted-sum scheme. It sets itself apart by using fixed analytical depth falloff rather than neural networks [G]. Choose it when strict physical accuracy is traded for rendering efficiency and temporal stability.
+ 
+ ### [Unity Mobile Implementation](9536-unity-mobile-implementation.md)
+-Optimized for Unity engine with warped mesh rigging.
++An implementation optimized for mobile devices within the Unity engine using a warped mesh for rigging and standard alpha blending. It sets itself apart by prioritizing maximum compatibility with Unity's standard rendering pipeline. Choose it for Unity-based mobile avatar rendering.
+ 
+ ### [CPU-based Gaussian Splatting Thumbnailer](14038-cpu-based-gaussian-splatting-thumbnailer.md)
+-Pure CPU renderer for fast thumbnail generation.
++A pure CPU pipeline optimized for speed via JIT compilation to generate low-resolution previews. It sets itself apart by excluding rotation data, using approximate blending, and processing a fixed opacity-filtered budget. Choose it for fast thumbnail generation.
+ 
+ ### [Support Guard](17686-support-guard.md)
+-Fault-mitigation technique clamping parameters to prevent SEU-induced corruption.
++A fault-mitigation technique that clamps primitive parameters to the valid range observed during training to prevent SEU-induced corruption. It sets itself apart by operating as a pure per-primitive clamp with zero additional memory overhead. Choose it for spaceborne, robotic, or clustered hardware where reliability is critical.
+ 
+ ### [SimpleRenderer](19069-simplerenderer.md)
+-CPU-based painter's algorithm for debugging.
++A CPU-based renderer that projects Gaussians into elliptical splats and composites them using a painter's algorithm. It sets itself apart by performing all projection, sorting, and rasterization on the CPU using standard array operations. Choose it for debugging or environments lacking specialized graphics hardware.
+ 
+ ## Operating characteristics
+ 
+-*   **Time Complexity:** Sorting is $O(N \log N)$ on the CPU. Rendering is $O(N)$ for the draw call, but fragment shader work is proportional to the number of splats covering each pixel.
+-*   **Memory Complexity:** $O(N)$ for splat data. Textures require ~28 bytes/splat for SH0 [S5, unofficial].
++*   **Time Complexity:** Sorting is $O(N)$ using radix sort on the CPU [S5, unofficial]. Rendering is $O(N)$ for the draw call, but fragment shader work is proportional to the number of splats covering each pixel [G].
++*   **Memory Complexity:** $O(N)$ for splat data, requiring ~28 bytes/splat for SH0 in RGBA16F textures (~14 MB VRAM for 500k splats) [S5, unofficial].
+ *   **Performance:** CPU radix sort of ~500k depth keys takes a few milliseconds on a worker thread [S5, unofficial]. Mobile performance can reach up to 127 FPS on modern GPUs with SH0 and OIT [S5, unofficial].
+-*   **Strengths:** Simple implementation, works on hardware without compute shaders (e.g., older mobile/web), stable with standard alpha blending.
+-*   **Limitations:** CPU sorting becomes a bottleneck for very large scenes (>1M splats) or frequent camera movement. Less efficient than GPU-tiled approaches [S1, unofficial].
+-*   **When to Use:** Mid-range mobile, web, or environments lacking GPU compute support.
+-*   **When Not to Use:** Large-scale scenes requiring real-time training or high-frequency updates where GPU sorting is necessary.
++*   **Strengths:** Simple implementation, works on hardware without compute shaders (e.g., older mobile/web), stable with standard alpha blending [S5, unofficial].
++*   **Limitations:** CPU sorting becomes a bottleneck for very large scenes (>1M splats) or frequent camera movement, and is less efficient than GPU-tiled approaches [S1, unofficial].
++*   **When to Use:** Mid-range mobile, web, or environments lacking GPU compute support [S5, unofficial].
++*   **When Not to Use:** Large-scale scenes requiring real-time training or high-frequency updates where GPU sorting is necessary [S1, unofficial].
+ 
+ ## Background

@@ -1,0 +1,274 @@
+--- v018.md
++++ v019.md
+@@ -4,128 +4,170 @@
+ 
+ ## Overview
+-Compaction of Update Information is a GPU-based technique that reduces memory bandwidth and CPU parsing costs by removing duplicate node references from per-ray traversal lists before transferring them to the CPU [S1][S2, unofficial]. It exploits spatial coherence between neighboring rays to avoid expensive global sorting and stream reduction, distinguishing it from general data compression [Compression](4-compression.md) and from static storage structures like [SparseGrid](904-sparsegrid.md) or [Hash Grids](936-hash-grids.md) by operating on the dynamic feedback loop of node updates [S1][S2, unofficial].
++Compaction of Update Information is a GPU-based technique to reduce the set of node references sent to the CPU by exploiting spatial coherence between neighboring rays, thereby avoiding expensive sorting and stream reduction operations [S1][S2, unofficial]. It reduces the bandwidth of node information transferred from GPU to CPU by removing duplicate node references using a selection mask and HistoPyramids [S1][S2, unofficial]. Unlike sibling methods that focus on static storage or pointer compression, this method specifically addresses the dynamic feedback loop in ray-guided streaming [S2, unofficial], where the CPU must know which nodes to load or update based on the current frame's rendering [S1].
+ 
+ ## How it works
+-The method reduces the set of node indices referenced by neighboring rays by comparing lists locally and using HistoPyramids for reduction [S1][S2, unofficial].
++**Inputs:** Node-list textures containing indices of nodes traversed by rays in the current frame; pixel coordinates of the rays.
++**Outputs:** A compacted node index texture containing unique node references and their corresponding ray pixel positions; a bitmask indicating validity.
+ 
+-### Inputs and Outputs
+-- **Input**: Per-ray node lists generated during traversal, stored in node-list textures, where each list contains node indices and subdivision tags [S2, unofficial].
+-- **Output**: A compacted RGBA32 texture containing unique node indices and ray pixel positions, transferred to the CPU [S1][S2, unofficial].
++**Data Structures:**
++1.  **Node-List Textures:** A set of render targets (MRTs). Each texture provides room for four encountered nodes (one per channel: R, G, B, A) and their respective subdivision tags [S2, unofficial].
++    *   **Layout:** Each node entry is packed into a 32-bit component.
++    *   **Bit Packing:** 30 bits for the node index, 1 bit for the subdivision tag (indicating if the node needs subdivision or timestamp reset), and 1 unused bit [S2, unofficial].
++    *   **Count:** Typically 7 node-list textures are used, allowing a 28-node output per ray ($7 \times 4$) [S2, unofficial].
++2.  **Selection Mask:** A texture where the $i$-th bit in an output pixel indicates if the $i$-th element in the underlying node-list texture should be kept [S1][S2, unofficial].
++3.  **Final Compacted Texture:** A single RGBA32 texture storing indices of four nodes per pixel [S1][S2, unofficial].
++    *   **Layout:** Each pixel contains a ray pixel-position and a bitmask [S2, unofficial].
++    *   **Bit Packing:** The pixel position is encoded in the remaining 20 bits of the 32-bit word (assuming 12 node entries per list in the GigaVoxels context, or adapted for the specific node-list size) to allow index recovery after rearrangement [S1][S2, unofficial]. The bitmask indicates which of the four channels contain valid node indices [S1].
+ 
+-### Data Structures
+-1. **Node-List Textures**:
+-   - Format: `RGBA32` (or multiple render targets) [S2, unofficial].
+-   - Layout: Each pixel (representing a ray) stores up to 4 nodes (one per channel) [S2, unofficial].
+-   - Node Entry: 32 bits per node. Bits 0-29: Node index (30 bits). Bit 30: Subdivision tag (1 bit, indicates if the node needs subdivision or timestamp reset). Bit 31: Unused [S2, unofficial].
+-   - Capacity: Using 7 node-list textures allows for $7 \times 4 = 28$ node outputs per ray [S2, unofficial].
+-2. **Selection Mask**:
+-   - Format: Texture where each pixel contains a bitmask [S1][S2, unofficial].
+-   - Layout: The $i$-th bit indicates whether the $i$-th element in the underlying node-list texture should be kept [S1][S2, unofficial].
+-3. **Compacted Texture**:
+-   - Format: Single `RGBA32` texture [S1][S2, unofficial].
+-   - Layout: Each pixel stores ray pixel position (encoded in 20 bits), a bitmask for node selection, and node indices (up to 4 nodes per pixel, packed into RGBA channels) [S1][S2, unofficial].
++**Algorithm Steps:**
+ 
+-### Steps
+-1. **Render Feedback Collection**:
+-   - During traversal, if a node is required (present in pool or terminal), its index and subdivision tag are added to the per-ray node list in the node-list textures [S2, unofficial].
+-   - Reserve the first render target for output color; use remaining buffers as node-list textures [S2, unofficial].
+-2. **Selection Mask Generation (Local Comparison)**:
+-   - Compare the center ray's node list against surrounding rays' lists in a 2D pattern [S1][S2, unofficial].
+-   - For each element $i$ in the center list, compare it against elements $(i-1)$, $i$, and $(i+1)$ of the neighboring lists [S1][S2, unofficial].
+-   - **Rule**: Keep the element in the center list only if it does *not* appear in the compared neighboring elements [S1][S2, unofficial].
+-   - This approximate comparison is conservative and may induce "false positives" (keeping duplicates that could have been removed), but avoids expensive global checks [S1][S2, unofficial].
+-   - Output: A selection mask where the $i$-th bit is 1 if the $i$-th node is kept, 0 otherwise [S1][S2, unofficial].
+-3. **Reduction via HistoPyramids**:
+-   - Apply HistoPyramids [ZTTS06] to the selection mask [S1][S2, unofficial].
+-   - HistoPyramids is a prefix-sum scan and binary search algorithm optimized for 2D locality and GPU texture units [S1][S2, unofficial].
+-   - This step reduces the bitmask to identify the actual indices of the kept nodes [S2, unofficial].
+-4. **Recovery and Packing**:
+-   - Recover the actual node indices using the bitmask and the original node-list data [S2, unofficial].
+-   - **Pixel Position Encoding**: To allow the CPU to recover the original ray position (which is lost during rearrangement), encode the ray's pixel position in the remaining 20 bits of the 32-bit word [S1][S2, unofficial].
+-   - Pack the compacted node indices into a single `RGBA32` texture [S2, unofficial]. Each pixel stores up to 4 node indices [S1][S2, unofficial].
+-   - If the number of unique nodes exceeds the capacity (e.g., >4 nodes per pixel), postpone the requests to the next frame [S1][S2, unofficial].
++1.  **Render Feedback:** During ray traversal, if the required level-of-detail is present, traverse the mipmapped brick. If the data is missing or the node is terminal, add the node index to the node-list textures [S2, unofficial]. Reserve the first render target for output color; use remaining buffers as node-list textures [S2, unofficial].
+ 
+-### Pseudocode
++2.  **Selection Mask Generation (Pass 1):**
++    *   Derive a selection mask where the $i$-th bit indicates if the $i$-th element in the list should be kept [S1][S2, unofficial].
++    *   Perform local comparison using a 2D pattern: compare the center list against surrounding lists [S1][S2, unofficial].
++    *   Keep an entry only if it does not appear in the surrounding lists [S1][S2, unofficial].
++    *   **Optimization:** To avoid costly full-list comparisons, test the $i$-th list element only against the $(i-1)$-th, $i$-th, and $(i+1)$-th elements of neighboring lists [S1][S2, unofficial]. This is an approximate comparison that may induce "false positives" (keeping a duplicate) but remains conservative (never discarding a unique node) [S1][S2, unofficial].
++
++3.  **Reduction via HistoPyramids:**
++    *   Use HistoPyramids [ZTTS06] to reduce the selection mask [S1][S2, unofficial].
++    *   HistoPyramids are a special case of the prefix-sum scan and binary search algorithm, optimized for 2D locality and GPU texture processing units [S1][S2, unofficial].
++    *   This step compresses the bitmask, identifying the actual number of unique nodes per pixel [S2, unofficial].
++
++4.  **Recovery and Packing:**
++    *   Recover actual corresponding node indices in the final step [S2, unofficial].
++    *   Encode the pixel position of the ray in the remaining bits of the 32-bit word (e.g., 20 bits if 12 node entries are assumed, or adapted for the specific layout) [S1][S2, unofficial]. This is critical because the rearrangement process during reduction loses the original pixel position [S1].
++    *   Create a compact node index texture from the bitmask and position, typically storing indices of four nodes in a single RGBA32 texture [S2, unofficial].
++    *   If the bitmask exceeds the limit of four nodes per RGBA32 pixel, postpone requests to the next frame [S1][S2, unofficial].
++
++**Pseudocode:**
++
+ ```python
+-def collect_feedback(ray_id, node_index, subdivision_tag, node_list_textures, counts):
+-    if ray_id not in counts:
+-        counts[ray_id] = 0
+-    # Pack: 30 bits for index, 1 bit for tag at bit 30
+-    packed = (node_index & 0x3FFFFFFF) | (subdivision_tag << 30)
+-    channel = counts[ray_id] % 4
+-    node_list_textures[ray_id][channel] = packed
+-    counts[ray_id] += 1
++# Step 1: Render Feedback (GPU Shader)
++def render_feedback(node_list_textures, color_target, ray_data):
++    # node_list_textures: Array of 7 RGBA32 textures
++    # color_target: First render target
++    for each ray in ray_data:
++        node_index = traverse_volume(ray)
++        if node_index is needed:
++            # Pack node_index (30 bits) and subdivision_tag (1 bit)
++            packed_node = (node_index << 1) | subdivision_tag
++            # Store in available slot in node_list_textures
++            store_in_node_list(node_list_textures, ray.pixel_id, packed_node)
++        else:
++            render_color(color_target, ray)
+ 
+-def generate_selection_mask(center_list, neighbor_lists):
+-    mask = 0
+-    for i in range(len(center_list)):
+-        center_node = center_list[i]
+-        is_kept = True
+-        for neighbor_list in neighbor_lists:
+-            for offset in (-1, 0, 1):
+-                neighbor_idx = i + offset
+-                if 0 <= neighbor_idx < len(neighbor_list):
+-                    if center_node == neighbor_list[neighbor_idx]:
+-                        is_kept = False
+-                        break
+-            if not is_kept:
+-                break
+-        if is_kept:
+-            mask |= (1 << i)
+-    return mask
++# Step 2: Selection Mask Generation (GPU Shader)
++def generate_selection_mask(node_list_textures, selection_mask):
++    for each pixel (x, y) in selection_mask:
++        center_list = get_node_list(node_list_textures, x, y)
++        surrounding_lists = get_neighbor_node_lists(node_list_textures, x, y)
++        
++        for i in range(len(center_list)):
++            center_node = center_list[i]
++            if center_node is empty:
++                set_bit(selection_mask, x, y, i, 0)
++                continue
++            
++            # Approximate comparison: check against neighbors at i-1, i, i+1
++            is_duplicate = False
++            for neighbor_list in surrounding_lists:
++                for offset in [-1, 0, 1]:
++                    neighbor_idx = i + offset
++                    if 0 <= neighbor_idx < len(neighbor_list):
++                        neighbor_node = neighbor_list[neighbor_idx]
++                        if neighbor_node == center_node:
++                            is_duplicate = True
++                            break
++                if is_duplicate:
++                    break
++            
++            # Keep if NOT duplicate (conservative: false positives are kept, false negatives are avoided)
++            if not is_duplicate:
++                set_bit(selection_mask, x, y, i, 1)
++            else:
++                set_bit(selection_mask, x, y, i, 0)
+ 
+-def histo_pyramid_scan(mask):
+-    # Standard prefix-sum scan to extract indices from bitmask [G]
+-    indices = []
+-    for i in range(mask.bit_length()):
+-        if (mask >> i) & 1:
+-            indices.append(i)
+-    return indices
++# Step 3: Reduction via HistoPyramids (GPU Kernel)
++def reduce_selection_mask(selection_mask, compacted_texture):
++    # HistoPyramid reduction to count and compact bits
++    # This step is highly optimized and relies on GPU texture units
++    # It produces a bitmask and the count of valid nodes per pixel
++    
++    for each pixel (x, y) in compacted_texture:
++        mask = get_selection_mask_bits(selection_mask, x, y)
++        valid_nodes = []
++        
++        # Iterate through the mask to collect valid nodes
++        for i in range(32): # Assuming 32 entries max per pixel across all lists
++            if get_bit(mask, i):
++                node = get_node_from_list(node_list_textures, x, y, i)
++                valid_nodes.append(node)
++        
++        # Pack into RGBA32
++        # Pixel position encoded in unused bits (e.g., 20 bits)
++        # Node indices in R, G, B, A channels
++        if len(valid_nodes) > 4:
++            # Postpone to next frame
++            mark_postponed(compacted_texture, x, y)
++        else:
++            for c in range(4):
++                if c < len(valid_nodes):
++                    set_channel(compacted_texture, x, y, c, valid_nodes[c])
++                else:
++                    set_channel(compacted_texture, x, y, c, 0)
++            # Encode pixel position in remaining bits
++            encode_pixel_position(compacted_texture, x, y, x, y)
+ 
+-def pack_compacted_texture(ray_id, node_list, kept_indices, pixel_pos):
+-    # Encode pixel position in 20 bits
+-    compacted_pixel = pixel_pos & 0xFFFFF
+-    channels = [0, 0, 0, 0]
+-    for i, idx in enumerate(kept_indices):
+-        if i < 4:
+-            node = node_list[idx]
+-            # Extract 30-bit node index
+-            node_index = node & 0x3FFFFFFF
+-            channels[i] = node_index
+-    return compacted_pixel, channels
++# Step 4: CPU Readback
++def readback_compacted_data(compacted_texture):
++    # Read compacted_texture from GPU
++    # Decode pixel positions and node indices
++    # Send node indices to CPU for pool management
++    pass
+ ```
+ 
+-### Parameters
+-- **N, M**: Parameters for the data structure in specific examples [S1]. Example 1 (Trabecular bone): $N=2, M=16$ [S1]. Example 2 (Sierpinski): $N=3$ [S1]. Example 4 (Cumulus cloud): $N=2, M=32$ [S1].
+-- **Node Index Bits**: 30 bits [S2, unofficial].
+-- **Subdivision Tag Bits**: 1 bit [S2, unofficial].
+-- **Pixel Position Bits**: 20 bits (remaining bits in 32-bit word) [S1][S2, unofficial].
+-- **Node-List Textures**: 7 textures used in one configuration, allowing 28 nodes per ray [S2, unofficial].
++**Parameters:**
++*   **N, M:** Parameters for the data structure in GigaVoxels. Example 1 (Trabecular bone): $N=2, M=16$ [S1]. Example 4 (Cumulus cloud): $N=2, M=32$ [S1].
++*   **Node List Textures:** 7 textures used in [S2, unofficial], allowing 28-node output per ray.
++*   **Bit Packing:** 30 bits for node index, 1 bit for subdivision tag [S2, unofficial]. 20 bits for pixel position in the final texture [S1][S2, unofficial].
+ 
+-### Edge Cases and Pitfalls
+-- **Loss of Pixel Position**: The rearrangement process loses the original ray position [S1]. This is handled by encoding the pixel position in the unused bits of the 32-bit word [S1][S2, unofficial].
+-- **Capacity Exceeded**: If the bitmask exceeds the limit of nodes that can fit in the `RGBA32` pixel (e.g., >4 nodes), requests are postponed to the next frame [S1][S2, unofficial].
+-- **False Positives**: The local comparison may keep duplicate nodes that could have been removed, but the method remains conservative [S1][S2, unofficial].
++**Edge Cases and Pitfalls:**
++*   **Loss of Pixel Position:** The rearrangement process during reduction loses the original pixel position. This is handled by encoding the pixel position in the remaining 20 bits of the 32-bit word [S1][S2, unofficial].
++*   **Overflow:** If the bitmask exceeds the limit of four nodes per RGBA32 pixel, requests are automatically postponed to the next frame [S1][S2, unofficial].
++*   **False Positives:** The approximate comparison may keep duplicate nodes (false positives), but it never discards unique nodes (conservative) [S1][S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Histogram Packing
+-A compression technique applied to images with sparse histograms of intensity levels to improve compression ratios [S3]. It is a preprocessing technique for volumetric medical images to address sparse histogram issues that cause bitrate deterioration in entropy estimation heuristics [S3]. It is compliant with JP3D via the Non-Linear Transformation (NLT) defined in JPEG 2000 Annex K, allowing the original histogram to be restored in the decoder pipeline [S3]. Sparse histograms in MRI images make standard entropy estimation ineffective without HP [S3]. HP alone yields an average bitrate improvement of 5.34% across a test set, and improves compression ratio by over 20% for sparse histogram images (MRI1, MRI3) [S3]. The decoder must support NLT to restore the original histogram [S3].
++A compression technique applied to images with sparse histograms of intensity levels to improve compression ratios [S3]. It is a preprocessing technique applied to volumetric medical images to modify the data histogram, specifically to address sparse histogram issues that cause bitrate deterioration in entropy estimation heuristics [S3]. It is compliant with JP3D via the Non-Linear Transformation (NLT) defined in JPEG 2000 Annex K, allowing the original histogram to be restored in the decoder pipeline [S3]. Performance: HP alone (HP+DWT) yields an average bitrate improvement of 5.34% across the test set. For sparse histogram images (MRI1, MRI3), it improves compression ratio by over 20% [S3]. HP alone improves the compression ratio of sparse histogram images by almost 29% on average [S3].
+ 
+ ### Node Usage Tracking via Bit Packing
+-A GPU-side tracking mechanism that packs node IDs into a compact `uvec4` array for CPU-GPU synchronization [S4, unofficial]. It uses bit-shifting to store 3D coordinates and a boolean flag [S4, unofficial]. Node IDs are packed into a single `uint` via bit shifts: `x<<20 | y<<10 | z` [S4, unofficial]. The `w` component is unused in packing but stored in `nodeUsage` [S4, unofficial]. The `NodeUsageList` is a flat array of 3 `uvec4`s (12 components total) [S4, unofficial]. Each component holds 30 bits: bits 0-9 for x, 10-19 for y, 20-29 for z [S4, unofficial]. The `w` component is explicitly excluded from packing due to corruption issues when OR-ing with bit 30, requiring CPU-side subtraction of 1u to recover original IDs [S4, unofficial]. Parameters: `k_MaxNodesPerPixel = 12`, `k_NumNodeLists = 3`, `k_NumComponentsPerList = 4` [S4, unofficial].
++A GPU-side tracking mechanism that packs node IDs into a compact uvec4 array for CPU-GPU synchronization, using bit-shifting to store 3D coordinates and a boolean flag [S4, unofficial]. It increments nodeUsage by 1u to avoid 0,0,0 ambiguity with root node, then packs x,y,z into a single uint via bit shifts: $x \ll 20 | y \ll 10 | z$ [S4, unofficial]. It stores bits in NodeUsageList, incrementing curComponentIndex. If curComponentIndex reaches k_NumComponentsPerList (4), reset to 0 and increment curListIndex. If curListIndex reaches k_NumNodeLists (3), wrap to 0 [S4, unofficial]. Layout: NodeUsageList is a flat array of 3 uvec4s (12 components total). Each uvec4 stores packed node data. Each component holds 30 bits: bits 0-9 for x, 10-19 for y, 20-29 for z. The w component is unused in packing but stored in nodeUsage [S4, unofficial]. Pitfall: The w component of nodeUsage is explicitly excluded from packing due to corruption issues when OR-ing with bit 30, requiring CPU-side subtraction of 1u to recover original IDs [S4, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity**: Avoids expensive global sorting and stream reduction [S1]. Local comparison checks a constant number of neighbors per element [S1]. HistoPyramid reduction is optimized for GPU texture units [S1][S2, unofficial].
+-- **Memory Complexity**: Reduces bandwidth by compacting node lists [S1]. Uses multiple render targets (node-list textures) and a final compacted texture [S1][S2, unofficial].
+-- **Measured Performance**:
+-  - Example 1 (Trabecular bone): 20-40 Hz with smooth mipmapping; 60 fps without. Hardware: Core2 E6600, NVIDIA 8800 GTS 512. Resolution: 512x512. Volume: 1024^3 scanned, simulated 8192^3. 50% speedup compared to [GMAG08] [S1].
+-  - Example 2 (Sierpinski): Performance often reaches 90 Hz, usually stays around 60. Max virtual resolution 8.4M^3 limited by float precision to 2^19 zoom [S1].
+-  - Example 3 (Hypertextures): ~20 FPS for 1024^3 volume due to complex GPU computations [S1].
+-- **Strengths**: Reduces CPU parsing costs and memory bandwidth [S1]. Exploits spatial coherence [S1]. Lazy evaluation scheme simplifies tree maintenance [S2, unofficial].
+-- **Limitations**: Approximate comparison may keep duplicates [S1]. Capacity limits require frame postponement [S1]. Dependent on GPU texture processing units [S1][S2, unofficial].
++**Time and Memory Complexity:** The method avoids $O(N \log N)$ sorting by using $O(1)$ local comparisons per element, reducing the complexity of the compaction step to linear with respect to the number of rays and nodes per ray [S1][S2, unofficial]. Memory usage is bounded by the number of render targets and the size of the compacted texture [S2, unofficial].
++
++**Measured Performance:**
++*   **Hardware:** Core2 E6600, NVIDIA 8800 GTS 512 [S1].
++*   **Resolution:** $512 \times 512$ [S1].
++*   **Example 1 (Trabecular bone):** 20-40 Hz with smooth mipmapping; 60 fps without [S1]. Compared to [GMAG08], this indicates approximately a 50% speedup [S1].
++*   **Example 2 (Sierpinski):** Performance often reaches 90 Hz, usually stays around 60 [S1].
++*   **Example 3 (Hypertextures):** ~20 FPS for $1024^3$ volume due to complex GPU computations [S1].
++
++**Strengths and Limitations:**
++*   **Strengths:** Reduces bandwidth and CPU parsing costs by removing duplicate node references [S1][S2, unofficial]. Avoids expensive sorting and stream reduction [S1]. Exploits 2D locality and GPU texture processing units [S1][S2, unofficial].
++*   **Limitations:** Approximate comparison may lead to false positives (keeping duplicates) [S1][S2, unofficial]. Requires careful management of render target limits and bit packing [S1][S2, unofficial]. Performance can be limited by complex GPU computations for volume generation (e.g., hypertextures) [S1].
++
++**When to Use:** When using ray-guided streaming with dynamic node updates and limited CPU-GPU bandwidth [S2, unofficial]. When spatial coherence between rays is high [S1][S2, unofficial].
++
++**When Not to Use:** When the number of unique nodes per pixel exceeds the compacted texture capacity (requiring postponement) [S1][S2, unofficial]. When high precision in node tracking is required without false positives (though the method is conservative) [S1][S2, unofficial].
+ 
+ ## Background
+-The method was developed to efficiently manage node updates in large-scale voxel rendering, reducing the overhead of transferring node references from GPU to CPU [S1][S2, unofficial]. It builds on the concept of spatial coherence in ray traversal [S1].
++**Origin:** The method was introduced in the GigaVoxels paper [S1] and further detailed in Ray-Guided Streaming [S2, unofficial]. It builds on the concept of spatial coherence in volume rendering [S1].
++
++**History and Development:** The technique was developed to address the bottleneck of transferring node update information from GPU to CPU in real-time volume rendering [S1][S2, unofficial]. It was used in conjunction with complex shading and volume generation techniques [S1].
++
++**Usage:** Used in GigaVoxels [S1], Ray-Guided Streaming [S2, unofficial], and cloud rendering [S1].
+ 
+ ## Sources

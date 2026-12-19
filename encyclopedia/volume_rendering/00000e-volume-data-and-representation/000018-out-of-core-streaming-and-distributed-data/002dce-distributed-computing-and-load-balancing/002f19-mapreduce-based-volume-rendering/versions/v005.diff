@@ -1,0 +1,416 @@
+--- v004.md
++++ v005.md
+@@ -1,253 +1,200 @@
+ # MapReduce-based Volume Rendering
+ 
+-Also called: GPU MapReduce library, GPU MapReduce volume renderer, MapReduce-based parallel volume rendering, Multi-GPU MapReduce Volume Rendering, Multi-GPU Volume Rendering using MapReduce
++Also called: Distributed Multi-GPU Volume Rendering, GPU MapReduce library, GPU MapReduce volume renderer, MapReduce Volume Rendering, MapReduce-based parallel volume rendering, Multi-GPU MapReduce Volume Rendering, Multi-GPU Volume Rendering using MapReduce
+ 
+ ## Overview
+-MapReduce-based Volume Rendering is a multi-GPU parallel volume rendering implementation built using the MapReduce programming model, designed to handle large volumetric datasets by streaming data to GPUs and eliminating the need for custom I/O algorithms [S1, unofficial]. It splits rendering into two embarrassingly parallel steps: partial ray casting against volume bricks (Map) and compositing unsorted ray fragments into final pixels (Reduce), with Partition and Sort stages managing data distribution [S1, unofficial]. It sets itself apart from siblings like [Scalable Distributed Volume Rendering (SDVR)](863-scalable-distributed-volume-rendering-sdvr.md) by using a key-value pair streaming model rather than explicit MPI message passing for compositing, and from [MPI Volume Rendering (1D/2D Decomposition)](2249-mpi-volume-rendering-1d-2d-decomposition.md) by decoupling the spatial decomposition from the compositing logic via a global pixel-index key space [G].
++MapReduce-based Volume Rendering is a distributed parallel volume rendering method that utilizes a modified MapReduce programming model to stream large volumetric datasets across a cluster of GPUs [S1][S2, unofficial]. It solves the problem of rendering massive volumes that exceed single-GPU memory by partitioning the data into bricks and processing them in an embarrassingly parallel Map phase, followed by a global Sort and Reduce phase to composite ray fragments into final pixels [S1][S2, unofficial]. It is distinguished from sibling methods like [Scalable Distributed Volume Rendering (SDVR)](863-scalable-distributed-volume-rendering-sdvr.md) and [MPI Volume Rendering (1D/2D Decomposition)](2249-mpi-volume-rendering-1d-2d-decomposition.md) by its explicit use of the MapReduce abstraction (Map, Partition, Sort, Reduce) and its strategy of streaming ray fragments rather than compositing partial images or swapping buffers [S1][S2, unofficial].
+ 
+ ## How it works
+-The method operates on a cluster of GPUs, treating the volume as a collection of bricks (chunks) and the final image as a set of pixels [S1, unofficial]. The workflow consists of four stages: Map, Partition, Sort, and Reduce [S1, unofficial].
++The method partitions the volume rendering pipeline into four distinct stages: Map, Partition, Sort, and Reduce [S1][S2, unofficial]. Partial reduce/combine stages are omitted as they do not increase performance for this specific formulation [S1][S2, unofficial].
+ 
+ ### Inputs and Outputs
+-*   **Input**: A large volumetric dataset stored on disk, pre-bricked into small pieces (Chunks) [S1, unofficial]. Each Chunk contains floating-point samples (4-byte) [S1, unofficial].
+-*   **Output**: A final composited 2D image (e.g., 512x512 pixels) [S1, unofficial].
+-*   **Intermediate Data**: Key-value pairs where the Key is a 4-byte integer representing a pixel index, and the Value is a Ray Fragment (color, opacity, depth) [S1, unofficial].
++*   **Input**: A large volumetric dataset stored on disk, partitioned into bricks (Chunks).
++*   **Output**: A final composited 2D image.
++*   **Intermediate Data**: Ray fragments (key-value pairs) generated during the Map phase and sorted during the Sort phase.
+ 
+ ### Data Structures
+-*   **Chunk**: A brick of volume data [S1, unofficial]. The size is small enough to fit in GPU memory (e.g., $64^3$) [S1, unofficial].
+-*   **Key**: A 4-byte integer representing the pixel index: $K = y \times W + x$, where $W$ is the final image width and $(x, y)$ is the pixel coordinate [S1, unofficial].
+-*   **Value (Ray Fragment)**: A homogeneous structure containing color (RGB), opacity ($\alpha$), and depth ($d$) [S1, unofficial]. Computed in GPU local memory [S1, unofficial].
+-*   **Placeholder**: A dummy key-value pair emitted by GPU threads that do not intersect the volume or contribute to the image, to be discarded later [S1, unofficial].
++*   **Chunk**: A brick of volume data. It requests GPU memory for its volume samples [S1][S2, unofficial].
++*   **Key**: A 4-byte integer representing the pixel index. Calculated as:
++    $$ Key = y_{pixel} \times Width_{image} + x_{pixel} $$
++    Where $x_{pixel}$ and $y_{pixel}$ are the pixel coordinates and $Width_{image}$ is the final image width [S1][S2, unofficial].
++*   **Value**: A ray fragment containing color, opacity, and depth. Values are homogeneous in size and computed in GPU local memory [S1][S2, unofficial].
++*   **Volume Storage**: Volume data is stored in a 3D texture with 4-byte floating-point samples to leverage hardware texture caches and filtering units [S1][S2, unofficial].
+ 
+ ### Numbered Steps
+ 
+-1.  **Initialization**:
+-    *   The system initializes static GPU data, such as the view matrix, on each GPU Mapper [S1, unofficial].
+-    *   Mappers are assigned specific Chunks of volume data [S1, unofficial].
+-
++1.  **Mapper Initialization**: The Mapper allocates static GPU data, such as the view matrix. This occurs at the beginning of the process and does not require asynchronous handling [S1][S2, unofficial].
+ 2.  **Map Stage (Ray Casting)**:
+-    *   For each Chunk, the Mapper requests GPU memory for the volume data [S1, unofficial].
+-    *   The volume data is copied **synchronously** to the GPU [S1, unofficial]. This is required because CUDA 3-D textures do not support asynchronous memory copies [S1, unofficial].
+-    *   The Mapper executes a CUDA ray-casting kernel [S1, unofficial].
+-        *   The kernel is launched with a 2D grid of 2D blocks [S1, unofficial].
+-        *   Block size is $16 \times 16$ threads [S1, unofficial].
+-        *   Grid dimensions match the sub-image size (the projection of the Chunk onto the final image) with padding [S1, unofficial].
+-        *   Each thread generates a ray [S1, unofficial].
+-        *   Rays are intersected against the Chunk's bounding box [S1, unofficial]. Non-intersecting rays are discarded (emitting a placeholder) [S1, unofficial].
+-        *   Intersecting rays perform non-adaptive trilinear sampling at fixed increments through the 3D texture [S1, unofficial].
+-        *   Early ray termination is used [S1, unofficial].
+-        *   Front-to-back compositing is performed locally within the Chunk using a texture-based 1D transfer function to obtain a final color and opacity for the ray segment [S1, unofficial].
+-        *   The resulting Ray Fragment is emitted as a key-value pair $(K, V)$, where $K$ is the pixel index [S1, unofficial].
+-
++    *   A Chunk is streamed to a GPU Mapper. Volume data is copied synchronously to the GPU (required for CUDA 3D textures) [S1][S2, unofficial].
++    *   A CUDA kernel is executed. The kernel uses a 2D grid of 2D blocks, where each block is $16 \times 16$ threads [S1][S2, unofficial]. The grid size matches the sub-image size onto which the chunk projects [S1][S2, unofficial].
++    *   Each thread casts a ray. Rays are intersected against the Chunk's bounding box; non-intersecting rays are discarded [S1][S2, unofficial].
++    *   For intersecting rays, non-adaptive trilinear sampling is used. Rays advance through the chunk at fixed increments until exit [S1][S2, unofficial].
++    *   Early ray termination is applied [S1][S2, unofficial].
++    *   Front-to-back compositing is performed using a texture-based 1D transfer function to determine the final color and opacity of the ray fragment [S1][S2, unofficial].
++    *   Every GPU thread must emit a key-value pair. If a thread computes a useless pair (e.g., no intersection), it emits a placeholder that is later discarded [S1][S2, unofficial].
++    *   Ray fragments are sent asynchronously to the Partition stage once enough pairs are generated [S1][S2, unofficial].
+ 3.  **Partition Stage**:
+-    *   Key-value pairs from all Mappers are collected [S1, unofficial].
+-    *   The Key $K$ is used to determine the target Reducer process [S1, unofficial].
+-    *   Distribution is **per-pixel round-robin** [S1, unofficial]. The target Reducer index $R$ is calculated as:
+-        $$ R = K \pmod P $$
+-        where $P$ is the number of Reducer processes (typically equal to the number of GPUs or nodes) [S1, unofficial].
+-    *   This method is empirically the highest-performing distribution strategy [S1, unofficial].
+-    *   Values are streamed asynchronously to the appropriate Reducer processes, avoiding disk storage of intermediate keys [S1, unofficial].
+-
++    *   Key-value pairs are distributed to Reducer processes based on the Key [S1][S2, unofficial].
++    *   Distribution is per-pixel round-robin. The target Reducer is determined by:
++        $$ ReducerID = Key \pmod{Y} $$
++        Where $Y$ is the number of nodes/reducers [S1][S2, unofficial].
++    *   This method is empirically the highest-performing distribution strategy [S1][S2, unofficial].
+ 4.  **Sort Stage**:
+-    *   Each Reducer receives a stream of key-value pairs for its assigned subset of pixels [S1, unofficial].
+-    *   The pairs are sorted by Key [S1, unofficial].
+-    *   A specialized **counting sort** is used, which runs in $\Theta(n)$ time, where $n$ is the number of key-value pairs [S1, unofficial].
+-    *   The sort is performed on the CPU or GPU depending on data volume [S1, unofficial]. The library knows the minimum and maximum keys for each node, allowing for efficient binning [S1, unofficial].
+-    *   Sorting ensures that all ray fragments for a given pixel are contiguous and sorted by depth (ascending) [S1, unofficial].
+-
++    *   After all Mappers finish and data is routed, a specialized counting sort is performed [S1][S2, unofficial].
++    *   The sort runs in $\Theta(n)$ time, where $n$ is the number of key-value pairs [S2, unofficial].
++    *   The library utilizes knowledge of the minimum and maximum keys for each node to optimize the sort [S1][S2, unofficial].
++    *   The sort compacts all like keys and arranges their respective values together [S1][S2, unofficial].
++    *   The sort can be executed on the CPU or GPU depending on the data volume [S1][S2, unofficial].
+ 5.  **Reduce Stage (Compositing)**:
+-    *   Each Reducer iterates through the sorted key-value pairs [S1, unofficial].
+-    *   For each unique Key (pixel), all associated Ray Fragments are composited using front-to-back compositing against the background color [S1, unofficial].
+-    *   The final color and opacity for the pixel are computed [S1, unofficial].
+-    *   Empirical results indicate that CPU compositing is quicker than GPU compositing for this specific formulation, primarily due to the overhead of sorting on the GPU and the data-parallel nature of the final pixel blending [S1, unofficial].
+-    *   The final pixel values are transferred from GPU to CPU (if computed on GPU) or directly available on CPU [S1, unofficial].
++    *   Reducers iterate through the sorted data to composite ray fragments for a single pixel [S1][S2, unofficial].
++    *   All ray fragments for a given pixel are sorted in ascending depth order [S1][S2, unofficial].
++    *   Fragments are composited and blended against the background color using front-to-back compositing [S1][S2, unofficial].
++    *   Reducers execute on the CPU or GPU. Empirically, CPU compositing is quicker due to the overhead of sorting ray fragments on the GPU, though GPU compositing may become efficient with hundreds or thousands of GPUs [S1][S2, unofficial].
++6.  **Image Stitching**: A separate phase where final pixels are assembled. This happens in parallel and requires copying data from the GPU [S1][S2, unofficial].
+ 
+ ### Pseudocode
+ 
+ ```python
+-# Constants
+-BLOCK_SIZE = 16
+-IMAGE_WIDTH = 512
+-NUM_REDUCERS = 8  # Example: 8 GPUs
+-
+-# Data Structures
+-class RayFragment:
+-    def __init__(self, color, opacity, depth):
+-        self.color = color
+-        self.opacity = opacity
+-        self.depth = depth
+-
+-class Chunk:
+-    volume_data: list  # 3D texture data (flattened or nested)
+-    bounding_box_min: tuple
+-    bounding_box_max: tuple
+-    step_size: float
+-
+-# Helper: Generate ray for pixel (x, y) [G]
+-def generate_ray(x, y, view_matrix, image_width):
+-    # Standard inverse projection/view transform [G]
+-    u = (2.0 * x / image_width) - 1.0
+-    v = 1.0 - (2.0 * y / image_width)
+-    origin = (0.0, 0.0, 0.0)
+-    direction = (u, v, 1.0)
+-    return {"origin": origin, "direction": direction}
+-
+-# Helper: Intersect ray with axis-aligned bounding box [G]
+-def intersect_box(ray, bbox):
+-    t_min = (bbox[0] - ray["origin"][0]) / ray["direction"][0]
+-    t_max = (bbox[3] - ray["origin"][0]) / ray["direction"][0]
+-    if t_min > t_max: t_min, t_max = t_max, t_min
+-    # Simplified 3D AABB check [G]
+-    return True  # Assume intersection for pseudocode flow
+-
+-# Helper: Sample 3D texture with trilinear interpolation [G]
+-def sample_3d_texture(volume_data, t):
+-    # Standard trilinear lookup [G]
+-    return 0.5  # Placeholder sample value
+-
+-# Helper: Apply 1D transfer function [G]
+-def transfer_function(sample):
+-    # Standard opacity/color mapping [G]
+-    return (1.0, 0.8)
+-
+-# Helper: Counting sort by key, then by depth [G]
+-def counting_sort_by_key_and_depth(fragments):
+-    # Bucket sort for known integer key range [G]
+-    return sorted(fragments, key=lambda f: (f[0], f[1].depth))
+-
+-# Map Stage: Executed on GPU
+-def map_chunk(chunk: Chunk, view_matrix, image_width: int):
+-    fragments = []
+-    grid_width = image_width
+-    grid_height = image_width
+-    
+-    for y in range(grid_height):
+-        for x in range(grid_width):
+-            ray = generate_ray(x, y, view_matrix, image_width)
+-            
+-            if not intersect_box(ray, (chunk.bounding_box_min, chunk.bounding_box_max)):
+-                key = y * image_width + x
+-                fragments.append((key, RayFragment((0.0, 0.0, 0.0), 0.0, 0.0)))
+-                continue
+-            
+-            color = (0.0, 0.0, 0.0)
+-            alpha = 0.0
+-            depth = 0.0
+-            t = 0.0
+-            
+-            while t < 1.0 and alpha < 1.0:
+-                sample = sample_3d_texture(chunk.volume_data, t)
+-                if sample > 0.0:
+-                    c, a = transfer_function(sample)
+-                    color = (
+-                        color[0] + c[0] * a * (1.0 - alpha),
+-                        color[1] + c[1] * a * (1.0 - alpha),
+-                        color[2] + c[2] * a * (1.0 - alpha)
+-                    )
+-                    alpha = alpha + a * (1.0 - alpha)
+-                    depth = t
+-                t += chunk.step_size
+-            
+-            key = y * image_width + x
+-            fragments.append((key, RayFragment(color, alpha, depth)))
+-            
++# Mapper Initialization
++def mapper_init():
++    # Allocate static GPU data (e.g., view matrix)
++    gpu_alloc_static_data()
++
++# Map Stage: Ray Casting
++def mapper_execute(chunk):
++    # Request GPU memory for volume data
++    gpu_mem = gpu_allocate(chunk.size)
++    
++    # Synchronous copy to GPU (required for 3D texture)
++    gpu_copy_sync(chunk.data, gpu_mem)
++    
++    # Load volume into 3D texture
++    texture = gpu_create_3d_texture(gpu_mem)
++    
++    # Define kernel configuration
++    block_size = (16, 16, 1)
++    grid_size = calculate_grid_size(chunk.sub_image_dims)
++    
++    # Execute Ray Casting Kernel
++    # Each thread corresponds to a pixel in the sub-image
++    ray_cast_kernel<<<grid_size, block_size>>>(texture, chunk.bbox, transfer_function)
++    
++    # Kernel emits key-value pairs (pixel_index, ray_fragment)
++    # Useless pairs emit placeholders
++    fragments = kernel_get_output()
++    
++    # Free GPU memory for volume data
++    gpu_free(gpu_mem)
++    
+     return fragments
+ 
+-# Partition Stage: Executed on CPU/Coordinator
+-def partition(key: int, num_reducers: int) -> int:
+-    return key % num_reducers
+-
+-# Sort Stage: Executed on CPU/GPU
+-def sort_fragments(fragments: list) -> list:
+-    return counting_sort_by_key_and_depth(fragments)
+-
+-# Reduce Stage: Executed on CPU (Empirically faster)
+-def reduce_fragments(sorted_fragments: list) -> dict:
++# Partition Stage
++def partition(fragments, num_nodes):
++    partitioned_data = {}
++    for frag in fragments:
++        # Key is pixel index
++        key = frag.key
++        # Round-robin distribution
++        reducer_id = key % num_nodes
++        if reducer_id not in partitioned_data:
++            partitioned_data[reducer_id] = []
++        partitioned_data[reducer_id].append(frag)
++    return partitioned_data
++
++# Sort Stage
++def sort(partitioned_data):
++    sorted_data = {}
++    for reducer_id, frags in partitioned_data.items():
++        # Specialized counting sort
++        # Runs in O(n) time
++        sorted_frags = counting_sort(frags, key_extractor=extract_key)
++        sorted_data[reducer_id] = sorted_frags
++    return sorted_data
++
++# Reduce Stage
++def reduce(sorted_data, num_nodes):
+     final_image = {}
+-    current_key = -1
+-    current_fragments = []
+-    
+-    for key, fragment in sorted_fragments:
+-        if key != current_key:
+-            if current_key != -1:
+-                final_image[current_key] = composite_pixel(current_fragments)
+-            current_key = key
+-            current_fragments = [fragment]
+-        else:
+-            current_fragments.append(fragment)
+-            
+-    if current_key != -1:
+-        final_image[current_key] = composite_pixel(current_fragments)
++    for reducer_id, frags in sorted_data.items():
++        # Group fragments by pixel key
++        pixel_groups = group_by_key(frags)
+         
++        for pixel_key, pixel_frags in pixel_groups.items():
++            # Ascending-depth sort is implicit in the MapReduce sort
++            # or required here if not fully sorted by depth within key
++            pixel_frags.sort(key=extract_depth)
++            
++            # Front-to-back compositing
++            color, opacity = (0.0, 0.0, 0.0), 0.0
++            background_color = (0.0, 0.0, 0.0)
++            
++            for frag in pixel_frags:
++                # Standard front-to-back compositing
++                alpha = frag.opacity
++                color = color * (1 - alpha) + frag.color * alpha
++                opacity = opacity + alpha * (1 - opacity)
++                
++                # Early termination if opacity is 1.0
++                if opacity >= 1.0:
++                    break
++            
++            # Blend against background
++            final_color = color + background_color * (1 - opacity)
++            final_image[pixel_key] = final_color
++            
+     return final_image
+-
+-def composite_pixel(fragments: list) -> RayFragment:
+-    final_color = (0.0, 0.0, 0.0)
+-    final_alpha = 0.0
+-    
+-    for frag in fragments:
+-        c, a, d = frag.color, frag.opacity, frag.depth
+-        final_color = (
+-            final_color[0] + c[0] * a * (1.0 - final_alpha),
+-            final_color[1] + c[1] * a * (1.0 - final_alpha),
+-            final_color[2] + c[2] * a * (1.0 - final_alpha)
+-        )
+-        final_alpha = final_alpha + a * (1.0 - final_alpha)
+-        
+-    return RayFragment(final_color, final_alpha, fragments[-1].depth)
+ ```
+ 
+ ### Parameters and Typical Values
+-*   **Volume Resolution**: $1024^3$ floating-point samples [S1, unofficial].
+-*   **GPU Count**: 8 GPUs for benchmarked performance [S1, unofficial].
+-*   **Image Resolution**: 512x512 pixels [S1, unofficial].
+-*   **Block Size**: $16 \times 16$ threads per block in CUDA kernel [S1, unofficial].
+-*   **Key Type**: 4-byte integer [S1, unofficial].
+-*   **Sample Type**: 4-byte floating-point [S1, unofficial].
++*   **Block Size**: $16 \times 16$ threads per block in the CUDA kernel [S1][S2, unofficial].
++*   **Key Type**: 4-byte integer [S1][S2, unofficial].
++*   **Volume Sample Type**: 4-byte floating-point [S1][S2, unofficial].
++*   **Image Resolution**: Benchmarks often use $512 \times 512$ pixels [S1][S2, unofficial].
++*   **Volume Resolution**: Tested up to $1024^3$ [S1][S2, unofficial].
++*   **GPU Count**: Demonstrated with 8 to 32 GPUs [S1][S2, unofficial].
+ 
+ ### Edge Cases and Pitfalls
+-*   **Synchronous Memory Copies**: CUDA 3-D textures require synchronous memory copies for volume data loading [S1, unofficial]. Asynchronous copies cannot be used [S1, unofficial].
+-*   **GPU Memory Allocation Overhead**: GPU memory [de]allocation functions are omitted from staging functions due to high overhead and implicit synchronization [S1, unofficial].
+-*   **Placeholder Emission**: Every GPU thread must emit a key-value pair [S1, unofficial]. Useless pairs (non-intersecting rays) emit a placeholder that is discarded later, adding to the data volume [S1, unofficial].
+-*   **No Partial Reduce**: Partial reduce/combine stages were omitted because they did not increase performance for this specific volume renderer formulation [S1, unofficial].
+-*   **Key Existence Assumption**: If a key $X$ exists, it is assumed that all keys $0 \le X$ have a high probability of existing, which simplifies partitioning and binning [S1, unofficial].
++*   **GPU Memory Constraint**: Any single Map (ray casting) task must fit in the GPU's main memory. Large volumes must be bricked and mapped in stages [S1][S2, unofficial].
++*   **GPU Memory Constraint**: Any single Reduce (compositing of a single pixel) task must completely reside in the GPU's main memory if executed on GPU [S1].
++*   **Synchronous Copy Requirement**: CUDA 3D textures require synchronous memory copies for volume data loading. Asynchronous copies cannot be used [S1][S2, unofficial].
++*   **Memory Allocation Overhead**: GPU memory allocation/deallocation functions are implicitly synchronous and have high overhead; they are omitted from staging functions [S1][S2, unofficial].
++*   **Key Existence Probability**: If a key $X$ exists, all keys $0 \le X$ have a high probability of existing. This allows for efficient binning but assumes dense pixel coverage [S1][S2, unofficial].
++*   **Placeholder Emission**: Every GPU thread must emit a key-value pair. Useless pairs must emit placeholders that are later discarded, adding overhead [S1][S2, unofficial].
++*   **Network vs. Memory Speed**: Network transmission time is several orders of magnitude higher than GPU-to-CPU transfer time. The worst-case communication load is $Y-1$ requests of size $\text{sizeof(Ray Fragment)} \times O(BX/Y)$ per node, where $Y$ is nodes, $B$ is bricks, and $X$ is pixels [S1].
++
++## Subtopics
++
++### Direct-Send Compositing
++A strategy where ray fragments are sent directly to reducers for compositing, allowing overlap of communication and computation. It fits the MapReduce model better than swap compositing [S1].
++
++### In-Core vs. Out-of-Core
++The renderer supports both. In-core is faster if GPUs fit the volume. Out-of-core is still faster than CPU-based out-of-core renderers [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity**:
+-    *   Map Stage: $O(B \times X)$, where $B$ is the number of bricks and $X$ is the number of pixels (worst-case, every ray casts through every brick) [S1, unofficial]. Lower bound is $O(X)$ [S1, unofficial].
+-    *   Sort Stage: $\Theta(n)$, where $n$ is the number of key-value pairs [S1, unofficial].
+-    *   Reduce Stage: $O(n)$ [S1, unofficial].
+-*   **Memory Complexity**:
+-    *   Requires sufficient GPU memory to hold one Chunk (brick) at a time [S1, unofficial].
+-    *   Intermediate key-value pairs are streamed, not stored on disk, reducing I/O bottlenecks [S1, unofficial].
+-*   **Performance**:
+-    *   Rendering a $1024^3$ floating-point volume takes under one second using 8 GPUs [S1, unofficial].
+-    *   Loading a $64^3$ brick from disk takes ~20 ms [S1, unofficial].
+-    *   Transferring a $64^3$ brick to GPU takes <0.2 ms (<1% overhead) [S1, unofficial].
+-    *   GPU-to-CPU transfer of finished ray fragments takes <2 ms [S1, unofficial].
+-*   **Scaling**:
+-    *   Scales well with the number of GPUs and data size [S1, unofficial].
+-    *   Doubling the number of GPUs approximately doubles performance [S1, unofficial].
++*   **Time Complexity**: The Sort stage runs in $\Theta(n)$ time, where $n$ is the number of key-value pairs [S2, unofficial].
++*   **Ray Fragment Bounds**: For an image of $X$ pixels, $Y$ nodes, and $B$ bricks, the lower bound on generated ray fragments is $O(X)$ and the loose upper bound is $O(BX)$ [S1][S2, unofficial].
++*   **Performance Metrics**:
++    *   **VPS (Voxels Per Second)**: Illustrates software and GPU memory/bus performance [S1].
++    *   **Runtime**: Inversely correlated to frame rate [S1].
++    *   **Parallel Efficiency**: Measures scalability; goal is to double GPUs and achieve nearly double performance [S1].
++*   **Measured Performance**:
++    *   Rendering a $1024^3$ floating-point volume takes under one second using 8 GPUs [S2, unofficial].
++    *   Using 16 GPUs on 4 nodes, the renderer achieves more than double the rate of ParaView (346M VPS) which used 512 processes on 256 nodes [S1].
++    *   Loading a $64^3$ brick from disk takes ~20 ms; transferring to GPU takes <0.2 ms (<1% overhead) [S1][S2, unofficial].
++    *   GPU-to-CPU transfer of ray fragments takes <2 ms [S1][S2, unofficial].
+ *   **Strengths**:
+-    *   Eliminates the need for custom I/O algorithms [S1, unofficial].
+-    *   High throughput due to GPU texture sampling [S1, unofficial].
+-    *   Simple programming model (MapReduce) [S1, unofficial].
+-    *   Supports both in-core and out-of-core visualization [S1, unofficial].
++    *   Modular design allows easy swapping of sampling/compositing techniques [S1].
++    *   Eliminates need for custom I/O algorithms; streams data [S2, unofficial].
++    *   High performance due to VRAM speed (>10x CPU DRAM) and texture units [S1].
+ *   **Limitations**:
+-    *   Lacks fault tolerance, advanced scheduling, and distributed file system support compared to general-purpose MapReduce libraries [S1, unofficial].
+-    *   CPU compositing is empirically faster than GPU compositing for this formulation, limiting GPU utilization in the Reduce phase [S1, unofficial].
+-    *   Synchronous memory copies are required for volume data loading because CUDA 3-D textures do not support asynchronous copies [S1, unofficial].
+-*   **When to Use**:
+-    *   Interactive visualization of large-scale volumetric data [S1, unofficial].
+-    *   When GPU support is required out-of-the-box [S1, unofficial].
+-    *   When simplicity of implementation is prioritized over fault tolerance [S1, unofficial].
+-*   **When Not to Use**:
+-    *   When fault tolerance is critical [S1, unofficial].
+-    *   When the dataset is small enough to fit in a single GPU memory without bricking [S1, unofficial].
+-    *   When partial reductions are beneficial (not the case for this renderer) [S1, unofficial].
++    *   Does not provide fault tolerance, advanced scheduling, or distributed file system [S2, unofficial].
++    *   Partial reduce/combine does not improve performance for this formulation [S1][S2, unofficial].
++    *   CPU compositing is empirically faster than GPU compositing for typical fragment counts due to sort overhead [S1][S2, unofficial].
++*   **When to Use**: Interactive visualization of large-scale volumetric data, especially when leveraging multi-GPU clusters and streaming data [S2, unofficial].
++*   **When Not to Use**: When fault tolerance is required, or when the number of bricks is not close (within a factor of four) to the number of GPUs, as performance degrades [S1].
+ 
+ ## Background
+-The method was introduced by Jeff A. Stuart, Cheng-Kai Chen, Kwan-Liu Ma, and John D. Owens in 2010 at the 19th ACM International Symposium on Large Data Analysis and Rendering (LADAR) [S1, unofficial]. It was developed to address the lack of out-of-the-box GPU support in existing visualization tools like ParaView and VisIt, and to provide a scalable infrastructure for multi-GPU volume rendering [S1, unofficial]. The work was tested on the Accelerator Cluster (AC) at the National Center for Supercomputing Applications (NCSA), using up to 32 GPUs (Tesla C1090) connected via QDR Infiniband [S1, unofficial]. The datasets used included Skull, Supernova, and Plume, with resolutions up to $1024^3$ [S1, unofficial]. The approach builds on the MapReduce programming model, originally popularized by Google, but modifies it to support GPU streaming and eliminate disk-based intermediate storage [S1, unofficial].
++The method was introduced by Jeff A. Stuart, Cheng-Kai Chen, Kwan-Liu Ma, and John D. Owens in 2010 [S1][S2, unofficial]. It was implemented on the Accelerator Cluster (AC) at the National Center for Supercomputing Applications (NCSA) using NVIDIA Tesla C1090 GPUs, Linux 2.6, CUDA 3.0, and QDR Infiniband [S1][S2, unofficial]. The work addresses the gap in existing MapReduce libraries which lacked GPU support, providing a specialized library for multi-GPU volume rendering [S2, unofficial].
+ 
+ ## Sources
+-[S1] Multi-GPU volume rendering using MapReduce, https://www.researchgate.net/publication/202260516_Multi-GPU_volume_rendering_using_MapReduce, fetched 2026-10-31 (unofficial)+[S1] Multi-GPU Volume Rendering using MapReduce, https://aiichironakano.github.io/cs653/Stuart-MultiGPU-rendering-HPDC10.pdf, fetched 2026-10-26
++[S2] (PDF) Multi-GPU volume rendering using MapReduce - ResearchGate, https://www.researchgate.net/publication/202260516_Multi-GPU_volume_rendering_using_MapReduce, fetched 2026-10-31 (unofficial)

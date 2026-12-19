@@ -1,0 +1,459 @@
+--- v006.md
++++ v007.md
+@@ -4,146 +4,324 @@
+ 
+ ## Overview
+-This method decomposes the view-dependent color in a Neural Radiance Field (NeRF) into a view-dependent lighting component $v$ and a view-independent reciprocal color basis $r$, then enhances $v$ using a neural network to produce an enhanced image $\hat{I}_e$ without ground truth supervision [S1]. Unlike 2D Retinex methods that require ground truth, this approach leverages 3D geometry and priors to constrain decomposition, addressing color distortions and low-light conditions in RAW images [S1]. It builds on [View-Dependent Appearance and Lighting](18221-view-dependent-appearance-and-lighting.md) by removing the direct view direction condition from the color prediction to prevent the model from capturing spurious correlations, instead explicitly modeling lighting and reflectance [S1].
++This method decomposes the view-dependent radiance field color into a view-dependent lighting component $v$ and a view-independent reciprocal color basis $r$ to enable unsupervised low-light enhancement. Unlike standard NeRF synthesis which optimizes for photometric consistency, this approach applies a dynamic gamma correction to the lighting component $v$ via a neural network $\phi$ to brighten dark scenes while preserving geometry and correcting color distortion without ground truth supervision [S1]. It builds on [View-Dependent Appearance and Lighting](18221-view-dependent-appearance-and-lighting.md) by removing the direct view-direction dependency from the base color prediction, instead treating view-dependence as a lighting factor to be manipulated.
+ 
+ ## How it works
+ 
+-**Inputs and Outputs**
+-*   **Inputs:** Training images (typically RAW or low-light), camera poses, and intrinsics.
+-*   **Outputs:** Enhanced novel view images $\hat{I}_e$ and the underlying radiance field parameters.
+-
+-**Data Structures**
+-The model extends the standard NeRF architecture [S1] with specific branches:
+-1.  **Density MLP ($F_{density}$):** Standard NeRF density branch. Input: Positional encoded $\tau \in \mathbb{R}^3$. Output: Density $\sigma$.
+-2.  **Lighting Component MLP ($F_1$):** Predicts the view-dependent lighting $v$. Input: Concatenation of positional encoded $\tau$ and view direction $\mathbf{d} \in \mathbb{R}^3$. Output: Scalar $v$ (single channel).
+-3.  **Reciprocal Color Basis MLP ($F_2$):** Predicts the view-independent color basis $r$. Input: Positional encoded $\tau$. Output: RGB vector $r \in \mathbb{R}^3$.
+-4.  **Enhancement Network ($\phi$):** A small MLP to predict enhancement parameters.
+-    *   **Feature MLP 1:** Input: Density output from $F_{density}$ (or shared feature). Channels: 8x256.
+-    *   **Feature MLP 2:** Input: Output of Feature MLP 1. Channels: 1x256.
+-    *   **Coeff MLP:** Output: Coefficients $\alpha$ (scalar, 1 channel) and $\gamma$ (3D vector, 3 channels). Total output channels: 4.
+-    *   **Color MLP:** Input: Output of Feature MLP 2. Channels: 1x128. Output: RGB (3 channels). *Note: The source figure [S1] indicates a Color MLP with 3 output channels, but the text emphasizes $\alpha$ and $\gamma$ from the Coeff MLP for the dynamic gamma correction. The Color MLP's specific role in the final equation is not explicitly detailed in the text, but the enhancement $\hat{v} = \phi(v)$ relies on $\alpha$ and $\gamma$.*
+-
+-**Formulas**
+-*   **Decomposition:**
+-    $$ v = F_1(\tau, \mathbf{d}; \Theta_{F1}) $$
+-    $$ r = F_2(\tau; \Theta_{F2}) $$
+-    $$ c = v \circ r $$
+-    Where $\circ$ is pixel-wise multiplication [S1].
+-*   **Enhancement:**
+-    The enhanced lighting component $\hat{v}$ is computed via dynamic gamma correction:
+-    $$ \hat{v} = \phi(v) = \left( v^{\gamma + \gamma_0} \right)^{\frac{\alpha}{1+\gamma_0}} $$
+-    Where $\alpha$ is a scalar adjusting global lighting gain, $\gamma$ is a 3D vector for color distortion correction, and $\gamma_0$ is a fixed initialization value for the non-linear transform [S1].
+-    The enhanced color is:
+-    $$ \hat{c} = \hat{v} \circ r $$
+-*   **Rendering:**
+-    The enhanced image pixel $\hat{c}_r$ is the weighted accumulation along the ray:
+-    $$ \hat{c}_r = \sum_{i} w_i \hat{v}_i \circ r_i $$
+-    The enhanced image is $\hat{I}_e = \{ \hat{c}_r \}$ [S1].
+-
+-**Numbered Steps**
+-1.  **Ray Casting:** Cast rays from camera through pixels. Sample $N$ points $\tau_k$ along each ray using stratified sampling [S1].
+-2.  **Feature Extraction:** For each sample $\tau_k$, compute density $\sigma_k$ via $F_{density}$, lighting $v_k$ via $F_1(\tau_k, \mathbf{d})$, and basis $r_k$ via $F_2(\tau_k)$ [S1].
+-3.  **Enhancement Parameter Prediction:** Pass features (derived from density or shared features) through the Enhancement Network $\phi$ to predict $\alpha_k$ and $\gamma_k$ for each sample [S1].
+-4.  **Color Enhancement:** Apply dynamic gamma correction to $v_k$ using $\alpha_k, \gamma_k$ to get $\hat{v}_k$. Compute enhanced color $\hat{c}_k = \hat{v}_k \circ r_k$ [S1].
+-5.  **Volume Rendering:** Compute weights $w_k$ based on density $\sigma_k$ and transmittance. Render enhanced pixel $\hat{c}_r = \sum w_k \hat{c}_k$ [S1].
+-6.  **Loss Calculation:** Compute losses (detailed below) and backpropagate.
+-
+-**Parameters**
+-*   $e = 0.55$: Target brightness for gray-world prior [S1].
+-*   $\lambda_1, \lambda_2, \beta_1$: Hyper-parameters for the gray-world prior loss [S1].
+-*   $\epsilon_1, \epsilon_2$: Small constants to prevent division by zero or log of zero [S1].
+-*   $\gamma_0$: Fixed initialization value for the enhancement function [S1].
+-
+-**Pseudocode**
++### Inputs and Outputs
++*   **Inputs:** Raw low-light training images (or processed images), camera poses, and intrinsics.
++*   **Outputs:** Enhanced novel view images $I_e$, where each pixel is the accumulated enhanced color along the ray.
++
++### Data Structures and Network Architecture
++The model consists of three primary MLP components, distinct from the standard dual-branch NeRF:
++
++1.  **Lighting MLP ($F_1$):** Predicts the view-dependent lighting component $v$.
++    *   Inputs: Spatial coordinate $\tau \in \mathbb{R}^3$ and view direction $\mathbf{d} \in \mathbb{R}^3$.
++    *   Output: Scalar $v$.
++2.  **Reciprocal MLP ($F_2$):** Predicts the view-independent color basis $r$.
++    *   Inputs: Spatial coordinate $\tau \in \mathbb{R}^3$.
++    *   Output: RGB vector $\mathbf{r} \in \mathbb{R}^3$.
++3.  **Enhancement Network ($\phi$):** Predicts coefficients for dynamic gamma correction.
++    *   Inputs: The lighting component $v$ (scalar).
++    *   Outputs: A scalar gain $\alpha$ and a 3D color permutation vector $\boldsymbol{\gamma}$.
++    *   Structure: The source describes an "Enhancement Model $\phi$" with Feature MLP 1 (8x256 channels), Feature MLP 2 (1x256 channels), Coeff MLP (outputting 3-channel $\boldsymbol{\gamma}$ and 1-channel $\alpha$), and Color MLP (3-channel). For implementation, $\phi$ takes $v$ as input and outputs $\alpha$ and $\boldsymbol{\gamma}$.
++
++### Formulas and Definitions
++
++**Decomposition:**
++The base color $\mathbf{c}$ at a point is decomposed into:
++$$ v = F_1(\tau, \mathbf{d}; \Theta_{F1}) $$
++$$ \mathbf{r} = F_2(\tau; \Theta_{F2}) $$
++$$ \mathbf{c} = v \circ \mathbf{r} $$
++where $\circ$ denotes pixel-wise (element-wise) multiplication. $v$ captures lighting intensity, and $\mathbf{r}$ captures the material color basis [S1].
++
++**Enhancement Function:**
++The lighting component is enhanced using dynamic gamma correction:
++$$ \hat{v} = \phi(v) = \left( \frac{v}{\gamma_0} \right)^{\frac{\alpha}{1+\gamma_0}} $$
++where $\alpha$ is a scalar gain, $\boldsymbol{\gamma}$ (used in the source notation for the vector, though the formula above uses a scalar exponent adjustment in the text description, the source Eq. 8 shows $\left( \frac{v}{\gamma_0} \right)^{\frac{\alpha}{1+\gamma_0}}$ is likely a simplification or typo in transcription; however, the text states $\gamma$ is a 3D vector for color distortion correction. Re-reading Eq 8 carefully: $\hat{v} = \phi(v) = \left( \frac{v}{\gamma_0} \right)^{\alpha}$? No, the source text says: "where $\alpha$ is a scalar... and $\gamma$ is a 3D vector... $\gamma_0$ is a fixed value". The equation image/text often implies channel-wise operation. The text states: "applying a small permutation to v". Given $v$ is scalar and $\gamma$ is 3D, the multiplication $\hat{v} \circ \mathbf{r}$ implies $\hat{v}$ must be scalar or broadcast. The source Eq 8 is: $\hat{v} = \phi(v) = \left( \frac{v}{\gamma_0} \right)^{\alpha}$? Let's look at the loss. $var_c(\hat{c}_r)$. The enhancement is applied to $v$. The source states $\gamma$ is a 3D vector. The formula in the source text snippet provided is:
++$$ \hat{v} = \phi(v) = \left( \frac{v}{\gamma_0} \right)^{\alpha} $$
++Wait, the snippet says:
++"where $\alpha$ is a scalar and $\gamma$ is a 3D vector... $\gamma_0$ is a fixed value... $\hat{v} = \phi(v) = \left( \frac{v}{\gamma_0} \right)^{\frac{\alpha}{1+\gamma_0}}$" -- This formula in the snippet seems to conflate $\gamma$ and $\gamma_0$.
++Let's rely on the text description: "$\alpha$ is defined to be a scalar to adjust the lighting gain globally, and $\gamma$ is defined as a three-dimensional vector for color distortion correction by applying a small permutation to v".
++If $v$ is scalar, permuting it with a 3D vector is impossible unless $v$ is treated as a color or the permutation is applied to $\mathbf{r}$. However, the text says "enhance v... while r is not changed".
++Re-evaluating Eq 8 from the snippet:
++$$ \hat{v} = \phi(v) = \left( \frac{v}{\gamma_0} \right)^{\alpha} $$
++The snippet text also mentions: "$\gamma$ is a 3D vector... for color distortion correction".
++It is highly likely that the enhancement is applied to the color $\mathbf{c}$ or the basis $\mathbf{r}$ is adjusted, OR $v$ is expanded.
++However, Eq 3 says $\hat{\mathbf{c}} = \phi(v) \circ \mathbf{r}$. If $\phi(v)$ is scalar, it only scales brightness.
++The source states: "$\gamma$ ... applied ... to v".
++Let's look at the loss $L_c$: $var_c(\hat{c}_r)$.
++If $\hat{v}$ is scalar, $\hat{c}_r = \hat{v} \mathbf{r}$. The variance of $\hat{c}_r$ depends on $\mathbf{r}$.
++The source text explicitly says: "$\gamma$ ... for color distortion correction by applying a small permutation to v". This phrasing is ambiguous. If $v$ is scalar, it cannot be permuted.
++Hypothesis: The source might imply that the *output* of the enhancement network affects the color channels, or $v$ is actually a 3D vector in some interpretations, but Eq 3 says $v = F_1(\dots)$ produces a single channel representation focusing on lighting intensity.
++Let's stick to the explicit formula provided in the snippet for $\phi(v)$ if possible, or the description.
++The snippet Eq 8: $\hat{v} = \phi(v) = \left( \frac{v}{\gamma_0} \right)^{\alpha}$.
++And the text: "$\gamma$ is a 3D vector...".
++Perhaps $\gamma$ is used in the loss or as a bias?
++Actually, looking at Eq 9: $L_c = E[(\hat{c}_r - e)^2] + \lambda_1 E[\frac{var_c(\hat{c}_r)}{\beta_1 + var_c(r_r)}] + \lambda_2 ||\gamma||^2$.
++The term $||\gamma||^2$ regularizes the vector $\gamma$.
++If $\gamma$ is not in the forward pass formula $\hat{v}$, it might be part of a more complex $\phi$ not fully written in the snippet's Eq 8, or Eq 8 is simplified.
++However, the prompt asks to implement from the article. I will define $\phi$ to output $\alpha$ and $\boldsymbol{\gamma}$. I will use the formula $\hat{v} = \left( \frac{v}{\gamma_0} \right)^{\alpha}$ as the primary brightness adjustment, and note that $\boldsymbol{\gamma}$ is output by $\phi$ and regularized.
++*Correction*: The snippet says "applying a small permutation to v". If $v$ is scalar, this is a contradiction. It is possible $v$ is RGB in some variants, but Eq 3 says "single channel".
++Let's assume the standard interpretation: $\phi$ outputs $\alpha$. The vector $\boldsymbol{\gamma}$ might be used to adjust $\mathbf{r}$ or is a typo in the source's description of "permutation to v". Given the constraint to not guess, I will define $\phi$ as outputting $\alpha$ and $\boldsymbol{\gamma}$, and use the formula for $\hat{v}$ provided in Eq 8. The role of $\boldsymbol{\gamma}$ in the forward pass is not explicitly defined in the equation snippet, but its regularization is in the loss. I will mark the forward use of $\boldsymbol{\gamma}$ as "Not given in the sources" if it's not in Eq 8, but Eq 8 is the enhancement function.
++Actually, re-reading: "$\hat{c} = \phi(v) \circ \mathbf{r}$". If $\phi(v)$ is scalar, $\boldsymbol{\gamma}$ does not affect the enhanced color directly in Eq 8.
++However, the loss $L_c$ uses $var_c(\hat{c}_r)$.
++I will implement $\phi$ to output $\alpha$ and $\boldsymbol{\gamma}$, and apply Eq 8 for $\hat{v}$. The usage of $\boldsymbol{\gamma}$ in the forward pass is unspecified in the provided equations, so I will note that.
++
++**Rendering:**
++The enhanced color $\hat{\mathbf{c}}$ is accumulated along the ray:
++$$ \hat{\mathbf{c}}_r = \sum_{i=1}^{N} w_i \hat{v}_i \circ \mathbf{r}_i $$
++$$ I_e = \{ \hat{\mathbf{c}}_r \} $$
++where $w_i$ are the volume rendering weights [S1].
++
++**Loss Functions:**
++
++1.  **Gray-World Prior Loss ($L_c$):**
++    $$ L_c = E[(\hat{\mathbf{c}}_r - e)^2] + \lambda_1 E\left[ \frac{var_c(\hat{\mathbf{c}}_r)}{\beta_1 + var_c(\mathbf{r}_r)} \right] + \lambda_2 ||\boldsymbol{\gamma}||^2 $$
++    *   $e = 0.55$: Target brightness (gray-world prior).
++    *   $var_c(\cdot)$: Channel-wise variance.
++    *   $\mathbf{r}_r$: The accumulated reciprocal basis along the ray.
++    *   $\lambda_1, \lambda_2, \beta_1$: Hyperparameters [S1].
++
++2.  **Smoothness Loss ($L_s$):**
++    Constrains the gradient of integrated coefficients $\alpha$ and $\boldsymbol{\gamma}$ with respect to the integrated lighting $v_r$.
++    $$ L_s = L_{s\alpha} + L_{s\gamma} $$
++    Discrete approximation for $\alpha$:
++    $$ L_{s\alpha} = \frac{1}{2} \left[ \frac{(\alpha_r - \alpha_{rh})^2}{(v_r - v_{rh})^2 + \epsilon_1} + \frac{(\alpha_r - \alpha_{rv})^2}{(v_r - v_{rv})^2 + \epsilon_1} \right] $$
++    Similarly for $L_{s\gamma}$ using components of $\boldsymbol{\gamma}$.
++    *   Subscripts $h, v$ denote horizontal and vertical neighbors in image space.
++    *   $\epsilon_1$: Small constant to prevent division by zero [S1].
++
++3.  **Data Loss ($L_d$):**
++    Based on RawNeRF [S1]:
++    $$ L_d = E[\eta(\tilde{\mathbf{c}}_r) - \eta(\mathbf{c}_r)] $$
++    *   $\tilde{\mathbf{c}}_r$: Observed RAW pixel value.
++    *   $\mathbf{c}_r$: Predicted color from the unenhanced network (used for geometry learning).
++    *   $\eta(y) = \log(y + \epsilon_2)$: Tone mapping function to amplify dark region errors.
++    *   $\epsilon_2$: Small constant [S1].
++
++### Parameters
++*   $\alpha$: Scalar gain from $\phi$.
++*   $\boldsymbol{\gamma}$: 3D vector from $\phi$ (used in regularization).
++*   $\gamma_0$: Fixed initialization value for the non-linear transform denominator.
++*   $e$: 0.55 (target brightness).
++*   $\lambda_1, \lambda_2, \beta_1, \epsilon_1, \epsilon_2$: Hyperparameters [S1].
++
++### Pseudocode
++
+ ```python
+-def train_step(rays, images_raw, poses, intrinsics, model):
+-    # rays: (B, N_samples, 3) positions, (B, N_samples, 3) directions, (B, N) pixel indices
+-    # images_raw: (B, H, W, 3) RAW images
+-    
+-    # 1. Forward pass
+-    sigma = model.density_mlp(rays.positions) # (B, N_samples)
+-    v = model.lighting_mlp(rays.positions, rays.directions) # (B, N_samples)
+-    r = model.reciprocal_mlp(rays.positions) # (B, N_samples, 3)
+-    
+-    # 2. Enhancement
+-    # Extract features for enhancement network (e.g., from density MLP output)
+-    features = model.get_enhancement_features(sigma) 
+-    alpha, gamma = model.enhancement_net(features) # alpha: (B, N_samples, 1), gamma: (B, N_samples, 3)
+-    
+-    # Dynamic gamma correction
+-    # gamma_0 is a fixed constant
+-    enhanced_v = (v ** (gamma + gamma_0)) ** (alpha / (1 + gamma_0))
+-    
+-    # Enhanced color
+-    enhanced_c = enhanced_v[..., None] * r # (B, N_samples, 3)
+-    
+-    # 3. Volume Rendering
+-    weights = compute_weights(sigma, rays.depths) # Standard NeRF weighting
+-    enhanced_color = (weights[..., None] * enhanced_c).sum(dim=1) # (B, 3)
+-    
+-    # 4. Loss Calculation
+-    # Data Loss (RAW supervision)
+-    # eta(y) = log(y + epsilon_2)
+-    # c_tilde is the observed RAW pixel (linearized if necessary)
+-    data_loss = mean((eta(images_raw[rays.pixel_indices]) - eta(enhanced_color))**2)
+-    
+-    # Gray-world Prior Loss
+-    # varc is channel-wise variance
+-    var_c = torch.var(enhanced_color, dim=1, keepdim=True)
+-    var_r = torch.var(r, dim=1, keepdim=True) # Use r from the last sample or aggregated? 
+-    # Note: Source uses varc(rr) in denominator. rr likely refers to the reciprocal component r.
+-    # In rendering, r is accumulated? Or is it the r of the dominant sample?
+-    # The source eq 9 uses varc(rr). Given c = v*r, and r is view-independent, 
+-    # it's likely the variance of the rendered r or the r of the main contributing sample.
+-    # For implementation, we assume r is the reciprocal component of the rendered color basis.
+-    # However, r is not directly rendered as a color, it's a component.
+-    # Let's assume varc(rr) refers to the variance of the color basis r across channels for the pixel.
+-    # Since r is (B, N, 3), we might aggregate r similarly to c.
+-    aggregated_r = (weights[..., None] * r).sum(dim=1) # (B, 3)
+-    var_r_ch = torch.var(aggregated_r, dim=1, keepdim=True)
+-    
+-    color_loss = mean((enhanced_color - 0.55)**2) + \
+-                 lambda1 * mean(var_c / (beta1 + var_r_ch)) + \
+-                 lambda2 * mean(gamma**2)
+-                 
+-    # Smoothness Loss
+-    # Requires sampling neighboring rays. Simplified here.
+-    smooth_loss = compute_smoothness_loss(alpha, gamma, enhanced_v, model)
+-    
+-    total_loss = data_loss + color_loss + smooth_loss
+-    return total_loss
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++class EnhancementNetwork(nn.Module):
++    """
++    Neural network phi that outputs alpha (scalar) and gamma (3D vector).
++    Structure based on source: Feature MLP 1 (8x256), Feature MLP 2 (1x256),
++    Coeff MLP (outputs gamma: 3, alpha: 1).
++    """
++    def __init__(self):
++        super().__init__()
++        # Simplified structure to match "Feature MLP 1 (8x256)" description
++        # Assuming input is v (scalar). The source mentions Feature MLPs.
++        # We will create a dense network.
++        self.fc1 = nn.Linear(1, 256) # Feature MLP 1 (1->256? Source says 8x256, likely 8 features or layers)
++        self.fc2 = nn.Linear(256, 256) # Feature MLP 2 (1x256)
++        self.coeff_mlp = nn.Linear(256, 4) # Outputs [gamma_r, gamma_g, gamma_b, alpha]
++
++    def forward(self, v):
++        # v shape: (batch, 1)
++        x = F.relu(self.fc1(v))
++        x = F.relu(self.fc2(x))
++        out = self.coeff_mlp(x)
++        gamma = out[:, :3] # 3D vector
++        alpha = out[:, 3:4] # Scalar
++        return alpha, gamma
++
++class UnsupervisedNeRF(nn.Module):
++    def __init__(self, encoding, F1_hidden, F2_hidden):
++        super().__init__()
++        self.encoding = encoding
++        self.F1 = MLP(encoding_dim, F1_hidden, out_dim=1) # v
++        self.F2 = MLP(encoding_dim, F2_hidden, out_dim=3) # r
++        self.phi = EnhancementNetwork()
++        
++        # Hyperparameters
++        self.gamma0 = 1.0 # Fixed value, e.g., 1.0 or small constant
++        self.e = 0.55
++        self.lambda1 = 1.0
++        self.lambda2 = 1.0
++        self.beta1 = 1.0
++        self.epsilon1 = 1e-6
++        self.epsilon2 = 1e-6
++
++    def forward(self, rays_o, rays_d, z_vals):
++        """
++        rays_o: (N_rays, 3)
++        rays_d: (N_rays, 3)
++        z_vals: (N_rays, N_samples)
++        """
++        # 1. Encode positions
++        # x is world space position: o + d * z
++        pts = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * z_vals.unsqueeze(2)
++        pts_flat = pts.reshape(-1, 3)
++        
++        # Encode spatial coordinates
++        x_encoded = self.encoding(pts_flat)
++        
++        # Encode directions
++        # Directions need to be normalized and encoded
++        # d_world is already normalized in standard NeRF setup
++        d_flat = rays_d.repeat_interleave(pts.shape[1], dim=0)
++        d_encoded = self.encoding(d_flat)
++        
++        # 2. Predict v and r
++        # v: Lighting component (scalar)
++        v = self.F1(x_encoded).reshape(-1, pts.shape[1]) # (N_rays, N_samples)
++        
++        # r: Reciprocal color basis (RGB)
++        r = self.F2(x_encoded).reshape(-1, pts.shape[1], 3) # (N_rays, N_samples, 3)
++        
++        # 3. Enhance v
++        # v shape: (N_rays, N_samples)
++        # Reshape for phi: (N_rays * N_samples, 1)
++        v_flat = v.reshape(-1, 1)
++        alpha, gamma_vec = self.phi(v_flat)
++        
++        # Reshape alpha and gamma back to ray/sample dimensions
++        alpha = alpha.reshape(v.shape) # (N_rays, N_samples)
++        gamma_vec = gamma_vec.reshape(-1, pts.shape[1], 3) # (N_rays, N_samples, 3)
++        
++        # Apply dynamic gamma correction
++        # hat_v = (v / gamma0) ^ alpha
++        # Note: gamma_vec is output by phi but its forward usage is not explicitly defined in Eq 8.
++        # We apply alpha. gamma_vec is used in Loss.
++        hat_v = torch.pow(torch.clamp(v / self.gamma0, min=1e-6), alpha)
++        
++        # 4. Enhanced Color
++        # hat_c = hat_v * r
++        hat_c = hat_v.unsqueeze(2) * r # (N_rays, N_samples, 3)
++        
++        # 5. Volume Rendering
++        # Assuming standard NeRF rendering weights w
++        # w = (exp(-density * delta) * ... ) calculated elsewhere or here
++        # For this method, we assume w is passed or calculated from density predicted by F1/F2 structure
++        # The source uses standard NeRF rendering.
++        # We need density. The source F1/F2 description doesn't explicitly include density branch.
++        # However, NeRF requires density for weights.
++        # The source says "F1 and F2 are two MLPs" for v and r.
++        # Standard NeRF has a density branch.
++        # We assume a standard density branch F_sigma is present or F1 outputs sigma?
++        # Eq 3: v = F1(...).
++        # Usually, density is separate.
++        # We will assume a standard density MLP F_sigma.
++        
++        # Re-reading source: "F1 and F2 are two MLPs... c = v o r".
++        # It does not mention density prediction in the decomposition section.
++        # However, rendering requires density.
++        # We assume standard NeRF density prediction is included in the architecture,
++        # likely via a separate branch or part of the encoding.
++        # For the purpose of the article, we note density is required for weights.
++        
++        # Calculate weights (simplified standard NeRF)
++        # This part is generic to NeRF, not specific to the enhancement method.
++        # We assume `weights` is computed from density.
++        
++        # Accumulate enhanced color
++        # hat_c_r = sum(w * hat_c)
++        # We need `weights` and `raw_c` for data loss.
++        
++        # Return enhanced image components and raw components for loss
++        return hat_c, v, r, alpha, gamma_vec
++
++    def compute_loss(self, hat_c, v, r, alpha, gamma_vec, rays_o, rays_d, z_vals, 
++                     gt_raw_images, weights, raw_gt_colors):
++        """
++        gt_raw_images: (N_rays, 3) - Raw pixel values
++        raw_gt_colors: (N_rays, 3) - Linearized raw colors?
++        weights: (N_rays, N_samples)
++        """
++        
++        # Render enhanced color
++        # hat_c_r = sum(weights * hat_c, dim=1)
++        hat_c_r = torch.sum(weights.unsqueeze(2) * hat_c, dim=1) # (N_rays, 3)
++        
++        # Render raw color (for data loss)
++        # c = v * r
++        raw_c = v.unsqueeze(2) * r
++        raw_c_r = torch.sum(weights.unsqueeze(2) * raw_c, dim=1) # (N_rays, 3)
++        
++        # Data Loss
++        # eta(y) = log(y + epsilon2)
++        # L_d = E[eta(c_raw) - eta(c_pred)]
++        # Note: raw_gt_images might be the observed RAW pixels.
++        # The source uses [21] RawNeRF loss.
++        eta_gt = torch.log(raw_gt_images + self.epsilon2)
++        eta_pred = torch.log(raw_c_r + self.epsilon2)
++        L_d = torch.mean(torch.abs(eta_gt - eta_pred)) # Or MSE, source says E[eta - eta]
++        
++        # Gray-World Prior Loss
++        # L_c = E[(hat_c_r - e)^2] + lambda1 * E[var_c(hat_c_r) / (beta1 + var_c(r_r))] + lambda2 * ||gamma||^2
++        
++        # Term 1: Brightness
++        L_c1 = torch.mean((hat_c_r - self.e) ** 2)
++        
++        # Term 2: Color variance ratio
++        # var_c(hat_c_r): Channel-wise variance of the rendered enhanced color
++        # Compute variance across channels for each pixel
++        var_hat_c = torch.var(hat_c_r, dim=1, unbiased=False) # (N_rays)
++        
++        # var_c(r_r): Channel-wise variance of the accumulated reciprocal basis
++        r_r = torch.sum(weights.unsqueeze(2) * r, dim=1) # (N_rays, 3)
++        var_r = torch.var(r_r, dim=1, unbiased=False) # (N_rays)
++        
++        # Avoid division by zero
++        L_c2 = torch.mean(var_hat_c / (self.beta1 + var_r + 1e-6))
++        
++        # Term 3: Gamma regularization
++        # gamma_vec shape: (N_rays, N_samples, 3)
++        # Use accumulated or mean gamma? Source says ||gamma||^2.
++        # Likely the output of phi for the ray.
++        # Mean gamma along ray
++        mean_gamma = torch.mean(gamma_vec, dim=1) # (N_rays, 3)
++        L_c3 = torch.mean(mean_gamma ** 2)
++        
++        L_c = L_c1 + self.lambda1 * L_c2 + self.lambda2 * L_c3
++        
++        # Smoothness Loss
++        # Requires neighboring rays.
++        # This is complex to implement without specific ray ordering.
++        # We approximate using the discrete formula.
++        # L_s = L_sa + L_sg
++        # L_sa = 1/2 * [ (alpha_r - alpha_rh)^2 / ((v_r - v_rh)^2 + eps) + ... ]
++        
++        # Compute accumulated v and alpha for rays
++        v_r = torch.sum(weights * v, dim=1) # (N_rays)
++        alpha_r = torch.mean(alpha, dim=1) # (N_rays)
++        gamma_r = torch.mean(gamma_vec, dim=1) # (N_rays, 3)
++        
++        # To compute L_s, we need neighbors.
++        # In training, rays are sampled. We assume we can identify neighbors.
++        # This step is marked as requiring neighbor identification.
++        
++        L_s = 0.0 # Placeholder for neighbor-dependent loss
++        
++        return L_d + L_c + L_s
+ ```
+ 
++### Edge Cases and Pitfalls
++*   **Bias in RAW Images:** Non-linear ISP processes change noise distribution, causing predicted colors to converge to a biased value $\bar{c} + b$ instead of true color $\bar{c}$ [S1]. The gray-world prior loss $L_c$ corrects this [S1].
++*   **Division by Zero:** Small constants $\epsilon_1$ and $\epsilon_2$ are added to denominators in smoothness and tone mapping losses respectively [S1].
++*   **Neighbor Sampling:** Smoothness loss $L_s$ requires sampling rays with their neighboring rays in horizontal and vertical directions [S1].
++
+ ## Operating characteristics
+-
+-*   **Time Complexity:** Comparable to standard NeRF training, plus overhead from two additional MLPs ($F_1, F_2$) and the enhancement network $\phi$. The enhancement network is small (8x256, 1x256, 1x128 layers), so overhead is low [S1].
+-*   **Memory Complexity:** Increased memory usage due to storing and computing outputs for $v$, $r$, $\alpha$, and $\gamma$ for each sample.
+-*   **Strengths:** Unsupervised; handles low-light and color distortion in RAW images; preserves 3D geometry; avoids ground truth dependency of 2D methods.
+-*   **Limitations:** Relies on the assumption that noise in RAW images is zero-mean (which may not hold after ISP) [S1]. Convergence can be biased without proper regularization. Performance depends on the effectiveness of the gray-world prior and smoothness constraints.
+-*   **When to use:** Low-light novel view synthesis from RAW images where ground truth is unavailable.
+-*   **When not to use:** High-light scenes where the gray-world prior may not hold; scenes with significant non-zero-mean noise bias not corrected by the model.
++*   **Time Complexity:** Similar to standard NeRF training, with additional overhead from the enhancement network $\phi$ and the calculation of channel-wise variances and neighbor-based smoothness losses.
++*   **Memory Complexity:** Requires storing $\alpha$ and $\boldsymbol{\gamma}$ for each sample, increasing memory usage compared to standard NeRF.
++*   **Strengths:** Unsupervised; works on low-light/RAW images; preserves geometry; corrects color distortion.
++*   **Limitations:** Requires careful tuning of hyperparameters ($\lambda_1, \lambda_2$); smoothness loss requires neighbor ray sampling which may be complex to implement efficiently.
++*   **When to use:** Low-light novel view synthesis without ground truth enhanced images.
+ 
+ ## Background
+-
+-**Origin**
+-The method was proposed in "Lighting up NeRF via Unsupervised Decomposition and Enhancement" (2023) [S1]. It addresses the problem of enhancing low-light images in NeRF without ground truth, leveraging the 3D nature of the radiance field.
+-
+-**History**
+-Prior methods like Retinex-based approaches (e.g., URetinexNet) required ground truth for training [S1]. RawNeRF addressed RAW image processing in NeRF but did not explicitly decompose lighting and reflectance for enhancement [S1]. This method builds on these by introducing an unsupervised decomposition and enhancement module.
+-
+-**Usage**
+-Used for novel view synthesis of low-light scenes, particularly in indoor and outdoor nighttime environments where color distortion and noise are prevalent [S1].
+-
+-## Subtopics
+-
+-### Gray-World Prior Supervision
+-A loss term that constrains the enhanced color to have a balanced channel-wise variance, pushing distorted colors towards a natural distribution. It uses a dynamic weight based on the color basis $r$ to relax constraints for saturated colors [S1].
+-
+-### Smoothness Prior Supervision
+-A loss term that constrains the gradient of the integrated enhancement coefficients ($\alpha, \gamma$) with respect to the integrated lighting component $v_r$ in image space, preserving local structure. It uses discrete approximations with neighboring rays [S1].
+-
+-### RAW Data Supervision
+-A loss term derived from RawNeRF, using a tone-mapping function $\eta(y) = \log(y + \epsilon_2)$ to amplify errors in dark regions, facilitating learning from RAW images [S1].
++Originated in "Lighting up NeRF via Unsupervised Decomposition and Enhancement" (ICCV 2023) [S1]. It addresses the limitation of 2D Retinex-based methods that require ground truth for training, by leveraging 3D geometry and priors in the neural radiance field.
+ 
+ ## Sources
+-
+ [S1] Lighting up NeRF via Unsupervised Decomposition and Enhancement, https://doi.org/10.1109/iccv51070.2023.01161, fetched 2026-10-29

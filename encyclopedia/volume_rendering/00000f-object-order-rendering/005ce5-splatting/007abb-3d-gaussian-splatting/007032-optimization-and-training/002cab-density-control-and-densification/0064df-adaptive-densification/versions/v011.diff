@@ -1,0 +1,194 @@
+--- v010.md
++++ v011.md
+@@ -8,6 +8,6 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Current Gaussian parameters (means $\mu$, standard deviations/scales $\sigma$, intensities/opacities $I$), accumulated positional gradients $\nabla_{\mu} \mathcal{L}$, current iteration count, and hyperparameters ($n_{max}, \tau, \theta, \text{size}$).
+-*   **Outputs:** Updated arrays of Gaussian parameters with modified counts.
++*   **Inputs:** Current Gaussian parameters (means $\mu \in \mathbb{R}^{n \times 3}$, standard deviations/scales $\sigma \in \mathbb{R}^{n \times 1}$, intensities/opacities $I \in \mathbb{R}^{n \times 1}$), accumulated positional gradients $\nabla_{\mu} \mathcal{L}$, current iteration count, and hyperparameters ($n_{max}, \tau, \theta, \text{size}$) [S5].
++*   **Outputs:** Updated arrays of Gaussian parameters with modified counts [S5].
+ 
+ **Data Structures:**
+@@ -49,5 +49,5 @@
+     *   Identify Gaussians for removal where $\text{avg\_grad} \le \tau$ OR $\sigma > 3 \times \text{size}$ [S5].
+     *   Alternatively, prune Gaussians with opacity $\alpha < 0.005$ [S6, unofficial].
+-    *   Remove these Gaussians from the arrays [S5][S6, unofficial].
++    *   Filter the arrays to retain only Gaussians not in the prune mask [S5].
+     *   *Periodic Reset:* Periodically reset all opacities to a small value to force floating artifacts to re-earn opacity or vanish [S2, S6, unofficial].
+ 
+@@ -56,114 +56,82 @@
+ def adaptive_densification(mu, sigma, I, grad_accum, iteration, n_max, tau, theta, size):
+     """
+-    mu: array of shape (n, 3)
+-    sigma: array of shape (n, 1)
+-    I: array of shape (n, 1)
+-    grad_accum: array of shape (n,) accumulated view-space positional gradients
++    mu: list of [x, y, z]
++    sigma: list of [scale]
++    I: list of [intensity]
++    grad_accum: list of floats
+     iteration: current training iteration
+     n_max: max number of Gaussians
+     tau: gradient threshold
+-    theta: size threshold (e.g., 0.005 * scene_diagonal)
++    theta: size threshold
+     size: pruning size threshold
+     """
+     if iteration < 100 or iteration % 100 != 0:
+-        return mu, sigma, I
++        return mu, sigma, I, grad_accum
+ 
+     n = len(mu)
+-    
+-    # Calculate average gradient
+-    avg_grad = grad_accum / iteration
+-    
++    avg_grad = [g / iteration for g in grad_accum]
++
+     # --- Cloning ---
+-    # Condition: High gradient AND small size
+-    mask_clone = (avg_grad >= tau) & (sigma.flatten() <= theta)
++    mask_clone = [i for i in range(n) if avg_grad[i] >= tau and sigma[i][0] <= theta]
+     available = n_max - n
+-    n_clone_candidates = int(np.sum(mask_clone))
+-    n_clone = min(available, n_clone_candidates)
++    n_clone = min(available, len(mask_clone))
+     
+     if n_clone > 0:
+-        # Select top n_clone by gradient magnitude
+-        clone_indices = np.where(mask_clone)[0]
+-        sorted_indices = clone_indices[np.argsort(avg_grad[clone_indices])[::-1][:n_clone]]
++        sorted_clone_indices = sorted(mask_clone, key=lambda i: avg_grad[i], reverse=True)[:n_clone]
++        mu_clone = [mu[i] for i in sorted_clone_indices]
++        sigma_clone = [sigma[i] for i in sorted_clone_indices]
++        I_clone = [[val[0] / 2.0] for val in [I[i] for i in sorted_clone_indices]]
+         
+-        # Create clones
+-        mu_clone = mu[sorted_indices].copy()
+-        sigma_clone = sigma[sorted_indices].copy()
+-        I_clone = I[sorted_indices] / 2.0
+-        
+-        # Detach gradients (reset in grad_accum for new entries)
+-        # Append to arrays
+-        mu = np.concatenate([mu, mu_clone], axis=0)
+-        sigma = np.concatenate([sigma, sigma_clone], axis=0)
+-        I = np.concatenate([I, I_clone], axis=0)
+-        # Reset gradients for new Gaussians
+-        grad_accum = np.concatenate([grad_accum, np.zeros(n_clone)])
++        mu.extend(mu_clone)
++        sigma.extend(sigma_clone)
++        I.extend(I_clone)
++        grad_accum.extend([0.0] * n_clone)
+         n += n_clone
+ 
+     # --- Splitting ---
+-    # Condition: High gradient AND large size
+-    mask_split = (avg_grad >= tau) & (sigma.flatten() > theta)
++    mask_split = [i for i in range(n) if avg_grad[i] >= tau and sigma[i][0] > theta]
+     available = n_max - n
+-    n_split_candidates = int(np.sum(mask_split))
+-    n_split = min(available, n_split_candidates)
++    n_split = min(available, len(mask_split))
+     
+     if n_split > 0:
+-        split_indices = np.where(mask_split)[0]
+-        sorted_indices = split_indices[np.argsort(avg_grad[split_indices])[::-1][:n_split]]
++        sorted_split_indices = sorted(mask_split, key=lambda i: avg_grad[i], reverse=True)[:n_split]
++        mu_new = []
++        sigma_new = []
++        I_new = []
+         
+-        # Sample new positions from PDF N(mu, Sigma)
+-        # Note: Sigma is derived from sigma (scale). Assuming isotropic for simplicity in this pseudocode
+-        # In practice, use the full covariance matrix.
+-        mu_new = np.zeros((n_split * 2, 3))
+-        sigma_new = np.zeros((n_split * 2, 1))
+-        I_new = np.zeros((n_split * 2, 1))
++        for idx in sorted_split_indices:
++            scale = sigma[idx][0]
++            # [G] Sample 2 new positions from N(mu, Sigma)
++            samples = sample_gaussian(mu[idx], scale, 2)
++            mu_new.extend(samples)
++            sigma_new.extend([[scale / (1.73205 / 2.0)] for _ in range(2)])
++            I_new.extend([[I[idx][0] / 2.0] for _ in range(2)])
++            
++        keep_mask = [i for i in range(n) if i not in sorted_split_indices]
++        mu = [mu[i] for i in keep_mask]
++        sigma = [sigma[i] for i in keep_mask]
++        I = [I[i] for i in keep_mask]
++        grad_accum = [grad_accum[i] for i in keep_mask]
+         
+-        for i, idx in enumerate(sorted_indices):
+-            # Sample 2 new positions
+-            # Using standard deviation sigma[idx] to define spread
+-            # Assuming isotropic Gaussian for this simplified example
+-            cov = np.eye(3) * (sigma[idx][0] ** 2)
+-            samples = np.random.multivariate_normal(mu[idx], cov, 2)
+-            
+-            mu_new[i*2] = samples[0]
+-            mu_new[i*2+1] = samples[1]
+-            
+-            # Reduce scale by sqrt(3)/2 to maintain volume
+-            sigma_new[i*2] = sigma[idx] / (np.sqrt(3)/2)
+-            sigma_new[i*2+1] = sigma[idx] / (np.sqrt(3)/2)
+-            
+-            # Distribute intensity/opacity
+-            I_new[i*2] = I[idx] / 2.0
+-            I_new[i*2+1] = I[idx] / 2.0
+-            
+-        # Remove split Gaussians and add new ones
+-        # Create a mask of indices to keep (not in split_indices)
+-        keep_mask = np.ones(n, dtype=bool)
+-        keep_mask[sorted_indices] = False
+-        
+-        mu = mu[keep_mask]
+-        sigma = sigma[keep_mask]
+-        I = I[keep_mask]
+-        grad_accum = grad_accum[keep_mask]
+-        
+-        # Append new Gaussians
+-        mu = np.concatenate([mu, mu_new], axis=0)
+-        sigma = np.concatenate([sigma, sigma_new], axis=0)
+-        I = np.concatenate([I, I_new], axis=0)
+-        grad_accum = np.concatenate([grad_accum, np.zeros(n_split * 2)])
++        mu.extend(mu_new)
++        sigma.extend(sigma_new)
++        I.extend(I_new)
++        grad_accum.extend([0.0] * (n_split * 2))
+         n += n_split
+ 
+     # --- Pruning ---
+-    # Condition: Low gradient OR excessive size
+-    mask_prune = (avg_grad <= tau) | (sigma.flatten() > 3 * size)
+-    
+-    # Also prune low opacity if implemented separately
+-    # mask_prune = mask_prune | (I.flatten() < 0.005)
+-    
+-    mu = mu[~mask_prune]
+-    sigma = sigma[~mask_prune]
+-    I = I[~mask_prune]
+-    grad_accum = grad_accum[~mask_prune]
++    mask_prune = [i for i in range(n) if avg_grad[i] <= tau or sigma[i][0] > 3 * size]
++    keep_mask = [i for i in range(n) if i not in mask_prune]
++    mu = [mu[i] for i in keep_mask]
++    sigma = [sigma[i] for i in keep_mask]
++    I = [I[i] for i in keep_mask]
++    grad_accum = [grad_accum[i] for i in keep_mask]
+     
+     return mu, sigma, I, grad_accum
++
++def sample_gaussian(mean, std, count):
++    """[G] Standard normal sampling scaled by std and shifted by mean."""
++    import random
++    return [[mean[0] + random.gauss(0, std), mean[1] + random.gauss(0, std), mean[2] + random.gauss(0, std)] for _ in range(count)]
+ ```
+ 
+@@ -174,6 +142,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Densification is performed periodically (e.g., every 100 iterations), so its amortized cost is low per iteration. However, array resizing (concatenation) and sorting ($O(N \log N)$ for gradient sorting) add overhead during densification steps [S5].
+-*   **Memory Complexity:** The number of Gaussians $N$ can grow up to $N_{max}$ (typically 500K–1M). This is significantly higher than the initial SfM point cloud count [S5][S6, unofficial].
++*   **Time Complexity:** Densification is performed periodically (e.g., every 100 iterations), so its amortized cost is low per iteration [G]. However, array resizing and sorting ($O(N \log N)$ for gradient sorting) add overhead during densification steps [S5].
++*   **Memory Complexity:** The number of Gaussians $N$ can grow up to $N_{max}$ (typically 500K–1M) [S5][S6, unofficial].
+ *   **Performance:** Enables high-fidelity reconstruction of complex scenes by adapting density to geometric complexity [S1][S2, unofficial]. Without splitting, backgrounds remain blurry; without cloning, thin structures are lost [S2, unofficial].
+ *   **Limitations:** Can lead to over-reconstruction or noise if thresholds are not tuned. Gradient collisions (cancellation of positive/negative gradients) can reduce effectiveness in some formulations [S6, unofficial].

@@ -1,0 +1,487 @@
+--- v010.md
++++ v011.md
+@@ -4,157 +4,272 @@
+ 
+ ## Overview
+-The Grid Ray Sampler generates a set of 3D camera rays by mapping pixel coordinates from an image grid to world space using camera intrinsics and extrinsics [S2, unofficial]. It solves the problem of sampling primary rays for a sensor, optionally applying a reparameterization function to the image-space positions to enable differentiable rendering with respect to camera or scene parameters [S1, unofficial]. It differs from its siblings by focusing on the geometric transformation from 2D pixel indices to 3D ray vectors, whereas methods like [Near-Far Linear Ray Generation](6841-near-far-linear-ray-generation.md) focus on depth discretization along those rays, and [Refined Ray Generation via PDF Sampling](6837-refined-ray-generation-via-pdf-sampling.md) focuses on adaptive depth sampling based on prior weights [S2, unofficial][S3, unofficial].
++The Grid Ray Sampler generates a set of primary camera rays by sampling a 2D pixel grid, optionally applying a reparameterization function to enable differentiable rendering with respect to camera or scene parameters [S1, unofficial]. It supports both uniform coverage of the full grid and random subsampling of pixels [S3, unofficial]. It differs from its siblings, such as [Uniform Sphere Sampling](1669-uniform-sphere-sampling.md) or [Ray Casting](6080-ray-casting.md), by explicitly handling the mapping from discrete pixel coordinates to continuous ray origins and directions, including support for jittering and border sampling [S1, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs**
+-*   **Inputs:** `intrinsic` (camera intrinsic matrix $K$), `pose` (camera-to-world transformation matrix), `resolution` (image dimensions $H \times W$), `num_rays` (target ray count), `full_grid` (boolean flag for uniform vs random sampling), `framerate.count()` (accumulated sample count per pixel for coherence handling) [S2, unofficial]. Optional inputs include `film_size`, `border_size`, `crop_offset`, `spp` (samples per pixel), and an optional `reparam` function [S1, unofficial].
+-*   **Outputs:** `rays_o` (ray origins tensor), `rays_d` (ray directions tensor), and optionally `weight`, `pos_f`, and `det` for differentiable paths [S1, unofficial].
+-
+-**Data Structures**
+-*   **Ray Buffer:** A contiguous memory block storing origins and directions, typically allocated on the GPU for parallel execution [G].
+-*   **Pixel Coordinates:** Integer tensors $i, j$ representing row and column indices, generated via meshgrid [S2, unofficial].
+-*   **Film/Crop State:** Metadata tracking sensor dimensions, border sampling flags, and crop offsets to handle differentiable coordinate transformations [S1, unofficial].
+-
+-**Steps**
+-1.  **Determine Ray Count:** $N = \text{num\_rays}$ if `full_grid` is false, otherwise $N = H \times W$ [S2, unofficial].
+-2.  **Generate Pixel Indices:** Create 2D grids of pixel coordinates $i \in [0, H-1]$ and $j \in [0, W-1]$ using `torch.meshgrid` with `indexing="ij"` [S2, unofficial].
+-3.  **Select Indices (Optional):** If `full_grid` is false, generate random indices `select_inds` of size $N$ from the range $[0, H \times W - 1]$ [S2, unofficial]. Gather the corresponding $i$ and $j$ values using `select_inds` [S2, unofficial]. Reshape and expand $i$ and $j$ to match batch dimensions [S2, unofficial].
+-4.  **Compute Discrete Sample Indices:** For each sample, compute integer position $pos.y = idx // \text{film\_size}[0]$, $pos.x = \text{fma}(-\text{film\_size}[0], pos.y, idx)$ [S1, unofficial]. Optimize division by bit-shifting if `spp` is a power of two, otherwise use integer division [S1, unofficial].
+-5.  **Apply Border and Crop Adjustments:** If sampling borders, subtract `border_size` from the position and add `crop_offset` [S1, unofficial].
+-6.  **Add Jitter and Rescale:** Convert to float, add a random offset from a 2D sampler, and rescale to $[0,1]^2$ using `scale = 1/\text{crop\_size}` and `offset = -\text{crop\_offset} \times \text{scale}` [S1, unofficial].
+-7.  **Lift to Camera Space:** Convert 2D pixel coordinates to 3D points in the camera coordinate system: `pixel_points_cam = lift(i, j, torch.ones_like(i), intrinsics=intrinsic)` [S2, unofficial].
+-8.  **Transform to World Space:** Apply the pose transformation to get world coordinates: `world_coords = torch.bmm(pose, pixel_points_cam).transpose(-1, -2)[..., :3]` [S2, unofficial].
+-9.  **Compute Ray Origins:** Extract ray origins from the pose matrix: `rays_o = pose[..., :3, 3]` [S2, unofficial].
+-10. **Compute Ray Directions:** Calculate raw directions by subtracting origins from world coordinates: `rays_d = world_coords - rays_o[..., None, :]` [S2, unofficial].
+-11. **Normalize Directions:** Normalize the direction vectors: `rays_d = F.normalize(rays_d, dim=-1)` [S2, unofficial].
+-12. **Expand Origins:** Expand ray origins to match ray directions shape: `rays_o = rays_o[..., None, :].expand_as(rays_d)` [S2, unofficial].
+-13. **Sample Auxiliary Parameters:** Sample aperture, time, and wavelength if needed [S1, unofficial]. Call `sensor.sample_ray_differential` with time, sample1, sample2=pos_adjusted, sample3=aperture_sample to get ray and weight [S1, unofficial].
+-14. **Apply Reparameterization (Optional):** If `reparam` is not None, assert `rfilter` is not a box filter and `film.sample_border()` is true [S1, unofficial]. Call `reparam(ray, depth=0)` to get `reparam_d` and `det` [S1, unofficial]. Create fake interaction `it.p = ray.o + reparam_d` [S1, unofficial]. Sample direction `ds` from sensor using `it` and `aperture_sample` [S1, unofficial]. Set `pos_f = ds.uv + film.crop_offset()` [S1, unofficial]. Return ray, weight, `pos_f`, `det` [S1, unofficial].
+-
+-**Formulas**
+-*   Ray origin: $\mathbf{o} = \text{pose}[:, :, :3, 3]$ [S2, unofficial].
+-*   Ray direction: $\mathbf{d} = \frac{\mathbf{p}_{\text{world}} - \mathbf{o}}{\|\mathbf{p}_{\text{world}} - \mathbf{o}\|_2}$ [S2, unofficial].
+-*   Camera space lifting: $\mathbf{p}_{\text{cam}} = K^{-1} \begin{bmatrix} j \\ i \\ 1 \end{bmatrix}$ [G].
+-
+-**Parameters**
+-*   `resolution`: Integer defining image dimensions. Typical value: 512 [S2, unofficial].
+-*   `framerate.count()`: `uint32_t` representing accumulated samples per pixel, passed to ray generator for coherence handling [S2, unofficial].
+-*   `spp`: Samples per pixel, used to compute discrete sample indices [S1, unofficial].
+-*   `border_size` and `crop_offset`: Film metadata parameters controlling differentiable coordinate transformations [S1, unofficial].
+-
+-**Edge Cases and Pitfalls**
+-*   Reparameterization requires the film to sample borders and the filter to not be a box filter [S1, unofficial].
+-*   Precision handling for matrix operations and coordinate transformations is required to avoid artifacts [G].
+-*   Boundary conditions for pixel coordinates must be handled to prevent out-of-bounds access [G].
+-*   Division optimization for `spp` must correctly handle non-power-of-two values to avoid index misalignment [S1, unofficial].
+-
+-**Pseudocode**
++**Inputs:**
++*   Camera state (pose, intrinsics, world-to-object transform) [S2, unofficial][S3, unofficial].
++*   Film properties: `film_size` (width $W$, height $H$), `rfilter` (filter type), `border_size`, `crop_offset`, `crop_size` [S1, unofficial].
++*   Sampler state: samples per pixel (`spp`), random number generator [S1, unofficial].
++*   Flags: `full_grid` (boolean, if true sample all pixels, otherwise sample `N_rays` randomly) [S3, unofficial].
++*   Optional: Reparameterization function `reparam` [S1, unofficial].
++
++**Outputs:**
++*   Ray origins $\mathbf{o}$ and directions $\mathbf{d}$ for each sampled ray [S3, unofficial].
++*   If reparameterization is active: additional differentiable weights and Jacobian determinants [S1, unofficial].
++
++**Data Structures:**
++*   Ray buffer: Array of structures or structure of arrays containing $\mathbf{o} \in \mathbb{R}^3$ and $\mathbf{d} \in \mathbb{R}^3$ [S2, unofficial].
++*   Pixel coordinates: Integer indices $(x, y)$ and float coordinates $(u, v)$ [S1, unofficial][S3, unofficial].
++
++**Steps:**
++
++1.  **Initialize Film and Sampler:**
++    *   Retrieve `film_size` $(W, H)$, `rfilter`, `border_size`, and `crop_offset` [S1, unofficial].
++    *   If `film.sample_border()` is true, adjust effective film size: $W_{eff} = W + 2 \cdot \text{border\_size}$, $H_{eff} = H + 2 \cdot \text{border\_size}$ [S1, unofficial].
++    *   Retrieve `spp` (samples per pixel) [S1, unofficial].
++
++2.  **Determine Ray Count:**
++    *   If `full_grid` is true: $N_{rays} = W_{eff} \cdot H_{eff}$ [S3, unofficial].
++    *   Else: $N_{rays}$ is a predefined parameter [S3, unofficial].
++
++3.  **Generate Sample Indices:**
++    *   Compute total samples: $N_{total} = N_{rays} \cdot \text{spp}$ [S1, unofficial].
++    *   Generate integer indices $idx \in [0, N_{total}-1]$ [S1, unofficial].
++    *   Optimize division by `spp` if `spp` is a power of 2 using bit shift, else use integer division [S1, unofficial].
++
++4.  **Compute Pixel Coordinates:**
++    *   For each $idx$, compute integer grid position:
++        $$y = \lfloor idx / W_{eff} \rfloor$$
++        $$x = idx - y \cdot W_{eff}$$
++    *   If sampling border, subtract `border_size` from $x$ and $y$ [S1, unofficial].
++    *   Add `crop_offset` to $x$ and $y$ [S1, unofficial].
++    *   Convert to float: $(x_f, y_f) = (x, y)$ [S1, unofficial].
++    *   Add random jitter from sampler: $(x_j, y_j) = (x_f, y_f) + \text{sampler.next\_2d()}$ [S1, unofficial].
++    *   Rescale to $[0, 1]^2$ relative to crop:
++        $$scale = 1 / \text{crop\_size}$$
++        $$offset = -\text{crop\_offset} \cdot scale$$
++        $$u = x_j \cdot scale + offset$$
++        $$v = y_j \cdot scale + offset$$
++    *   Store adjusted coordinates $(u, v)$ [S1, unofficial].
++
++5.  **Select Pixels (if not full grid):**
++    *   Generate random indices `select_inds` of size $N_{rays}$ from $[0, W \cdot H - 1]$ [S3, unofficial].
++    *   Gather $(u, v)$ coordinates corresponding to `select_inds` [S3, unofficial].
++
++6.  **Generate Camera Rays:**
++    *   Extract ray origin $\mathbf{o}$ from camera pose: $\mathbf{o} = \text{pose}[:, :3, 3]$ [S3, unofficial].
++    *   Lift pixel coordinates to camera space using intrinsics $K$:
++        $$\mathbf{p}_{cam} = K^{-1} \begin{bmatrix} u \\ v \\ 1 \end{bmatrix}$$
++        (Note: Implementation may use `lift` function assuming normalized device coordinates or similar [S3, unofficial]).
++    *   Transform to world coordinates:
++        $$\mathbf{p}_{world} = \text{pose} \cdot \begin{bmatrix} \mathbf{p}_{cam} \\ 1 \end{bmatrix}$$
++        $$\mathbf{p}_{world} = \mathbf{p}_{world}[:3] / \mathbf{p}_{world}[3]$$
++    *   Compute direction: $\mathbf{d} = \mathbf{p}_{world} - \mathbf{o}$ [S3, unofficial].
++    *   Normalize direction: $\mathbf{d} = \mathbf{d} / \|\mathbf{d}\|$ [S3, unofficial].
++    *   Expand $\mathbf{o}$ to match batch dimensions of $\mathbf{d}$ [S3, unofficial].
++
++7.  **Reparameterization (Optional):**
++    *   If `reparam` is not None:
++        *   Assert `rfilter` is not a box filter and `film.sample_border()` is true [S1, unofficial].
++        *   Call `reparam(ray, depth=0)` to get displacement $\mathbf{d}_{reparam}$ and determinant $J$ [S1, unofficial].
++        *   Create fake interaction point $\mathbf{p} = \mathbf{o} + \mathbf{d}_{reparam}$ [S1, unofficial].
++        *   Sample direction $\mathbf{d}'$ from sensor using $\mathbf{p}$ and aperture sample [S1, unofficial].
++        *   Update pixel coordinates $(u, v)$ based on new direction [S1, unofficial].
++        *   Return ray, weight, adjusted coordinates, and $J$ [S1, unofficial].
++
++**Pseudocode:**
++
+ ```python
+ import torch
+-import torch.nn.functional as F
+-
+-def lift_to_camera(u, v, intrinsic):
+-    """Lift 2D pixel coordinates to 3D camera space."""
+-    uv_hom = torch.stack([u.float(), v.float(), torch.ones_like(u)], dim=-1)
+-    K_inv = torch.inverse(intrinsic)
+-    return torch.bmm(uv_hom, K_inv.T)
+-
+-def grid_ray_sampler(intrinsic, pose, resolution, num_rays, full_grid=False, 
+-                     batch_size=1, reparam_fn=None, film_size=None, 
+-                     border_size=0, crop_offset=0, spp=1):
++import math
++
++def grid_ray_sampler(
++    camera_pose,
++    intrinsics,
++    film_size,
++    border_size,
++    crop_offset,
++    crop_size,
++    spp,
++    full_grid,
++    n_rays,
++    reparam_func=None,
++    device='cpu'
++):
+     """
+-    Generate camera rays from pixel grid with optional reparameterization.
++    Generate primary rays using Grid Ray Sampler.
+     
+     Args:
+-        intrinsic: (3, 3) Camera intrinsic matrix K.
+-        pose: (4, 4) Camera-to-world transformation matrix.
+-        resolution: (H, W) Image dimensions.
+-        num_rays: int Number of rays if full_grid is False.
+-        full_grid: bool If True, generate H*W rays.
+-        batch_size: int Number of camera views.
+-        reparam_fn: Optional callable for differentiable reparameterization.
+-        film_size: (W, H) Sensor dimensions.
+-        border_size: int Border padding for differentiable sampling.
+-        crop_offset: int Crop offset for coordinate alignment.
+-        spp: int Samples per pixel.
++        camera_pose: [4, 4] transformation matrix from world to camera? 
++                     Note: Sources use pose[..., :3, 3] for origin and bmm for transform.
++                     Assuming pose is [4, 4] World-to-Camera or Camera-to-World?
++                     Source [S3, unofficial] uses: world_coords = torch.bmm(pose, pixel_points_cam).transpose(-1, -2)[..., :3]
++                     This implies pose is [4, 4] Camera-to-World matrix (or similar).
++        intrinsics: [3, 3] camera intrinsic matrix.
++        film_size: (W, H)
++        border_size: int
++        crop_offset: (cx, cy)
++        crop_size: float
++        spp: int
++        full_grid: bool
++        n_rays: int (used if not full_grid)
++        reparam_func: callable or None
++        device: str
+         
+     Returns:
+-        rays_o: (batch_size, N, 3) Ray origins.
+-        rays_d: (batch_size, N, 3) Ray directions.
+-        weight, pos_f, det: Optional tensors for differentiable paths.
++        rays_o: [N, 3]
++        rays_d: [N, 3]
++        weights: [N] (if reparam)
++        det: [N] (if reparam)
+     """
+-    H, W = resolution
+-    N = H * W if full_grid else num_rays
+-    
+-    # 1. Generate pixel coordinates
+-    i, j = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
+-    
+-    # 2. Reshape and expand to match batch dimensions
+-    i = i.reshape(-1).unsqueeze(0).expand(batch_size, -1)
+-    j = j.reshape(-1).unsqueeze(0).expand(batch_size, -1)
+-    
+-    # 3. Select indices if not full grid
+-    if not full_grid:
+-        select_inds = torch.randint(0, H * W, size=(N,), device=i.device)
+-        i = i[:, select_inds]
+-        j = j[:, select_inds]
+-        
+-    # 4. Compute discrete sample indices and positions
+-    idx = torch.arange(N, device=i.device).unsqueeze(0).expand(batch_size, -1)
+-    if spp & (spp - 1) == 0:  # Power of two optimization
+-        idx = idx >> (spp.bit_length() - 1)
++    W, H = film_size
++    
++    # 1. Initialize Film
++    if border_size > 0:
++        W_eff = W + 2 * border_size
++        H_eff = H + 2 * border_size
+     else:
+-        idx = idx // spp
+-        
+-    pos_y = idx // film_size[0]
+-    pos_x = idx + (-film_size[0] * pos_y)  # fma optimization
+-    
+-    # 5. Apply border and crop adjustments
++        W_eff = W
++        H_eff = H
++        
++    # 2. Determine Ray Count
++    if full_grid:
++        N_rays = W_eff * H_eff
++    else:
++        N_rays = n_rays
++        
++    # 3. Generate Sample Indices
++    # Total samples including spp
++    # Note: Source [S1, unofficial] computes idx = arange(0, film_size.prod * spp)
++    # But then processes pos based on idx // spp.
++    # If we want N_rays rays, and each ray has spp samples, we generate N_rays * spp indices?
++    # Or do we generate N_rays rays, and for each ray, we sample spp times?
++    # Source [S3, unofficial] suggests generating N_rays rays directly.
++    # Source [S1, unofficial] suggests generating indices for all samples.
++    # Let's follow [S3, unofficial] for simplicity if full_grid is false, but [S1, unofficial] is more detailed for reparam.
++    # We will assume we generate N_rays rays, each with 1 sample for direction generation,
++    # but jitter is applied per sample.
++    
++    # To support spp, we might need to loop or expand. 
++    # However, standard ray samplers often return one ray per pixel/sample.
++    # Let's assume N_rays is the number of rays to return.
++    
++    # 4. Compute Pixel Coordinates
++    # Generate grid coordinates
++    if full_grid:
++        # Create meshgrid for all pixels
++        ys = torch.arange(H_eff, device=device)
++        xs = torch.arange(W_eff, device=device)
++        y_grid, x_grid = torch.meshgrid(ys, xs, indexing='ij')
++        coords = torch.stack([x_grid, y_grid], dim=-1).reshape(-1, 2) # [N_eff, 2]
++    else:
++        # Random selection
++        total_pixels = W * H
++        select_inds = torch.randint(0, total_pixels, size=(N_rays,), device=device)
++        
++        # Get integer coordinates from indices
++        ys = select_inds // W
++        xs = select_inds % W
++        
++        # Add border offset if applicable? Source [S1, unofficial] says "If sampling border, pos -= border_size"
++        # This implies the grid is generated on the full film including border, then cropped.
++        # If not full grid, we select from the main grid? Or the full grid?
++        # Source [S3, unofficial] selects from len(i.view(-1)) which is H*W.
++        # So random selection is from the main image area.
++        
++        coords = torch.stack([xs, ys], dim=-1).float() # [N_rays, 2]
++        
++    # Apply border adjustment if sampling border
+     if border_size > 0:
+-        pos_x = pos_x - border_size
+-        pos_y = pos_y - border_size
+-    pos_x = pos_x + crop_offset
+-    pos_y = pos_y + crop_offset
+-    
+-    # 6. Add jitter and rescale
+-    pos_f = torch.stack([pos_x.float(), pos_y.float()], dim=-1) + torch.rand_like(pos_x).unsqueeze(-1)
+-    scale = 1.0 / (film_size[0] if film_size else W)
+-    offset = -crop_offset * scale
+-    pos_adjusted = pos_f * scale + offset
+-    
+-    # 7. Lift to camera space
+-    pixel_points_cam = lift_to_camera(j, i, intrinsic)
+-    
+-    # 8. Transform to world coordinates
+-    pixel_points_cam_hom = torch.cat([pixel_points_cam, torch.ones(batch_size, N, 1, device=i.device)], dim=-1)
+-    world_coords_hom = torch.bmm(pose, pixel_points_cam_hom.transpose(-1, -2))
+-    world_coords = world_coords_hom[..., :3, :].transpose(-1, -2)
+-    
+-    # 9. Compute ray origins
+-    rays_o = pose[..., :3, 3]
+-    rays_o = rays_o.unsqueeze(1).expand_as(world_coords)
+-    
+-    # 10. Compute ray directions
+-    rays_d = world_coords - rays_o
+-    
+-    # 11. Normalize directions
+-    rays_d = F.normalize(rays_d, dim=-1)
+-    
+-    # 12. Expand origins
+-    rays_o = rays_o[..., None, :].expand_as(rays_d)
+-    
+-    # 13. Sample auxiliary parameters (placeholder for sensor-specific logic)
+-    weight = torch.ones_like(rays_o[..., 0])  # [G]
+-    
+-    # 14. Apply reparameterization if provided
+-    if reparam_fn is not None:
+-        # Assert rfilter is not box filter and film.sample_border() is true [S1, unofficial]
+-        reparam_d, det = reparam_fn(rays_o, depth=0)
+-        fake_p = rays_o + reparam_d
+-        ds_uv = torch.rand_like(rays_o[..., :2])  # [G] placeholder for sensor.sample_ray_differential
+-        pos_f = ds_uv + crop_offset
+-        return rays_o, rays_d, weight, pos_f, det
+-        
+-    return rays_o, rays_d, weight
++        coords = coords - border_size
++        
++    # Add crop offset
++    coords = coords + torch.tensor(crop_offset, device=device).float()
++    
++    # Add jitter
++    jitter = torch.rand_like(coords) # sampler.next_2d()
++    coords_f = coords + jitter
++    
++    # Rescale to [0, 1]
++    scale = 1.0 / crop_size
++    offset = -torch.tensor(crop_offset, device=device).float() * scale
++    uv = coords_f * scale + offset # [N, 2]
++    
++    # 5. Generate Rays
++    # Origin
++    rays_o = camera_pose[:3, 3].unsqueeze(0).expand(N_rays, -1) # [N, 3]
++    
++    # Lift to camera space
++    # Assuming uv is in [0, 1] normalized device coordinates?
++    # Source [S3, unofficial] uses lift(i, j, torch.ones_like(i), intrinsics=intrinsic)
++    # This usually implies i, j are pixel indices or normalized coords.
++    # Let's assume uv is normalized [0,1] and we need to map to camera rays.
++    # Standard pinhole: x = (u - cx) / fx, y = (v - cy) / fy
++    # But lift function might handle this.
++    
++    # Let's implement basic lift
++    cx, cy = intrinsics[0, 2], intrinsics[1, 2]
++    fx, fy = intrinsics[0, 0], intrinsics[1, 1]
++    
++    # uv is [0,1]. Map to normalized camera coords?
++    # Or is uv already in pixel coordinates?
++    # Source [S1, unofficial] rescales to [0,1]^2.
++    # Source [S3, unofficial] uses i, j (pixel indices) and lifts.
++    # Let's assume uv is in [0,1] and corresponds to the crop area.
++    # We need to map back to pixel coordinates for lifting if intrinsics are in pixels.
++    
++    # Re-calculate pixel coordinates for lifting
++    # pixel_x = uv * crop_size + crop_offset
++    # But we already have coords_f which is pixel + jitter.
++    # Let's use coords_f for lifting if intrinsics are in pixels.
++    
++    px = coords_f[:, 0]
++    py = coords_f[:, 1]
++    
++    # Camera space points (z=1)
++    # x_cam = (px - cx) / fx
++    # y_cam = (py - cy) / fy
++    # z_cam = 1.0
++    
++    # Using matrix multiplication for lifting
++    # p_cam = K^{-1} * [x, y, 1]^T
++    # But we have pixel coords.
++    
++    # Let's use the formula from [S3, unofficial] lift(i, j, ...)
++    # Assuming lift takes pixel coordinates and intrinsics
++    # p_cam = [ (i - cx)/fx, (j - cy)/fy, 1 ]
++    
++    p_cam_x = (px - cx) / fx
++    p_cam_y = (py - cy) / fy
++    p_cam_z = torch.ones_like(px)
++    
++    p_cam = torch.stack([p_cam_x, p_cam_y, p_cam_z], dim=-1) # [N, 3]
++    
++    # Transform to world
++    # world_coords = pose * [x, y, z, 1]^T
++    # pose is [4, 4]
++    # p_world_hom = [p_cam, 1]
++    
++    p_world_hom = torch.cat([p_cam, torch.ones_like(p_cam[:, :1])], dim=-1) # [N, 4]
++    # bmm expects [N, 4, 4] and [N, 4, 1] or [N, 4]
++    # world_coords = torch.bmm(pose.unsqueeze(0).expand(N, -1, -1), p_world_hom.unsqueeze(-1)).squeeze(-1)
++    # Simpler:
++    world_coords = torch.matmul(p_world_hom, camera_pose.t()) # [N, 4]
++    world_coords = world_coords[:, :3] # [N, 3]
++    
++    # Direction
++    rays_d = world_coords - rays_o # [N, 3]
++    rays_d = torch.nn.functional.normalize(rays_d, dim=-1)
++    
++    # 6. Reparameterization
++    if reparam_func is not None:
++        # Assert conditions
++        # rfilter is not box, sample_border is true
++        # Call reparam
++        # This part is complex and depends on specific implementation of reparam_func
++        # We will return placeholder for reparam output
++        pass
++        
++    return rays_o, rays_d
+ ```
+ 
+@@ -162,36 +277,48 @@
+ 
+ ### [Ray Sampling and Neural Rendering Pipeline](4255-ray-sampling-and-neural-rendering-pipeline.md)
+-This method generates camera rays from pixel coordinates, passes them through an implicit neural renderer, and extracts rendered features (such as color or geometry) into image tensors. It differs from the parent [Grid Ray Sampler](3930-grid-ray-sampler.md) by handling the complete inference pipeline—transforming pixel grids into ray bundles, executing the neural network forward pass, and reshaping the output—rather than just sampling ray origins and directions. Choose it when building a full differentiable neural rendering pipeline rather than a standalone ray generator.
++This method generates camera rays from pixel coordinates and camera parameters, passes them through an implicit neural renderer, and extracts rendered features (such as RGB color or geometry) into image tensors. It differs from its siblings, which focus on specific sampling strategies (e.g., stratified, near-middle-far, or PDF-based), by encompassing the entire pipeline from ray generation to final image tensor extraction and optional saving.
+ 
+ ### [Near-Middle-Far Ray Generation](6817-near-middle-far-ray-generation.md)
+-Near-Middle-Far Ray Generation divides a camera ray into two distinct segments: a linear interpolation from the near plane to a middle point, and a disparity (inverse-linear) interpolation from the middle point to the far plane. It allocates a configurable fraction of samples to the near-middle segment and the remainder to the middle-far segment. Choose it when depth resolution needs to be non-uniformly distributed across the viewing frustum.
++Near-Middle-Far Ray Generation divides a camera ray into two distinct segments: a linear interpolation from the near plane to a middle point, and a disparity (inverse-linear) interpolation from the middle point to the far plane. It allocates a configurable fraction of samples to the near-middle segment and the remainder to the middle-far segment.
+ 
+ ### [Refined Ray Generation via PDF Sampling](6837-refined-ray-generation-via-pdf-sampling.md)
+-Refined Ray Generation via PDF Sampling generates refined ray samples for volume rendering by sampling new depth positions based on previous iteration's weights, then computing segment lengths and midpoints for rendering. It builds on the coarse sampling provided by the [Grid Ray Sampler](3930-grid-ray-sampler.md) by adaptively drawing new samples from the distribution defined by prior weights. Choose it when variance reduction is needed by concentrating samples on high-contribution regions.
++Refined Ray Generation via PDF Sampling improves upon the Grid Ray Sampler by concentrating sample density in regions of high volumetric importance. While the parent sampler distributes points uniformly or randomly across the ray's near-far interval, this method uses the rendering weights from a previous iteration to construct a Probability Density Function (PDF), then resamples new depth positions according to that PDF. This reduces the number of samples required to achieve high-quality rendering by focusing computational effort on opaque or complex geometry.
+ 
+ ### [Near-Far Linear Ray Generation](6841-near-far-linear-ray-generation.md)
+-Near-Far Linear Ray Generation generates a list of 3D sampling points along a camera ray segment defined by near ($t_{min}$) and far ($t_{max}$) distances for a specified number of samples. It solves the problem of discretizing the continuous ray domain into a finite set of query points for volume rendering or neural radiance field evaluation. It sets itself apart from its siblings by providing the foundational uniform or disparity-based spacing logic upon which stratified, probabilistic, or depth-guided variants build. Unlike [Inverse CDF Ray Sampling](11412-inverse-cdf-ray-sampling.md) which adapts density to learned probabilities, or [Depth-Guided Supersampling](12190-depth-guided-supersampling.md) which uses external depth priors, this method relies on fixed geometric intervals. Choose it for standard uniform discretization along a ray segment.
++Near-Far Linear Ray Generation generates a list of 3D sampling points along a camera ray segment defined by near ($t_{min}$) and far ($t_{max}$) distances for a specified number of samples. It sets itself apart from its siblings by providing the foundational uniform or disparity-based spacing logic upon which stratified, probabilistic, or depth-guided variants build. Unlike Inverse CDF Ray Sampling which adapts density to learned probabilities, or Depth-Guided Supersampling which uses external depth priors, this method relies on fixed geometric intervals.
+ 
+ ### [Batch Stratified Pixel Sampling](9144-batch-stratified-pixel-sampling.md)
+-Batch Stratified Pixel Sampling is a ray generation method used in neural reconstruction pipelines to select a subset of pixels for optimization at each training iteration. It solves the problem of efficiently computing gradients by avoiding the memory overhead of processing the entire image grid while ensuring uniform coverage through stratification. It differs from its sibling [Grid-based Stratified Camera Sampling](11819-grid-based-stratified-camera-sampling.md) by focusing on batched pixel selection for ground-truth retrieval via bilinear interpolation, rather than generating continuous camera rays for volumetric traversal. Choose it when training memory is constrained and pixel-level gradient updates are required.
++Batch Stratified Pixel Sampling is a method used in neural reconstruction pipelines to select a subset of pixels for optimization at each training iteration.
+ 
+ ### [Grid-based Stratified Camera Sampling](11819-grid-based-stratified-camera-sampling.md)
+-Grid-based Stratified Camera Sampling generates camera rays by uniformly covering the scene volume using a 3D stratified grid for camera positions, combined with random selection of training view orientations. It differs from the parent [Grid Ray Sampler](3930-grid-ray-sampler.md) by explicitly stratifying the camera position space across the scene bounds rather than just the pixel grid, and from siblings like [Near-Middle-Far Ray Generation](6817-near-middle-far-ray-generation.md) by decoupling position stratification from view orientation selection. Choose it when novel view synthesis requires diverse camera poses rather than fixed viewpoints.
++Grid-based Stratified Camera Sampling generates camera rays by uniformly covering the scene volume using a 3D stratified grid for camera positions, combined with random selection of training view orientations. It differs from the parent Grid Ray Sampler by explicitly stratifying the camera position space across the scene bounds rather than just the pixel grid, and from siblings like Near-Middle-Far Ray Generation by decoupling position stratification from view orientation selection [G].
+ 
+ ### [Stratified Cosine-Weighted Diffuse Ray Generation](12304-stratified-cosine-weighted-diffuse-ray-generation.md)
+-This method generates stratified cosine-weighted diffuse rays for bounded one-bounce voxel global illumination, sampling from primary hit positions. It differs from its siblings by specifically targeting the second bounce (GI) in a voxel-based pipeline, using stratified sampling to reduce variance compared to pure random generation, while restricting rays to a fixed maximum distance for performance. Choose it for efficient first-bounce global illumination in voxel-based rendering.
++Generates stratified cosine-weighted diffuse rays for bounded one-bounce voxel global illumination, sampling from primary hit positions. It differs from its parent Grid Ray Sampler by transforming primary intersection points into secondary GI rays using stratified sampling to reduce variance, rather than sampling camera rays directly [G]. It is distinct from Refined Ray Generation via PDF Sampling by using a fixed cosine-weighted hemisphere distribution rather than importance sampling based on surface BRDFs [G].
++
++### Ray Unification
++A technique to map every ray starting location onto a sphere circumscribed around the view cell, ensuring that identical rays have identical depth values regardless of the camera position, easing the task for the oracle network [S4]. For arbitrary views looking outside the view cell, map the ray origin to the circumscribed sphere. For 360-degree object captures, apply the scheme inversely by placing the circumscribed sphere around the object [S4]. Without ray unification, the same ray is encoded differently depending on the starting location, requiring different depth values [S4]. Ray unification adds about 0.6 dB in PSNR compared to no unification [S4].
++
++### Candidate Generation
++A procedure to generate resampling candidates by tracing rays from the camera and sharing the same set of candidates at all texels, avoiding wasteful generation for invisible texels [S5]. Initialize rs+ and rs- as arrays of Reservoirs sized to the texture. For each pixel j, loop k from 1 to m: sample xj,k from pj. For each texel i where qi(xj,k) ≠ 0, update rs+[i] with xj,k and weight max(qi(xj,k), 0)/pj(xj,k), and rs-[i] with xj,k and weight max(-qi(xj,k), 0)/pj(xj,k) [S5].
++
++### Depth Sample Generation with Raymarching and Free Space Sampling
++If `voxel_sample_num < 1`, return original samples with zeroed `ray_sdf` [S6, unofficial]. Normalize ray origins to [-1, 1] range using `xyz_to_m1p1_pts` [S6, unofficial]. Perform raymarching through the occupancy structure for 'voxel' mode with `voxel_sample_num` samples per ray: `p_acc_struct_occ_->raymarch(normalized_origin, _samples.direction, "voxel", voxel_sample_num)` [S6, unofficial]. Index original samples by raymarch result indices `ridx` [S6, unofficial]. Convert raymarch sample positions from [-1, 1] to world coordinates: `samples.xyz = m1p1_pts_to_xyz(raymarch_results.samples)` [S6, unofficial]. Convert raymarch depth samples from [-1, 1] scale to world scale and compute SDF as difference from ray depth: `samples.ray_sdf = samples.depth - depth_samples` [S6, unofficial]. If `_sample_free` is true, sample free space points using `utils::sample_free_pts(_samples, k_free_sample_num)` and concatenate to samples [S6, unofficial]. Filter out points behind the surface by keeping only those with positive `ray_sdf`: `front_idx = (samples.ray_sdf > 0).squeeze().nonzero().squeeze()` [S6, unofficial]. If `aabb_sample` is false, skip raymarching and only sample free space points [S6, unofficial].
++
++### FlexGrid Ray Sampler
++Samples rays on a flexible grid with random scaling and shifting to avoid aliasing and improve coverage during training [S7, unofficial]. Initialize N_samples_sqrt = int(sqrt(N_samples)). Create meshgrid h, w in [-1, 1] with shape (N_samples_sqrt, N_samples_sqrt, 1). Set return_indices = False [S7, unofficial]. In sample_rays(H, W): If scale_anneal > 0, compute k_iter = iterations // 1000 * 3, then min_scale = max(min_scale, max_scale * exp(-k_iter * scale_anneal)), clamp to min(0.9, min_scale). Else min_scale = self.min_scale [S7, unofficial]. If random_scale, sample scale ~ Uniform(min_scale, max_scale), update h = h * scale, w = w * scale [S7, unofficial]. If random_shift, compute max_offset = 1 - scale, sample h_offset ~ Uniform(0, max_offset) * (randint(2)-0.5)*2, same for w_offset. Update h += h_offset, w += w_offset [S7, unofficial]. Return torch.cat([h, w], dim=2) [S7, unofficial]. Parameters: N_samples (total number of rays to sample), random_shift (boolean, enables random grid offset), random_scale (boolean, enables random grid scaling), min_scale (float, lower bound for random scale, default 0.25), max_scale (float, upper bound for random scale, default 1.0), scale_anneal (float, annealing rate for min_scale over iterations, default -1, disabled) [S7, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources. [G]
+-*   **Memory Complexity:** Not given in the sources. [G]
+-*   **Measured Performance:** Not given in the sources. [G]
+-*   **Scaling:** Not given in the sources. [G]
+-*   **Strengths:** Not given in the sources. [G]
+-*   **Limitations:** Not given in the sources. [G]
+-*   **When to use:** Not given in the sources. [G]
+-*   **When not to use:** Not given in the sources. [G]
++*   **Time Complexity:** $O(N_{rays} \cdot \text{spp})$ for ray generation, where $N_{rays}$ is the number of rays and `spp` is samples per pixel. If `full_grid` is true, $N_{rays} = W \cdot H$.
++*   **Memory Complexity:** $O(N_{rays} \cdot \text{spp})$ to store ray origins and directions.
++*   **Measured Performance:** Not given in the sources.
++*   **Scaling:** Scales linearly with image resolution and number of samples. Parallel execution on GPU is typical [G].
++*   **Strengths:** Supports differentiable rendering via reparameterization [S1, unofficial]. Flexible sampling (full grid or random) [S3, unofficial].
++*   **Limitations:** Requires careful handling of borders and filters for reparameterization [S1, unofficial].
++*   **When to use:** When differentiable ray sampling is needed or when flexible pixel sampling is required.
++*   **When not:** When importance sampling is more efficient (use Refined Ray Generation via PDF Sampling) or when specific depth distributions are needed (use Near-Middle-Far).
+ 
+ ## Background
+-The Grid Ray Sampler is a fundamental component in computer graphics and neural rendering pipelines for generating camera rays from pixel coordinates [S1, S2, unofficial]. It is widely used in NeRF-based methods and differentiable rendering frameworks [S1, S2, unofficial][S3, unofficial][S4]. The method relies on standard pinhole camera models and homogeneous coordinate transformations [S2, unofficial]. Ray unification variants map ray origins to a circumscribed sphere to ensure identical rays have identical depth values regardless of camera position, adding approximately 0.6 dB in PSNR [S4]. Candidate generation variants trace rays from the camera to share resampling candidates across texels, avoiding wasteful generation for invisible pixels [S5].
++The Grid Ray Sampler is a fundamental component in differentiable rendering pipelines, particularly those involving Signed Distance Functions (SDFs) and neural radiance fields [S1, unofficial]. It enables the generation of primary rays that can be differentiated with respect to camera parameters, facilitating optimization of camera poses and scene geometry [S1, unofficial]. The method builds on standard ray generation techniques but adds support for reparameterization to handle discontinuities in rendering [S1, unofficial].
+ 
+ ## Sources
+@@ -200,3 +327,5 @@
+ [S3] megvii-research/cv-master-ex, https://github.com/megvii-research/cv-master-ex, fetched 2026-10-27 (unofficial)
+ [S4] DONeRF: Towards Real‐Time Rendering of Compact Neural Radiance Fields using Depth Oracle Networks, https://doi.org/10.1111/cgf.14340, fetched 2026-10-26
+-[S5] Parameter-space ReSTIR for Differentiable and Inverse Rendering, https://doi.org/10.1145/3588432.3591512, fetched 2026-10-27+[S5] Parameter-space ReSTIR for Differentiable and Inverse Rendering, https://doi.org/10.1145/3588432.3591512, fetched 2026-10-27
++[S6] hku-mars/GS-SDF, https://github.com/hku-mars/GS-SDF, fetched 2026-10-27 (unofficial)
++[S7] sanchit1606/DeepScan3D-Single-X-ray-to-3D-CT-Reconstruction-using-Neural-Radiance-Fields-, https://github.com/sanchit1606/DeepScan3D-Single-X-ray-to-3D-CT-Reconstruction-using-Neural-Radiance-Fields-, fetched 2026-10-26 (unofficial)

@@ -1,0 +1,144 @@
+--- v061.md
++++ v062.md
+@@ -1,5 +1,5 @@
+ # Framework and Baseline Implementations
+ ## Overview
+-This family defines standard training loops and optimization configurations for radiance fields and Gaussian splats, serving as a foundation for specific algorithmic variants like [NeRF Training Loop](970-nerf-training-loop.md) and [DressiAD Optimization Loop](10728-dressiad-optimization-loop.md) [G].
++This family defines standard training loops and optimization configurations for radiance fields and Gaussian splats, establishing baseline iteration counts, learning rate schedules, and computational graph management strategies [G]. It differs from sibling methods by providing modular, framework-agnostic optimization scaffolds rather than domain-specific loss formulations or hardware-accelerated rasterization pipelines.
+ ## Shared principles
+ Not given in the sources.
+@@ -7,14 +7,130 @@
+ 
+ ### [DressiAD Optimization Loop](10728-dressiad-optimization-loop.md)
+-A define-and-run differentiable rendering framework that constructs a computational graph, marks variables for gradient tracking, and executes forward/backward passes with Stochastic Gradient Descent [G]. Distinguished by reactive shader packing and execution via Vulkan command buffers [G].
++A define-and-run differentiable rendering optimization procedure that constructs a computational graph, marks variables for gradient tracking, and executes forward/backward passes with Stochastic Gradient Descent (SGD). Distinguished by reactive shader packing and execution via Vulkan command buffers, allowing it to traverse the graph, pack it into Vulkan stages, and execute commands directly on the GPU. Choose when hardware-accelerated, graph-based differentiable rendering with explicit dirty-flag tracking is required [G].
++
++**Inputs/Outputs:** Scene data (vertex positions, UVs, faces, matrices, environment map, albedo, metallic, roughness, normal, background) in CPU memory and target images. Optimized scene parameters saved as GLTF files.
++**Data Structures:** `CpuImage` (2D buffer), `Variable` (type: VEC3/VEC2/IVEC3/MAT4/FLOAT/VEC4; size), `Function` (forward GLSL + backward generator), `DressiAD` class (`setLossVar`, `setOptimizer`, `sendImg`, `recvImg`, `execStep`).
++**Parameters:** `lr=0.01`, `K` (peeling), `r` (radius), `sigma=r/7` (blending), `delta=r` (silhouette edge width), `E` (epochs), `V` (views), `T` (transform), `f` (PBDR), `L` (loss), `O` (optimizer), `pi` (params), `S` (scene), `FAST_REBUILD_COUNT`, `FULL_REBUILD_COUNT`.
++**Steps:** 1. Load scene data to CPU. 2. Build graph via `BuildBasicRenderGraph` with HardSoftRas params. 3. Mark vertex positions/normal textures for gradients via `setRequiresGrad`. 4. Compute L1 loss: $L = \text{Mean}(|I_{\text{target}} - I_{\text{rendered}}|)$. 5. Set loss and SGD optimizer. 6. Loop `E` times: check dirty flags (reset `m_graph_static_cnt` if changed); trigger `FAST_REBUILD_COUNT` or `FULL_REBUILD_COUNT` status updates; send CPU images to GPU; traverse forward graph to build backward graph and compute gradients; apply SGD update $x_{\text{new}} = x - g \cdot \text{lr}$; submit `VkQueueSubmit`; mark inputs clean recursively; set status to `FINISHED`. 7. Save GLTF.
++
++```python
++import heapq
++import numpy as np
++
++class F:
++    @staticmethod
++    def Mean(x): return np.mean(x)
++    @staticmethod
++    def Abs(x): return np.abs(x)
++    @staticmethod
++    def Float(v): return np.float32(v)
++    @staticmethod
++    def SumPixelWise(grads): return np.sum(grads, axis=0)
++
++class DressiADLoop:
++    def __init__(self):
++        self.m_var_map = {}
++        self.m_input_vars = []
++        self.m_graph_static_cnt = 0
++        self.m_init_status = 0
++        self.m_is_sent = False
++        self.m_dressi_ad = DressiAD()
++        self.lr = 0.01
++        self.FAST_REBUILD_COUNT = 10
++        self.FULL_REBUILD_COUNT = 50
++
++    def buildGraph(self, K, r, sigma, delta):
++        rendered_img = BuildBasicRenderGraph(
++            self.m_var_map["vtx_pos"], self.m_var_map["vtx_uv"], self.m_var_map["faces"],
++            self.m_var_map["model_mat"], self.m_var_map["view_mat"],
++            self.m_var_map["prj_mat"], self.m_var_map["env_img"],
++            self.m_var_map["albedo"], self.m_var_map["metallic"],
++            self.m_var_map["roughness"], self.m_var_map["normal"],
++            self.m_var_map["background"], K, r, sigma, delta
++        )
++        loss = F.Mean(F.Abs(self.m_var_map["target"] - rendered_img))
++        self.m_dressi_ad.setLossVar(loss)
++        self.m_dressi_ad.setOptimizer(lambda xs, gxs: [x - g * self.lr for x, g in zip(xs, gxs)])
++
++    def execStep(self):
++        if is_any_variable_dirty_changed(self.m_input_vars):
++            self.m_graph_static_cnt = 0
++        if self.m_graph_static_cnt == self.FAST_REBUILD_COUNT:
++            self.m_init_status = 1
++        elif self.m_graph_static_cnt == self.FULL_REBUILD_COUNT:
++            self.m_init_status = 2
++        if not self.m_is_sent:
++            for var in self.m_var_map.values():
++                send_img(var, get_cpu_image(var))
++        input_vars, input_grad_vars = build_backward(self.m_dressi_ad.loss_var)
++        self.m_dressi_ad.optimizer(input_vars, input_grad_vars)
++        VkQueueSubmit(self.m_vk_cmd_buf)
++        for v in self.m_input_vars:
++            v.set_dirty_recursively(False)
++        self.m_init_status = 3
++
++def build_backward(loss_var):
++    fwd_bwds_map = {}
++    func_queue = []
++    fwd_bwds_map[loss_var] = F.Float(1.0)
++    creator = loss_var.get_creator()
++    if creator:
++        heapq.heappush(func_queue, (0, creator))
++    while func_queue:
++        _, func = heapq.heappop(func_queue)
++        x, gx = func.build_bwd()
++        if x not in fwd_bwds_map:
++            fwd_bwds_map[x] = []
++        fwd_bwds_map[x].append(gx)
++        x_creator = x.get_creator()
++        if x_creator:
++            heapq.heappush(func_queue, (0, x_creator))
++    input_vars = []
++    input_grad_vars = []
++    for x, gxs in fwd_bwds_map.items():
++        input_vars.append(x)
++        input_grad_vars.append(F.SumPixelWise(gxs))
++    return input_vars, input_grad_vars
++```
+ 
+ ### [Training & Optimization Protocol](12939-training-optimization-protocol.md)
+-A training loop for decomposed Gaussian splatting that optimizes static scene geometry alongside distractor Gaussians to model unmodeled background elements [G]. Introduces distinct learning rates and densification schedules for distractor points [G].
++A training loop for decomposed Gaussian splatting that optimizes static scene geometry alongside distractor Gaussians to model unmodeled background elements. Introduces distinct learning rates and densification schedules for distractor points compared to standard Gaussian splatting. Choose when background modeling via distractor Gaussians and explicit densification/pruning schedules are needed [G].
++
++**Inputs/Outputs:** Training images, camera poses, initial static point cloud (COLMAP), and hyperparameters. Optimized static and distractor Gaussian parameters.
++**Data Structures:** Static Gaussians (mean $\mu$, opacity $\alpha$, scale $s$, rotation $q$, SH coefficients $c_{lm}$) [G]. Distractor Gaussians (1000 per image, mean $\mu$, opacity $\alpha$, scale $s$, rotation $q$, RGB color $C$, no SH) [G].
++**Parameters:** Adam optimizer, exponential decay scheduler (rates 0.0001, 0.0002, 0.00001), regularization weights $\lambda_s=0$, $\lambda_d=0.01$, $\lambda_{bg}=0.15$, alpha-head reg 0.002, remaining SH reg 0.0001, opacity threshold $T_\epsilon=0.003$.
++**Steps:** 1. Init static Gaussians via COLMAP; init 1000 distractors per image. 2. Optimize all params with Adam. 3. Apply distinct LRs: distractor $q=0.01$, $s=0.05$, $C=0.025$; means/opacity use Splatfacto defaults. 4. Densify distractors (stop at 15,000 iterations). 5. Prune based on $T_\epsilon=0.003$. 6. Train 30,000 iterations on RobustNeRF/On-the-go/Mip-NeRF-360; 200,000 on Photo Tourism (with WildGaussians appearance MLP: 2 hidden layers of 128, $d_e=32$, $d_z=24$, Fourier freq 4).
++
++```python
++def train_protocol(static_gaussians, distractor_gaussians, images, cameras, max_iter=30000):
++    adam_states = {p: {'m': 0.0, 'v': 0.0} for p in static_gaussians.params + distractor_gaussians.params}
++    decay_rates = [0.0001, 0.0002, 0.00001]
++    for k in range(max_iter):
++        batch_imgs, batch_cams = sample_batch(images, cameras)
++        rendered_imgs = render(static_gaussians, distractor_gaussians, batch_cams)
++        loss = compute_loss(rendered_imgs, batch_imgs)
++        grads = compute_gradients(loss, static_gaussians.params + distractor_gaussians.params)
++        for i, p in enumerate(static_gaussians.params + distractor_gaussians.params):
++            if p in distractor_gaussians.quaternions: lr = 0.01
++            elif p in distractor_gaussians.scales: lr = 0.05
++            elif p in distractor_gaussians.rgb: lr = 0.025
++            elif p in distractor_gaussians.means: lr = 0.00016
++            elif p in distractor_gaussians.opacities: lr = 0.05
++            else: lr = decay_rates[k % len(decay_rates)]
++            adam_states[p]['m'] = 0.9 * adam_states[p]['m'] + 0.1 * grads[i]
++            adam_states[p]['v'] = 0.999 * adam_states[p]['v'] + 0.001 * grads[i]**2
++            p -= lr * adam_states[p]['m'] / (adam_states[p]['v']**0.5 + 1e-8)
++        if k < 15000:
++            distractor_gaussians.densify()
++        threshold = 0.003
++        static_gaussians.prune(threshold)
++        distractor_gaussians.prune(threshold)
++```
+ 
+ ### 4DGS Baseline Implementation
+-A baseline for 4D Gaussian Splatting involving specific iteration counts for frame and sequence optimization [S1]. Optimize the first frame for 3,000 iterations. Optimize the full multi-view video sequence for 14,000 iterations [S1].
++A baseline for 4D Gaussian Splatting involving specific iteration counts for frame and sequence optimization [S1]. Specifies fixed iteration budgets for initial frame warming and full sequence optimization without dynamic densification [S1]. Choose for temporal video sequence optimization where fixed iteration schedules are preferred over adaptive densification [G]. Optimize the first frame for 3,000 iterations [S1]. Optimize the full multi-view video sequence for 14,000 iterations [S1].
+ 
+ ## Background
+-The 4DGS baseline provides a standard for temporal video sequence optimization, specifying iteration counts for frame and sequence training [S1]. Not given in the sources.
++The framework originates from open-source implementations like 3DGStream and 4DGS, which adapted 3D Gaussian Splatting for multi-view video and feed-forward optimization [S1]. It is used to accelerate training by reducing iterations (e.g., from 30,000 to 1,000 for Neural3DVideo) while improving novel view synthesis PSNR, and to handle sparse input data without overfitting [S1].
+ ## Sources
+ [S1] Learning Efficient Fuse-and-Refine for Feed-Forward 3D Gaussian Splatting, https://arxiv.org/abs/2503.14698v2, fetched 2026-10-27

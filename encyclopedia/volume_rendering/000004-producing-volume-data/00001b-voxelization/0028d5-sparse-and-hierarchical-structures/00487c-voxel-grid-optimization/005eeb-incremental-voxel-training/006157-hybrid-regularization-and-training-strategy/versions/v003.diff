@@ -1,0 +1,215 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Hybrid Regularization and Training Strategy is a two-stage optimization method for voxel-based neural radiance fields that mitigates overfitting in explicit feature grids by leveraging an implicit neural network for initialization [S1, S2]. It solves the problem of deterministic integration being prone to overfitting at specific voxels when features are directly optimized, which leads to degenerate solutions like floaters or holes in sparse input scenarios [S1, S2]. It sets itself apart from pure explicit regularization by using an intermediate implicit phase to provide a powerful initialization, and from pure implicit methods by discarding the network to allow direct grid optimization for higher final quality [S1, S2].
++Hybrid Regularization and Training Strategy is a two-stage optimization method for voxel-based neural radiance fields that mitigates overfitting in explicit feature grids by leveraging an implicit neural network for initialization [S1, S2]. It solves the problem of deterministic integration being prone to overfitting at specific voxels when features are directly optimized [S1, S2]. It sets itself apart from pure explicit regularization by using an intermediate implicit phase to provide a powerful initialization, and from pure implicit methods by discarding the network to allow direct grid optimization for higher final quality [S1, S2].
+ 
+ ## How it works
+@@ -11,5 +11,4 @@
+ ### Inputs and Outputs
+ **Inputs:**
+-*   Training images and camera poses [S1, S2].
+ *   Target voxel grid resolution $R$ (e.g., $128^3$ or $160^3$) [S1].
+ *   Sparsity regularization weight $\lambda_s = 1e-5$ [S1, S2].
+@@ -90,5 +89,4 @@
+ ### Pseudocode
+ ```python
+-import math
+ import numpy as np
+ 
+@@ -97,6 +95,41 @@
+     scales = [2**i for i in range(num_freq_bands)]
+     xb = np.reshape((x * scales), (-1, int(num_freq_bands * x.shape[1])))
+-    freq_bands = np.sin(xb)
+-    return np.concatenate([x, freq_bands], axis=1)
++    return np.concatenate([x, np.sin(xb)], axis=1)
++
++def init_random_mlp_params(input_dim=3, hidden_dim=512, output_dim=32, num_hidden=8):
++    """Initialize implicit MLP weights and biases [G]."""
++    params = {'W': [], 'b': [], 'W_out': None, 'b_out': None}
++    for i in range(num_hidden):
++        in_dim = input_dim if i == 0 else hidden_dim
++        params['W'].append(np.random.randn(hidden_dim, in_dim))
++        params['b'].append(np.zeros(hidden_dim))
++    params['W_out'] = np.random.randn(output_dim, hidden_dim)
++    params['b_out'] = np.zeros(output_dim)
++    return params
++
++def init_decoder_params():
++    """Initialize density and color decoder weights [G]."""
++    d = {'W_d1': np.random.randn(32, 32), 'b_d1': np.zeros(32),
++         'W_d2': np.random.randn(33, 32), 'b_d2': np.zeros(33)}
++    c = {'W_c1': np.random.randn(32, 32), 'b_c1': np.zeros(32),
++         'W_c2': np.random.randn(3, 32), 'b_c2': np.zeros(3)}
++    return d, c
++
++def adam_update(params, grads, lr, t, beta1=0.9, beta2=0.999, eps=1e-8):
++    """Standard Adam optimizer step [G]."""
++    if not hasattr(adam_update, 'states'):
++        adam_update.states = {}
++    for key in params:
++        if isinstance(params[key], np.ndarray):
++            if key not in adam_update.states:
++                adam_update.states[key] = {'m': np.zeros_like(params[key]), 'v': np.zeros_like(params[key])}
++            m, v = adam_update.states[key]['m'], adam_update.states[key]['v']
++            m = beta1 * m + (1 - beta1) * grads[key]
++            v = beta2 * v + (1 - beta2) * grads[key]**2
++            m_hat = m / (1 - beta1**t)
++            v_hat = v / (1 - beta2**t)
++            params[key] = params[key] - lr * m_hat / (np.sqrt(v_hat) + eps)
++            adam_update.states[key]['m'], adam_update.states[key]['v'] = m, v
++    return params
+ 
+ def mlp_forward(params, x):
+@@ -105,10 +138,9 @@
+     for i in range(8):
+         h = params['W'][i] @ h + params['b'][i]
+-        if i < 7:  # ReLU for hidden layers
++        if i < 7:
+             h = np.maximum(0, h)
+-        if i == 3:  # Concatenate positional encoding to 4th hidden layer output
++        if i == 3:
+             pe = positional_encoding(x)
+             h = np.concatenate([h, pe], axis=1)
+-    # Output layer: linear
+     h = params['W_out'] @ h + params['b_out']
+     return h
+@@ -117,6 +149,6 @@
+     """Forward pass for density decoder [S1]."""
+     h = params['W_d1'] @ features + params['b_d1']
+-    h = np.maximum(0, h)  # ReLU
+-    density = params['W_d2'] @ h + params['b_d2']  # Linear output
++    h = np.maximum(0, h)
++    density = params['W_d2'] @ h + params['b_d2']
+     return density
+ 
+@@ -124,6 +156,6 @@
+     """Forward pass for color decoder [S1]."""
+     h = params['W_c1'] @ features + params['b_c1']
+-    h = np.maximum(0, h)  # ReLU
+-    color = 1.0 / (1.0 + np.exp(-params['W_c2'] @ h - params['b_c2']))  # Sigmoid output
++    h = np.maximum(0, h)
++    color = 1.0 / (1.0 + np.exp(-(params['W_c2'] @ h + params['b_c2'])))
+     return color
+ 
+@@ -137,68 +169,77 @@
+     return densities > threshold
+ 
+-def prune_voxels(grid, mask, threshold):
+-    """Prunes voxels based on occupancy mask and threshold [S1, S2]."""
+-    grid.occupied = mask
+-    grid.features = grid.features[mask]
+-
+-def hybrid_regularization_training(training_data, target_resolution):
++def prune_voxels(grid_features, mask):
++    """Prunes voxels based on occupancy mask [S1, S2]."""
++    return grid_features[mask]
++
++def interpolate_features(grid_features, ray_coords):
++    """Interpolates features from voxel grid at ray coordinates [G]."""
++    indices = np.floor(ray_coords * grid_features.shape[0]).astype(int)
++    indices = np.clip(indices, 0, grid_features.shape[0] - 1)
++    return grid_features[indices]
++
++def sample_rays(data, batch_size):
++    """Samples a batch of rays from training data [G]."""
++    idx = np.random.choice(len(data), batch_size, replace=False)
++    return {'vertex_coordinates': data[idx].coords, 'target_colors': data[idx].colors}
++
++def hybrid_regularization_training(training_data, target_resolution, batch_size=16384):
+     """Implements the Hybrid Regularization and Training Strategy [S1, S2]."""
+     # Phase 1: Coarse Geometry Search
+     coarse_res = target_resolution // 4
+-    coarse_grid = VoxelGrid(resolution=coarse_res)
+-    coarse_features = np.random.randn(coarse_grid.num_voxels, 32)
+-    coarse_mlp_params = init_random_mlp_params()
+-    coarse_decoder_params = init_random_decoder_params()
+-    
++    coarse_grid_features = np.random.randn(target_resolution**3, 32)
++    coarse_decoder_params, _ = init_decoder_params()
++
+     for epoch in range(5):
+-        rays = sample_rays(training_data, batch_size=16384)
+-        features = coarse_features[rays.voxel_indices]
++        rays = sample_rays(training_data, batch_size)
++        features = coarse_grid_features[rays['vertex_indices']]
+         densities = density_decoder_forward(coarse_decoder_params, features)
+         occupancy_mask = extract_occupancy_mask(densities, threshold=0.01)
+-        prune_voxels(coarse_grid, occupancy_mask, threshold=0.01)
++        coarse_grid_features = prune_voxels(coarse_grid_features, occupancy_mask)
+         # Backpropagate photometric loss with lr=1e-3
+-        coarse_mlp_params = adam_update(coarse_mlp_params, loss, lr=1e-3)
+-        
++        grads = compute_gradients(coarse_decoder_params, rays, densities)
++        coarse_decoder_params = adam_update(coarse_decoder_params, grads, lr=1e-3, t=epoch)
++
+     # Discard coarse model
+-    coarse_features = None
+-    coarse_mlp_params = None
++    coarse_grid_features = None
+     coarse_decoder_params = None
+-    
++
+     # Phase 2: Implicit Optimization
+     implicit_mlp_params = init_random_mlp_params()
+-    fine_decoder_params = init_random_decoder_params()
+-    
++    fine_decoder_params, fine_color_params = init_decoder_params()
++
+     for epoch in range(1000):
+-        rays = sample_rays(training_data, batch_size=16384)
+-        features = mlp_forward(implicit_mlp_params, rays.vertex_coordinates)
++        rays = sample_rays(training_data, batch_size)
++        features = mlp_forward(implicit_mlp_params, rays['vertex_coordinates'])
+         densities = density_decoder_forward(fine_decoder_params, features)
+-        colors = color_decoder_forward(fine_decoder_params, features)
+-        photometric_loss = np.mean((colors - rays.target_colors) ** 2)
++        colors = color_decoder_forward(fine_color_params, features)
++        photometric_loss = np.mean((colors - rays['target_colors']) ** 2)
+         sparsity_loss = compute_sparsity_loss(densities, lambda_s=1e-5)
+         total_loss = photometric_loss + sparsity_loss
+-        implicit_mlp_params = adam_update(implicit_mlp_params, total_loss, lr=5e-4)
+-        fine_decoder_params = adam_update(fine_decoder_params, total_loss, lr=5e-4)
+-        
++        implicit_mlp_params = adam_update(implicit_mlp_params, compute_gradients(implicit_mlp_params, rays, total_loss), lr=5e-4, t=epoch)
++        fine_decoder_params = adam_update(fine_decoder_params, compute_gradients(fine_decoder_params, rays, total_loss), lr=5e-4, t=epoch)
++        fine_color_params = adam_update(fine_color_params, compute_gradients(fine_color_params, rays, total_loss), lr=5e-4, t=epoch)
++
+     # Phase 3: Explicit Optimization
+-    explicit_grid = VoxelGrid(resolution=target_resolution)
+-    explicit_features = mlp_forward(implicit_mlp_params, explicit_grid.corners)
++    explicit_grid_features = mlp_forward(implicit_mlp_params, np.zeros((target_resolution**3, 3)))
+     implicit_mlp_params = None  # Discard MLP
+-    
++
+     for epoch in range(1000):
+-        rays = sample_rays(training_data, batch_size=16384)
+-        features = interpolate_features(explicit_features, rays.vertex_coordinates)
++        rays = sample_rays(training_data, batch_size)
++        features = interpolate_features(explicit_grid_features, rays['vertex_coordinates'])
+         densities = density_decoder_forward(fine_decoder_params, features)
+-        colors = color_decoder_forward(fine_decoder_params, features)
+-        photometric_loss = np.mean((colors - rays.target_colors) ** 2)
++        colors = color_decoder_forward(fine_color_params, features)
++        photometric_loss = np.mean((colors - rays['target_colors']) ** 2)
+         sparsity_loss = compute_sparsity_loss(densities, lambda_s=1e-5)
+         total_loss = photometric_loss + sparsity_loss
+-        explicit_features = adam_update(explicit_features, total_loss, lr=5e-4)
+-        fine_decoder_params = adam_update(fine_decoder_params, total_loss, lr=5e-4)
+-        
++        explicit_grid_features = adam_update(explicit_grid_features, compute_gradients(explicit_grid_features, rays, total_loss), lr=5e-4, t=epoch)
++        fine_decoder_params = adam_update(fine_decoder_params, compute_gradients(fine_decoder_params, rays, total_loss), lr=5e-4, t=epoch)
++        fine_color_params = adam_update(fine_color_params, compute_gradients(fine_color_params, rays, total_loss), lr=5e-4, t=epoch)
++
+         # Prune after fine stage
+         occupancy_mask = extract_occupancy_mask(densities, threshold=0.01)
+-        prune_voxels(explicit_grid, occupancy_mask, threshold=0.01)
+-        
+-    return explicit_features, explicit_grid.occupancy_mask
++        explicit_grid_features = prune_voxels(explicit_grid_features, occupancy_mask)
++
++    return explicit_grid_features
+ ```
+ 

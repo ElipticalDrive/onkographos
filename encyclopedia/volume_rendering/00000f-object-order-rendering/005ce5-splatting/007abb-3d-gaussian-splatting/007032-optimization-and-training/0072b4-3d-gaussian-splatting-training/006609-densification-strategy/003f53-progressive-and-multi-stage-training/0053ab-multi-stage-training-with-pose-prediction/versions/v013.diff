@@ -1,0 +1,289 @@
+--- v012.md
++++ v013.md
+@@ -4,175 +4,139 @@
+ 
+ ## Overview
+-Multi-stage training with pose prediction addresses the instability of end-to-end optimization in feed-forward 3D Gaussian Splatting, where simultaneous learning of camera poses and scene geometry often leads to convergence in local minima or incorrect depth scales [S1, S2, unofficial]. It decomposes the problem into sequential phases: first learning robust scene attributes with ground-truth or weakly supervised poses, then refining those attributes with predicted poses, and finally unifying them in a pose-free setting [S1, S2, unofficial]. This approach sets itself apart from single-stage training by decoupling geometric reconstruction from pose estimation, allowing each component to stabilize before influencing the other [S1, S2, unofficial].
++This method structures the optimization of feed-forward 3D Gaussian Splatting models into distinct phases to decouple geometry learning from pose estimation, enabling stable convergence in pose-free novel view synthesis. It addresses the instability of jointly optimizing camera poses and Gaussian attributes by first training pose-aware components, then refining geometry with fixed ground-truth poses, and finally fine-tuning the entire network in a fully pose-free setting [S1, unofficial][S2, unofficial]. It differs from single-stage training by isolating pose errors from attribute updates, and from pure densification strategies by explicitly managing the training of the camera pose estimator alongside the Gaussian decoder [S1, unofficial][S2, unofficial].
+ 
+ ## How it works
+-The method implements a progressive training protocol, primarily detailed in FineSplat [S1, unofficial] and InfiniSplat v2 [S2, unofficial], which varies slightly in stage count and specific losses. The core logic involves freezing parts of the network to isolate learning objectives.
++The method employs a multi-stage optimization protocol. While the specific architectures vary between implementations (e.g., FineSplat vs. InfiniSplat v2), the core logic follows a progression from pose-conditioned to pose-free training.
+ 
+ ### Inputs and Outputs
+-*   **Inputs:** Input RGB images $I_{in}$, ground-truth camera poses/intrinsics (for supervised stages), and optionally target view images $I_{gt}$ for reconstruction loss.
+-*   **Outputs:** A set of 3D Gaussians $\mathcal{G}$ (positions $\mu$, covariances $\Sigma$, colors $c$, opacities $\alpha$) and, in later stages, predicted camera poses $P_{pred}$.
++*   **Inputs:** A set of input views (RGB images) and, in early stages, ground-truth camera poses and intrinsics. In later stages, only input RGB images are provided.
++*   **Outputs:** A set of 3D Gaussians (centers, covariances, colors, opacities) and, in the final stage, predicted camera poses for target views.
+ 
+ ### Data Structures
+-*   **Gaussian Cloud:** Standard 3DGS representation. In FineSplat, Gaussians are predicted via a decoder that may be pixel-aligned or patch-aligned [S1, unofficial]. In InfiniSplat, Gaussians are updated via a refiner network [S2, unofficial].
+-*   **Network Weights:** Divided into "Reconstructor" (geometry/pose estimation) and "Refiner/Decoder" (attribute update) branches [S2, unofficial].
++The implementation relies on standard 3DGS representations:
++*   **Gaussians:** A list of $N$ Gaussians, each defined by center $\mathbf{c} \in \mathbb{R}^3$, covariance matrix $\mathbf{\Sigma} \in \mathbb{R}^{3 \times 3}$ (or quaternion $\mathbf{q}$ and scale $\mathbf{s}$), color coefficients (SH), and opacity $\alpha$.
++*   **Camera Poses:** Extrinsics $\mathbf{P} \in SE(3)$ and intrinsics $\mathbf{K}$.
++*   **Scene Normalization:** Translations are normalized by a scale factor $s_{norm}$, typically derived from the maximum pairwise distance between context camera centers or predicted depth [S1, unofficial][S2, unofficial].
+ 
+ ### Numbered Steps
+ 
+-#### Stage 1: Initial Reconstruction with Pose Supervision
+-1.  **Initialize:** Load the geometry backbone and Gaussian decoder.
+-2.  **Forward Pass:** Input RGB images and Ground-Truth (GT) poses. The network predicts initial Gaussian attributes and potentially context camera poses [S1, S2, unofficial].
+-3.  **Render:** Render input and sampled target views from the predicted Gaussians [S1, S2, unofficial].
+-4.  **Compute Loss:**
+-    *   **Reconstruction Loss:** Supervise rendered images against GT images.
+-        *   FineSplat uses Mean Squared Error (MSE) and Perceptual Loss (VGG-19) [S1, unofficial].
+-        *   InfiniSplat uses masked L1 and LPIPS losses [S2, unofficial].
+-    *   **Camera Loss:** Supervise predicted poses against GT poses (translation, rotation, intrinsics) [S1, S3, unofficial].
+-    *   **Total Loss:**
+-        $$ L_{total} = L_{recon} + \lambda L_{cam} $$
+-        Where $\lambda$ is a weighting factor (e.g., 0.2 in FineSplat) [S1, unofficial].
+-5.  **Update:** Backpropagate and update only the attribute branch’s last $K$ Transformer blocks and the Gaussian decoder (InfiniSplat) or the full decoder (FineSplat) [S1, S2, unofficial]. Freeze the pose estimation branch if it exists separately [S2, unofficial].
++#### Stage 1: Pose-Aware Geometry Initialization
++1.  **Initialize:** Start with a pixel-aligned or coarse Gaussian prediction decoder.
++2.  **Forward Pass:** Input RGB images and ground-truth camera poses. Predict initial Gaussian attributes.
++3.  **Loss Calculation:** Compute reconstruction loss (L1 or MSE) and perceptual loss (LPIPS) between rendered and ground-truth images. Include a camera loss $\mathcal{L}_{cam}$ supervising the predicted poses against ground truth [S1, unofficial][S2, unofficial].
++4.  **Update:** Optimize the attribute branch (e.g., last $K$ Transformer blocks and Gaussian decoder). In FineSplat, this stage lasts 120K iterations, followed by a replacement with a patch-aligned decoder and fine-tuning for 80K iterations [S1, unofficial]. In InfiniSplat v2, both geometry and attribute branches are trained with GT pose conditions [S2, unofficial].
++5.  **Freeze:** Freeze the parameters learned in this stage for subsequent steps [S1, unofficial][S2, unofficial].
+ 
+-#### Stage 2: Pose-Corrected Refinement
+-1.  **Freeze:** Freeze the Stage 1 trained parameters (specifically the pose estimator and initial geometry predictor) [S1, S2, unofficial].
+-2.  **Forward Pass:** Input RGB images and **Ground-Truth** camera poses. The network (Stage 2 module) predicts refined Gaussian attributes [S1, S2, unofficial].
+-3.  **Render:** Render target views at multiple steps $T$ (e.g., $T=4$ in FineSplat) [S1, unofficial].
+-4.  **Compute Loss:**
+-    *   **Step-wise Supervision:** Compute loss at each step $i \in \{0, \dots, T-1\}$.
+-    *   **Loss Formula:**
+-        $$ L = \frac{1}{T} \sum_{i=1}^{T} \left( L_2(\hat{I}^{(i)}, I) + \lambda L_{perc}(\hat{I}^{(i)}, I) \right) $$
+-        Where $\hat{I}^{(i)}$ is the rendered image at step $i$, $I$ is the GT image, $L_2$ is MSE, and $L_{perc}$ is perceptual loss [S1, unofficial].
+-    *   **Token Detachment:** Detach tokens between steps to prevent gradient flow across refinement steps, ensuring each step learns to improve the state it receives [S1, unofficial].
+-5.  **Update:** Backpropagate and update only the Stage 2 specific parameters (e.g., feature projection and refiner in InfiniSplat) [S1, S2, unofficial].
++#### Stage 2: Pose-Free Geometry Refinement
++1.  **Setup:** Use ground-truth camera poses as input. Do not predict poses in this stage.
++2.  **Forward Pass:** Render target views from the frozen Stage 1 Gaussians.
++3.  **Iterative Refinement (FineSplat variant):** If using an iterative refiner (e.g., $T=4$ steps), detach tokens between steps to prevent error propagation. Supervise the output at every step $i$ [S1, unofficial].
++4.  **Loss Calculation:**
++    $$ \mathcal{L} = \frac{1}{T} \sum_{i=1}^{T} \left( \mathcal{L}_2(\hat{I}^{(i)}, I) + \lambda \mathcal{L}_{perc}(\hat{I}^{(i)}, I) \right) $$
++    where $\mathcal{L}_2$ is MSE, $\mathcal{L}_{perc}$ is VGG-19 perceptual loss, and $\lambda = 0.2$ [S1, unofficial]. In InfiniSplat v2, input-view losses provide feedback while input and disjoint target views supervise the updated scene [S2, unofficial].
++5.  **Update:** Train the refinement network (feature projection and refiner) or the Gaussian decoder. Do not update the Stage 1 frozen parameters [S1, unofficial][S2, unofficial].
++6.  **Duration:** FineSplat trains for 20K iterations [S1, unofficial]. InfiniSplat v2 continues training until convergence [S2, unofficial].
+ 
+ #### Stage 3: End-to-End Pose-Free Fine-Tuning
+ 1.  **Unfreeze:** Unfreeze all parameters, including the camera pose estimator and Gaussian head [S1, unofficial].
+-2.  **Forward Pass:** Input RGB images. **No GT poses are provided.** The network predicts both context/target cameras and Gaussian attributes [S1, unofficial].
+-3.  **Render:** Render views using predicted cameras [S1, unofficial].
+-4.  **Compute Loss:**
+-    *   **Reconstruction Loss:** Same as Stage 2, averaged over steps $i=0 \dots T$ [S1, unofficial].
+-    *   **No Camera Loss:** The pose-free setting removes the camera supervision term [S1, unofficial].
+-    *   **Stage-1 Supervision:** FineSplat additionally supervises the Stage-1 Gaussians to maintain stability [S1, unofficial].
+-5.  **Update:** Backpropagate and update all parameters [S1, unofficial].
++2.  **Forward Pass:** Input only RGB images. Predict both camera poses and Gaussian attributes.
++3.  **Loss Calculation:**
++    *   No camera loss is used.
++    *   Supervise the final rendered images against ground truth.
++    *   In FineSplat, additionally supervise the Stage-1 Gaussians to prevent drift [S1, unofficial].
++    *   Loss is averaged over all steps $i=0 \dots T$ [S1, unofficial].
++4.  **Update:** Optimize the full model.
++5.  **Duration:** FineSplat trains for 10K iterations [S1, unofficial].
+ 
+-### Parameters and Typical Values
+-*   **Optimization:** AdamW with $\beta_1=0.9, \beta_2=0.95$, weight decay 0.05 (multi-dimensional params only), gradient clipping max norm 1.0, bfloat16 mixed precision [S1, unofficial].
+-*   **Learning Rates:**
+-    *   Stage 1: $2 \times 10^{-5}$, no warm-up, cosine decay [S1, unofficial].
+-    *   Stage 2: $1 \times 10^{-4}$, 200-iteration linear warm-up, constant until 80%, cosine decay [S1, unofficial].
+-    *   End-to-End: $2 \times 10^{-5}$ for all params, 200-iteration linear warm-up, cosine decay [S1, unofficial].
+-*   **Iterations:**
+-    *   FineSplat: Stage 1 (120K + 80K fine-tune), Stage 2 (20K), End-to-End (10K) [S1, unofficial].
+-    *   InfiniSplat: Details not explicitly given in iteration counts, but follows the freeze/unfreeze protocol [S2, unofficial].
+-*   **Scene Scale Normalization:** Translations are normalized by $s_{norm}$, derived from the maximum pairwise distance between context camera centers (YoNoSplat convention) or estimated depth (ZipSplat convention) [S1, S2, unofficial].
++### Pseudocode
++```python
++def train_multistage_model(model, dataset, config):
++    # Stage 1: Pose-Aware Training
++    optimizer = AdamW(model.attribute_branch.parameters(), lr=2e-5)
++    for iteration in range(120000):
++        images, gt_poses, gt_intrinsics = dataset.sample()
++        gaussians = model.predict_gaussians(images, gt_poses)
++        rendered_images = render(gaussians, gt_poses, gt_intrinsics)
++        loss_recon = l1_loss(rendered_images, images)
++        loss_cam = camera_loss(model.predicted_poses, gt_poses)
++        loss = loss_recon + loss_cam
++        loss.backward()
++        optimizer.step()
++        optimizer.zero_grad()
++    
++    # Replace pixel-aligned decoder with patch-aligned (FineSplat specific)
++    model.replace_decoder()
++    optimizer = AdamW(model.attribute_branch.parameters(), lr=2e-5)
++    for iteration in range(80000):
++        images, gt_poses, gt_intrinsics = dataset.sample()
++        gaussians = model.predict_gaussians(images, gt_poses)
++        rendered_images = render(gaussians, gt_poses, gt_intrinsics)
++        loss_recon = l1_loss(rendered_images, images)
++        loss_cam = camera_loss(model.predicted_poses, gt_poses)
++        loss = loss_recon + loss_cam
++        loss.backward()
++        optimizer.step()
++        optimizer.zero_grad()
++        
++    # Freeze Stage 1 parameters
++    freeze(model.stage1_params)
++
++    # Stage 2: Refinement with GT Poses
++    optimizer = AdamW(model.refiner.parameters(), lr=1e-4)
++    for iteration in range(20000):
++        images, gt_poses, gt_intrinsics = dataset.sample()
++        gaussians = model.stage1_gaussians(images, gt_poses)
++        # Iterative refinement if applicable
++        for t in range(T):
++            gaussians = model.refiner(gaussians, images)
++            rendered_images = render(gaussians, gt_poses, gt_intrinsics)
++            loss = mse_loss(rendered_images, images) + 0.2 * perceptual_loss(rendered_images, images)
++            loss.backward()
++            optimizer.step()
++            optimizer.zero_grad()
++            detach_tokens(gaussians) # Prevent backprop across steps
++
++    # Stage 3: End-to-End Pose-Free
++    unfreeze(model.all_params)
++    optimizer = AdamW(model.all_params, lr=2e-5)
++    for iteration in range(10000):
++        images, _ = dataset.sample() # No GT poses
++        predicted_poses = model.predict_poses(images)
++        gaussians = model.predict_gaussians(images, predicted_poses)
++        rendered_images = render(gaussians, predicted_poses, model.predict_intrinsics)
++        loss = mse_loss(rendered_images, images) + 0.2 * perceptual_loss(rendered_images, images)
++        # Additional supervision for Stage 1 Gaussians if using FineSplat
++        if config.use_stage1_supervision:
++            loss += stage1_supervision_loss(gaussians)
++        loss.backward()
++        optimizer.step()
++        optimizer.zero_grad()
++```
++
++### Parameters
++*   **Learning Rates:** Stage 1: $2 \times 10^{-5}$ [S1, unofficial]. Stage 2: $1 \times 10^{-4}$ [S1, unofficial]. End-to-End: $2 \times 10^{-5}$ [S1, unofficial].
++*   **Optimization:** AdamW with $\beta_1=0.9, \beta_2=0.95$, weight decay 0.05 (multi-dimensional params only), gradient clipping max norm 1.0 [S1, unofficial].
++*   **Loss Weights:** Perceptual loss weight $\lambda = 0.2$ [S1, unofficial].
++*   **Precision:** bfloat16 mixed precision [S1, unofficial].
+ 
+ ### Edge Cases and Pitfalls
+-*   **Pose Drift:** Without camera loss in Stage 3, poses may drift if the geometry is ambiguous. The multi-stage approach mitigates this by providing a good initialization [S1, unofficial].
+-*   **Gradient Flow:** In Stage 2, failing to detach tokens between steps can cause unstable optimization as errors propagate backward through the refinement steps [S1, unofficial].
+-*   **Scale Ambiguity:** Feed-forward methods lack a fixed world frame. Proper normalization of camera translations is critical for stable training [S1, S2, unofficial].
+-
+-### Pseudocode
+-
+-```python
+-def multi_stage_training_with_pose_prediction(model, dataset, config):
+-    """
+-    Implements the multi-stage training protocol for 3D Gaussian Splatting with pose prediction.
+-    Based on FineSplat [S1, unofficial] and InfiniSplat v2 [S2, unofficial].
+-    """
+-    optimizer = AdamW(model.parameters(), lr=config.lr, betas=(0.9, 0.95), weight_decay=0.05)
+-    scaler = GradScaler(enabled=True) # For bfloat16 mixed precision
+-
+-    # Stage 1: Initial Reconstruction with Pose Supervision
+-    print("Starting Stage 1...")
+-    freeze_pose_branch(model) # Freeze pose estimator if separate
+-    for iteration in range(config.stage1_iters):
+-        optimizer.zero_grad()
+-        input_images, gt_poses, gt_images = dataset.sample()
+-        
+-        # Forward pass with GT poses
+-        gaussians, pred_poses = model.encode(input_images, gt_poses)
+-        rendered_images = model.render(gaussians, pred_poses)
+-        
+-        # Loss computation
+-        l_recon = compute_reconstruction_loss(rendered_images, gt_images) # MSE/L1 + LPIPS
+-        l_cam = compute_camera_loss(pred_poses, gt_poses)
+-        loss = l_recon + config.lambda_cam * l_cam
+-        
+-        loss.backward()
+-        optimizer.step()
+-        scaler.update()
+-
+-    # Stage 2: Pose-Corrected Refinement (GT Poses)
+-    print("Starting Stage 2...")
+-    freeze_stage1_params(model) # Freeze Stage 1 weights
+-    optimizer = AdamW(model.stage2_params(), lr=config.lr_stage2, betas=(0.9, 0.95))
+-    
+-    for iteration in range(config.stage2_iters):
+-        optimizer.zero_grad()
+-        input_images, gt_poses, gt_images = dataset.sample()
+-        
+-        # Forward pass with GT poses, using Stage 2 modules
+-        refined_gaussians = model.stage2_refine(input_images, gt_poses)
+-        
+-        # Multi-step rendering (e.g., T=4)
+-        total_loss = 0
+-        for t in range(config.T):
+-            # Detach tokens between steps to prevent cross-step gradient flow
+-            step_gaussians = detach(refined_gaussians[t]) 
+-            rendered_step = model.render(step_gaussians, gt_poses)
+-            l_step = compute_reconstruction_loss(rendered_step, gt_images)
+-            total_loss += l_step
+-        
+-        loss = total_loss / config.T
+-        loss.backward()
+-        optimizer.step()
+-        scaler.update()
+-
+-    # Stage 3: End-to-End Pose-Free Fine-Tuning
+-    print("Starting Stage 3...")
+-    unfreeze_all_params(model)
+-    optimizer = AdamW(model.parameters(), lr=config.lr_e2e, betas=(0.9, 0.95))
+-    
+-    for iteration in range(config.e2e_iters):
+-        optimizer.zero_grad()
+-        input_images, _, gt_images = dataset.sample() # No GT poses
+-        
+-        # Forward pass with predicted poses
+-        gaussians, pred_poses = model.encode(input_images)
+-        
+-        # Multi-step rendering
+-        total_loss = 0
+-        for t in range(config.T):
+-            step_gaussians = detach(gaussians[t])
+-            rendered_step = model.render(step_gaussians, pred_poses)
+-            l_step = compute_reconstruction_loss(rendered_step, gt_images)
+-            total_loss += l_step
+-            
+-        # Additional supervision for Stage 1 Gaussians if applicable
+-        if config.supervise_stage1:
+-            l_stage1 = compute_stage1_supervision_loss(gaussians[0])
+-            total_loss += l_stage1
+-            
+-        loss = total_loss / config.T
+-        loss.backward()
+-        optimizer.step()
+-        scaler.update()
+-
+-    return model
+-```
++*   **Pose Drift:** In Stage 3, without camera loss, predicted poses may drift. FineSplat mitigates this by supervising Stage 1 Gaussians [S1, unofficial].
++*   **Error Propagation:** In iterative refinement, gradients can propagate across steps, causing instability. Tokens must be detached between steps [S1, unofficial].
++*   **Scale Normalization:** Scene scale must be consistently normalized (e.g., by max pairwise camera distance) to ensure stable training across different scenes [S1, unofficial][S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### RLSplat Training
+-RLSplat uses a two-stage training process focused on budget control rather than just pose prediction. Stage 1 (Base Training) trains the geometry backbone and decoder with random Gaussian allocations for 40,000 steps, sampling budgets from $[2048, 16384V]$ where $V$ is the number of input views [S3, unofficial]. Stage 2 (Policy Training) adds a policy head initialized to uniform probabilities and fine-tunes the entire model for 5,000 steps with a policy loss $L_{policy} = -J_{policy}$, sampling budgets skewed toward the lower end [S3, unofficial]. The total loss combines reconstruction ($L_{recon}$), camera ($L_{cam}$), projection ($L_{proj}$), locality regularizers, and policy loss [S3, unofficial]. It uses $K_{anc} = K_{gs} = 16$ [S3, unofficial].
++RLSplat uses a two-stage training process focused on budget control rather than pose prediction. Stage 1 (Base Training) trains the geometry backbone and decoder with random Gaussian allocations for 40,000 steps, sampling budgets from $[2048, 16384V]$ where $V$ is the number of input views. Stage 2 (Policy Training) adds a policy head initialized to uniform probabilities and fine-tunes the entire model for 5,000 steps with a policy loss $\mathcal{L}_{policy} = -J_{policy}$. The total loss combines reconstruction ($\mathcal{L}_{recon}$), camera ($\mathcal{L}_{cam}$), projection ($\mathcal{L}_{proj}$), locality regularizers, and policy loss. It uses $K_{anc}=K_{gs}=16$ for Gaussian decoding [S3, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Significantly higher than single-stage training due to multiple sequential phases. FineSplat requires ~230K iterations total [S1, unofficial].
+-*   **Memory Complexity:** Standard 3DGS memory usage, plus overhead for storing intermediate states if multi-step refinement is used [S1, unofficial].
+-*   **Performance:** Improves PSNR and SSIM, particularly in pose-free inference scenarios where single-stage methods often fail [S1, S2, unofficial].
+-*   **Strengths:** Stabilizes training, prevents pose drift, and enables high-quality novel view synthesis without GT poses at inference [S1, S2, unofficial].
+-*   **Limitations:** Requires careful tuning of learning rates and freezing schedules; longer training times [S1, unofficial].
++*   **Time Complexity:** Training is significantly longer than single-stage methods due to multiple phases. FineSplat requires 230K iterations total (120K + 80K + 10K + 20K) [S1, unofficial].
++*   **Memory Complexity:** Requires storing intermediate states for iterative refinement and potentially multiple Gaussian sets for supervision [S1, unofficial].
++*   **Performance:** Enables high-fidelity novel view synthesis in pose-free settings, which is difficult to achieve with single-stage training [S1, unofficial][S2, unofficial].
++*   **Strengths:** Decouples pose and geometry learning, leading to more stable convergence. Supports pose-free inference [S2, unofficial].
++*   **Limitations:** Complex training pipeline. Requires careful tuning of learning rates and loss weights for each stage [S1, unofficial].
+ 
+ ## Background
+-Multi-stage training with pose prediction was introduced to address the challenges of training feed-forward 3D Gaussian Splatting models end-to-end. FineSplat [S1, unofficial] and InfiniSplat v2 [S2, unofficial] demonstrated that decoupling pose estimation from geometry refinement leads to more robust and accurate reconstructions. This approach builds on the principles of progressive training [9966-progressive-and-multi-stage-training.md] and differentiable rendering [16882-3d-gaussian-splatting-optimization-heuristics.md].
++This training protocol was introduced in FineSplat [S1, unofficial] and InfiniSplat v2 [S2, unofficial] to address the challenges of feed-forward 3D Gaussian Splatting. Traditional 3DGS requires per-scene optimization, which is slow. Feed-forward methods predict Gaussians directly from images, but joint optimization of poses and geometry is unstable. Multi-stage training resolves this by progressively introducing pose-free conditions. RLSplat [S3, unofficial] adapts the multi-stage concept for resource-linear budget control, using random allocations in the first stage to prepare the decoder for diverse Gaussian counts before introducing a policy.
+ 
+ ## Sources

@@ -1,0 +1,172 @@
+--- v015.md
++++ v016.md
+@@ -1,8 +1,5 @@
+ # Neural Scene Graphs
+-
+-
+ ## Overview
+ Neural Scene Graphs (NSG) is a method for novel view synthesis and scene decomposition from monocular videos that models dynamic, multi-object scenes as a learned hierarchical scene graph [S1, unofficial][S2]. Unlike standard NeRFs that encode the entire scene into a single static network, NSG decouples object transformations and scene representations, allowing for the rendering of unseen object arrangements and background-foreground decomposition [S2]. It is specifically designed for ego-vehicle views where rigidly moving objects (e.g., cars, buses) move independently of a static background [S1, unofficial].
+-
+ ## How it works
+ **Inputs:** A set of monocular video frames with corresponding camera poses and annotated tracking data for each rigidly moving object [S1, unofficial][S2].
+@@ -22,5 +19,5 @@
+ 
+ **Algorithm:**
+-1.  **Graph Construction:** Initialize the graph with a root node $W$, a camera node, a static background node, and dynamic nodes for each tracked object instance [S2].
++1.  **Graph Construction:** Initialize the graph with a root node $W$, a camera node $C$, a static background representation node, and dynamic nodes for each tracked object instance [S2].
+ 2.  **Edge Assignment:**
+     *   For edges from root $W$ to object nodes, assign the transformation $T^W_v$ between global world space and local object space [S2].
+@@ -28,6 +25,6 @@
+ 3.  **Transformation Traversal:** To retrieve the local transformation and position $\mathbf{p}_o = [x, z, y]_o$ of an object, traverse the graph from root $W$, applying transformations along edges until the target object node $F_{\theta_o}$ is reached [S2].
+ 4.  **Ray Marching:** For a given camera ray $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$:
+-    *   **Background Sampling:** Sample points on the sparse 2.5D planes. Evaluate $F_{\theta_{bckg}}(\mathbf{x}, \mathbf{d})$ to get $\sigma_{bckg}$ and $\mathbf{c}_{bckg}$ [S1, unofficial][S2].
+-    *   **Object Sampling:** For each object, determine if the ray intersects its bounding volume. If so, transform the query point $\mathbf{x}$ from world space to the object's local canonical space using the accumulated transformation from the graph traversal [S2].
++    *   **Background Sampling:** Sample points on the sparse 2.5D planes [S1, unofficial][S2]. Evaluate $F_{\theta_{bckg}}(\mathbf{x}, \mathbf{d})$ to get $\sigma_{bckg}$ and $\mathbf{c}_{bckg}$ [S2].
++    *   **Object Sampling:** For each object, determine if the ray intersects its bounding volume [G]. If so, transform the query point $\mathbf{x}$ from world space to the object's local canonical space using the accumulated transformation from the graph traversal [S2].
+     *   **Object Query:** Query the object network $F_{\theta_o}$ with the transformed point $\mathbf{x}'$ and the object's latent code $l_o$: $(\sigma_o, \mathbf{c}_o) = F_{\theta_o}(\mathbf{x}', \mathbf{d}, l_o)$ [S2].
+ 5.  **Compositing:** Composite the background and object contributions along the ray using standard volume rendering [S2].
+@@ -35,53 +32,84 @@
+ **Pseudocode:**
+ ```python
+-def render_ray(ray_origin, ray_direction, scene_graph, time_step):
+-    """
+-    Renders a single ray through the Neural Scene Graph.
+-    """
+-    # 1. Sample Background (2.5D planes)
+-    # Note: Specific plane sampling logic is implementation-dependent [S1, unofficial]
+-    bg_sigma, bg_color = sample_background_planes(ray_origin, ray_direction, scene_graph.background_model)
+-    
+-    # 2. Collect Dynamic Objects
+-    # Determine which objects are visible/intersected by the ray
+-    visible_objects = get_intersected_objects(scene_graph, ray_origin, ray_direction)
+-    
+-    object_contributions = []
+-    for obj in visible_objects:
+-        # 3. Transform Query Point
+-        # Traverse graph from root W to obj node to get transformation T_world_to_local
+-        T_world_to_local = get_transformation_from_graph(scene_graph, obj.node_id)
+-        
+-        # Sample points along ray in world space
+-        points_world = sample_points_along_ray(ray_origin, ray_direction)
+-        
+-        # Transform to local canonical space
+-        points_local = apply_transformation(T_world_to_local, points_world)
+-        
+-        # 4. Query Object Network
+-        # Append latent code l_obj to query
+-        sigma_obj, color_obj = query_object_network(
+-            obj.shared_model, 
+-            points_local, 
+-            ray_direction, 
+-            obj.latent_code
+-        )
+-        
+-        object_contributions.append({
+-            'sigma': sigma_obj,
+-            'color': color_obj,
+-            'points': points_world
+-        })
++import numpy as np
+ 
+-    # 5. Composite
+-    # Combine bg and all object contributions using volume rendering equation
+-    final_color = composite_volume_rendering(bg_sigma, bg_color, object_contributions)
++def identity_matrix():
++    return np.eye(4)
++
++def apply_affine(T, p):
++    """Apply 4x4 affine transformation to 3D point."""
++    p_h = np.append(p, 1.0)
++    return (T @ p_h)[:3]
++
++def ray_box_intersect(ray_o, ray_d, bbox_min, bbox_max):
++    """Standard AABB ray intersection test [G]."""
++    t_min = np.maximum((bbox_min - ray_o) / ray_d, 0.0)
++    t_max = np.minimum((bbox_max - ray_o) / ray_d, 0.0)
++    t_enter = np.max(t_min)
++    t_exit = np.min(t_max)
++    return t_enter <= t_exit
++
++def render_ray(ray_o, ray_d, scene_graph, num_samples=64):
++    """Renders a single ray through the Neural Scene Graph."""
++    # 1. Background sampling on 2.5D planes
++    bg_color = np.zeros(3)
++    bg_transmittance = 1.0
++    for plane_z in scene_graph.background_planes:
++        if abs(ray_d.z) < 1e-6: continue
++        t = (plane_z - ray_o[2]) / ray_d[2]
++        if t < 0: continue
++        x = ray_o + t * ray_d
++        sigma, color = scene_graph.background_model(x, ray_d)
++        alpha = 1.0 - np.exp(-sigma * 0.1) # Segment length [G]
++        bg_color += bg_transmittance * alpha * color
++        bg_transmittance *= (1.0 - alpha)
++        if bg_transmittance < 1e-4: break
++
++    # 2. Object traversal and rendering
++    obj_color = np.zeros(3)
++    obj_transmittance = 1.0
++    for obj_node in scene_graph.dynamic_nodes:
++        # Traverse from root W to obj_node to accumulate transformation
++        T_world_to_local = identity_matrix()
++        current = obj_node
++        while current.parent is not scene_graph.root:
++            current = current.parent
++            T_world_to_local = T_world_to_local @ current.transformation_matrix
++        # Apply non-uniform scaling if edge exists
++        if obj_node.has_scaling_edge:
++            T_world_to_local = T_world_to_local @ obj_node.scaling_matrix
++
++        # Check ray intersection with object bounding box
++        if not ray_box_intersect(ray_o, ray_d, obj_node.bbox_min, obj_node.bbox_max):
++            continue
++
++        # Compute ray segment within bbox
++        t_min = np.maximum((obj_node.bbox_min - ray_o) / ray_d, 0.0)
++        t_max = np.minimum((obj_node.bbox_max - ray_o) / ray_d, 0.0)
++        t_enter = np.max(t_min)
++        t_exit = np.min(t_max)
++        if t_enter > t_exit: continue
++
++        # Sample points along ray within bbox
++        for i in range(num_samples):
++            t = t_enter + (t_exit - t_enter) * i / num_samples
++            x_world = ray_o + t * ray_d
++            x_local = apply_affine(T_world_to_local, x_world)
++            sigma, color = obj_node.shared_model(x_local, ray_d, obj_node.latent_code)
++            segment_len = (t_exit - t_enter) / num_samples
++            alpha = 1.0 - np.exp(-sigma * segment_len)
++            obj_color += obj_transmittance * alpha * color
++            obj_transmittance *= (1.0 - alpha)
++            if obj_transmittance < 1e-4: break
++
++    # 3. Composite background and objects
++    final_color = bg_color + obj_color
+     return final_color
+ ```
+ 
+ **Parameters:**
+-*   **Latent Code Dimension:** Not given in the sources.
+-*   **Plane Spacing:** Not given in the sources.
+-*   **MLP Depth/Width:** Not given in the sources.
++*   **Latent Code Dimension:** Not given in the sources. [S2]
++*   **Plane Spacing:** Not given in the sources. [S1, unofficial]
++*   **MLP Depth/Width:** Not given in the sources. [S2]
+ 
+ **Edge Cases and Pitfalls:**
+@@ -89,14 +117,11 @@
+ *   **Rigid Assumption:** Objects are assumed to be rigidly moving; non-rigid deformation is not supported by the base graph structure [S1, unofficial].
+ *   **Scale Handling:** Different scales of the same object type must be handled via the scaling matrix $S_o$ assigned at the edge between the object node and its shared representation model [S2].
+-
+ ## Operating characteristics
+ *   **Time Complexity:** Rendering time depends on the number of objects intersected by the ray and the depth of the graph traversal. The 2.5D background representation reduces sampling cost for static parts [S1, unofficial].
+ *   **Memory Complexity:** Lower than full 3D NeRF for the background due to sparse plane representation. Object models are shared by class, reducing memory compared to per-object full NeRFs [S1, unofficial][S2].
+ *   **Strengths:** Enables novel view synthesis of dynamic scenes, background-foreground decomposition, and editing of object arrangements (rearranging objects in the graph) [S1, unofficial][S2]. Facilitates 3D object detection via inverse rendering [S2, S3].
+-*   **Limitations:** Requires tracking data for training. Limited to rigidly moving objects. Performance may degrade if tracking data is noisy or missing [S1, unofficial].
+-
++*   **Limitations:** Requires tracking data for training. Limited to rigidly moving objects.
+ ## Background
+ Neural Scene Graphs was introduced by Ommer et al. in 2021 [S2]. It addresses the limitation of existing neural rendering methods that encode the entire scene into a single, static network, which cannot handle dynamic scenes with independent object motions [S2]. The method builds on the implicit neural radiance field representation by Mildenhall et al. [22] and extends it with a hierarchical graph structure [S2]. Applications include enriching training datasets for automotive perception and improving object detection and scene understanding [S1, unofficial].
+-
+ ## Sources
+ [S1] Advances in Neural Rendering, https://doi.org/10.48550/arxiv.2111.05849, fetched 2026-10-26 (unofficial)

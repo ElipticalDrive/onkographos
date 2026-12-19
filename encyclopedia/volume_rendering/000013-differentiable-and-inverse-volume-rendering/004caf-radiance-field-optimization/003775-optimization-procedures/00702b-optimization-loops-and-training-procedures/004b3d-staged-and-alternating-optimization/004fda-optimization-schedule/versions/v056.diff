@@ -1,0 +1,622 @@
+--- v055.md
++++ v056.md
+@@ -1,137 +1,458 @@
+ # Optimization Schedule
+ 
++Also called: Training Schedule
+ 
+ ## Overview
+-Optimization Schedule partitions training into distinct temporal stages where parameters are updated, frozen, or resolution-modified while others remain static [G]. It addresses non-convex optimization landscapes in inverse rendering by decoupling coarse-to-fine reconstruction and multi-variable coupling, establishing low-frequency structures before high-frequency details [S1, S2, S3, S4].
++An optimization schedule defines the temporal progression of hyperparameters, active variables, and resolution levels during the iterative training of differentiable volume or radiance field models. It solves the problem of non-convex optimization landscapes where naive gradient descent fails to converge to high-fidelity solutions due to local minima, gradient vanishing, or conflicting optimization objectives [S1, S2, S3, S4]. Unlike static optimization, these schedules introduce staged constraints, multi-scale refinements, or dynamic convergence criteria to guide the solver from coarse global structures to fine local details [S1, S2, S3, S4].
+ 
+ ## How it works
+-The method defines a sequence of optimization phases. Each phase specifies a subset of active parameters, their learning rates, resolution levels, and constraints [G]. The inputs are the scene representation parameters $\theta$, the dataset of target images $\mathcal{I}$, and the schedule definition $\mathcal{S}$ [G]. The output is the optimized scene representation [G].
+-
+-### General Structure
+-1.  **Initialization**: Initialize parameters $\theta$ (e.g., density, color, geometry, camera poses) based on prior knowledge or random initialization [G].
+-2.  **Phase Iteration**: For each stage $s$ in schedule $\mathcal{S}$:
+-    *   **Freeze/Unfreeze**: Determine which parameter subsets $\theta_s$ are active [G].
+-    *   **Resolution/Constraint Update**: Modify the effective resolution of textures or constraints (e.g., displacement maps, octree depth) [G].
+-    *   **Optimization Step**: Perform gradient descent on active parameters using a loss function $\mathcal{L}$ [G].
+-    *   **Convergence Check**: Evaluate if the current stage should terminate early based on metrics (e.g., SSIM improvement) [S4].
+-
+-### Specific Schedules
+-
+-#### Coarse-to-Fine Pose and Geometry (CoherentGS)
+-Used for sparse view synthesis with 3D Gaussians [S1].
+-1.  **Coarse Alignment**: Optimize camera poses and coarse geometry for 1,000 iterations [S1].
+-2.  **Regularized Optimization**: Perform 13,000 iterations total [S1].
+-    *   **Phase 1 (8,000 iterations)**: Fix the rotation matrix to identity [S1]. Optimize scale and position. The scale is assigned according to Eq. 9 in [S1]. Opacity is initialized based on the number of views: $\alpha = 0.6$ for 2 views, $0.5$ for 3 views, $0.35$ for 4 views [S1].
+-    *   **Phase 2 (5,000 iterations)**: Freely optimize rotation, scale, and position [S1].
+-
+-#### Multi-Scale Shape and Texture (Inverse Rendering)
+-Used for reconstructing geometry and materials from photographs [S2].
+-1.  **Initialization**: Initialize scene with a mesh similar to the target, assigning constant displacement map and texture [S2].
+-2.  **Gradient Descent**: Use momentum, learning rate decay, and maximum step size constraints [S2]. Loss metric is CIELAB $\Delta E$ [S2].
+-3.  **Progressive Refinement**: Every 40 steps, transition to finer resolutions of displacement and reflectance textures [S2].
+-4.  **Constraint**: Reflectance texture resolution must be lower than displacement map resolution initially to prioritize shape reconstruction [S2].
+-
+-#### Velocity and Density Coupling (Global Transport)
+-Used for fluid reconstruction [S3].
+-1.  **Pre-optimization**: Optimize velocity of the first frame [S3]. Scale velocity 4 times through values: $14 \to 18 \to 21 \to 25 \to 30$ [S3].
+-2.  **Coupled Phase**: Synchronize density ($\rho_t, \rho_{t+1}$) and velocity optimization [S3]. Scale both an additional 8 times: $30 \to 36 \to 43 \to 51 \to 62 \to 74 \to 88 \to 106 \to 128$ [S3].
+-3.  **Resolution Handling**: Velocity optimization operates at lower resolution than density [S3]. Densities are down-sampled with filtering to match velocity resolution during this phase [S3].
+-
+-#### Adaptive Octree Pruning (DrivingVoxels)
+-Used for dynamic driving scene reconstruction [S4].
+-1.  **Monitoring**: Monitor structural improvement $\Delta SSIM = SSIM_t - SSIM_{t-1000}$ every 1,000 iterations [S4].
+-2.  **Deactivation**: If $\Delta SSIM < \epsilon$, deactivate background octree subdivision [S4].
+-3.  **Pruning**: Perform two pruning cycles (2,000 iterations) on the background octree to remove low-density voxels [S4].
+-4.  **Refinement**: Execute 3,000 iterations with frozen subdivision and pruning [S4].
+-5.  **Foreground Exception**: Foreground asset octrees $\{O_i\}$ remain active and subdivide independently throughout training [S4].
+-6.  **Sky Boundary Loss**: Enforce maximum global ray transmittance via $\mathcal{L}_{\text{sky}} = \frac{1}{|\mathcal{M}_{\text{sky}}|} \sum_{i \in \mathcal{M}_{\text{sky}}} (T_{\text{final}, i} - 1)^2$ to penalize background primitives within the sky dome [S4].
+-
+-### Parameters
+-*   **Optimizer**: Adam for CoherentGS [S1]; momentum gradient descent for Multi-Scale Shape [S2]. Optimizer not specified for Global Transport [S3] or DrivingVoxels [S4].
+-*   **Iterations**: Varies by schedule (e.g., 1,000 + 13,000 for CoherentGS [S1]; 300-500 for Multi-Scale [S2]; 128 steps for Global Transport [S3]; 1,000+2,000+3,000 for Adaptive [S4]).
+-*   **Samples per Pixel**: 16 for Multi-Scale [S2].
+-*   **Views**: 4-7 for Multi-Scale [S2].
+-
+-### Pseudocode
++The specific implementation of an optimization schedule varies significantly by method. Below are the distinct schedules defined in the sources.
++
++### SAMURAI Optimization Schedule
++This schedule is designed for jointly estimating camera poses, geometry, BRDF, and illumination from unconstrained image collections [S1]. It distinguishes itself by using a camera multiplexing strategy and specific fading weights to handle coarse pose initialization, which other methods like BARF fail to do accurately when initialization is noisy [S1].
++
++**Inputs and Outputs**
++*   **Inputs:** Initial scene parameters (Gaussian positions, scales, rotations, opacities, colors), camera poses, and image data.
++*   **Outputs:** Optimized scene parameters and camera poses.
++
++**Data Structures**
++*   **Optimizer State:** Adam optimizer state variables (first and second moment estimates) for all parameters [S1].
++*   **Parameters:**
++    *   $\theta$: Scene parameters (positions, scales, rotations, opacities, colors).
++    *   $R$: Rotation matrix.
++    *   $s$: Scale vector.
++    *   $\alpha$: Opacity.
++
++**Steps**
++1.  **Coarse Alignment:** Perform optimization for 1,000 iterations to establish initial alignment [S1].
++2.  **Regularized Optimization:** Perform optimization for 13,000 iterations total [S1].
++    *   **Phase 1 (Iterations 1–8,000):** Keep the rotation matrix $R$ fixed as the identity matrix. Assign the scale $s$ according to Equation 9 (not provided in sources) [S1].
++    *   **Phase 2 (Iterations 8,001–13,000):** Freely optimize both rotation $R$ and scale $s$ using the objective function [S1].
++3.  **Opacity Initialization:** Set initial opacity $\alpha$ based on the number of views $N_v$:
++    *   $N_v = 2 \implies \alpha = 0.6$
++    *   $N_v = 3 \implies \alpha = 0.5$
++    *   $N_v = 4 \implies \alpha = 0.35$
++    *   This decrease ensures gradient propagation and better alignment [S1].
++
++**Pseudocode**
+ ```python
+-def optimize_schedule(scene_params, dataset, schedule):
+-    prev_ssim = 0.0
+-    step_counter = 0
+-    for stage in schedule:
+-        active_params = stage.get('active_params', list(scene_params.keys()))
+-        resolution = stage.get('resolution', None)
+-        constraints = stage.get('constraints', {})
+-        num_iter = stage.get('num_iterations', 1000)
+-        is_adaptive = stage.get('is_adaptive', False)
+-        epsilon = stage.get('epsilon', 1e-4)
+-        target_octree = stage.get('target_octree', None)
+-        do_refinement = stage.get('progressive_refinement', False)
+-        lr = stage.get('learning_rate', 0.01)
+-        beta1, beta2, eps_adam = 0.9, 0.999, 1e-8
+-        t_adam = 0
+-        optimizer_state = {p: {'m': 0.0, 'v': 0.0} for p in active_params}
+-
+-        if resolution:
+-            for param in active_params:
+-                if param in scene_params:
+-                    scene_params[param].resize(resolution)
+-
+-        for param_name, constraint in constraints.items():
+-            if constraint == 'freeze':
+-                scene_params[param_name].requires_grad = False
+-            elif constraint == 'identity_rotation':
+-                scene_params[param_name].rotation = [[1,0,0],[0,1,0],[0,0,1]]
+-
+-        for iteration in range(num_iter):
+-            step_counter += 1
+-            rendered_image = render_forward(scene_params, dataset)
+-            loss = compute_mse_loss(rendered_image, dataset.targets)
+-            gradients = compute_gradients(loss, active_params)
+-
+-            for p, g in zip(active_params, gradients):
+-                t_adam += 1
+-                state = optimizer_state[p]
+-                state['m'] = beta1 * state['m'] + (1 - beta1) * g
+-                state['v'] = beta2 * state['v'] + (1 - beta2) * (g ** 2)
+-                m_hat = state['m'] / (1 - beta1 ** t_adam)
+-                v_hat = state['v'] / (1 - beta2 ** t_adam)
+-                p.data -= lr * m_hat / (v_hat ** 0.5 + eps_adam)
+-
+-            if is_adaptive and iteration % 1000 == 0:
+-                ssim = compute_ssim(rendered_image, dataset.targets)
+-                delta_ssim = ssim - prev_ssim
+-                prev_ssim = ssim
+-                if delta_ssim < epsilon:
+-                    if target_octree is not None:
+-                        deactivate_subdivision(target_octree)
+-                        prune_low_density(target_octree)
++import numpy as np
++
++def samurai_optimization_schedule(initial_params, images, num_iterations=14000):
++    """
++    SAMURAI Optimization Schedule for CoherentGS.
++    
++    Args:
++        initial_params: Dictionary containing 'positions', 'scales', 'rotations', 'opacities', 'colors'.
++        images: List of target images.
++        num_iterations: Total iterations (1000 coarse + 13000 regularized).
++        
++    Returns:
++        Optimized parameters.
++    """
++    # Initialize parameters
++    params = initial_params.copy()
++    
++    # Initialize Adam optimizer state for all parameters
++    # m and v are first and second moment estimates
++    m = {k: np.zeros_like(v) for k, v in params.items()}
++    v = {k: np.zeros_like(v) for k, v in params.items()}
++    
++    beta1 = 0.9
++    beta2 = 0.999
++    eps = 1e-8
++    lr = 0.01 # Typical learning rate, value not specified in sources
++    
++    # Determine initial opacity based on number of views
++    num_views = len(images)
++    if num_views == 2:
++        alpha_init = 0.6
++    elif num_views == 3:
++        alpha_init = 0.5
++    elif num_views == 4:
++        alpha_init = 0.35
++    else:
++        # [G] Default fallback if view count is not 2, 3, or 4
++        alpha_init = 0.5 
++        
++    params['opacities'] = np.full_like(params['opacities'], alpha_init)
++    
++    for step in range(num_iterations):
++        # Forward pass: Render images from current params
++        rendered_images = forward_render(params)
++        
++        # Loss computation: MSE between rendered and target images
++        loss = np.mean((rendered_images - images) ** 2)
++        
++        # Backpropagation: Compute gradients
++        gradients = compute_gradients(loss, params)
++        
++        # Update Adam state
++        for key in params.keys():
++            m[key] = beta1 * m[key] + (1 - beta1) * gradients[key]
++            v[key] = beta2 * v[key] + (1 - beta2) * (gradients[key] ** 2)
++            
++            m_hat = m[key] / (1 - beta1 ** (step + 1))
++            v_hat = v[key] / (1 - beta2 ** (step + 1))
++            
++            params[key] = params[key] - lr * m_hat / (np.sqrt(v_hat) + eps)
++            
++        # Schedule Constraints
++        if step < 1000:
++            # Coarse Alignment Phase
++            pass # All parameters optimized freely
++        else:
++            # Regularized Optimization Phase
++            regularized_step = step - 1000
++            
++            if regularized_step < 8000:
++                # Phase 1: Fixed Rotation, Scale assigned by Eq. 9
++                # [G] Eq. 9 is not provided in sources. 
++                # Assuming scale is updated via gradient but rotation is frozen.
++                # In practice, this means setting rotation gradient to zero.
++                gradients['rotations'] = np.zeros_like(gradients['rotations'])
++                
++                # Scale assignment according to Eq. 9
++                # [G] Eq. 9 formula is not provided in sources.
++                # Placeholder for scale update logic if Eq. 9 were known.
++                # params['scales'] = update_scale_by_eq9(params['scales'])
++                
++            else:
++                # Phase 2: Free Rotation and Scale
++                pass # All gradients applied normally
++                
++    return params
++
++def forward_render(params):
++    # [G] Standard differentiable Gaussian rasterization or ray marching
++    # Returns rendered images based on current params
++    return np.zeros_like(params['colors']) # Placeholder
++
++def compute_gradients(loss, params):
++    # [G] Standard automatic differentiation
++    return {k: np.zeros_like(v) for k, v in params.items()} # Placeholder
++```
++
++### Multi-scale Shape Optimization
++This schedule addresses inverse rendering problems where naive gradient-based optimization gets stuck in local minima [S2]. It reconstructs geometry and materials from photographs by progressively increasing the degrees of freedom [S2].
++
++**Inputs and Outputs**
++*   **Inputs:** Target images, initial mesh (shape/topology similar to target), initial constant displacement map, initial constant texture.
++*   **Outputs:** Optimized displacement map and reflectance texture.
++
++**Data Structures**
++*   **Displacement Map:** 2D texture representing height offsets.
++*   **Reflectance Texture:** 2D texture representing material properties (e.g., albedo, BRDF parameters).
++*   **Optimizer State:** Momentum-based gradient descent state.
++
++**Steps**
++1.  **Initialization:** Initialize the scene with a mesh having shape and topology similar to the target object. Assign a constant displacement map and a constant texture [S2].
++2.  **Gradient Descent:** Perform gradient descent using momentum, learning rate decay, and a maximum step size in parameter space [S2].
++3.  **Distance Metric:** Use the CIELAB $\Delta E$ distance metric for loss computation [S2].
++4.  **Multi-scale Refinement:** Progressively increase the degrees of freedom by transitioning to finer resolutions of the displacement and reflectance textures every 40 steps [S2].
++5.  **Resolution Constraint:** Ensure the reflectance texture resolution is below that of the displacement maps at the beginning of optimization. This ensures shape details are reconstructed ahead of texture details, reducing ambiguities [S2].
++
++**Parameters**
++*   **Optimization Steps:** 300 to 500 [S2].
++*   **Path Pairs per Pixel:** 8 [S2].
++*   **Number of Views:** 4 to 7 [S2].
++*   **Samples per Pixel:** 16 [S2].
++*   **Texture Resolution Strategy:** Reflectance texture resolution < Displacement map resolution initially [S2].
++
++**Pseudocode**
++```python
++import numpy as np
++
++def multiscale_shape_optimization(initial_mesh, target_images, num_steps=400):
++    """
++    Multi-scale Shape Optimization Schedule.
++    
++    Args:
++        initial_mesh: Mesh with similar shape/topology.
++        target_images: List of target photographs.
++        num_steps: Total optimization steps (300-500).
++        
++    Returns:
++        Optimized displacement and reflectance textures.
++    """
++    # Initialize textures
++    # Start with low resolution reflectance and higher resolution displacement
++    disp_res = (256, 256) # Example resolution
++    refl_res = (128, 128) # Lower than displacement
++    
++    displacement_map = np.zeros(disp_res)
++    reflectance_texture = np.zeros(refl_res)
++    
++    # Initialize optimizer state (momentum)
++    disp_momentum = np.zeros(disp_res)
++    refl_momentum = np.zeros(refl_res)
++    
++    lr = 0.01 # Learning rate, decays over time
++    momentum_coeff = 0.9
++    
++    for step in range(num_steps):
++        # Adjust resolutions every 40 steps
++        if step % 40 == 0 and step > 0:
++            # Increase resolution of both maps
++            # [G] Specific interpolation method not given, assume standard upscaling
++            displacement_map = upscale_texture(displacement_map, factor=2)
++            reflectance_texture = upscale_texture(reflectance_texture, factor=2)
++            # Reset momentum for new resolution
++            disp_momentum = np.zeros_like(displacement_map)
++            refl_momentum = np.zeros_like(reflectance_texture)
++            
++        # Forward pass: Render mesh with current textures
++        rendered_images = render_mesh(initial_mesh, displacement_map, reflectance_texture)
++        
++        # Loss computation: CIELAB Delta E distance
++        loss = compute_cielab_delta_e(rendered_images, target_images)
++        
++        # Backpropagation
++        disp_grad = compute_gradient(loss, displacement_map)
++        refl_grad = compute_gradient(loss, reflectance_texture)
++        
++        # Update displacement map
++        disp_momentum = momentum_coeff * disp_momentum + disp_grad
++        displacement_map = displacement_map - lr * disp_momentum
++        
++        # Update reflectance texture
++        refl_momentum = momentum_coeff * refl_momentum + refl_grad
++        reflectance_texture = reflectance_texture - lr * refl_momentum
++        
++        # Decay learning rate
++        lr *= 0.99 # Example decay
++        
++    return displacement_map, reflectance_texture
++
++def render_mesh(mesh, displacement, texture):
++    # [G] Standard differentiable rendering
++    return np.zeros_like(texture)
++
++def compute_cielab_delta_e(img1, img2):
++    # [G] Standard CIELAB Delta E calculation
++    return 0.0
++
++def compute_gradient(loss, param):
++    # [G] Standard automatic differentiation
++    return np.zeros_like(param)
++
++def upscale_texture(tex, factor):
++    # [G] Standard bilinear/bicubic interpolation
++    return np.zeros_like(tex)
++```
++
++### Hyperparameter Schedule
++This schedule is used for fluid reconstruction with global transport, optimizing density and velocity fields [S3]. It involves a pre-optimization phase and a coupled phase with specific scaling of velocity and density resolutions [S3].
++
++**Inputs and Outputs**
++*   **Inputs:** Target images, initial density and velocity fields.
++*   **Outputs:** Optimized density ($\rho_t, \rho_{t+1}$) and velocity fields.
++
++**Data Structures**
++*   **Density Field:** 3D volume representing density $\rho$.
++*   **Velocity Field:** 3D volume representing velocity.
++*   **Resolution Levels:** Discrete levels for density and velocity.
++
++**Steps**
++1.  **Pre-optimization:** Scale the velocity of the first frame 4 times. The sequence of scaling factors is $14 \rightarrow 18 \rightarrow 21 \rightarrow 25 \rightarrow 30$ [S3].
++2.  **Coupled Phase:** Synchronize density and velocity optimization. Scale them an additional 8 times. The sequence is $30 \rightarrow 36 \rightarrow 43 \rightarrow 51 \rightarrow 62 \rightarrow 74 \rightarrow 88 \rightarrow 106 \rightarrow 128$ [S3].
++3.  **Resolution Matching:** During the first frame velocity optimization, the velocity operates at a lower resolution than the densities $\rho_t$ and $\rho_{t+1}$. Temporarily down-sample the densities (with filtering) to match the velocity resolution [S3].
++4.  **Regularization:** Do not use any smoothness regularization for density or velocity [S3].
++
++**Parameters**
++*   **Pre-optimization Scaling Steps:** 4 [S3].
++*   **Coupled Phase Scaling Steps:** 8 [S3].
++*   **Smoothness Regularization:** None [S3].
++
++**Pseudocode**
++```python
++import numpy as np
++
++def hyperparameter_schedule(initial_density, initial_velocity, target_images, num_coupled_steps=1000):
++    """
++    Hyperparameter Schedule for Global Transport Fluid Reconstruction.
++    
++    Args:
++        initial_density: Initial 3D density field.
++        initial_velocity: Initial 3D velocity field.
++        target_images: List of target images.
++        num_coupled_steps: Number of steps in the coupled phase.
++        
++    Returns:
++        Optimized density and velocity fields.
++    """
++    density = initial_density.copy()
++    velocity = initial_velocity.copy()
++    
++    # Pre-optimization scaling factors
++    pre_opt_scales = [14, 18, 21, 25, 30]
++    
++    # Coupled phase scaling factors
++    coupled_scales = [30, 36, 43, 51, 62, 74, 88, 106, 128]
++    
++    # Pre-optimization phase
++    for scale in pre_opt_scales:
++        # Scale velocity resolution
++        velocity = scale_resolution(velocity, scale)
++        # Optimize velocity
++        velocity = optimize_velocity(velocity, density, target_images)
++        
++    # Coupled phase
++    for scale in coupled_scales:
++        # Scale density and velocity
++        density = scale_resolution(density, scale)
++        velocity = scale_resolution(velocity, scale)
++        
++        # Match resolutions: down-sample density to match velocity
++        velocity_res = velocity.shape
++        density = downsample_with_filtering(density, velocity_res)
++        
++        # Optimize both
++        density, velocity = optimize_coupled(density, velocity, target_images)
++        
++    return density, velocity
++
++def scale_resolution(field, scale_factor):
++    # [G] Placeholder for resolution scaling logic
++    return field
++
++def optimize_velocity(velocity, density, images):
++    # [G] Placeholder for velocity optimization
++    return velocity
++
++def optimize_coupled(density, velocity, images):
++    # [G] Placeholder for coupled optimization
++    return density, velocity
++
++def downsample_with_filtering(field, target_shape):
++    # [G] Placeholder for filtering and downsampling
++    return np.zeros(target_shape)
++```
++
++### Adaptive Optimization Schedule
++This schedule dynamically determines convergence to deactivate background octree subdivision and prune low-density voxels, while keeping foreground asset octrees active [S4]. It is based on the ascending loss schedule of SVRaster [S4].
++
++**Inputs and Outputs**
++*   **Inputs:** Scene parameters, background and foreground octrees, target images.
++*   **Outputs:** Optimized scene parameters, pruned octrees.
++
++**Data Structures**
++*   **Background Octree ($O_{bg}$):** Represents the background scene.
++*   **Foreground Asset Octrees ($\{O_i\}$):** Represent foreground objects.
++*   **SSIM History:** History of Structural Similarity Index Measure (SSIM) scores.
++
++**Steps**
++1.  **Monitor Convergence:** Monitor structural rendering improvements every 1,000 iterations using $\Delta SSIM = SSIM_t - SSIM_{t-1000}$ [S4].
++2.  **Deactivate Background Subdivision:** Once $\Delta SSIM$ falls below a threshold $\epsilon$, deactivate background octree ($O_{bg}$) subdivision [S4].
++3.  **Pruning Cycles:** Perform two pruning cycles (2,000 iterations total) on the background octree to eliminate residual low-density voxels [S4].
++4.  **Refinement Phase:** Execute a final 3,000-iteration refinement phase with frozen subdivision and pruning [S4].
++5.  **Foreground Handling:** Keep foreground asset octrees $\{O_i\}$ active, bypassing early deactivation, and subdivide them independently throughout training to accommodate their longer optimization window [S4].
++6.  **Sky Boundary Loss:** Enforce maximum global ray transmittance via a mean squared error (MSE) objective:
++    $$ \mathcal {L}_{\text {sky}} = \frac {1}{|\mathcal {M}_{\text {sky}}|} \sum _{i \in \mathcal {M}_{\text {sky}}} (T_{\text {final}, i} - 1)^2 $$
++    where $T_{\text {final}}$ is the residual transmittance accumulated at the terminal boundary of the multi-octree composition pass. This ensures background primitives are penalized within the sky dome, routing background color generation exclusively through the 2D environment map [S4].
++
++**Parameters**
++*   **Monitoring Interval:** 1,000 iterations [S4].
++*   **Pruning Cycles:** 2 cycles, 2,000 iterations total [S4].
++*   **Refinement Phase:** 3,000 iterations [S4].
++*   **Convergence Threshold:** $\epsilon$ (value not specified in sources) [S4].
++
++**Pseudocode**
++```python
++import numpy as np
++
++def adaptive_optimization_schedule(initial_params, background_octree, foreground_octrees, target_images, threshold_epsilon=1e-4):
++    """
++    Adaptive Optimization Schedule for DrivingVoxels.
++    
++    Args:
++        initial_params: Initial scene parameters.
++        background_octree: Background octree structure.
++        foreground_octrees: List of foreground asset octrees.
++        target_images: List of target images.
++        threshold_epsilon: Convergence threshold for delta SSIM.
++        
++    Returns:
++        Optimized parameters and octrees.
++    """
++    params = initial_params.copy()
++    bg_octree = background_octree
++    fg_octrees = foreground_octrees
++    
++    ssim_history = []
++    sky_mask = get_sky_mask() # [G] Function to identify sky pixels
++    
++    for step in range(10000): # Total iterations example
++        # Forward pass
++        rendered_images, transmittance = forward_render_multi_octree(params, bg_octree, fg_octrees)
++        
++        # Loss computation
++        # MSE loss for sky boundary
++        sky_loss = np.mean((transmittance[sky_mask] - 1) ** 2)
++        
++        # Standard rendering loss
++        render_loss = np.mean((rendered_images - target_images) ** 2)
++        
++        loss = render_loss + sky_loss
++        
++        # Backpropagation
++        gradients = compute_gradients(loss, params)
++        
++        # Update parameters
++        params = update_params(params, gradients)
++        
++        # Monitor convergence every 1000 iterations
++        if step % 1000 == 0:
++            current_ssim = compute_ssim(rendered_images, target_images)
++            ssim_history.append(current_ssim)
++            
++            if len(ssim_history) >= 2:
++                delta_ssim = ssim_history[-1] - ssim_history[-2]
++                
++                # Deactivate background subdivision if delta SSIM is small
++                if delta_ssim < threshold_epsilon:
++                    bg_octree.freeze_subdivision()
++                    
++                    # Perform pruning cycles
++                    for cycle in range(2):
++                        # Prune low-density voxels in background octree
++                        bg_octree.prune_low_density()
++                        # Re-optimize
++                        rendered_images, _ = forward_render_multi_octree(params, bg_octree, fg_octrees)
++                        loss = np.mean((rendered_images - target_images) ** 2)
++                        gradients = compute_gradients(loss, params)
++                        params = update_params(params, gradients)
++                        
++                    # Final refinement phase
++                    for refine_step in range(3000):
++                        rendered_images, _ = forward_render_multi_octree(params, bg_octree, fg_octrees)
++                        loss = np.mean((rendered_images - target_images) ** 2)
++                        gradients = compute_gradients(loss, params)
++                        params = update_params(params, gradients)
++                        
++                    # Break or continue with frozen background
+                     break
+-
+-            if do_refinement and step_counter % 40 == 0:
+-                for param in active_params:
+-                    if param in scene_params:
+-                        scene_params[param].upsample()
+-
+-def render_forward(params, dataset):
+-    return dataset.render(params)
+-
+-def compute_mse_loss(rendered, targets):
+-    return sum((r - t) ** 2 for r, t in zip(rendered, targets)) / len(rendered)
+-
+-def compute_gradients(loss, params):
+-    # Standard reverse-mode automatic differentiation [G]
+-    return [grad(loss, p) for p in params]
+-
+-def compute_ssim(rendered, targets):
+-    # Structural Similarity Index calculation [G]
+-    return 1.0
+-
+-def deactivate_subdivision(octree):
+-    octree.subdivision_enabled = False
+-
+-def prune_low_density(octree):
+-    for voxel in octree.voxels:
+-        if voxel.density < 1e-4:
+-            octree.remove(voxel)
++                    
++        # Foreground octrees continue to subdivide independently
++        for i, fg_octree in enumerate(fg_octrees):
++            fg_octree.subdivide_if_needed()
++            
++    return params, bg_octree, fg_octrees
++
++def forward_render_multi_octree(params, bg_octree, fg_octrees):
++    # [G] Multi-octree composition rendering
++    return np.zeros_like(params['colors']), np.zeros_like(params['colors'])
++
++def compute_ssim(img1, img2):
++    # [G] Standard SSIM calculation
++    return 0.0
++
++def get_sky_mask():
++    # [G] Identify sky pixels
++    return np.zeros((1, 1), dtype=bool)
++
++def update_params(params, gradients):
++    # [G] Standard optimizer step
++    return params
+ ```
+ 
+@@ -142,22 +463,23 @@
+ 
+ ### Multi-scale shape optimization
+-A variant used in inverse rendering to reconstruct geometry and materials [S2]. It initializes with a coarse mesh and constant textures, then progressively increases the resolution of displacement and reflectance maps every 40 steps [S2]. It uses CIELAB $\Delta E$ distance and ensures reflectance resolution is lower than displacement resolution initially to avoid shape-texture ambiguity [S2].
++A multi-scale optimization schedule for inverse rendering that reconstructs geometry and materials from photographs by progressively increasing the degrees of freedom [S2]. It initializes with a coarse mesh and constant textures, then refines resolutions every 40 steps, ensuring shape details are reconstructed before texture details to reduce ambiguities [S2].
+ 
+ ### Hyperparameter Schedule
+-A variant for fluid reconstruction using global transport [S3]. It involves a pre-optimization phase scaling velocity through specific values (14 to 30), followed by a coupled phase scaling density and velocity together (30 to 128) [S3]. It uses lower resolution for velocity optimization and down-samples density to match [S3].
++A schedule for fluid reconstruction with global transport that scales velocity and density resolutions in specific sequences during pre-optimization and coupled phases [S3]. It matches resolutions by down-sampling densities to match velocity and uses no smoothness regularization [S3].
+ 
+ ### Adaptive Optimization Schedule
+-A variant for dynamic scene reconstruction using compositional sparse voxels [S4]. It dynamically deactivates background octree subdivision based on SSIM improvement thresholds ($\Delta SSIM < \epsilon$), followed by pruning cycles [S4]. Foreground assets remain active throughout [S4].
++A dynamic schedule for compositional sparse voxel rasterization that deactivates background octree subdivision and prunes low-density voxels based on SSIM convergence, while keeping foreground octrees active [S4]. It enforces sky boundary transmittance via an MSE loss [S4].
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: Generally higher than single-stage optimization due to multiple phases and resolution changes, but converges more reliably [S1, S2, S3, S4].
+-*   **Memory Complexity**: Depends on the resolution schedule. Multi-scale methods may require temporary storage for higher-resolution textures during refinement [S2]. Adaptive methods manage memory by pruning low-density voxels [S4].
+-*   **Strengths**: Avoids local minima in complex inverse problems; handles multi-variable coupling (pose/geometry, density/velocity); manages computational resources by focusing high resolution only where needed [S1, S2, S3, S4].
+-*   **Limitations**: Requires careful tuning of stage transitions and hyperparameters; may be slower to converge in early stages if initialization is poor [S1, S2].
+-*   **When to use**: Sparse view synthesis, inverse rendering with geometry and appearance, dynamic scene reconstruction with varying complexity [S1, S2, S3, S4].
+-*   **When not to use**: Simple dense view synthesis with known poses and high-quality initialization, where single-stage optimization may suffice [G].
++*   **Time Complexity:** Varies by schedule. SAMURAI uses 14,000 iterations [S1]. Multi-scale uses 300-500 steps [S2]. Hyperparameter schedule uses variable steps based on scaling factors [S3]. Adaptive schedule uses 1,000-iteration monitoring intervals and 3,000-iteration refinement [S4].
++*   **Memory Complexity:** Hyperparameter schedule requires memory for intermediate results if back-propagating through full sequences, though global transport reduces this [S3]. Adaptive schedule uses octrees, which are sparse and memory-efficient for large scenes [S4].
++*   **Strengths:** Staged approaches prevent local minima [S2]. Adaptive schedules reduce computation by pruning irrelevant voxels [S4]. Multi-scale approaches handle high-frequency details better [S2].
++*   **Limitations:** Requires careful tuning of schedule parameters (e.g., scaling factors, thresholds) [S2, S3]. SAMURAI requires specific opacity initialization based on view count [S1].
+ 
+ ## Background
+-Optimization schedules originated from the need to stabilize the training of neural radiance fields (NeRF) and related representations [G]. Early works like NeRF used simple learning rate decay [S1]. Subsequent research introduced staged optimization to handle specific challenges: CoherentGS introduced coarse-to-fine pose optimization for sparse views [S1]; Inverse rendering methods like [S2] used multi-scale shape optimization to decouple geometry and texture; Global Transport methods [S3] used coupled velocity-density schedules for fluid reconstruction; and DrivingVoxels [S4] introduced adaptive pruning for dynamic scenes. These methods build on the general iterative structure of [Staged and Alternating Optimization](12945-staged-and-alternating-optimization.md) [S1, S2, S3, S4].
++*   **SAMURAI:** Originated from CoherentGS [S1].
++*   **Multi-scale Shape Optimization:** Originated from Reparameterizing discontinuous integrands for differentiable rendering [S2].
++*   **Hyperparameter Schedule:** Originated from Global Transport for Fluid Reconstruction with Learned Self-Supervision [S3].
++*   **Adaptive Optimization Schedule:** Originated from DrivingVoxels: Compositional Sparse Voxel Rasterization for Dynamic Driving Scene Reconstruction [S4].
+ 
+ ## Sources

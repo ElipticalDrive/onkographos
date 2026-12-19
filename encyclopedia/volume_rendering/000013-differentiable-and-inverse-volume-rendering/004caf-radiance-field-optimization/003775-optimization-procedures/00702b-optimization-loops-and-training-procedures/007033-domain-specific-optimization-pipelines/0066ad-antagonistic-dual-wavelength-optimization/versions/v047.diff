@@ -1,0 +1,293 @@
+--- v046.md
++++ v047.md
+@@ -50,97 +50,114 @@
+ def antagonistic_dual_wavelength_optimization(config_activation, config_inhibition, output_dir):
+     # 1. Validate domains
+-    validate_domains(config_activation, config_inhibition)
+-    
++    for key in ("vial", "projector", "sensor", "target"):
++        if key not in config_activation or key not in config_inhibition:
++            raise ValueError(f"Both configurations must define '{key}'.")
++    film_keys = ("resx", "resy", "resz")
++    scale_keys = ("scalex", "scaley", "scalez")
++    if any(config_activation["sensor"]["film"][k] != config_inhibition["sensor"]["film"][k] for k in film_keys):
++        raise ValueError("Activation and inhibition reconstruction grids differ.")
++    if any(config_activation["sensor"].get(k, 1.0) != config_inhibition["sensor"].get(k, 1.0) for k in scale_keys):
++        raise ValueError("Activation and inhibition reconstruction domains differ.")
++    if config_activation["target"].get("size", 1.0) != config_inhibition["target"].get("size", 1.0):
++        raise ValueError("Activation and inhibition target scales differ.")
++
+     # 2. Load scenes
+     scene_poly = mi.load_dict(config_activation)
+     scene_inhib = mi.load_dict(config_inhibition)
+-    
+     params_poly = mi.traverse(scene_poly)
+     params_inhib = mi.traverse(scene_inhib)
+-    
+-    # 3. Setup components (inline for self-containment)
+-    components_poly = setup_scene_components(config_activation, scene_poly, params_poly, output_dir, None)
+-    components_inhib = setup_scene_components(config_inhibition, scene_inhib, params_inhib, output_dir, None)
+-    
+-    # 4. Handle target
+-    if not components_poly['surface_aware']:
++
++    # 3. Handle target
++    surface_aware = scene_inhib.sensor.get('film', {}).get('surface_aware', False)
++    if not surface_aware:
+         params_poly['target.vertex_positions'] += 1e5
+         params_poly.update()
+-        
+-    # 5. Filter active pixels
+-    active_pixels = get_active_pixels(config_activation, scene_poly)
+-    if len(active_pixels) == 0:
++
++    # 4. Filter active pixels
++    active_pixels = None
++    if 'radon' in config_activation:
++        radon_integrator = mi.load_dict({'type': 'radon', **config_activation['radon']})
++        radon = mi.render(scene_poly, integrator=radon_integrator, spp=1)
++        active_pixels = dr.compress(radon.array > 0.) + dr.opaque(mi.UInt32, 0)
++        dr.eval(active_pixels)
++    if active_pixels is None and 'filter_corner' in config_activation:
++        corner_integrator = mi.load_dict({'type': 'corner', 'regular_sampling': True, **config_activation['filter_corner']})
++        corner = mi.render(scene_poly, integrator=corner_integrator, spp=1)
++        active_pixels = dr.compress(corner.array > 0.) + dr.opaque(mi.UInt32, 0)
++        dr.eval(active_pixels)
++    if active_pixels is None or len(active_pixels) == 0:
+         raise ValueError("No active pixels found in the Radon transform or corner filter.")
+-        
++
+     params_poly['projector.active_pixels'] = active_pixels
+     params_inhib['projector.active_pixels'] = active_pixels
+-    
+-    # Initialize patterns to zero
+     n_active = dr.width(active_pixels)
+     params_poly['projector.active_data'] = dr.zeros(mi.Float, n_active)
+     params_inhib['projector.active_data'] = dr.zeros(mi.Float, n_active)
+-    
+-    # 6. Setup optimizer (Inhibition only)
++    params_poly.update()
++    params_inhib.update()
++
++    # 5. Setup optimizer (Inhibition only)
+     optimizer_config = config_inhibition.get("optimizer", {"type": "adam", "lr": 0.02})
+     opt_inhib = mi.ad.Adam(**optimizer_config)
+-    patterns_key_inhib = components_inhib['patterns_key']
++    patterns_key_inhib = 'projector.active_data'
+     opt_inhib[patterns_key_inhib] = params_inhib[patterns_key_inhib]
+-    
+-    # 7. Setup loss
++
++    # 6. Setup loss [G]
+     loss_config = config_activation.get('loss', {'type': 'threshold'})
+-    loss_fn = ThresholdLoss(loss_config)
+-    
++    threshold = loss_config.get('threshold', 0.5)
++
+     n_steps = config_inhibition.get('n_steps', 40)
+     alpha = config_activation.get('activation_scale', 1.0)
+-    
+-    # 8. Optimization Loop
++
++    # 7. Optimization Loop
+     for i in range(n_steps):
+         # Progressive rendering depth update
+-        if components_poly['progressive'] and i == 5:
+-            components_poly['integrator'].max_depth = components_poly['max_depth']
+-        if components_inhib['progressive'] and i == 5:
+-            components_inhib['integrator'].max_depth = components_inhib['max_depth']
+-            
++        if config_activation.get('progressive', False) and i == 5:
++            scene_poly.integrator.max_depth = config_activation.get('max_depth', 6)
++        if config_inhibition.get('progressive', False) and i == 5:
++            scene_inhib.integrator.max_depth = config_inhibition.get('max_depth', 6)
++
+         with dr.scoped_set_flag(dr.JitFlag.KernelHistory, True):
+             # Update inhibition parameters
+             params_inhib.update(opt_inhib)
+-            
++
+             # Render volumes with different seeds
+             vol_polymerize = mi.render(
+                 scene_poly, params_poly,
+-                integrator=components_poly['integrator'],
+-                sensor=components_poly['sensor'],
+-                spp=components_poly['spp'],
+-                spp_grad=components_poly['spp_grad'],
++                integrator=scene_poly.integrator,
++                sensor=scene_poly.sensor,
++                spp=config_activation.get('spp', 4),
++                spp_grad=config_activation.get('spp', 4),
+                 seed=i
+             )
+             dr.schedule(vol_polymerize)
+-            
++
+             vol_inhibit = mi.render(
+                 scene_inhib, params_inhib,
+-                integrator=components_inhib['integrator'],
+-                sensor=components_inhib['sensor'],
+-                spp=components_inhib['spp'],
+-                spp_grad=components_inhib['spp_grad'],
++                integrator=scene_inhib.integrator,
++                sensor=scene_inhib.sensor,
++                spp=config_inhibition.get('spp', 4),
++                spp_grad=config_inhibition.get('spp', 4),
+                 seed=i + 1000000
+             )
+             dr.eval(vol_inhibit)
+-            
++
+             # Compute effective volume
+             vol_effective = dr.maximum(alpha * vol_polymerize - vol_inhibit, 0.0)
+-            
+-            # Compute loss
+-            target = components_poly['target']
+-            loss = loss_fn(vol_effective, target)
+-            
++
++            # Compute loss [G]
++            target = params_poly['target']
++            diff = dr.abs(vol_effective - target)
++            loss = dr.mean(dr.select(diff > threshold, diff - threshold, 0.0))
++
+             if loss == 0:
+                 break
+-                
++
+             # Backward pass
+             dr.backward(loss)
+-            
++
+             # Update optimizer step
+             opt_inhib.step()
+-            
++
+             # Clamp inhibition patterns
+             patterns = params_inhib[patterns_key_inhib]
+@@ -148,93 +165,35 @@
+             params_inhib[patterns_key_inhib] = clamped_patterns
+             params_inhib.update()
+-            
+-    # 9. Final Rendering
++
++    # 8. Final Rendering
++    integrator_final_poly = mi.load_dict({'type': 'volumeintegrator', 'max_depth': config_activation.get('max_depth_ref', 16)})
++    integrator_final_inhib = mi.load_dict({'type': 'volumeintegrator', 'max_depth': config_inhibition.get('max_depth_ref', 16)})
++
+     vol_final_poly = mi.render(
+         scene_poly, params_poly,
+-        integrator=components_poly['integrator_final'],
+-        sensor=components_poly['sensor_final'],
+-        spp=components_poly['spp_ref'],
++        integrator=integrator_final_poly,
++        sensor=scene_poly.sensor,
++        spp=config_activation.get('spp_ref', 16),
+         seed=0
+     )
+-    
++
+     vol_final_inhib = mi.render(
+         scene_inhib, params_inhib,
+-        integrator=components_inhib['integrator_final'],
+-        sensor=components_inhib['sensor_final'],
+-        spp=components_inhib['spp_ref'],
++        integrator=integrator_final_inhib,
++        sensor=scene_inhib.sensor,
++        spp=config_inhibition.get('spp_ref', 16),
+         seed=0
+     )
+-    
++
+     vol_combined = dr.maximum(vol_final_poly - vol_final_inhib, 0.0)
+-    
++
+     # Save results
+-    save_patterns(params_inhib[patterns_key_inhib], output_dir)
+-    save_volume(vol_combined, output_dir)
+-    
++    array_inhib = params_inhib[patterns_key_inhib].numpy()
++    max_intensity_inhib = np.max(array_inhib)
++    normalized_inhib = (array_inhib / max_intensity_inhib * 255).astype(np.uint8) if max_intensity_inhib > 0 else np.zeros_like(array_inhib, dtype=np.uint8)
++    np.savez_compressed(f"{output_dir}/patterns_normalized_uint8.npz", patterns=normalized_inhib)
++    np.save(f"{output_dir}/vol_combined_clamped.npy", vol_combined.numpy())
++
+     return vol_final_poly, vol_final_inhib, vol_combined
+-
+-def get_active_pixels(config, scene):
+-    if 'radon' in config:
+-        radon_integrator = mi.load_dict({'type': 'radon', **config['radon']})
+-        radon = mi.render(scene, integrator=radon_integrator, spp=1)
+-        active_pixels = dr.compress(radon.array > 0.) + dr.opaque(mi.UInt32, 0)
+-        dr.eval(active_pixels)
+-        if len(active_pixels) > 0:
+-            return active_pixels
+-    if 'filter_corner' in config:
+-        corner_integrator = mi.load_dict({'type': 'corner', 'regular_sampling': True, **config['filter_corner']})
+-        corner = mi.render(scene, integrator=corner_integrator, spp=1)
+-        active_pixels = dr.compress(corner.array > 0.) + dr.opaque(mi.UInt32, 0)
+-        dr.eval(active_pixels)
+-        if len(active_pixels) > 0:
+-            return active_pixels
+-    raise ValueError("No active pixels found in the Radon transform or corner filter.")
+-
+-def validate_domains(activation, inhibition):
+-    for key in ("vial", "projector", "sensor", "target"):
+-        if key not in activation or key not in inhibition:
+-            raise ValueError(f"Both configurations must define '{key}'.")
+-    film_keys = ("resx", "resy", "resz")
+-    scale_keys = ("scalex", "scaley", "scalez")
+-    if any(activation["sensor"]["film"][k] != inhibition["sensor"]["film"][k] for k in film_keys):
+-        raise ValueError("Activation and inhibition reconstruction grids differ.")
+-    if any(activation["sensor"].get(k, 1.0) != inhibition["sensor"].get(k, 1.0) for k in scale_keys):
+-        raise ValueError("Activation and inhibition reconstruction domains differ.")
+-    if activation["target"].get("size", 1.0) != inhibition["target"].get("size", 1.0):
+-        raise ValueError("Activation and inhibition target scales differ.")
+-
+-def setup_scene_components(config, scene, params, output_dir, patterns_fwd):
+-    # Simplified component extraction matching evidence structure
+-    return {
+-        'integrator': scene.integrator,
+-        'sensor': scene.sensor,
+-        'target': params['target'],
+-        'surface_aware': scene.sensor.get('film', {}).get('surface_aware', False),
+-        'progressive': config.get('progressive', False),
+-        'max_depth': config.get('max_depth', 6),
+-        'spp': config.get('spp', 4),
+-        'spp_grad': config.get('spp', 4),
+-        'integrator_final': mi.load_dict({'type': 'volumeintegrator', 'max_depth': config.get('max_depth_ref', 16)}),
+-        'sensor_final': scene.sensor,
+-        'patterns_key': 'projector.active_data'
+-    }
+-
+-class ThresholdLoss:
+-    def __init__(self, config):
+-        self.threshold = config.get('threshold', 0.5)
+-    def __call__(self, vol, target):
+-        # Standard threshold loss implementation [G]
+-        diff = dr.abs(vol - target)
+-        return dr.mean(dr.select(diff > self.threshold, diff - self.threshold, 0.0))
+-
+-def save_patterns(patterns, output_dir):
+-    array = patterns.numpy()
+-    max_intensity = np.max(array)
+-    normalized = (array / max_intensity * 255).astype(np.uint8) if max_intensity > 0 else np.zeros_like(array, dtype=np.uint8)
+-    np.savez_compressed(f"{output_dir}/patterns_normalized_uint8.npz", patterns=normalized)
+-
+-def save_volume(vol, output_dir):
+-    vol_clamped = dr.maximum(vol, 0.0)
+-    np.save(f"{output_dir}/vol_combined_clamped.npy", vol_clamped.numpy())
+ ```
+ 
+@@ -245,10 +204,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of optimization steps (`n_steps`) and the cost of volume rendering per step, as each iteration requires two full volume renders (activation and inhibition) [S1, unofficial].
+-*   **Memory Complexity:** Proportional to the scene complexity and the resolution of the sensor/film, requiring storage for two separate scene graphs and their parameters [S1, unofficial].
+-*   **Strengths:** Allows precise control over the polymerization volume by subtracting inhibition from activation, enabling complex geometries that might be difficult to achieve with a single wavelength [S1, unofficial].
+-*   **Limitations:** Requires careful tuning of the activation scale factor ($\alpha$) and the inhibition patterns. Requires exact domain alignment between activation and inhibition configurations; mismatched grids or scales raise a `ValueError` [S1, unofficial].
+-*   **When to use:** When the target volume requires suppression of polymerization in specific regions, or when using materials that respond to dual-wavelength antagonism [S1, unofficial].
+-*   **When not to use:** When the material system does not support dual-wavelength inhibition [S1, unofficial].
++Not given in the sources.
+ 
+ ## Background

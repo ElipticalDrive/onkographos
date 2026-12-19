@@ -1,0 +1,155 @@
+--- v009.md
++++ v010.md
+@@ -4,17 +4,8 @@
+ 
+ ## Overview
+-This family encompasses methods that compute volumetric rendering by tracing rays from the camera through the volume data, leveraging GPU hardware for parallel execution. Unlike splatting, which rasterizes primitives, these methods evaluate the volume function along ray paths, offering higher fidelity for dense or complex data at the cost of higher computational load per pixel. Key variants include batched processing for neural fields to manage memory, direct GPU fragment shader implementations for traditional volumes, and hybrid approaches combining rasterization with ray tracing.
++This family encompasses methods that compute volumetric rendering by tracing rays from the camera through the volume data, leveraging GPU hardware for parallel execution [G]. Unlike splatting, which rasterizes primitives, these methods evaluate the volume function along ray paths, offering higher fidelity for dense or complex data at the cost of higher computational load per pixel [G]. Key variants include batched processing for neural fields to manage memory [S1, unofficial], direct GPU fragment shader implementations for traditional volumes [S2], and hybrid approaches combining rasterization with ray tracing [S2].
+ 
+ ## Shared principles
+-The family shares the fundamental mechanism of treating volumetric data as a set of geometric or parametric primitives that are transformed and rasterized [G].
+-
+-1.  **Primitive Representation:** The volume is decomposed into primitives [G]. Each primitive $k$ is defined by its position $\mathbf{p}_k$, density/extinction coefficient $g_k$ or $\rho_k$, and a reconstruction kernel $h$ (typically a Gaussian) [G].
+-2.  **Transformation:** Primitives are transformed from volume space to screen space using the Model-View-Projection (MVP) matrix or specific factorizations (e.g., shear-warp) [G]. For perspective projections, the kernel shape may be distorted (e.g., EWA splatting) to account for foreshortening [G].
+-3.  **Rasterization:** The transformed primitives are projected onto the 2D image plane [G]. The contribution of a voxel $D$ to a screen point $(x,y)$ is determined by the footprint function $F(x,y)$, which is the integral of the 3D kernel along the view direction [S2]:
+-    $$ F(x,y) = \int h(x-x_D, y-y_D, z) \, dz $$
+-    The intensity written to the pixel is modulated by the voxel density:
+-    $$ P(x,y) = \text{weight}(x,y) \cdot \rho(D) $$
+-4.  **Compositing:** Contributions are accumulated to form the final image [G]. This is typically done using alpha blending in back-to-front or front-to-back order to handle transparency correctly [G]. Splatting compositing is performed along sheets (all pixels at once for a set of voxels), whereas ray-casting composites along rays (one sample at a time) [G].
+-5.  **Hardware Acceleration:** Most methods in this family rely on GPU rasterization pipelines for performance, enabling real-time interactivity [G].
++Ray-Centric and Hardware-Accelerated Rendering shares the fundamental mechanism of generating rays from the camera, traversing the volume, and accumulating color and opacity along each ray path [G]. Hardware acceleration is achieved by mapping these operations to GPU compute or fragment shaders, enabling parallel execution across pixels or ray batches [G]. Traversal strategies include fixed-step marching, adaptive stepping, or bounding-box intersection tests to skip empty space [G]. Shading computes density and color at sample points, followed by front-to-back alpha compositing to handle transparency [G].
+ 
+ ## Subtopics
+@@ -23,4 +14,112 @@
+ Batched Ray Rendering is a memory-management strategy for object-order volume rendering that prevents GPU Out-Of-Memory (OOM) errors by processing large batches of rays in fixed-size subsets. It solves the problem where the VRAM required to hold intermediate tensors for a full image or large batch exceeds hardware limits. Unlike standard batch rendering, which processes the entire ray bundle in a single forward pass, this method iterates over subsets, concatenating results to maintain full-resolution output. See [Batched Ray Rendering](1547-batched-ray-rendering.md) for implementation details.
+ 
++```python
++import math
++import random
++import bisect
++
++def linspace(start, stop, steps):
++    if steps == 1: return [start]
++    return [start + i * (stop - start) / (steps - 1) for i in range(steps)]
++
++def batchify_rays(rays_flat, chunk=32768, **kwargs):
++    all_ret = {}
++    N = len(rays_flat)
++    for i in range(0, N, chunk):
++        ray_batch = rays_flat[i : i + chunk]
++        ret = render_rays(ray_batch, **kwargs)
++        for k in ret:
++            if k not in all_ret: all_ret[k] = []
++            all_ret[k].append(ret[k])
++    final_ret = {k: [item for sublist in all_ret[k] for item in sublist] for k in all_ret}
++    return final_ret
++
++def render_rays(ray_batch, network_fn, network_query_fn, N_samples, retraw=False, lindisp=False, perturb=0.0, N_importance=0, network_fine=None, white_bkgd=False, raw_noise_std=0.0, verbose=False):
++    N_rays = len(ray_batch)
++    rays_o = [ray[:3] for ray in ray_batch]
++    rays_d = [ray[3:6] for ray in ray_batch]
++    viewdirs = [ray[-3:] if len(ray) > 8 else None for ray in ray_batch]
++    if viewdirs and all(v is None for v in viewdirs): viewdirs = None
++    bounds = [ray[6:8] for ray in ray_batch]
++    near = [b[0] for b in bounds]
++    far = [b[1] for b in bounds]
++
++    t_vals = linspace(0.0, 1.0, N_samples)
++    if not lindisp:
++        z_vals = [[n * (1.0 - t) + f * t for t in t_vals] for n, f in zip(near, far)]
++    else:
++        z_vals = [[1.0 / (1.0/n * (1.0 - t) + 1.0/f * t) for t in t_vals] for n, f in zip(near, far)]
++
++    if perturb > 0.0:
++        mids = [[0.5 * (z_vals[i][j+1] + z_vals[i][j]) for j in range(N_samples-1)] for i in range(N_rays)]
++        upper = [m + [z_vals[i][-1]] for i, m in enumerate(mids)]
++        lower = [[z_vals[i][0]] + m for i, m in enumerate(mids)]
++        t_rand = [[random.random() for _ in range(N_samples)] for _ in range(N_rays)]
++        z_vals = [[lower[i][j] + (upper[i][j] - lower[i][j]) * t_rand[i][j] for j in range(N_samples)] for i in range(N_rays)]
++
++    pts = [[[rays_o[i][k] + rays_d[i][k] * z_vals[i][j] for k in range(3)] for j in range(N_samples)] for i in range(N_rays)]
++    raw = network_query_fn(pts, viewdirs, network_fn)
++    rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(raw, z_vals, rays_d, raw_noise_std, white_bkgd)
++
++    if N_importance > 0:
++        rgb_map_0, disp_map_0, acc_map_0 = rgb_map, disp_map, acc_map
++        z_vals_mid = [[0.5 * (z_vals[i][j+1] + z_vals[i][j]) for j in range(N_samples-1)] for i in range(N_rays)]
++        z_samples = sample_pdf(z_vals_mid, [w[1:-1] for w in weights], N_importance, det=(perturb==0.0))
++        z_samples = [row[:] for row in z_samples]
++        z_vals = [sorted(z + s) for z, s in zip(z_vals, z_samples)]
++        pts = [[[rays_o[i][k] + rays_d[i][k] * z_vals[i][j] for k in range(3)] for j in range(len(z_vals[i]))] for i in range(N_rays)]
++        run_fn = network_fn if network_fine is None else network_fine
++        raw = network_query_fn(pts, viewdirs, run_fn)
++        rgb_map, disp_map, acc_map, weights, depth_map = raw2outputs(raw, z_vals, rays_d, raw_noise_std, white_bkgd)
++
++    ret = {'rgb_map': rgb_map, 'disp_map': disp_map, 'acc_map': acc_map}
++    if N_importance > 0:
++        ret['rgb0'] = rgb_map_0
++        ret['disp0'] = disp_map_0
++        ret['acc0'] = acc_map_0
++        ret['z_std'] = [math.sqrt(sum((x - sum(row)/len(row))**2 for x in row)/len(row)) for row in z_vals]
++    if retraw: ret['raw'] = raw
++    return ret
++
++def raw2outputs(raw, z_vals, rays_d, raw_noise_std=0.0, white_bkgd=False, pytest=False):
++    rgb = [[raw[i][j][:3] for j in range(len(raw[i]))] for i in range(len(raw))]
++    sigma = [[raw[i][j][3] for j in range(len(raw[i]))] for i in range(len(raw))]
++    noise = [[random.gauss(0, raw_noise_std) for _ in row] for row in sigma]
++    sigma = [[sigma[i][j] + noise[i][j] for j in range(len(sigma[i]))] for i in range(len(sigma))]
++    deltas = [[z_vals[i][j+1] - z_vals[i][j] for j in range(len(z_vals[i])-1)] for i in range(len(z_vals))]
++    delta_inf = [1e10] * len(deltas)
++    deltas = [d + [di] for d, di in zip(deltas, delta_inf)]
++    alpha = [1.0 - math.exp(-sigma[i][j] * deltas[i][j]) for i in range(len(sigma)) for j in range(len(sigma[i]))]
++    alpha = [[alpha[i*len(sigma[i])+j] for j in range(len(sigma[i]))] for i in range(len(sigma))]
++    T = [[math.prod([1.0 - alpha[i][k] for k in range(j+1)]) for j in range(len(alpha[i]))] for i in range(len(alpha))]
++    T = [[[1.0] + T[i][:-1]] for i in range(len(T))]
++    weights = [[alpha[i][j] * T[i][j] for j in range(len(alpha[i]))] for i in range(len(alpha))]
++    rgb_map = [[sum(weights[i][j] * rgb[i][j][k] for j in range(len(weights[i]))) for k in range(3)] for i in range(len(weights))]
++    depth_map = [sum(weights[i][j] * z_vals[i][j] for j in range(len(weights[i]))) for i in range(len(weights))]
++    disp_map = [1.0 / max(d, 1e-10) for d in depth_map]
++    acc_map = [sum(weights[i]) for i in range(len(weights))]
++    return rgb_map, disp_map, acc_map, weights, depth_map
++
++def sample_pdf(bins, weights, N_importance, det=False, pytest=False):
++    weights = [[w + 1e-5 for w in row] for row in weights]
++    pdf = [[w / sum(row) for w in row] for row in weights]
++    cdf = [[sum(pdf[i][:j+1]) for j in range(len(pdf[i]))] for i in range(len(pdf))]
++    cdf = [[[0.0] + cdf[i]] for i in range(len(cdf))]
++    if det:
++        u = [linspace(0.0, 1.0, N_importance) for _ in range(len(cdf))]
++    else:
++        u = [[random.uniform(0.0, 1.0) for _ in range(N_importance)] for _ in range(len(cdf))]
++    inds = [[bisect.bisect_right(row, val) for row, val in zip(cdf[i], u[i])] for i in range(len(cdf))]
++    below = [[max(0, ind-1) for ind in row] for row in inds]
++    above = [[min(len(cdf[0])-1, ind) for ind in row] for row in inds]
++    cdf_g = [[cdf[i][b][0] if b==a else cdf[i][b][1] for b, a in zip(row_b, row_a)] for i, row_b, row_a in enumerate(zip(below, above))]
++    bins_g = [[bins[i][b] if b==a else bins[i][a] for b, a in zip(row_b, row_a)] for i, row_b, row_a in enumerate(zip(below, above))]
++    denom = [cdf_g[i][j+1] - cdf_g[i][j] for i in range(len(cdf_g)) for j in range(len(cdf_g[i])-1)]
++    denom = [1.0 if d < 1e-5 else d for d in denom]
++    t = [(u[i][j] - cdf_g[i][j]) / denom[i*len(cdf_g[i])+j] for i in range(len(u)) for j in range(len(u[i]))]
++    samples = [[bins_g[i][j] + t[i*len(bins_g[i])+j] * (bins_g[i][j+1] - bins_g[i][j]) for j in range(len(bins_g[i]))] for i in range(len(bins_g))]
++    return samples
++```
++
+ ### [GPU Implementation Pipeline](2385-gpu-implementation-pipeline.md)
+ The GPU Implementation Pipeline traces rays from the camera through each pixel into a 3D volume to compute color and opacity, implemented in a single pass using fragment shaders. It solves the problem of visualizing volumetric data directly on the GPU without generating intermediate polygonal meshes, differing from splatting ([Splatting](10-splatting.md)) by avoiding sorting and blending overheads for dense volumes, though it is computationally heavier per pixel than texture-based splatting [G]. See [GPU Implementation Pipeline](2385-gpu-implementation-pipeline.md) for implementation details.
+@@ -28,10 +127,10 @@
+ ### OptiX Volume Rendering Pipeline
+ - **Definition:** A volume rendering method implemented using NVIDIA OptiX. It uses a Ray Generation shader, Miss shaders for radiance and shadow, and Hit/Any-Hit/Intersection shaders for volume traversal and shading [S1, unofficial].
+-- **Steps:** Initialize shaders by setting `shader_raygen` to `__raygen__default`. Add miss shaders `__miss__radiance` and `__miss__shadow`. Configure the volume object group with `group.type = VOLUME_STRUCTURED_REGULAR`. Assign hit group shaders: Closest Hit `__closesthit__volume_radiance` and `__closesthit__volume_shadow`, Any Hit `__anyhit__volume_radiance` and `__anyhit__volume_shadow`, and Intersection `__intersection__volume` [S1, unofficial].
++- **Steps:** Initialize shaders by setting `shader_raygen` to `__raygen__default` [S1, unofficial]. Add miss shaders `__miss__radiance` and `__miss__shadow` [S1, unofficial]. Configure the volume object group with `group.type = VOLUME_STRUCTURED_REGULAR` [S1, unofficial]. Assign hit group shaders: Closest Hit `__closesthit__volume_radiance` and `__closesthit__volume_shadow`, Any Hit `__anyhit__volume_radiance` and `__anyhit__volume_shadow`, and Intersection `__intersection__volume` [S1, unofficial].
+ - **Layout:** Ray Gen: `__raygen__default`. Miss: `__miss__radiance`, `__miss__shadow`. Volume Closest Hit: `__closesthit__volume_radiance`, `__closesthit__volume_shadow`. Volume Any Hit: `__anyhit__volume_radiance`, `__anyhit__volume_shadow`. Volume Intersection: `__intersection__volume` [S1, unofficial].
+ 
+ ### Hybrid Splatting/Tracing Rendering
+ - **Definition:** A rendering pipeline that rasterizes primary rays for speed and traces secondary rays for lighting effects (reflections/refractions) within the same 3D representation [S2].
+-- **Steps:** Compute all primary ray intersections with the scene. Render these primary rays using rasterization. Discard Gaussian hits that fall behind a ray's closest intersection. Compute and trace secondary rays using 3DGRT [S2].
++- **Steps:** Compute all primary ray intersections with the scene [S2]. Render these primary rays using rasterization [S2]. Discard Gaussian hits that fall behind a ray's closest intersection [S2]. Compute and trace secondary rays using 3DGRT [S2].
+ 
+ ### Hardware Accelerated Raycasting
+@@ -41,5 +140,5 @@
+ 
+ ## Background
+-Hardware-accelerated raycasting was proposed by Kruger and Westman in 1999 to achieve high picture quality by leveraging the parallelization capabilities of GPUs [S3]. The method utilizes optimizations such as empty space skipping and early ray termination [S3]. Another method released by Roeteger in 1999 also used the GPU, employing parallelization, empty space skipping, early ray termination, and pre-integration for quality [S3]. Modern implementations extend these principles to neural fields via batching [S3] and hybrid rasterization/tracing pipelines [S2].
++Hardware-accelerated raycasting was proposed by Kruger and Westman in 1999 to achieve high picture quality by leveraging the parallelization capabilities of GPUs [S3]. The method utilizes optimizations such as empty space skipping and early ray termination [S3]. Another method released by Roeteger in 1999 also used the GPU, employing parallelization, empty space skipping, early ray termination, and pre-integration for quality [S3].
+ 
+ ## Sources

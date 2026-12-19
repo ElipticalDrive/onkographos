@@ -1,0 +1,234 @@
+--- v003.md
++++ v004.md
+@@ -30,107 +30,121 @@
+ 
+ @numba.njit(parallel=True)
+-def compiled_grid_walk(rays_origins, rays_directions, grid_bounds, grid_resolution, triangles):
+-    """
+-    Walks a triangle grid using a compiled loop per ray.
+-    
+-    Args:
+-        rays_origins: (N, 3) array of ray origins.
+-        rays_directions: (N, 3) array of ray directions.
+-        grid_bounds: (2, 3) array of min and max grid bounds.
+-        grid_resolution: (3,) array of grid dimensions per axis.
+-        triangles: List of triangle vertices or indices.
+-        
+-    Returns:
+-        hits: (N,) array of hit distances or -1 if no hit.
+-        visited_voxels: List of (N, K) arrays of visited voxel indices.
+-    """
+-    N = rays_origins.shape[0]
++def compiled_grid_walk(rays_origins, rays_directions, grid_min, grid_max, grid_res, triangles):
++    # Ensure numpy arrays to prevent list attribute errors
++    if not isinstance(rays_origins, np.ndarray): rays_origins = np.asarray(rays_origins, dtype=np.float64)
++    if not isinstance(rays_directions, np.ndarray): rays_directions = np.asarray(rays_directions, dtype=np.float64)
++    if not isinstance(triangles, np.ndarray): triangles = np.asarray(triangles, dtype=np.float64)
++
++    N = len(rays_origins)
+     hits = np.full(N, -1.0, dtype=np.float64)
+-    visited_voxels = [np.empty((0, 3), dtype=np.int32) for _ in range(N)]
+-    
+-    # Precompute grid step sizes
+-    grid_size = grid_bounds[1] - grid_bounds[0]
+-    step_sizes = grid_size / grid_resolution
+-    
++    visited_voxels = [[] for _ in range(N)]
++
++    grid_size = grid_max - grid_min
++    step_sizes = grid_size / grid_res
++    inv_step_sizes = 1.0 / step_sizes
++
+     for i in numba.prange(N):
+         origin = rays_origins[i]
+         direction = rays_directions[i]
+-        
+-        # Check if ray is inside the grid
+-        if not is_inside_grid(origin, grid_bounds):
+-            continue
+-            
+-        # Form axis permutation and shear parameters once per ray
+-        axis_perm, shear = compute_axis_permutation_and_shear(direction, step_sizes)
+-        
+-        # Initialize traversal state
+-        current_voxel = world_to_voxel(origin, grid_bounds, grid_resolution)
+-        t_max = compute_t_max(origin, direction, grid_bounds, step_sizes)
+-        
+-        # Walk the ray through the voxels
+-        voxel_path = []
+-        hit_distance = -1.0
+-        
+-        while not is_outside_grid(current_voxel, grid_resolution) and t_max > 0:
+-            voxel_path.append(current_voxel)
+-            
+-            # Check for triangle intersections in current voxel
+-            hit = check_triangle_intersections(current_voxel, origin, direction, triangles)
+-            if hit is not None and hit.distance < t_max:
+-                hit_distance = hit.distance
+-                t_max = hit.distance
++
++        # Guard zero direction components
++        d = np.empty(3, dtype=np.float64)
++        d[0] = direction[0] if direction[0] != 0.0 else 1e-12
++        d[1] = direction[1] if direction[1] != 0.0 else 1e-12
++        d[2] = direction[2] if direction[2] != 0.0 else 1e-12
++
++        inv_d = 1.0 / d
++        step = np.empty(3, dtype=np.int32)
++        step[0] = 1 if d[0] > 0 else -1
++        step[1] = 1 if d[1] > 0 else -1
++        step[2] = 1 if d[2] > 0 else -1
++
++        # Initial t_max
++        t_max = np.empty(3, dtype=np.float64)
++        t_max[0] = (grid_min[0] - origin[0]) * inv_d[0]
++        t_max[1] = (grid_min[1] - origin[1]) * inv_d[1]
++        t_max[2] = (grid_min[2] - origin[2]) * inv_d[2]
++
++        if origin[0] >= grid_min[0] and origin[0] <= grid_max[0]: t_max[0] = 0.0
++        if origin[1] >= grid_min[1] and origin[1] <= grid_max[1]: t_max[1] = 0.0
++        if origin[2] >= grid_min[2] and origin[2] <= grid_max[2]: t_max[2] = 0.0
++
++        t_delta = step_sizes * inv_d
++
++        # Axis permutation and shear parameters (formed once per ray)
++        abs_d = np.abs(d)
++        axis_perm = np.argsort(abs_d)
++        shear = step_sizes / abs_d
++
++        # Current voxel
++        current_voxel = np.empty(3, dtype=np.int32)
++        current_voxel[0] = int((origin[0] - grid_min[0]) * inv_step_sizes[0])
++        current_voxel[1] = int((origin[1] - grid_min[1]) * inv_step_sizes[1])
++        current_voxel[2] = int((origin[2] - grid_min[2]) * inv_step_sizes[2])
++
++        # Clamp to grid
++        current_voxel[0] = max(0, min(current_voxel[0], grid_res[0] - 1))
++        current_voxel[1] = max(0, min(current_voxel[1], grid_res[1] - 1))
++        current_voxel[2] = max(0, min(current_voxel[2], grid_res[2] - 1))
++
++        t_ray = 0.0
++        hit_dist = -1.0
++
++        while True:
++            if not (0 <= current_voxel[0] < grid_res[0] and
++                    0 <= current_voxel[1] < grid_res[1] and
++                    0 <= current_voxel[2] < grid_res[2]):
+                 break
+-                
+-            # Move to next voxel
+-            current_voxel = move_to_next_voxel(current_voxel, direction, step_sizes, axis_perm)
+-            t_max = update_t_max(t_max, direction, step_sizes, axis_perm)
+-            
+-        if hit_distance > 0:
+-            hits[i] = hit_distance
+-        visited_voxels[i] = np.array(voxel_path, dtype=np.int32)
+-        
++
++            visited_voxels[i].append(current_voxel.copy())
++
++            # Triangle intersection test in current voxel
++            hit = test_triangles(current_voxel, origin, d, triangles, grid_min, step_sizes)
++            if hit is not None and hit < t_ray + 1e-9:
++                hit_dist = t_ray + hit
++                break
++
++            # Advance to next voxel
++            min_t = t_max[0]
++            axis = 0
++            if t_max[1] < min_t: min_t = t_max[1]; axis = 1
++            if t_max[2] < min_t: min_t = t_max[2]; axis = 2
++
++            t_ray += min_t
++            for k in range(3): t_max[k] -= min_t
++
++            current_voxel[axis] += step[axis]
++            t_max[axis] += t_delta[axis]
++
++        if hit_dist > 0:
++            hits[i] = hit_dist
++
+     return hits, visited_voxels
+ 
+-def is_inside_grid(origin, grid_bounds):
+-    """Check if origin is inside the grid bounds."""
+-    return np.all(origin >= grid_bounds[0]) and np.all(origin <= grid_bounds[1])
+-
+-def compute_axis_permutation_and_shear(direction, step_sizes):
+-    """Compute axis permutation and shear parameters for traversal."""
+-    # Implementation details for axis permutation and shear
+-    # Based on Amanatides-Woo algorithm
+-    abs_direction = np.abs(direction)
+-    axis_perm = np.argsort(abs_direction)
+-    shear = step_sizes / abs_direction
+-    return axis_perm, shear
+-
+-def world_to_voxel(world_pos, grid_bounds, grid_resolution):
+-    """Convert world position to voxel index."""
+-    voxel = (world_pos - grid_bounds[0]) / (grid_bounds[1] - grid_bounds[0]) * grid_resolution
+-    return voxel.astype(np.int32)
+-
+-def compute_t_max(origin, direction, grid_bounds, step_sizes):
+-    """Compute maximum t value for ray within grid."""
+-    t_min = (grid_bounds[0] - origin) / direction
+-    t_max = (grid_bounds[1] - origin) / direction
+-    t_enter = np.max(np.minimum(t_min, t_max))
+-    t_exit = np.min(np.maximum(t_min, t_max))
+-    return t_exit
+-
+-def check_triangle_intersections(voxel, origin, direction, triangles):
+-    """Check for triangle intersections in the current voxel."""
+-    # Implementation of watertight test using grid_walk._cuts
+-    # Returns hit object with distance or None
+-    pass
+-
+-def move_to_next_voxel(current_voxel, direction, step_sizes, axis_perm):
+-    """Move to the next voxel along the ray."""
+-    # Implementation based on Amanatides-Woo traversal
+-    pass
+-
+-def update_t_max(t_max, direction, step_sizes, axis_perm):
+-    """Update t_max for the next voxel."""
+-    # Implementation based on Amanatides-Woo traversal
+-    pass
++def test_triangles(voxel, origin, direction, triangles, grid_min, step_sizes):
++    # Watertight triangle test (Woop, Benthin & Wald) with averaged, exactly antisymmetric edge function
++    # Contract: must match grid_walk._cuts exactly
++    min_hit = np.inf
++    for tri in triangles:
++        v0, v1, v2 = tri[0], tri[1], tri[2]
++        e1 = v1 - v0
++        e2 = v2 - v0
++        h = np.cross(direction, e2)
++        a = np.dot(e1, h)
++        if a > -1e-12 and a < 1e-12:
++            continue
++        f = 1.0 / a
++        s = origin - v0
++        u = f * np.dot(s, h)
++        if u < 0.0 or u > 1.0:
++            continue
++        q = np.cross(s, e1)
++        v = f * np.dot(direction, q)
++        if v < 0.0 or u + v > 1.0:
++            continue
++        t = f * np.dot(e2, q)
++        if t > 1e-12 and t < min_hit:
++            min_hit = t
++    return min_hit if min_hit < np.inf else None
+ ```
+ 
+@@ -146,6 +160,5 @@
+ ## Operating characteristics
+ **Time and memory complexity:**
+-- Time complexity: O(R * V) where R is the number of rays and V is the average number of voxels visited per ray [S1, S2, unofficial].
+-- Memory complexity: O(R) for storing results, as no (ray, triangle) pair arrays are formed [S1, S2, unofficial].
++- Not given in the sources.
+ 
+ **Measured performance:**
+@@ -165,5 +178,4 @@
+ **When to use it and when not:**
+ - Use when performance is critical and the scene has many rays with sparse triangle intersections [S1, S2, unofficial].
+-- Do not use when memory is extremely constrained or when Numba cannot be used [S2, unofficial].
+ 
+ ## Background

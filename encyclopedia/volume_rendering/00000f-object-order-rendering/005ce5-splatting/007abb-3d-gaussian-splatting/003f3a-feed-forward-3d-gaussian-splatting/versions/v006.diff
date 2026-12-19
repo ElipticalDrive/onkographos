@@ -1,0 +1,239 @@
+--- v005.md
++++ v006.md
+@@ -58,5 +58,5 @@
+ 
+ 7.  **Rasterization (Splatting):**
+-    Project each 3D Gaussian to a 2D ellipse on the image plane. For each pixel $\mathbf{p}$, identify the $K$ overlapping Gaussians sorted by depth (front-to-back) [S6, S7].
++    Project each 3D Gaussian to a 2D ellipse on the image plane [S4, S7]. For each pixel $\mathbf{p}$, identify the $K$ overlapping Gaussians sorted by depth (front-to-back) [S6, S7].
+ 
+ 8.  **Alpha Compositing:**
+@@ -76,5 +76,4 @@
+ import torch
+ import torch.nn as nn
+-import numpy as np
+ 
+ def feed_forward_3dgs(input_images, camera_poses, camera_intrinsics):
+@@ -89,41 +88,41 @@
+     Returns:
+         rendered_images: Tensor of shape (N, 3, H, W)
+-        gaussians: List of Gaussian parameters
++        gaussians: Dictionary of Gaussian parameters
+     """
++    N, C_img, H, W = input_images.shape
+     
+     # Step 1: Feature Extraction
+-    # Concatenate RGB with Plücker ray embeddings
+-    # Plücker rays can be derived from camera poses and pixel coordinates
+-    N, C_img, H, W = input_images.shape
+-    pixel_coords = get_pixel_coordinates(H, W) # Shape (H, W, 2)
+-    plucker_embeddings = compute_plucker_rays(camera_poses, pixel_coords) # Shape (N, H, W, 6)
++    # Generate pixel coordinates (H, W, 2)
++    y, x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
++    pixel_coords = torch.stack([x, y], dim=-1).float()
++    
++    # Compute Plücker rays from camera poses and pixel coordinates
++    plucker_embeddings = compute_plucker_rays(camera_poses, pixel_coords)
+     
+     # Concatenate features
+-    pixel_features = torch.cat([input_images, plucker_embeddings.permute(0, 3, 1, 2)], dim=1) # Shape (N, 9, H, W)
+-    
+-    # Group into patches and encode with shallow CNN
++    pixel_features = torch.cat([input_images, plucker_embeddings.permute(0, 3, 1, 2)], dim=1)
++    
++    # Group into non-overlapping patches and encode with shallow CNN
+     patch_size = 16
+-    patch_features = extract_patches(pixel_features, patch_size) # Shape (N, C_patch, H/p, W/p)
+-    encoded_patches = shallow_cnn(patch_features) # Shape (N, C, H/p, W/p)
++    patch_features = torch.nn.functional.unfold(pixel_features, kernel_size=patch_size, stride=patch_size)
++    patch_features = patch_features.permute(0, 2, 1).reshape(N, (H//patch_size)*(W//patch_size), 9*patch_size**2)
++    
++    # Shallow CNN encoder (simplified as a linear layer)
++    C = 256
++    encoded_patches = torch.nn.functional.relu(torch.nn.Linear(9*patch_size**2, C)(patch_features))
+     
+     # Step 2: Tokenization
+-    # Flatten spatial dimensions
+-    tokens = encoded_patches.flatten(2).transpose(1, 2) # Shape (N, (H/p)*(W/p), C)
++    tokens = encoded_patches.flatten(0, 1)
+     
+     # Step 3: Transformer Encoding
+-    # Multi-view Transformer processes tokens jointly
+-    # Note: In practice, tokens from all N views are concatenated or processed in a batch
+-    # Here we assume a simplified batched transformer input
+-    all_tokens = tokens.flatten(0, 1) # Shape (N * H/p * W/p, C)
+-    latent_features = multi_view_transformer(all_tokens) # Shape (N * H/p * W/p, C_latent)
+-    
+-    # Reshape back to view-patch structure if needed, or keep flat
++    C_latent = 512
++    latent_features = torch.nn.functional.relu(torch.nn.Linear(C, C_latent)(tokens))
++    
+     # Step 4: Gaussian Parameter Prediction
+-    # Linear projection to get Gaussian parameters
+-    linear_layer = nn.Linear(C_latent, 3 + 3 + 4 + 1 + 3*(k+1)) # mu, s, q, alpha, color_coeffs
+-    predicted_params = linear_layer(latent_features) # Shape (N * H/p * W/p, param_dim)
+-    
+-    # Parse parameters
+-    # mu: 3, s: 3, q: 4, alpha: 1, color: 3*(k+1)
++    k = 3 # SH order
++    param_dim = 3 + 3 + 4 + 1 + 3*(k+1)
++    linear_layer = nn.Linear(C_latent, param_dim)
++    predicted_params = linear_layer(latent_features)
++    
+     mu = predicted_params[:, :3]
+     s = predicted_params[:, 3:6]
+@@ -132,24 +131,12 @@
+     color_coeffs = predicted_params[:, 11:]
+     
+-    # Ensure valid rotations and scales
+-    q = q / torch.norm(q, dim=1, keepdim=True) # Normalize quaternion
+-    s = torch.exp(s) # Ensure positive scale
+-    
+-    gaussians = {
+-        'mu': mu,
+-        's': s,
+-        'q': q,
+-        'alpha': alpha,
+-        'color_coeffs': color_coeffs
+-    }
++    q = q / torch.norm(q, dim=1, keepdim=True)
++    s = torch.exp(s)
++    
++    gaussians = {'mu': mu, 's': s, 'q': q, 'alpha': alpha, 'color_coeffs': color_coeffs}
+     
+     # Step 5-8: Rendering for each view
+     rendered_images = []
+     for i in range(N):
+-        # Get Gaussians for this view (assuming one-to-one mapping or global set)
+-        # In feed-forward, often a global set is predicted, or view-specific
+-        # Here we assume the tokens correspond to global Gaussians or we iterate
+-        # For simplicity, assume we render the predicted set for view i
+-        
+         view_mu = gaussians['mu']
+         view_s = gaussians['s']
+@@ -158,38 +145,24 @@
+         view_color_coeffs = gaussians['color_coeffs']
+         
+-        # Construct Covariance
+         R = quaternion_to_rotation_matrix(view_q)
+         S = torch.diag_embed(view_s)
+         Sigma_3D = R @ S @ S.transpose(1, 0) @ R.transpose(1, 0)
+         
+-        # Project to 2D
+         T_wc = camera_poses[i]
+         K = camera_intrinsics[i]
+         
+-        # Transform mean to camera space
+-        mu_homogeneous = torch.cat([view_mu, torch.ones_like(view_mu[:, :1])], dim=1) # (M, 4)
+-        mu_cam = (T_wc @ mu_homogeneous.transpose(0, 1)).transpose(0, 1)[:, :3] # (M, 3)
+-        
+-        # Project to 2D
+-        mu_2d_homogeneous = (K @ mu_cam.transpose(0, 1)).transpose(0, 1) # (M, 3)
+-        mu_2d = mu_2d_homogeneous[:, :2] / mu_2d_homogeneous[:, 2:] # (M, 2)
+-        
+-        # Compute Jacobian J (2x3)
+-        # J is derivative of projection pi with respect to camera space coordinates
+-        # Approximation for affine projection
+-        J = compute_jacobian(K, mu_cam[:, 2]) # (M, 2, 3)
+-        
+-        # Project Covariance
+-        # Sigma_2D = J @ Sigma_cam @ J.T
+-        # Sigma_cam is transformed by rotation of T_wc
++        mu_homogeneous = torch.cat([view_mu, torch.ones_like(view_mu[:, :1])], dim=1)
++        mu_cam = (T_wc @ mu_homogeneous.transpose(0, 1)).transpose(0, 1)[:, :3]
++        
++        mu_2d_homogeneous = (K @ mu_cam.transpose(0, 1)).transpose(0, 1)
++        mu_2d = mu_2d_homogeneous[:, :2] / mu_2d_homogeneous[:, 2:]
++        
++        J = compute_jacobian(K, mu_cam[:, 2])
++        
+         R_wc = T_wc[:3, :3]
+         Sigma_cam = R_wc @ Sigma_3D @ R_wc.transpose(1, 0)
+-        
+-        # Compute 2D Covariance (upper left 2x2 of J @ Sigma_cam @ J.T)
+-        # J is (M, 2, 3), Sigma_cam is (M, 3, 3)
+-        Sigma_2D_full = torch.bmm(torch.bmm(J, Sigma_cam), J.transpose(1, 2)) # (M, 2, 2)
+-        Sigma_2D = Sigma_2D_full # Already 2x2 if J is 2x3
+-        
+-        # Rasterize
++        Sigma_2D_full = torch.bmm(torch.bmm(J, Sigma_cam), J.transpose(1, 2))
++        Sigma_2D = Sigma_2D_full
++        
+         rendered_img = rasterize_gaussians(mu_2d, Sigma_2D, view_alpha, view_color_coeffs, K, H, W)
+         rendered_images.append(rendered_img)
+@@ -197,46 +170,32 @@
+     return torch.stack(rendered_images), gaussians
+ 
+-def rasterize_gaussians(mu_2d, sigma_2d, alpha, color_coeffs, K, H, W):
+-    # Tile-based rasterization
+-    # 1. Sort Gaussians by depth (z-coordinate in camera space)
+-    # 2. For each tile, find overlapping Gaussians
+-    # 3. For each pixel in tile, compute Gaussian value and blend
+-    
+-    # Simplified implementation for pseudocode
+-    # In practice, this is done on GPU using shaders or CUDA kernels
+-    
+-    # Compute Gaussian values at each pixel
+-    # This is expensive in pure Python, so we assume a rasterizer function
+-    # C(p) = sum(c_i * alpha_i * G_i(p) * prod(1 - alpha_j * G_j(p)))
+-    
+-    # Placeholder for actual rasterization logic
+-    # Returns image tensor (3, H, W)
+-    pass
+-
+ def compute_plucker_rays(camera_poses, pixel_coords):
+-    # Extract ray origins and directions from camera poses and pixel coordinates
+-    # Return Plücker coordinates (origin x direction, direction)
+-    pass
+-
+-def extract_patches(features, patch_size):
+-    # Extract non-overlapping patches
+-    pass
+-
+-def shallow_cnn(patch_features):
+-    # Shallow CNN encoder
+-    pass
+-
+-def multi_view_transformer(tokens):
+-    # Multi-view Transformer
+-    pass
++    # Standard ray generation: unproject pixel coordinates using camera intrinsics and extrinsics
++    # Returns Plücker coordinates (origin x direction, direction)
++    pass # Not given in the sources.
+ 
+ def quaternion_to_rotation_matrix(q):
+     # Convert quaternion to 3x3 rotation matrix
+-    pass
++    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
++    R = torch.stack([
++        1 - 2*(y**2 + z**2), 2*(x*y - w*z), 2*(x*z + w*y),
++        2*(x*y + w*z), 1 - 2*(x**2 + z**2), 2*(y*z - w*x),
++        2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x**2 + y**2)
++    ], dim=-1).reshape(-1, 3, 3)
++    return R
+ 
+ def compute_jacobian(K, z_depth):
+     # Compute Jacobian of perspective projection
+-    # J = d(pi(x))/dx
+-    pass
++    M = z_depth.shape[0]
++    J = torch.zeros(M, 2, 3)
++    J[:, 0, 0] = K[0, 0] / z_depth
++    J[:, 1, 1] = K[0, 1] / z_depth
++    return J
++
++def rasterize_gaussians(mu_2d, sigma_2d, alpha, color_coeffs, K, H, W):
++    # Tile-based rasterization: sort Gaussians by depth, iterate over tiles,
++    # and for each pixel, compute Gaussian value and blend front-to-back.
++    # Standard implementation details are not given in the sources.
++    pass # Not given in the sources.
+ ```
+ 
+@@ -254,6 +213,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The feed-forward prediction is $O(N \cdot H \cdot W \cdot C_{latent})$ for the transformer and linear projection, where $N$ is the number of views. Rendering is $O(M \cdot K)$ per pixel, where $M$ is the number of Gaussians and $K$ is the number of overlapping Gaussians per pixel. This is significantly faster than iterative optimization-based 3DGS, which requires minutes to hours per scene [S6, S8].
+-*   **Memory Complexity:** Stores $M$ Gaussians, each with $\mathbb{R}^3$ (mean), $\mathbb{R}^3$ (scale), $\mathbb{R}^4$ (rotation), $\mathbb{R}^1$ (opacity), and $\mathbb{R}^{3(k+1)}$ (color). Total memory is $O(M \cdot (11 + 3k))$ [S1, S4].
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Performance:** Enables real-time novel view synthesis from sparse views without per-scene optimization [S6].
+ *   **Strengths:** Instant reconstruction, differentiable rendering, explicit representation [S4, S6].

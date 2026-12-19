@@ -1,0 +1,139 @@
+--- v008.md
++++ v009.md
+@@ -23,5 +23,5 @@
+ 
+ 1.  **Feature Extraction:** Given a point $\mathbf{x}$ and direction $\mathbf{d}$, pass through the base NeRF network to obtain the feature vector $\mathbf{h}$ [S1].
+-2.  **Confidence Prediction:** Compute the raw confidence logit $z = W_c \mathbf{h} + b_c$ using the confidence head weights $W_c, b_c$. Apply sigmoid to get $\zeta(\mathbf{x}, \mathbf{d}) = \sigma_{sig}(z)$ [S1].
++2.  **Confidence Prediction:** Compute the raw confidence logit $z = W_c \mathbf{h} + b_c$ using the confidence head weights $W_c, b_c$ [S1]. Apply sigmoid to get $\zeta(\mathbf{x}, \mathbf{d}) = \sigma_{sig}(z)$ [S1].
+ 3.  **Ray Confidence Aggregation:** Compute the confidence for a ray $r$ parameterized by $z \in [z_{near}, z_{far}]$ as:
+     $$
+@@ -29,10 +29,10 @@
+     $$
+     where $P(z) = T(z)\sigma(\mathbf{r}(z))$ is the probability of the ray terminating at depth $z$, and $T(z)$ is the accumulated transmittance [S1]. The first term dominates for opaque pixels; the second for transparent pixels [S1].
+-4.  **Confidence Loss Calculation:** Compute the photometric error $E$ between the rendered color and the ground truth image. Calculate the confidence loss:
++4.  **Confidence Loss Calculation:** Compute the photometric error $E$ between the rendered color and the ground truth image [S1]. Calculate the confidence loss:
+     $$
+     L_{conf} = \| e^{-E/\tau} - \zeta_r \|^2
+     $$
+     Gradients for $L_{conf}$ are stopped before the NeRF parameters $\Theta$ and poses $\mathbf{P}$; only the confidence head is updated [S1].
+-5.  **Pose Confidence Update:** For each pose $\mathbf{P}_i$, sample $B$ rays $\{\mathbf{r}^j_i\}_{j=1}^B$. Update the pose confidence $\zeta^t_{\mathbf{P}_i}$ using exponential moving average:
++5.  **Pose Confidence Update:** For each pose $\mathbf{P}_i$, sample $B$ rays $\{\mathbf{r}^j_i\}_{j=1}^B$ [S1]. Update the pose confidence $\zeta^t_{\mathbf{P}_i}$ using exponential moving average:
+     $$
+     \zeta^t_{\mathbf{P}_i} = \beta \zeta^{t-1}_{\mathbf{P}_i} + (1 - \beta) \frac{1}{B} \sum_{j=1}^B \zeta^{\mathbf{r}^j_i}
+@@ -47,70 +47,55 @@
+ 
+ ```python
+-import torch
+-import torch.nn as nn
++import math
+ 
+-class NeuralConfidenceField(nn.Module):
+-    def __init__(self, base_nerf, hidden_dim, beta=0.9, tau=1.0):
+-        super().__init__()
+-        self.base_nerf = base_nerf
+-        # Confidence head: one FC layer + sigmoid
+-        self.conf_head = nn.Linear(hidden_dim, 1)
+-        self.conf_head.weight.data.fill_(0)
+-        self.conf_head.bias.data.fill_(0)
+-        self.beta = beta
+-        self.tau = tau
+-        self.pose_confidence = None
++def confidence_head_forward(features, weights, bias):
++    """Step 2: Confidence Prediction."""
++    z = sum(w * f for w, f in zip(weights, features)) + bias
++    return 1.0 / (1.0 + math.exp(-z))
+ 
+-    def forward_confidence(self, features):
+-        """Step 2: Confidence Prediction."""
+-        z = self.conf_head(features)
+-        return torch.sigmoid(z)
++def aggregate_ray_confidence(z_vals, sigma, transmittance, conf_per_sample):
++    """Step 3: Ray Confidence Aggregation."""
++    dists = [z_vals[i+1] - z_vals[i] for i in range(len(z_vals)-1)]
++    P = [t * s * d for t, s, d in zip(transmittance, sigma, dists)]
++    sum_P = sum(P)
++    sum_P_conf = sum(p * c for p, c in zip(P, conf_per_sample))
++    sum_conf = sum(conf_per_sample)
++    sum_P = max(sum_P, 1e-6)
++    term1 = sum_P_conf / sum_P
++    term2 = (1.0 - sum(P)) * (sum_conf / sum_P)
++    return term1 + term2
+ 
+-    def aggregate_ray_confidence(self, z_vals, sigma, transmittance, conf_per_sample):
+-        """Step 3: Ray Confidence Aggregation."""
+-        dists = z_vals[:, 1:] - z_vals[:, :-1]
+-        # P(z) = T(z) * sigma(r(z)) approximated discretely
+-        P = transmittance * sigma * dists
+-        sum_P = torch.sum(P, dim=1, keepdim=True)
+-        sum_P_conf = torch.sum(P * conf_per_sample, dim=1, keepdim=True)
+-        sum_conf = torch.sum(conf_per_sample, dim=1, keepdim=True)
+-        sum_P = torch.clamp(sum_P, min=1e-6)
+-        term1 = sum_P_conf / sum_P
+-        term2 = (1.0 - torch.sum(P, dim=1, keepdim=True)) * (sum_conf / sum_P)
+-        return term1 + term2
++def update_pose_confidence(pose_confidence, beta, ray_confs_for_pose):
++    """Step 5: Pose Confidence Update."""
++    mean_conf = sum(ray_confs_for_pose) / len(ray_confs_for_pose)
++    return beta * pose_confidence + (1.0 - beta) * mean_conf
+ 
+-    def update_pose_confidence(self, pose_indices, ray_conf, num_poses):
+-        """Step 5: Pose Confidence Update."""
+-        if self.pose_confidence is None:
+-            self.pose_confidence = torch.zeros(num_poses)
+-            self.pose_confidence[0] = 1.0
+-        for i in range(num_poses):
+-            mask = pose_indices == i
+-            if mask.any():
+-                mean_conf = torch.mean(ray_conf[mask])
+-                self.pose_confidence[i] = self.beta * self.pose_confidence[i] + (1 - self.beta) * mean_conf
+-
+-    def compute_losses(self, rays, gt_images, nerf_params, poses, pose_indices, iteration):
+-        """Steps 1, 4, 6: Feature extraction, Loss calculation, Joint optimization."""
+-        # [G] Standard NeRF forward pass returns color, density, transmittance, z_vals
+-        color, sigma, transmittance, z_vals = self.base_nerf(rays, nerf_params, poses)
+-        # [G] Extract features from the last hidden layer of the NeRF
+-        features = self.base_nerf.get_features(rays, nerf_params, poses)
+-        conf_per_sample = self.forward_confidence(features)
+-        ray_conf = self.aggregate_ray_confidence(z_vals, sigma, transmittance, conf_per_sample)
++def neural_confidence_field_step(base_nerf_forward, conf_weights, conf_bias,
++                                 rays, gt_images, tau, beta, pose_confidence, pose_indices):
++    """Steps 1, 4, 6: Feature extraction, Loss calculation, Joint optimization."""
++    # [G] base_nerf_forward returns (color, sigma, transmittance, z_vals, features)
++    color, sigma, transmittance, z_vals, features = base_nerf_forward(rays)
++    
++    conf_per_sample = [confidence_head_forward(f, conf_weights, conf_bias) for f in features]
++    ray_conf = aggregate_ray_confidence(z_vals, sigma, transmittance, conf_per_sample)
++    
++    error = sum((c - g)**2 for c, g in zip(color, gt_images)) / len(color)
++    target_conf = math.exp(-error / tau)
++    l_conf = (target_conf - ray_conf)**2
++    
++    # Aggregate ray confidence per pose for update
++    pose_ray_confs = [[] for _ in pose_confidence]
++    for i, p_idx in enumerate(pose_indices):
++        pose_ray_confs[p_idx].append(ray_conf[i])
+         
+-        error = torch.mean((color - gt_images) ** 2, dim=-1)
+-        # Step 4: Confidence Loss Calculation
+-        with torch.no_grad():
+-            target_conf = torch.exp(-error / self.tau)
+-        l_conf = torch.mean((target_conf - ray_conf) ** 2)
+-        
+-        # Step 5: Update Pose Confidence
+-        self.update_pose_confidence(pose_indices, ray_conf, len(poses))
+-        
+-        # Step 6: Joint Optimization
+-        # [G] Optimizer is configured to only update conf_head parameters; 
+-        # gradients to Θ and P are explicitly blocked per source specification.
+-        return l_conf, color, ray_conf
++    new_pose_confidence = []
++    for i, p_conf in enumerate(pose_confidence):
++        if pose_ray_confs[i]:
++            new_pose_confidence.append(update_pose_confidence(p_conf, beta, pose_ray_confs[i]))
++        else:
++            new_pose_confidence.append(p_conf)
++            
++    # [G] Optimizer updates only conf_weights and conf_bias; gradients to NeRF parameters and poses are explicitly blocked
++    return l_conf, color, ray_conf, new_pose_confidence
+ ```
+ 

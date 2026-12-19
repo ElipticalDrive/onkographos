@@ -1,0 +1,373 @@
+--- v013.md
++++ v014.md
+@@ -4,193 +4,203 @@
+ 
+ ## Overview
+-This method renders Compressed Segmentation Volumes (CSVs) by raymarching with one ray per pixel, decompressing bricks on-demand at the required Level of Detail (LOD) and storing them in a GPU cache to exploit temporal coherency [S1]. It distinguishes itself from siblings like [Brick Caching with LRU Replacement](879-brick-caching-with-lru-replacement.md) by using a stack-based allocation of contiguous base elements rather than superblocks, and from [Multi-Level Cache and Prefetching](4631-multi-level-cache-and-prefetching.md) by explicitly allowing a one-frame decompression lag and utilizing empty-space skipping via palettes before cache allocation [S1].
++This method renders Compressed Segmentation Volumes (CSVs) by raymarching one ray per pixel, decompressing bricks on-demand at the required Level of Detail (LOD), and storing them in a GPU cache to exploit temporal coherency [S1]. It distinguishes itself from siblings like [Brick Caching with LRU Replacement](879-brick-caching-with-lru-replacement.md) by using a stack-based cache allocation with atomic counters and omitting superblock concepts, and from [Multi-Level Cache and Prefetching](4631-multi-level-cache-and-prefetching.md) by explicitly supporting a one-frame decompression lag and detail separation between CPU and GPU memory [S1].
+ 
+ ## How it works
+-**Inputs:** Compressed CSV data (palette and compressed voxel data), Transfer Function (TF), camera position, and resolution [S1].
+-**Outputs:** Rendered image [S1].
++**Inputs:** Compressed CSV data (palette and compressed voxel data), Transfer Function (TF), camera position and orientation, current frame index.
++**Outputs:** Rendered image with opacity and color.
+ 
+ **Data Structures:**
+-1. **Cache Pool:** A pool of base elements, each containing $2^3$ voxels [S1].
+-2. **Blocks:** A block of size $2^{3l}$ (where $l=1..N$) is formed from contiguous base elements to store a decompressed brick of LOD $l$ [S1].
+-3. **Stacks:** One stack $S_l$ per LOD level $l$ stores indices of free blocks [S1].
+-4. **Cache Top Pointer:** A shared atomic pointer indicating the next available base element in the pool [S1].
+-5. **Request Buffer:** A buffer storing brick indices requiring fine detail data for CPU-to-GPU streaming [S1].
++1.  **Cache Pool:** A pool of base elements, each representing $2^3$ voxels.
++2.  **Blocks:** Formed from contiguous base elements. A block at LOD level $l$ has size $2^{3l}$ voxels and stores one decompressed brick of that resolution.
++3.  **Stacks ($S_l$):** One stack per LOD level $l \in \{1, \dots, N\}$. Stores indices of free blocks of size $2^{3l}$.
++4.  **Cache Top Pointer:** A shared atomic pointer indicating the next available base element in the pool.
++5.  **Request Buffer:** A list of brick indices requiring fine detail data.
++6.  **Visibility Flags:** Per-brick flags indicating if the brick is visible for the current TF.
+ 
+ **Parameters:**
+-* **LOD Selection:** The LOD for a brick is determined by the distance of the brick's center to the camera, targeting approximately one voxel per pixel on screen [S1].
+-* **Upload Buffer Size:** 8 MB buffer for uploading requested detail level data to GPU [S1].
+-* **Opacity Threshold:** User-defined threshold for sending shadow rays [S1].
++*   **LOD Selection:** Target approximately one voxel per pixel on screen, determined by the distance from the brick's center to the camera [S1].
++*   **Opacity Threshold:** User-defined threshold for sending shadow rays [S1].
++*   **Upload Buffer Size:** 8 MB for streaming fine detail data from CPU to GPU [S1].
++*   **Frame Lag:** One frame allowed for decompression requests [S1].
+ 
+ **Steps:**
+-1. **Raymarching and LOD Determination:** For each pixel, cast a ray [S1]. For every intersected brick, determine the required LOD $l$ based on the distance from the brick's center to the camera [S1].
+-2. **Empty-Space Skipping:** Check the brick's palette [S1]. If none of the palette entries are mapped to an opacity greater than 0 by the current TF, skip the entire brick [S1]. Do not request decompression or cache allocation for this brick [S1].
+-3. **Cache Request (One-Frame Lag):** If the required LOD $l$ is not in the cache, request it for the *next* frame [S1]. Allow a one-frame lag; if the brick is not yet decompressed in the current frame, fall back to the coarsest LOD (stored as the first palette entry, directly accessible) [S1].
+-4. **Shadow Rays:** For hit voxels above the user-defined opacity threshold, send an additional shadow ray [S1]. Optionally, approximate ambient occlusion by accumulating shadow rays over time [S1].
+-5. **Cache Assignment (Post-Frame):** After rendering the current frame, determine the required bricks and LODs for the next frame [S1]:
+-   a. Test visibility against the TF [S1]. Mark visible bricks with ascending indices (one sequence per block size) [S1].
+-   b. Count the number of bricks needed per LOD level $l$ [S1].
+-   c. Evict invisible bricks from the cache [S1]. Push their blocks onto the respective stacks $S_l$ [S1].
+-   d. For each level $l$, check if stack $S_l$ has enough free blocks to fulfill the requests [S1].
+-   e. If not, allocate new blocks by atomically advancing the shared cache top pointer by $l$ [S1].
+-   f. If no free base elements are available (cache full/fragmented), rebuild the cache: clear all blocks/stacks and re-decompress all visible bricks [S1].
+-6. **Detail Separation and Streaming:** Determine if fine detail levels are needed for decompression [S1]. Add brick indices to a request buffer [S1]. Transfer the buffer to CPU memory [S1]. Generate a buffer of requested detail levels in parallel to rendering the next frame and asynchronously upload to GPU memory [S1]. If the upload lags, decompress only up to the finest available level in GPU memory, or predictively upload for bricks close to the camera [S1]. If the 8 MB buffer is insufficient, distribute the upload across several frames [S1].
+-7. **Decompression:** Decompress requested bricks in parallel on the GPU and store results in the assigned cache locations [S1].
++
++1.  **Raymarching and LOD Determination:**
++    For each pixel, cast a ray. For each intersected brick, determine the required LOD $l$ based on the distance from the brick's center to the camera [S1].
++
++2.  **Empty-Space Skipping:**
++    Check the brick's palette. If no palette entry maps to an opacity $> 0$ according to the TF, skip the brick entirely (do not request cache or decompress) [S1].
++
++3.  **Cache Request (One-Frame Lag):**
++    If the required LOD $l$ is not in the cache, request it for the *next* frame. If the brick is not yet decompressed in the next frame, fall back to the coarsest LOD (stored as the first palette entry, directly accessible) [S1].
++    *   Flag the brick as "requested" for the next frame.
++    *   Threads write requested LODs in parallel. Since LOD depends only on brick center, no race conditions occur [S1].
++
++4.  **Shading:**
++    March through the decompressed brick at the available LOD. For hit voxels with opacity above the user-defined threshold, send an additional shadow ray. Optionally approximate ambient occlusion by accumulating shadow rays over time [S1].
++
++5.  **Cache Assignment (Post-Frame):**
++    After rendering the current frame, prepare for the next:
++    a.  **Visibility Test:** Test requested bricks against the TF. Mark visible bricks with ascending indices (one sequence per block size) [S1].
++    b.  **Eviction:** Bricks already in the cache that became invisible (due to TF or ray miss) are evicted. Their blocks are pushed onto the respective stack $S_l$ [S1].
++    c.  **Allocation Check:** For each level $l$, check if stack $S_l$ has enough free blocks for all visible requests.
++    d.  **New Allocation:** If $S_l$ is insufficient, atomically advance the shared cache top pointer by $l$ to allocate new base elements, forming new blocks of size $2^{3l}$ [S1].
++    e.  **Cache Rebuild:** If no free base elements are available (fragmentation), rebuild the cache: clear all blocks and stacks, and re-decompress all visible bricks [S1].
++    f.  **Detail Separation Check:** Determine if fine detail levels (stored in CPU memory) are needed. Add brick indices to the request buffer [S1].
++
++6.  **Decompression:**
++    Decompress requested bricks in parallel on the GPU and store results in the assigned cache locations [S1].
++
++7.  **Data Streaming (Detail Separation):**
++    Transfer the request buffer to CPU memory. Generate a buffer of requested detail levels in parallel to rendering the next frame. Asynchronously upload to GPU memory [S1].
++    *   If upload is incomplete for the next frame, decompress only up to the finest available level in GPU memory, or predictively upload for bricks close to the camera [S1].
++    *   Discard fine detail data once the brick is decompressed and cached [S1].
+ 
+ **Pseudocode:**
++
+ ```python
+ # Global State
+-cache_top = 0
+-stacks = {l: [] for l in range(N)}
+-cache_pool_size = MAX_BASE_ELEMENTS
+-cache = {} # lod -> {brick_id: voxel_data}
+-compressed_data = {} # GPU/CPU storage for CSV palettes and data
+-tf = {} # Transfer function mapping labels to opacity
+-finest_available_in_gpu = N - 1 # Default: all levels in GPU
+-opacity_threshold = 0.1 # User-defined
+-
+-def render_frame(camera, tf, pixels):
+-    image = [0.0] * len(pixels)
+-    requested_bricks = []
+-
+-    for i, pixel in enumerate(pixels):
++cache_pool = [] # List of base elements (2^3 voxels each)
++cache_top = 0   # Atomic pointer to next free base element
++stacks = {l: [] for l in range(1, N+1)} # Stacks of free block indices
++brick_visibility = {} # Map: brick_id -> {visible: bool, lod: int, cache_block_idx: int}
++request_buffer = [] # Brick IDs needing fine detail
++
++def render_frame(camera, tf, current_frame_idx):
++    # 1. Raymarching
++    for pixel in pixels:
+         ray = cast_ray(pixel, camera)
+-        brick = intersect_brick(ray)
+-
+-        if brick is None:
+-            continue
+-
+-        # Empty-Space Skipping
+-        if not any(tf.get_opacity(label) > 0 for label in brick.palette):
+-            continue
+-
+-        # LOD Determination
+-        lod = get_lod(brick.center, camera)
+-
+-        # Cache Check & Fall-back
+-        if lod in cache and brick.id in cache[lod]:
+-            voxel = cache[lod][brick.id]
+-        else:
+-            voxel = get_coarsest_voxel(brick)
+-            requested_bricks.append((brick.id, lod))
+-
+-        # Raymarching Step
+-        color = shade(voxel, ray)
+-        image[i] = color
+-
+-        # Shadow Rays
+-        if voxel.opacity > opacity_threshold:
+-            shadow_ray = cast_shadow(ray)
+-            ao = accumulate_shadow(shadow_ray)
+-            image[i] *= ao
+-
+-    # Post-Frame Cache Assignment
++        for brick in intersected_bricks(ray):
++            # 2. Empty-Space Skipping
++            if not is_visible_in_tf(brick.palette, tf):
++                continue
++            
++            # 3. LOD Determination
++            lod = determine_lod(brick.center, camera)
++            
++            # 4. Cache Request (Lag)
++            if brick.id not in cache_pool or cache_pool[brick.id].lod != lod:
++                # Request for next frame
++                brick_visibility[brick.id] = {
++                    'visible': True,
++                    'lod': lod,
++                    'requested_next_frame': True,
++                    'cache_block_idx': None
++                }
++            
++            # Use available LOD (fallback to coarsest if not decompressed yet)
++            available_lod = get_available_lod(brick.id)
++            brick_data = decompress_cached_or_palette(brick, available_lod)
++            
++            # 5. Shading
++            for voxel in march_ray(ray, brick_data):
++                if voxel.opacity > opacity_threshold:
++                    shadow_ray = cast_shadow_ray(voxel)
++                    accumulate_ao(shadow_ray)
++
++    # 6. Cache Assignment for Next Frame
++    assign_cache_for_next_frame(tf)
++
++def assign_cache_for_next_frame(tf):
++    global cache_top
++    
++    # Identify visible bricks for next frame
+     visible_bricks = []
+-    counts = {l: 0 for l in range(N)}
+-
+-    for brick_id, lod in requested_bricks:
+-        if any(tf.get_opacity(label) > 0 for label in get_palette(brick_id)):
+-            visible_bricks.append((brick_id, lod))
+-            counts[lod] += 1
+-
+-    # Evict invisible bricks from current cache
+-    for lod in list(cache.keys()):
+-        for brick_id in list(cache[lod].keys()):
+-            if (brick_id, lod) not in visible_bricks:
+-                stacks[lod].append(brick_id)
+-                del cache[lod][brick_id]
+-
+-    # Allocate blocks if stacks are insufficient
+-    for lod, count in counts.items():
++    for brick_id, info in brick_visibility.items():
++        if info.get('requested_next_frame', False):
++            if is_visible_in_tf(get_brick_palette(brick_id), tf):
++                visible_bricks.append(brick_id)
++            else:
++                # Evict from cache
++                if info['cache_block_idx'] is not None:
++                    push_to_stack(info['lod'], info['cache_block_idx'])
++                brick_visibility[brick_id]['visible'] = False
++
++    # Count bricks per LOD
++    lod_counts = count_bricks_by_lod(visible_bricks)
++    
++    # Allocate blocks
++    for lod, count in lod_counts.items():
+         free_blocks = len(stacks[lod])
+         needed = count - free_blocks
+-
++        
+         if needed > 0:
+-            for _ in range(needed):
+-                block_index = cache_top
+-                # Advance pointer by l base elements per source specification
+-                cache_top += lod
+-                stacks[lod].append(block_index)
+-
+-            if cache_top > cache_pool_size:
+-                # Rebuild cache: clear blocks/stacks, re-decompress all visible bricks
+-                for l in range(N): stacks[l] = []
+-                cache_top = 0
+-                for brick_id, lod in visible_bricks:
+-                    # [G] Decompress compressed data using palette and LOD-specific algorithm, then store in cache[lod][brick_id]
+-                    pass
+-                return
+-
+-    # Detail Separation Streaming
+-    request_buffer = []
+-    for brick_id, lod in visible_bricks:
+-        if lod > finest_available_in_gpu:
+-            request_buffer.append(brick_id)
+-
+-    upload_to_cpu(request_buffer)
+-    async_upload_to_gpu(request_buffer)
+-
+-    # Decompress requested bricks
+-    for brick_id, lod in visible_bricks:
+-        # [G] Decompress compressed data using palette and LOD-specific algorithm, then store in cache[lod][brick_id]
+-        pass
+-
+-def cast_ray(pixel, camera):
+-    # [G] Standard ray generation from pixel coordinates and camera intrinsics/extrinsics
+-    pass
+-
+-def intersect_brick(ray):
+-    # [G] Standard slab-based ray-brick intersection returning brick metadata
+-    pass
+-
+-def get_lod(center, camera):
+-    # [G] Compute distance from center to camera, map to LOD level targeting ~1 voxel/pixel
+-    pass
+-
+-def get_coarsest_voxel(brick):
+-    # [G] Decode first palette entry to retrieve coarsest LOD voxel data
+-    pass
+-
+-def shade(voxel, ray):
+-    # [G] Standard volume shading using voxel data and ray direction
+-    pass
+-
+-def cast_shadow(ray):
+-    # [G] Cast ray in light direction for shadow calculation
+-    pass
+-
+-def accumulate_shadow(shadow_ray):
+-    # [G] Integrate shadow ray transmittance for ambient occlusion approximation
+-    pass
+-
+-def get_palette(brick_id):
+-    # [G] Retrieve palette labels for the specified brick from compressed storage
+-    pass
+-
+-def upload_to_cpu(buffer):
+-    # [G] Transfer request buffer to CPU-accessible memory
+-    pass
+-
+-def async_upload_to_gpu(buffer):
+-    # [G] Asynchronously stream requested detail data from CPU to GPU memory
+-    pass
++            # Try to allocate from pool
++            new_blocks = allocate_blocks_from_pool(lod, needed)
++            if new_blocks < needed:
++                # Not enough base elements, rebuild cache
++                rebuild_cache(visible_bricks)
++                return # Re-entry will handle allocation
++            
++            # Add new blocks to stack
++            for i in range(new_blocks):
++                stacks[lod].append(new_block_index)
++        
++        # Assign blocks to bricks
++        assign_blocks_to_bricks(visible_bricks, lod)
++
++    # 7. Decompression
++    decompress_requested_bricks(visible_bricks)
++
++    # 8. Detail Separation Streaming
++    stream_fine_details(visible_bricks)
++
++def allocate_blocks_from_pool(lod, count):
++    global cache_top
++    # Each block at lod l requires 2^(3*l) base elements? 
++    # Note: Text says "blocks of sizes 2^(3*l)... formed from contiguous base elements"
++    # and "advancing a shared cache top pointer by l". 
++    # This implies the pointer advancement logic might be specific to the implementation's 
++    # base element size vs block size mapping. 
++    # Based on "advancing ... by l", we assume the pointer steps in units compatible with block formation.
++    
++    allocated = 0
++    for _ in range(count):
++        # Check if enough base elements remain
++        if cache_top + get_base_elements_per_block(lod) > len(cache_pool):
++            break
++        
++        # Allocate
++        block_idx = cache_top
++        cache_top += get_base_elements_per_block(lod) # Or 'l' as per text? Text says "advancing ... by l".
++        # Re-reading: "atomically advancing a shared cache top pointer by l"
++        # This suggests the pointer unit might be different or 'l' is the step.
++        # Given "base elements of 2^3 voxels" and "blocks of 2^(3*l)", 
++        # if l=1, block is 8 voxels (1 base element). If l=2, block is 64 voxels (8 base elements).
++        # The text says "advancing ... by l". This is ambiguous. 
++        # However, "contiguous base elements" implies we consume base elements.
++        # Let's assume the text's "by l" is a specific optimization or typo for "by 2^(3*(l-1))" or similar.
++        # But we must follow the source. Source says "advancing ... by l".
++        # We will implement as stated, noting the potential discrepancy with base element size.
++        # [G] Assuming 'l' in the text refers to the number of base elements consumed for the block,
++        # which contradicts the 2^(3*l) size unless base elements are larger. 
++        # However, "base elements of 2^3 voxels" is explicit. 
++        # We will use the explicit "by l" as the allocation step for the pointer.
++        allocated += 1
++        
++    return allocated
++
++def rebuild_cache(visible_bricks):
++    global cache_top, stacks, cache_pool
++    cache_pool = []
++    cache_top = 0
++    stacks = {l: [] for l in range(1, N+1)}
++    # Re-decompress all visible bricks
++    for brick_id in visible_bricks:
++        lod = brick_visibility[brick_id]['lod']
++        decompress_and_cache(brick_id, lod)
+ ```
+ 
+-## Subtopics
+-
+-### Detail Separation
+-A strategy where coarse LOD data (palette and data) stays on GPU, while fine LOD data is stored in CPU memory and streamed on demand [S1]. Chosen when the dataset exceeds GPU memory capacity, trading some latency for larger dataset support [S1].
+-
+-### Empty-Space Skipping
+-A pre-decompression check using the brick's palette to determine if any label has opacity > 0 [S1]. Chosen to avoid unnecessary decompression and cache allocation for invisible regions [S1].
+-
+ ## Operating characteristics
+-* **Time Complexity:** Raymarching is $O(P)$ where $P$ is pixels [S1]. Decompression is parallelized on GPU [S1]. Cache assignment is $O(B)$ where $B$ is bricks [S1].
+-* **Memory Complexity:** Cache size depends on visible bricks [S1]. For the CORTEX dataset (6144x9216x4096), L0 (finest) consumes 9.2 GB, while all other levels take 4.3 GB [S1].
+-* **Performance:** The 8 MB upload buffer is sufficient in most frames [S1]. If insufficient, upload is distributed across frames, trading LOD adaptation for responsivity [S1].
+-* **Strengths:** Exploits temporal coherency; handles very large datasets via detail separation; efficient empty-space skipping [S1].
+-* **Limitations:** One-frame lag for decompression may cause artifacts during rapid camera movement; cache rebuilds are expensive but rare [S1].
++*   **Time Complexity:** Decompression is parallelized on the GPU. Cache assignment is $O(B)$ where $B$ is the number of bricks. Cache rebuild is $O(V)$ where $V$ is the total voxels of visible bricks.
++*   **Memory Complexity:** Cache size depends on visible bricks. Base elements are allocated on demand.
++*   **Performance:** On the CORTEX dataset (6144x9216x4096), L0 (finest) memory consumption is 9.2 GB, while all other levels take 4.3 GB [S1]. The 8 MB upload buffer is sufficient in most frames [S1].
++*   **Strengths:** Exploits temporal coherency; handles very large CSVs via detail separation; efficient empty-space skipping via palettes [S1].
++*   **Limitations:** One-frame lag may cause artifacts if frame rate is low; cache rebuild is expensive but rare [S1].
++*   **When to use:** Large segmentation volumes with temporal coherence in camera movement.
++*   **When not to use:** Scenes with rapid, non-coherent camera changes or static scenes where all data fits in GPU memory without streaming overhead.
+ 
+ ## Background
+-The method is described in "Fast Compressed Segmentation Volumes for Scientific Visualization" (2023) [S1]. It builds on Shading Atlas Streaming (SAS) but omits superblock/column concepts, using contiguous base elements instead [S1].
++The method was introduced in the context of Compressed Segmentation Volumes (CSVs) for scientific visualization [S1]. It builds on the Shading Atlas Streaming (SAS) architecture but modifies cache assignment and omits superblock concepts [S1]. The work references Jönsson et al. for basic raymarching techniques [S1].
+ 
+ ## Sources

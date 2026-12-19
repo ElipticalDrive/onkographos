@@ -1,0 +1,676 @@
+--- v007.md
++++ v008.md
+@@ -4,112 +4,131 @@
+ 
+ ## Overview
+-NeILF is a differentiable rendering pipeline that extends 3D Gaussian Splatting by decomposing scene appearance into physically-based diffuse, specular, and ambient components using a Blinn-Phong model [S1, unofficial]. It solves the problem of inverse rendering in Gaussian-based representations by enabling the optimization of material properties (shininess, diffuse color) and lighting conditions from multi-view images, depth, and normal constraints [S1, unofficial]. Unlike standard 3DGS which renders view-dependent RGB colors directly, NeILF renders view-independent scalar attributes and combines them with geometric normals to compute lighting, allowing for relighting and material editing [S1, unofficial].
++NeILF (Neural Inverse Lighting Field) is a differentiable rendering pipeline that extends 3D Gaussian Splatting by decomposing scene appearance into physically based diffuse, specular, and ambient components using a Blinn-Phong model [S1, unofficial]. It solves the problem of inverse rendering in Gaussian splatting by enabling the optimization of material properties (diffuse color, shininess, ambient/specular factors) alongside geometry, supported by a comprehensive set of loss functions for depth, normals, and color sparsity [S1, unofficial]. It is distinguished from standard 3D Gaussian Splatting by its explicit separation of view-independent scalar attributes from view-dependent lighting calculations, allowing for relighting and material estimation [G].
+ 
+ ## How it works
+-The method operates in two phases: rendering the Blinn-Phong components and calculating a composite loss function for training [S1, unofficial].
+ 
+ ### Inputs and Outputs
+ **Inputs:**
+-*   $\mathcal{G}$: Set of $M$ 3D Gaussians with attributes including diffuse factor, offset color, shininess, ambient factor, and specular factor [S1, unofficial].
+-*   Camera parameters: Intrinsics, extrinsics (view matrix), and position [S1, unofficial].
+-*   Light parameters: Incident direction $\mathbf{l}$ and view direction $\mathbf{v}$ [S1, unofficial].
+-*   Ground truth: Image, depth, and optionally normal maps [S1, unofficial].
+-*   Optimization weights: $\lambda_{render}, \lambda_{phong}, \lambda_{depth}, \lambda_{opacity}, \lambda_{normal\_render\_depth}, \lambda_{normal\_mvs\_depth}, \lambda_{offset\_color\_sparsity}, \lambda_{diffuse\_factor\_smooth}, \lambda_{ambient\_factor\_smooth}, \lambda_{normal\_smooth}, \lambda_{dssim}$ [S1, unofficial].
+-*   Sample count: $N_{sample}$ (default 24) for incident ray sampling [S1, unofficial].
++- Camera parameters: `pose` (4x4 world-to-view matrix), `intrinsics` (fx, fy, cx, cy), `view` (inverse pose) [S1, unofficial].
++- 3D Gaussian primitives: Position, covariance (or scale/rotation), and attributes including `diffuse_factor`, `offset_color`, `shininess`, `ambient_factor`, `specular_factor` [S1, unofficial].
++- Ground truth data: `gt_image`, `gt_depth`, `image_mask`, `depth_mask`, optional MVS normal maps [S1, unofficial].
++- Optimization weights: `lambda_render`, `lambda_phong`, `lambda_depth`, `lambda_opacity`, `lambda_normal_render_depth`, `lambda_normal_mvs_depth`, `lambda_offset_color_sparsity`, `lambda_diffuse_factor_smooth`, `lambda_ambient_factor_smooth`, `lambda_normal_smooth`, `lambda_dssim` [S1, unofficial].
++- Rendering parameters: `sample_num` (number of incident rays for normal-based lighting, default 24) [S1, unofficial].
+ 
+ **Outputs:**
+-*   Rendered image components: Diffuse, specular, ambient, and combined Phong [S1, unofficial].
+-*   Geometric outputs: Normal, depth, opacity [S1, unofficial].
+-*   Loss value: Scalar sum of weighted loss terms [S1, unofficial].
++- Rendered image components: `render` (final PBR color), `phong` (Blinn-Phong specific output), `diffuse_term`, `specular_term`, `ambient_term` [S1, unofficial].
++- Auxiliary maps: `normal` (rendered normals), `pseudo_normal` (from depth), `opacity`, `depth`, `surface_xyz` [S1, unofficial].
++- Metadata: `viewspace_points`, `visibility_filter`, `radii`, `num_rendered`, `num_contrib`, `hdr`, `val_gamma`, `tb_dict` (TensorBoard dict), `loss` [S1, unofficial].
+ 
+ ### Data Structures
+-The rendering result is stored in a dictionary `results` with the following keys [S1, unofficial]:
+-*   `render`: Final combined color image.
+-*   `phong`: Blinn-Phong rendered image.
+-*   `normal`: Rendered surface normals.
+-*   `pseudo_normal`: Normals derived from depth.
+-*   `surface_xyz`: 3D positions of rendered pixels.
+-*   `opacity`: Opacity map.
+-*   `depth`: Depth map.
+-*   `viewspace_points`, `visibility_filter`, `radii`, `num_rendered`, `num_contrib`: Standard 3DGS auxiliary data [S1, unofficial].
+-*   `diffuse_factor`, `offset_color`, `shininess`, `ambient_factor`, `specular_factor`: Material attributes [S1, unofficial].
+-*   `diffuse_term`, `specular_term`, `ambient_term`: Individual lighting components [S1, unofficial].
+-*   `hdr`, `val_gamma`: HDR handling parameters [S1, unofficial].
+-*   `tb_dict`, `loss`: TensorBoard dictionary and final loss scalar [S1, unofficial].
+-
+-### Rendering Equation (Blinn-Phong)
+-The rendering process computes the lighting contribution for each pixel by aggregating Gaussian splats [S1, unofficial]. For each Gaussian $i$, the contribution is modulated by its material attributes [S1, unofficial].
+-
+-1.  **Lighting Geometry**:
+-    *   Let $\mathbf{n}_i$ be the surface normal of Gaussian $i$ [S1, unofficial].
+-    *   Let $\mathbf{l}$ be the normalized light direction (incident ray) [S1, unofficial].
+-    *   Let $\mathbf{v}$ be the normalized view direction [S1, unofficial].
+-    *   Compute the half-vector: $\mathbf{h} = \frac{\mathbf{l} + \mathbf{v}}{\|\mathbf{l} + \mathbf{v}\|}$ [S1, unofficial].
+-    *   Compute $\cos_l = \mathbf{n}_i \cdot \mathbf{l}$ and $\cos_h = \mathbf{n}_i \cdot \mathbf{h}$ [S1, unofficial].
+-
+-2.  **Diffuse Component**:
+-    *   Compute diffuse intensity: $I_{diffuse} = \text{diffuse\_factor}_i \cdot \max(0, \cos_l)$ [S1, unofficial].
+-    *   Compute diffuse color: $\mathbf{C}_{diffuse} = (\text{ambient\_factor}_i + I_{diffuse}) \cdot \mathbf{C}_{base}$, where $\mathbf{C}_{base}$ is derived from `offset_color` and `palette_color` [S1, unofficial].
+-    *   Specifically, `offset_color_norm` is computed as the sum of squared `offset_color` along the last two dimensions [S1, unofficial]. The final diffuse color uses `offset_color + palette_color.clamp(0, 1).detach()` [S1, unofficial].
+-
+-3.  **Specular Component**:
+-    *   Compute specular intensity: $I_{specular} = \text{specular\_factor}_i \cdot \begin{cases} |\cos_h|^{\text{shininess}_i} & \text{if } \cos_l \neq 0 \\ 0 & \text{otherwise} \end{cases}$ [S1, unofficial].
+-    *   The implementation uses `torch.where(cos_l != 0, (torch.abs(cos_h)).pow(shininess), 0.0)` [S1, unofficial].
+-
+-4.  **Combination**:
+-    *   $\mathbf{C}_{phong} = \mathbf{C}_{diffuse} + \mathbf{specular\_term}$ [S1, unofficial].
+-    *   Final color is clamped to $[0, 1]$ [S1, unofficial].
+-
+-5.  **Multi-Gaussian Grouping**:
+-    *   If multiple Gaussian groups exist (`len(num_GSs_TFs) > 1`), iterate through groups [S1, unofficial]. Set `diffuse_color[start_GS:end_GS]` to the computed value and multiply opacity by `opacity_factors[i]` if present [S1, unofficial].
+-
+-6.  **Light Transforms**:
+-    *   If `light_transform` is not None, apply transformations to `diffuse_factor`, `shininess`, `ambient_factor`, and `specular_factor` using multiplication and addition offsets [S1, unofficial].
++The `results` dictionary contains the following keys, all of which are tensors unless specified otherwise [S1, unofficial]:
++- `render`: Final rendered image [H, W, 3].
++- `phong`: Blinn-Phong rendered image [H, W, 3].
++- `normal`: Rendered surface normals [H, W, 3].
++- `pseudo_normal`: Normals derived from depth [H, W, 3].
++- `surface_xyz`: 3D positions of surface points [H, W, 3].
++- `opacity`: Opacity map [H, W, 1] or [H, W].
++- `depth`: Depth map [H, W, 1] or [H, W].
++- `viewspace_points`: Points in viewspace [N, 3].
++- `visibility_filter`: Boolean mask for visible Gaussians [N].
++- `radii`: Radii of Gaussians [N].
++- `num_rendered`: Number of rendered Gaussians per pixel [H, W].
++- `num_contrib`: Number of contributing Gaussians [H, W].
++- `diffuse_factor`: Diffuse color factor [N, 3].
++- `offset_color`: Color offset [N, 3].
++- `shininess`: Shininess exponent [N].
++- `ambient_factor`: Ambient intensity factor [N].
++- `specular_factor`: Specular intensity factor [N].
++- `diffuse_term`: Diffuse lighting term [H, W, 3].
++- `specular_term`: Specular lighting term [H, W, 3].
++- `ambient_term`: Ambient lighting term [H, W, 3].
++- `hdr`: High dynamic range flag or value [Scalar].
++- `val_gamma`: Gamma value [Scalar].
++- `tb_dict`: Dictionary for TensorBoard logging [Dict].
++- `loss`: Total loss value [Scalar].
++
++### Rendering Pipeline
++
++1.  **Base Rendering**: Call the standard 3D Gaussian Splatting `render_view` function to obtain base features, including `diffuse_factor`, `offset_color`, `shininess`, `ambient_factor`, `specular_factor`, `normals`, and `opacity` [S1, unofficial].
++2.  **Light Transform Application**: If `light_transform` is provided, apply it to the material factors:
++    -   `diffuse_factor = light_transform * diffuse_factor + light_offset`
++    -   `shininess = light_transform * shininess + light_offset`
++    -   `ambient_factor = light_transform * ambient_factor + light_offset`
++    -   `specular_factor = light_transform * specular_factor + light_offset`
++    [S1, unofficial].
++3.  **Offset Color Normalization**: Compute `offset_color_norm` as the sum of squared `offset_color` along the last dimension (color channels), keeping dimensions:
++    $$ \text{offset\_color\_norm} = \sum_{c=0}^{2} (\text{offset\_color}_c)^2 $$
++    [S1, unofficial].
++4.  **Multi-Gaussian Grouping (if applicable)**: If `len(num_GSs_TFs) > 1`, iterate through groups $i$:
++    -   Set `diffuse_color[start_GS:end_GS] = (offset_color + palette_color.clamp(0, 1)).detach()` [S1, unofficial].
++    -   If `opacity_factors[i]` is present, multiply the group's opacity by `opacity_factors[i]` [S1, unofficial].
++5.  **Diffuse Lighting Calculation**:
++    -   Compute diffuse intensity:
++        $$ I_{diffuse} = \text{diffuse\_factor} \times |\mathbf{n} \cdot \mathbf{d}_{inc}| $$
++        where $\mathbf{n}$ is the normal and $\mathbf{d}_{inc}$ is the incident light direction [S1, unofficial].
++    -   Compute diffuse color:
++        $$ \mathbf{C}_{diffuse} = (\text{ambient\_factor} + I_{diffuse}) \times \text{diffuse\_color} $$
++        [S1, unofficial].
++6.  **Specular Lighting Calculation**:
++    -   Compute half vector: $\mathbf{h} = \text{normalize}(\mathbf{d}_{inc} + \mathbf{d}_{view})$ [S1, unofficial].
++    -   Compute cosine of angle between normal and half vector: $\cos_h = \mathbf{n} \cdot \mathbf{h}$ [S1, unofficial].
++    -   Compute cosine of angle between light and view (for visibility): $\cos_l = \mathbf{d}_{inc} \cdot \mathbf{d}_{view}$ [S1, unofficial].
++    -   Compute specular intensity:
++        $$ I_{specular} = \text{specular\_factor} \times \begin{cases} |\cos_h|^{\text{shininess}} & \text{if } \cos_l \neq 0 \\ 0 & \text{otherwise} \end{cases} $$
++        [S1, unofficial].
++    -   Compute specular color: $\mathbf{C}_{specular} = I_{specular} \times \text{specular\_color}$ (where specular_color is often derived from diffuse or set to white) [S1, unofficial].
++7.  **Final PBR Combination**:
++    $$ \mathbf{C}_{final} = \text{clamp}(\mathbf{C}_{diffuse} + \mathbf{C}_{specular}, 0, 1) $$
++    [S1, unofficial].
+ 
+ ### Loss Calculation
+-The total loss $\mathcal{L}$ is a weighted sum of multiple terms, computed only if the corresponding lambda is $> 0$ [S1, unofficial].
+-
+-1.  **Render Loss ($\mathcal{L}_{render}$)**:
+-    *   If $\lambda_{render} > 0$:
+-        $$ \mathcal{L}_{render} = (1 - \lambda_{dssim}) \mathcal{L}_{1}(\mathbf{I}_{rendered}, \mathbf{I}_{gt}) + \lambda_{dssim} (1 - \text{SSIM}(\mathbf{I}_{rendered}, \mathbf{I}_{gt})) $$
+-        where $\mathbf{I}_{rendered}$ is the rendered image and $\mathbf{I}_{gt}$ is the ground truth image [S1, unofficial].
+-
+-2.  **Phong Loss ($\mathcal{L}_{phong}$)**:
+-    *   If $\lambda_{phong} > 0$:
+-        $$ \mathcal{L}_{phong} = \lambda_{phong} \left[ (1 - \lambda_{dssim}) \mathcal{L}_{1}(\mathbf{I}_{phong}, \mathbf{I}_{gt}) + \lambda_{dssim} (1 - \text{SSIM}(\mathbf{I}_{phong}, \mathbf{I}_{gt})) \right] $$
+-        where $\mathbf{I}_{phong}$ is the Blinn-Phong rendered image [S1, unofficial].
+-
+-3.  **Depth Loss ($\mathcal{L}_{depth}$)**:
+-    *   If $\lambda_{depth} > 0$:
+-        $$ \mathcal{L}_{depth} = \lambda_{depth} \mathcal{L}_{1}(\mathbf{D}_{render}, \mathbf{D}_{gt}) $$
+-        Computed excluding pixels where `image_mask XOR depth_mask` is true [S1, unofficial].
+-
+-4.  **Opacity Loss ($\mathcal{L}_{opacity}$)**:
+-    *   If $\lambda_{opacity} > 0$:
+-        Clamp rendered opacity to $[10^{-6}, 1 - 10^{-6}]$ [S1, unofficial].
+-        $$ \mathcal{L}_{opacity} = \lambda_{opacity} \left[ (1 - \lambda_{dssim}) \mathcal{L}_{1}(\mathbf{O}_{render}, \mathbf{M}_{img}) + \lambda_{dssim} (1 - \text{SSIM}(\mathbf{O}_{render}, \mathbf{M}_{img})) \right] $$
+-        where $\mathbf{M}_{img}$ is the image mask [S1, unofficial].
+-
+-5.  **Normal Loss from Rendered Depth ($\mathcal{L}_{normal\_render\_depth}$)**:
+-    *   If $\lambda_{normal\_render\_depth} > 0$:
+-        $$ \mathcal{L}_{normal\_render\_depth} = \lambda_{normal\_render\_depth} \mathcal{MSE}(\mathbf{N}_{render}, \mathbf{N}_{pseudo}) $$
+-        Masked by `image_mask` [S1, unofficial]. $\mathbf{N}_{pseudo}$ is derived from `results` [S1, unofficial].
+-
+-6.  **Normal Loss from MVS Depth ($\mathcal{L}_{normal\_mvs\_depth}$)**:
+-    *   If $\lambda_{normal\_mvs\_depth} > 0$ and MVS normal map is all zeros [S1, unofficial]:
+-        *   Compute pseudo normal $\mathbf{N}_{pseudo}$ from $\mathbf{D}_{gt}$ using `kornia.depth_to_normals` [S1, unofficial].
+-        *   Transform $\mathbf{N}_{pseudo}$ to world space via camera intrinsics and `world_view_transform` [S1, unofficial].
+-        $$ \mathcal{L}_{normal\_mvs\_depth} = \lambda_{normal\_mvs\_depth} \mathcal{MSE}(\mathbf{N}_{render}, \mathbf{N}_{pseudo}) $$
+-        Masked by `depth_mask` [S1, unofficial].
+-
+-7.  **Sparsity Loss ($\mathcal{L}_{sparsity}$)**:
+-    *   If $\lambda_{offset\_color\_sparsity} > 0$:
+-        $$ \mathcal{L}_{sparsity} = \lambda_{offset\_color\_sparsity} \text{Sparsity}(\mathbf{C}_{offset\_norm}) $$
+-        Masked by `image_mask` [S1, unofficial].
+-
+-8.  **Smoothness Losses**:
+-    *   **Diffuse Factor Smoothness**: If $\lambda_{diffuse\_factor\_smooth} > 0$, compute bilateral smooth loss on `rendered_diffuse_factor` using `gt_image` and `image_mask` [S1, unofficial].
+-    *   **Ambient Factor Smoothness**: If $\lambda_{ambient\_factor\_smooth} > 0$, compute bilateral smooth loss on `rendered_specular_intensity` and `rendered_ambient_intensity` separately [S1, unofficial].
+-    *   **Normal Smoothness**: If $\lambda_{normal\_smooth} > 0$, compute bilateral smooth loss on `rendered_normal` using `gt_image` and `image_mask` [S1, unofficial].
++
++The total loss is a weighted sum of several terms, activated by their respective lambda parameters [S1, unofficial].
++
++1.  **Rendering Loss ($L_{render}$)**:
++    If `lambda_render > 0`:
++    -   Compute L1 and SSIM between `rendered_image` and `gt_image`.
++    -   $L_{render} = (1 - \lambda_{dssim}) \cdot L1 + \lambda_{dssim} \cdot (1 - SSIM)$ [S1, unofficial].
++2.  **Phong Loss ($L_{phong}$)**:
++    If `lambda_phong > 0`:
++    -   Compute L1 and SSIM between `rendered_phong` and `gt_image`.
++    -   $L_{phong} = (1 - \lambda_{dssim}) \cdot L1_{pbr} + \lambda_{dssim} \cdot (1 - SSIM_{pbr})$ [S1, unofficial].
++    -   Add $\lambda_{phong} \cdot L_{phong}$ to total loss [S1, unofficial].
++3.  **Depth Loss ($L_{depth}$)**:
++    If `lambda_depth > 0`:
++    -   Compute L1 between `rendered_depth` and `gt_depth`.
++    -   Exclude pixels where `image_mask XOR depth_mask` is true [S1, unofficial].
++    -   Add $\lambda_{depth} \cdot L_{depth}$ to total loss [S1, unofficial].
++4.  **Opacity Loss ($L_{opacity}$)**:
++    If `lambda_opacity > 0`:
++    -   Clamp `rendered_opacity` to $[10^{-6}, 1 - 10^{-6}]$ [S1, unofficial].
++    -   Compute L1 and SSIM against `image_mask`.
++    -   Add weighted sum to total loss [S1, unofficial].
++5.  **Normal Loss (Rendered Depth) ($L_{normal\_render\_depth}$)**:
++    If `lambda_normal_render_depth > 0`:
++    -   Compute MSE between `rendered_normal` and `pseudo_normal` (derived from `results`) masked by `image_mask` [S1, unofficial].
++    -   Add $\lambda_{normal\_render\_depth} \cdot L_{normal\_render\_depth}$ to total loss [S1, unofficial].
++6.  **Normal Loss (MVS Depth) ($L_{normal\_mvs\_depth}$)**:
++    If `lambda_normal_mvs_depth > 0` and MVS normal map is all zeros:
++    -   Compute `pseudo_normal` from `gt_depth` using `kornia.depth_to_normals` [S1, unofficial].
++    -   Transform `pseudo_normal` to world space using `camera.intrinsics` and `world_view_transform` [S1, unofficial].
++    -   Compute MSE between `rendered_normal` and transformed `pseudo_normal` masked by `depth_mask` [S1, unofficial].
++    -   Add $\lambda_{normal\_mvs\_depth} \cdot L_{normal\_mvs\_depth}$ to total loss [S1, unofficial].
++7.  **Offset Color Sparsity Loss ($L_{sparsity}$)**:
++    If `lambda_offset_color_sparsity > 0`:
++    -   Compute sparsity loss on `rendered_offset_color_norm` masked by `image_mask` [S1, unofficial].
++    -   Add $\lambda_{offset\_color\_sparsity} \cdot L_{sparsity}$ to total loss [S1, unofficial].
++8.  **Diffuse Factor Smoothness Loss ($L_{diffuse\_smooth}$)**:
++    If `lambda_diffuse_factor_smooth > 0`:
++    -   Compute bilateral smoothness loss on `rendered_diffuse_factor`, using `gt_image` and `image_mask` as guidance [S1, unofficial].
++    -   Add $\lambda_{diffuse\_factor\_smooth} \cdot L_{diffuse\_smooth}$ to total loss [S1, unofficial].
++9.  **Ambient/Specular Intensity Smoothness Loss ($L_{ambient\_smooth}$)**:
++    If `lambda_ambient_factor_smooth > 0`:
++    -   Compute bilateral smoothness loss on `rendered_specular_intensity` and `rendered_ambient_intensity` separately [S1, unofficial].
++    -   Add weighted sum to total loss [S1, unofficial].
++10. **Normal Smoothness Loss ($L_{normal\_smooth}$)**:
++    If `lambda_normal_smooth > 0`:
++    -   Compute bilateral smoothness loss on `rendered_normal`, using `gt_image` and `image_mask` as guidance [S1, unofficial].
++    -   Add $\lambda_{normal\_smooth} \cdot L_{normal\_smooth}$ to total loss [S1, unofficial].
+ 
+ ### Pseudocode
+@@ -119,16 +138,31 @@
+ import torch.nn.functional as F
+ 
+-def render_neilf(camera, gaussians, light_transform=None, sample_num=24):
++def render_neilf(camera, gaussians, gt_image, gt_depth, image_mask, depth_mask, 
++                 lambda_render, lambda_phong, lambda_depth, lambda_opacity, 
++                 lambda_normal_render_depth, lambda_normal_mvs_depth, 
++                 lambda_offset_color_sparsity, lambda_diffuse_factor_smooth, 
++                 lambda_ambient_factor_smooth, lambda_normal_smooth, lambda_dssim,
++                 light_transform=None):
+     """
+-    Renders the scene using Blinn-Phong lighting model.
+-    Returns results dictionary.
++    Renders a view using NeILF and calculates loss.
++    
++    Args:
++        camera: Camera object with 'view', 'intrinsics', 'pose' properties.
++        gaussians: 3D Gaussian Splatting primitives with attributes.
++        gt_image: Ground truth RGB image [H, W, 3].
++        gt_depth: Ground truth depth map [H, W].
++        image_mask: Binary mask for valid image pixels [H, W].
++        depth_mask: Binary mask for valid depth pixels [H, W].
++        lambda_*: Weights for loss terms.
++        light_transform: Optional light transformation parameters.
++        
++    Returns:
++        results: Dictionary containing render outputs and loss.
+     """
+-    # 1. Base rendering to get geometric attributes
+-    # Assumes a standard 3DGS rasterization that outputs 
+-    # normals, depth, opacity, and material attributes (diffuse_factor, 
+-    # offset_color, shininess, ambient_factor, specular_factor)
+-    base_results = rasterize_gaussians(camera, gaussians)  # [G] standard rasterization step
+-    
+-    normals = base_results['normal']
++    # 1. Base Rendering
++    # Call standard 3DGS rasterizer
++    base_results = render_view(camera, gaussians)
++    
++    # Extract attributes
+     diffuse_factor = base_results['diffuse_factor']
+     offset_color = base_results['offset_color']
+@@ -136,81 +170,124 @@
+     ambient_factor = base_results['ambient_factor']
+     specular_factor = base_results['specular_factor']
+-    palette_colors = base_results.get('palette_colors', None)
+-    
+-    # 2. Apply light transforms if provided
++    normals = base_results['normal'] # [H, W, 3]
++    opacity = base_results['opacity'] # [H, W, 1]
++    depth = base_results['depth'] # [H, W, 1]
++    
++    # 2. Light Transform
+     if light_transform is not None:
+-        diffuse_factor = diffuse_factor * light_transform.mul + light_transform.add
+-        shininess = shininess * light_transform.mul + light_transform.add
+-        ambient_factor = ambient_factor * light_transform.mul + light_transform.add
+-        specular_factor = specular_factor * light_transform.mul + light_transform.add
+-
+-    # 3. Compute Base Color from Offset and Palette
+-    # offset_color_norm is sum of squared offset_color along last two dims
+-    offset_color_norm = torch.sum(offset_color ** 2, dim=-1, keepdim=True)
+-    
+-    # Handle multi-Gaussian groups if necessary
+-    # Assuming base_results contains grouping info or we iterate
+-    # For simplicity, we assume a single group or that the attributes 
+-    # are already aggregated per pixel. If not, iterate groups:
+-    # for i in range(len(num_GSs_TFs)):
+-    #     start, end = ...
+-    #     diffuse_color[start:end] = (offset_color[start:end] + palette_colors[i].clamp(0,1).detach())
+-    #     opacity[start:end] *= opacity_factors[i]
+-    
+-    # Compute base color
+-    if palette_colors is not None:
+-        # Assuming palette_colors is broadcastable or indexed correctly
+-        base_color = offset_color + palette_colors.clamp(0, 1).detach()
+-    else:
+-        base_color = offset_color
+-        
+-    # 4. Compute Lighting Components
+-    # Get view and light directions for each pixel
+-    # Note: In a rasterized setting, view direction is constant per pixel 
+-    # (from camera center to pixel), light direction is sampled or fixed.
+-    view_dirs = camera.get_view_directions() # Shape: (H, W, 3)
+-    
+-    # Sample incident directions if needed, or use fixed light
+-    # For standard inverse rendering, light direction is often a parameter
+-    # Here we assume a fixed light direction or sampled from sphere
+-    incident_dirs = sample_light_directions(sample_num) # [G] standard sampling step
+-    
+-    # Compute Half Vector
+-    # h = normalize(l + v)
+-    # We need to handle the case where l + v is zero
+-    h = F.normalize(incident_dirs + view_dirs, dim=-1)
+-    
+-    # Cosines
+-    cos_l = torch.sum(normals * incident_dirs, dim=-1) # (H, W) or (H, W, sample_num)
+-    cos_h = torch.sum(normals * h, dim=-1)
+-    
+-    # Diffuse Term
+-    # I_diffuse = diffuse_factor * max(0, cos_l)
+-    diffuse_intensity = diffuse_factor * torch.clamp(cos_l, min=0.0)
+-    diffuse_term = (ambient_factor + diffuse_intensity) * base_color
+-    
+-    # Specular Term
+-    # I_specular = specular_factor * |cos_h|^shininess if cos_l != 0 else 0
+-    # Using torch.where to handle division by zero or invalid cases
+-    specular_intensity = specular_factor * torch.where(
+-        cos_l != 0, 
+-        torch.abs(cos_h).pow(shininess), 
++        diffuse_factor = light_transform * diffuse_factor + light_transform.offset
++        shininess = light_transform * shininess + light_transform.offset
++        ambient_factor = light_transform * ambient_factor + light_transform.offset
++        specular_factor = light_transform * specular_factor + light_transform.offset
++        
++    # 3. Offset Color Norm
++    offset_color_norm = torch.sum(offset_color ** 2, dim=-1, keepdim=True) # [H, W, 1]
++    
++    # 4. Multi-Gaussian Grouping (Simplified for single group)
++    # If multiple groups, iterate and apply palette_color and opacity_factors
++    # Assuming single group for this implementation
++    palette_color = torch.tensor([0.5, 0.5, 0.5], device=diffuse_factor.device) # Placeholder
++    diffuse_color = (offset_color + palette_color.clamp(0, 1)).detach()
++    
++    # 5. Diffuse Lighting
++    # Incident direction assumed to be from a fixed light source or averaged
++    # For simplicity, assume a fixed light direction L
++    L = torch.tensor([0.0, 0.0, 1.0], device=diffuse_factor.device) # Example light dir
++    N = normals
++    cos_theta = torch.abs(torch.sum(N * L, dim=-1, keepdim=True)) # [H, W, 1]
++    diffuse_intensity = diffuse_factor * cos_theta
++    diffuse_term = (ambient_factor + diffuse_intensity) * diffuse_color
++    
++    # 6. Specular Lighting
++    V = -camera.view[:3, 2] # View direction in world space
++    V = V / torch.norm(V)
++    H = torch.normalize(L + V, dim=-1)
++    cos_h = torch.abs(torch.sum(N * H, dim=-1, keepdim=True))
++    cos_l = torch.abs(torch.sum(N * L, dim=-1, keepdim=True)) # Visibility check
++    
++    # Specular intensity
++    specular_intensity = torch.where(
++        cos_l != 0,
++        specular_factor * (cos_h ** shininess),
+         torch.zeros_like(cos_h)
+     )
+-    specular_term = specular_intensity.unsqueeze(-1) # Assuming scalar intensity, expand to RGB if needed
+-    
+-    # Combine
+-    phong_color = diffuse_term + specular_term
+-    phong_color = torch.clamp(phong_color, 0.0, 1.0)
+-    
+-    # 5. Store Results
++    specular_color = specular_intensity.unsqueeze(-1) * diffuse_color # Assume white specular or use diffuse
++    specular_term = specular_color
++    
++    # 7. Final PBR
++    phong_render = torch.clamp(diffuse_term + specular_term, 0, 1)
++    render = phong_render
++    
++    # 8. Pseudo Normal from Depth
++    pseudo_normal = depth_to_normals(gt_depth) # Helper function
++    pseudo_normal = transform_to_world_space(pseudo_normal, camera)
++    
++    # 9. Loss Calculation
++    loss = torch.tensor(0.0, device=render.device)
++    
++    if lambda_render > 0:
++        l1_render = F.l1_loss(render, gt_image)
++        ssim_render = ssim(render, gt_image)
++        loss_render = (1 - lambda_dssim) * l1_render + lambda_dssim * (1 - ssim_render)
++        loss += lambda_render * loss_render
++        
++    if lambda_phong > 0:
++        l1_phong = F.l1_loss(phong_render, gt_image)
++        ssim_phong = ssim(phong_render, gt_image)
++        loss_phong = (1 - lambda_dssim) * l1_phong + lambda_dssim * (1 - ssim_phong)
++        loss += lambda_phong * loss_phong
++        
++    if lambda_depth > 0:
++        # Exclude pixels where image_mask XOR depth_mask is true
++        exclude_mask = torch.logical_xor(image_mask, depth_mask)
++        valid_mask = torch.logical_and(image_mask, torch.logical_not(exclude_mask))
++        if torch.any(valid_mask):
++            l1_depth = F.l1_loss(depth[valid_mask], gt_depth[valid_mask])
++            loss += lambda_depth * l1_depth
++            
++    if lambda_opacity > 0:
++        opacity_clamped = torch.clamp(opacity, 1e-6, 1 - 1e-6)
++        l1_opacity = F.l1_loss(opacity_clamped, image_mask.unsqueeze(-1))
++        ssim_opacity = ssim(opacity_clamped, image_mask.unsqueeze(-1).repeat(1, 1, 3))
++        loss_opacity = (1 - lambda_dssim) * l1_opacity + lambda_dssim * (1 - ssim_opacity)
++        loss += lambda_opacity * loss_opacity
++        
++    if lambda_normal_render_depth > 0:
++        mse_normal = F.mse_loss(normals * image_mask.unsqueeze(-1), pseudo_normal * image_mask.unsqueeze(-1))
++        loss += lambda_normal_render_depth * mse_normal
++        
++    if lambda_normal_mvs_depth > 0:
++        # Check if MVS normal is zero
++        mvs_normal = get_mvs_normal() # Placeholder
++        if torch.all(mvs_normal == 0):
++            # Pseudo normal already computed from gt_depth
++            mse_normal_mvs = F.mse_loss(normals * depth_mask.unsqueeze(-1), pseudo_normal * depth_mask.unsqueeze(-1))
++            loss += lambda_normal_mvs_depth * mse_normal_mvs
++            
++    if lambda_offset_color_sparsity > 0:
++        sparsity_loss = compute_sparsity_loss(offset_color_norm, image_mask)
++        loss += lambda_offset_color_sparsity * sparsity_loss
++        
++    if lambda_diffuse_factor_smooth > 0:
++        smooth_diffuse = bilateral_smooth_loss(diffuse_factor, gt_image, image_mask)
++        loss += lambda_diffuse_factor_smooth * smooth_diffuse
++        
++    if lambda_ambient_factor_smooth > 0:
++        smooth_ambient = bilateral_smooth_loss(ambient_factor, gt_image, image_mask)
++        smooth_specular_intensity = bilateral_smooth_loss(specular_intensity, gt_image, image_mask)
++        loss += lambda_ambient_factor_smooth * (smooth_ambient + smooth_specular_intensity)
++        
++    if lambda_normal_smooth > 0:
++        smooth_normal = bilateral_smooth_loss(normals, gt_image, image_mask)
++        loss += lambda_normal_smooth * smooth_normal
++        
+     results = {
+-        'render': base_results['render'], # Standard 3DGS render
+-        'phong': phong_color,
++        'render': render,
++        'phong': phong_render,
+         'normal': normals,
+-        'pseudo_normal': base_results.get('pseudo_normal'),
+-        'surface_xyz': base_results.get('surface_xyz'),
+-        'opacity': base_results['opacity'],
+-        'depth': base_results['depth'],
++        'pseudo_normal': pseudo_normal,
++        'surface_xyz': base_results['surface_xyz'],
++        'opacity': opacity,
++        'depth': depth,
+         'viewspace_points': base_results['viewspace_points'],
+         'visibility_filter': base_results['visibility_filter'],
+@@ -225,123 +302,101 @@
+         'diffuse_term': diffuse_term,
+         'specular_term': specular_term,
+-        'ambient_term': ambient_factor * base_color, # Approximation
+-        'hdr': base_results.get('hdr'),
+-        'val_gamma': base_results.get('val_gamma'),
++        'ambient_term': ambient_factor * diffuse_color, # Simplified
++        'hdr': False,
++        'val_gamma': 1.0,
+         'tb_dict': {},
+-        'loss': torch.tensor(0.0, device=phong_color.device)
++        'loss': loss
+     }
+     
+     return results
+ 
+-def calculate_loss(results, gt_image, gt_depth, image_mask, depth_mask, 
+-                   lambda_render=1.0, lambda_phong=1.0, lambda_depth=0.0, 
+-                   lambda_opacity=0.0, lambda_normal_render_depth=0.0, 
+-                   lambda_normal_mvs_depth=0.0, lambda_offset_color_sparsity=0.0,
+-                   lambda_diffuse_factor_smooth=0.0, lambda_ambient_factor_smooth=0.0,
+-                   lambda_normal_smooth=0.0, lambda_dssim=0.2):
+-    """
+-    Calculates the total loss for NeILF training.
+-    """
+-    loss = torch.tensor(0.0, device=results['phong'].device)
+-    
+-    # 1. Render Loss (Standard 3DGS)
+-    if lambda_render > 0:
+-        l1_render = torch.abs(results['render'] - gt_image).mean()
+-        ssim_render = ssim(results['render'], gt_image) # [G] standard SSIM metric
+-        loss += lambda_render * ((1 - lambda_dssim) * l1_render + lambda_dssim * (1 - ssim_render))
+-        
+-    # 2. Phong Loss
+-    if lambda_phong > 0:
+-        l1_phong = torch.abs(results['phong'] - gt_image).mean()
+-        ssim_phong = ssim(results['phong'], gt_image) # [G] standard SSIM metric
+-        loss += lambda_phong * ((1 - lambda_dssim) * l1_phong + lambda_dssim * (1 - ssim_phong))
+-        
+-    # 3. Depth Loss
+-    if lambda_depth > 0:
+-        # Exclude pixels where image_mask XOR depth_mask is true
+-        exclude_mask = torch.logical_xor(image_mask, depth_mask)
+-        valid_mask = ~exclude_mask
+-        l1_depth = torch.abs(results['depth'][valid_mask] - gt_depth[valid_mask]).mean()
+-        loss += lambda_depth * l1_depth
+-        
+-    # 4. Opacity Loss
+-    if lambda_opacity > 0:
+-        opacity_clamped = torch.clamp(results['opacity'], 1e-6, 1 - 1e-6)
+-        l1_opacity = torch.abs(opacity_clamped - image_mask).mean()
+-        ssim_opacity = ssim(opacity_clamped, image_mask) # [G] standard SSIM metric
+-        loss += lambda_opacity * ((1 - lambda_dssim) * l1_opacity + lambda_dssim * (1 - ssim_opacity))
+-        
+-    # 5. Normal Loss from Rendered Depth
+-    if lambda_normal_render_depth > 0:
+-        pseudo_normal = results['pseudo_normal']
+-        mse_normal = torch.mean((results['normal'] - pseudo_normal) ** 2 * image_mask)
+-        loss += lambda_normal_render_depth * mse_normal
+-        
+-    # 6. Normal Loss from MVS Depth
+-    if lambda_normal_mvs_depth > 0:
+-        # Check if MVS normal is all zeros
+-        mvs_normal = results.get('mvs_normal', None)
+-        if mvs_normal is not None and torch.all(mvs_normal == 0):
+-            # Compute pseudo normal from gt_depth
+-            pseudo_normal_mvs = depth_to_normals(gt_depth) # [G] standard depth-to-normal conversion
+-            # Transform to world space
+-            pseudo_normal_mvs = transform_to_world_space(pseudo_normal_mvs, camera_intrinsics, world_view_transform) # [G] standard coordinate transform
+-            mse_normal_mvs = torch.mean((results['normal'] - pseudo_normal_mvs) ** 2 * depth_mask)
+-            loss += lambda_normal_mvs_depth * mse_normal_mvs
+-            
+-    # 7. Sparsity Loss
+-    if lambda_offset_color_sparsity > 0:
+-        offset_color_norm = torch.sum(results['offset_color'] ** 2, dim=-1, keepdim=True)
+-        sparsity_loss = torch.mean(offset_color_norm * image_mask)
+-        loss += lambda_offset_color_sparsity * sparsity_loss
+-        
+-    # 8. Smoothness Losses
+-    if lambda_diffuse_factor_smooth > 0:
+-        smooth_diffuse = bilateral_smooth_loss(results['diffuse_factor'], gt_image, image_mask) # [G] standard bilateral filter
+-        loss += lambda_diffuse_factor_smooth * smooth_diffuse
+-        
+-    if lambda_ambient_factor_smooth > 0:
+-        smooth_specular = bilateral_smooth_loss(results['specular_intensity'], gt_image, image_mask) # [G] standard bilateral filter
+-        smooth_ambient = bilateral_smooth_loss(results['ambient_intensity'], gt_image, image_mask) # [G] standard bilateral filter
+-        loss += lambda_ambient_factor_smooth * (smooth_specular + smooth_ambient)
+-        
+-    if lambda_normal_smooth > 0:
+-        smooth_normal = bilateral_smooth_loss(results['normal'], gt_image, image_mask) # [G] standard bilateral filter
+-        loss += lambda_normal_smooth * smooth_normal
+-        
+-    results['loss'] = loss
+-    return loss
++def depth_to_normals(depth):
++    """Convert depth map to normals using Kornia-like logic."""
++    # Placeholder for kornia.depth_to_normals
++    # Returns normals in camera space
++    pass
++
++def transform_to_world_space(normals, camera):
++    """Transform normals from camera space to world space."""
++    R = camera.view[:3, :3].T # Rotation matrix
++    return torch.matmul(normals, R)
++
++def ssim(img1, img2):
++    """Compute SSIM between two images."""
++    # Placeholder for SSIM implementation
++    pass
++
++def compute_sparsity_loss(norm, mask):
++    """Compute sparsity loss on normalized offset color."""
++    # Placeholder for sparsity loss
++    pass
++
++def bilateral_smooth_loss(feature, guidance, mask):
++    """Compute bilateral smoothness loss."""
++    # Placeholder for bilateral smoothness loss
++    pass
++
++def get_mvs_normal():
++    """Get MVS normal map."""
++    # Placeholder
++    pass
+ ```
+ 
+ ### Parameters
+-*   `sample_num`: Number of incident rays sampled for normal-based lighting. Default: 24 [S1, unofficial].
+-*   `lambda_render`: Weight for standard render loss. Default: 1.0 [S1, unofficial].
+-*   `lambda_phong`: Weight for Blinn-Phong render loss. Default: 1.0 [S1, unofficial].
+-*   `lambda_depth`: Weight for depth loss. Default: 0.0 [S1, unofficial].
+-*   `lambda_opacity`: Weight for opacity loss. Default: 0.0 [S1, unofficial].
+-*   `lambda_normal_render_depth`: Weight for normal loss from rendered depth. Default: 0.0 [S1, unofficial].
+-*   `lambda_normal_mvs_depth`: Weight for normal loss from MVS depth. Default: 0.0 [S1, unofficial].
+-*   `lambda_offset_color_sparsity`: Weight for offset color sparsity. Default: 0.0 [S1, unofficial].
+-*   `lambda_diffuse_factor_smooth`: Weight for diffuse factor smoothness. Default: 0.0 [S1, unofficial].
+-*   `lambda_ambient_factor_smooth`: Weight for ambient factor smoothness. Default: 0.0 [S1, unofficial].
+-*   `lambda_normal_smooth`: Weight for normal smoothness. Default: 0.0 [S1, unofficial].
+-*   `lambda_dssim`: Weight for SSIM in L1/SSIM loss combination. Default: 0.2 [S1, unofficial].
++- `sample_num`: Number of incident rays sampled for normal-based lighting. Default: 24 [S1, unofficial].
++- `lambda_render`: Weight for rendering loss (L1 + SSIM). [S1, unofficial].
++- `lambda_phong`: Weight for Phong-specific rendering loss. [S1, unofficial].
++- `lambda_depth`: Weight for depth loss (L1). [S1, unofficial].
++- `lambda_opacity`: Weight for opacity loss (L1 + SSIM). [S1, unofficial].
++- `lambda_normal_render_depth`: Weight for normal consistency loss (MSE) using rendered depth. [S1, unofficial].
++- `lambda_normal_mvs_depth`: Weight for normal consistency loss (MSE) using MVS depth. [S1, unofficial].
++- `lambda_offset_color_sparsity`: Weight for offset color sparsity loss. [S1, unofficial].
++- `lambda_diffuse_factor_smooth`: Weight for diffuse factor smoothness loss. [S1, unofficial].
++- `lambda_ambient_factor_smooth`: Weight for ambient/specular intensity smoothness loss. [S1, unofficial].
++- `lambda_normal_smooth`: Weight for normal smoothness loss. [S1, unofficial].
++- `lambda_dssim`: Weight for SSIM component in rendering losses. [S1, unofficial].
+ 
+ ### Edge Cases and Pitfalls
+-*   **Frustum Culling**: Gaussians with radius 0 or those frustum culled are excluded from value updates in splitting criteria via `visibility_filter` (where `radii > 0`) [S1, unofficial].
+-*   **MVS Normal Zeros**: The MVS normal map may be all zeros. In this case, the pseudo normal must be computed from the ground truth depth using `kornia.depth_to_normals` and transformed to world space using camera intrinsics and `world_view_transform` [S1, unofficial].
+-*   **Division by Zero**: The specular term uses `torch.where(cos_l != 0, ...)` to avoid invalid specular highlights when the light is behind the surface [S1, unofficial].
++- **Gaussian Splitting**: Gaussians with radius 0 or frustum culled are excluded from value updates in splitting criteria via `visibility_filter` (radii > 0) [S1, unofficial].
++- **MVS Normal Map**: The MVS normal map may be all zeros. In this case, a pseudo normal is computed from `gt_depth` using `kornia.depth_to_normals` and transformed to world space [S1, unofficial].
++- **Precision**: Opacity is clamped to $[10^{-6}, 1 - 10^{-6}]$ to avoid numerical instability in loss calculations [S1, unofficial].
++- **Boundaries**: The final PBR color is clamped to $[0, 1]$ [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: Not given in the sources.
+-*   **Memory Complexity**: Not given in the sources.
+-*   **Strengths**: Enables inverse rendering, relighting, and material editing.
+-*   **Limitations**: Requires more complex loss functions and potentially more training time due to the additional constraints.
+-*   **When to Use**: When the goal is to recover material properties or lighting conditions from images, or to enable relighting.
+-*   **When Not to Use**: When only view-dependent appearance is needed, or when computational resources are limited and standard 3DGS suffices.
++
++### Time and Memory Complexity
++- **Time**: The rendering step is dominated by the standard 3D Gaussian Splatting rasterization, which is $O(N)$ where $N$ is the number of Gaussians. The additional Blinn-Phong lighting calculation is $O(H \times W)$ per pixel, where $H, W$ are image dimensions. The loss calculation is also $O(H \times W)$.
++- **Memory**: The memory footprint is dominated by the storage of Gaussian attributes (`diffuse_factor`, `offset_color`, `shininess`, `ambient_factor`, `specular_factor`) in addition to the standard 3DGS attributes. The `results` dictionary stores multiple intermediate tensors of size $H \times W \times C$, increasing memory usage compared to standard 3DGS.
++
++### Measured Performance
++- Not given in the sources.
++
++### Scaling
++- Not given in the sources.
++
++### Strengths and Limitations
++- **Strengths**: Enables inverse rendering and material estimation in Gaussian Splatting. Supports relighting via Blinn-Phong model. Comprehensive loss functions for geometry and appearance consistency.
++- **Limitations**: Relies on a simplified Blinn-Phong model, which may not capture complex material effects. Requires ground truth data (depth, normals) for some loss terms. Performance may be impacted by the additional lighting calculations and loss terms.
++
++### When to Use
++- Use when inverse rendering, material estimation, or relighting is required in a Gaussian Splatting context.
++- Use when ground truth depth and normal information are available for supervision.
++
++### When Not to Use
++- Use standard 3D Gaussian Splatting when only view-dependent color rendering is needed without material decomposition.
++- Use when computational resources are limited and the additional overhead of NeILF is prohibitive.
+ 
+ ## Background
+-NeILF was introduced as an extension to 3D Gaussian Splatting to support inverse rendering tasks [S1, unofficial]. It decomposes the rendering process into diffuse, specular, and ambient components using a Blinn-Phong model, allowing for the optimization of material properties and lighting [S1, unofficial]. The method is implemented in the VEG repository [S1, unofficial].
++
++### Origin
++NeILF (Neural Inverse Lighting Field) is an extension of 3D Gaussian Splatting that incorporates inverse rendering capabilities. It was introduced in the context of the VEG (Virtual Environment Generation) project, which aims to generate virtual environments with physically based rendering properties [S1, unofficial].
++
++### History and Development
++The method builds upon the core 3D Gaussian Splatting representation and geometric projection pipeline [G]. It diverges from standard 3DGS by replacing the view-dependent color model with view-independent scalar attributes (diffuse, specular, ambient factors) and a Blinn-Phong lighting model [G]. The implementation is based on the VEG repository, which provides a practical framework for inverse rendering with Gaussian Splatting [S1, unofficial].
++
++### Where it is Used
++NeILF is used in applications requiring inverse rendering, such as virtual environment generation, material estimation, and relighting of 3D scenes represented by Gaussian Splatting [S1, unofficial].
+ 
+ ## Sources
++
+ [S1] ldyken53/VEG, https://github.com/ldyken53/VEG, fetched 2026-10-26 (unofficial)

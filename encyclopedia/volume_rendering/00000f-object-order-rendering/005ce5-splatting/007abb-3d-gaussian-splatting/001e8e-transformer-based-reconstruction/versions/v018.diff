@@ -1,0 +1,111 @@
+--- v017.md
++++ v018.md
+@@ -3,29 +3,29 @@
+ 
+ ## Overview
+-Transformer-based Reconstruction replaces iterative, per-scene optimization with a single forward pass of a neural network to predict 3D Gaussian Splatting (3DGS) parameters directly from 2D images . It solves the latency bottleneck of traditional 3DGS by learning 3D priors from large-scale datasets, enabling reconstruction in seconds rather than minutes . It differs from sibling methods like [Normalized 3D Gaussian Function](1064-normalized-3d-gaussian-function.md) by focusing on the learning pipeline rather than the primitive definition, and from [Dynamic 3D Gaussian Splatting](5703-dynamic-3d-gaussian-splatting.md) by targeting static scene reconstruction via feed-forward inference [G].
++Transformer-based Reconstruction replaces iterative, per-scene optimization with a single forward pass of a neural network to predict 3D Gaussian Splatting (3DGS) parameters directly from 2D images [G]. It solves the latency bottleneck of traditional 3DGS by learning 3D priors from large-scale datasets, enabling reconstruction in seconds rather than minutes [G]. It differs from sibling methods like [Normalized 3D Gaussian Function](1064-normalized-3d-gaussian-function.md) by focusing on the learning pipeline rather than the primitive definition, and from [Dynamic 3D Gaussian Splatting](5703-dynamic-3d-gaussian-splatting.md) by targeting static scene reconstruction via feed-forward inference [G].
+ 
+ ## Shared principles
+-All methods in this family follow a unified encoder-decoder architecture that maps 2D image features to 3D Gaussian attributes without iterative optimization .
++All methods in this family follow a unified encoder-decoder architecture that maps 2D image features to 3D Gaussian attributes without iterative optimization [G].
+ 
+ **Tokenization and Input Representation:**
+-The input consists of $N$ images $I_i$ and their corresponding camera parameters . For each pixel, ray origins $o$ and directions $d$ are computed . To provide geometric context, Plücker coordinates are used:
++The input consists of $N$ images $I_i$ and their corresponding camera parameters [G]. For each pixel, ray origins $o$ and directions $d$ are computed [G]. To provide geometric context, Plücker coordinates are used:
+ $$ P = [o, o \times d] $$
+ The input tensor per view is formed by concatenating the RGB image and the Plücker coordinates:
+ $$ X_{in} = [I_i, P_i] \in \mathbb{R}^{H \times W \times 9} $$
+-No positional embeddings are used, as the Plücker coordinates naturally encode spatial and viewing information .
++No positional embeddings are used, as the Plücker coordinates naturally encode spatial and viewing information [G].
+ 
+ **Patchification:**
+-Spatial dimensions are reduced by a factor of $p$ (typically $p=8$) using a convolution or linear projection . For an input of shape $[B, N, H, W, 9]$, the output is:
++Spatial dimensions are reduced by a factor of $p$ (typically $p=8$) using a convolution or linear projection [G]. For an input of shape $[B, N, H, W, 9]$, the output is:
+ $$ X_{patch} \in \mathbb{R}^{B, N, H/p, W/p, d} $$
+-where $d$ is the token dimension (typically 1024) .
++where $d$ is the token dimension (typically 1024) [G].
+ 
+ **Transformer Backbone:**
+-The tokens are flattened into a sequence of length $L = N \cdot (H/p) \cdot (W/p)$ and processed by a Transformer encoder . The standard configuration includes:
+-*   $L=24$ layers .
+-*   Hidden dimension $d=1024$ .
+-*   16 attention heads .
+-*   MLP hidden dimension 4096 with GeLU activation .
+-*   Pre-Layer Normalization (Pre-LN) .
+-*   No bias terms in Linear or LayerNorm layers .
++The tokens are flattened into a sequence of length $L = N \cdot (H/p) \cdot (W/p)$ and processed by a Transformer encoder [G]. The standard configuration includes:
++*   $L=24$ layers [G].
++*   Hidden dimension $d=1024$ [G].
++*   16 attention heads [G].
++*   MLP hidden dimension 4096 with GeLU activation [G].
++*   Pre-Layer Normalization (Pre-LN) [G].
++*   No bias terms in Linear or LayerNorm layers [G].
+ 
+ **Unpatchification and Decoding:**
+@@ -48,4 +48,58 @@
+ where $\sigma$ is the sigmoid function, and $near$/$far$ are depth bounds [G].
+ 
++**Pseudocode:**
++```python
++import torch
++import torch.nn.functional as F
++
++def transformer_reconstruction(images: torch.Tensor, rays_o: torch.Tensor, rays_d: torch.Tensor, near: float, far: float) -> dict:
++    # 1. Tokenize: concatenate RGB with Plücker coordinates (origin, cross(origin, dir))
++    cross = torch.cross(rays_o, rays_d, dim=-1)
++    x = torch.cat([images, rays_o, cross], dim=-1)  # [B, N, H, W, 9]
++
++    # 2. Patchify: conv kernel=8, stride=8 -> [B, N, H/8, W/8, 1024]
++    B, N, H, W, _ = x.shape
++    patchify_weight = torch.nn.Parameter(torch.randn(1024, 9, 8, 8))
++    x = F.conv2d(x.permute(0, 1, 4, 2, 3).reshape(-1, 9, H, W),
++                 weight=patchify_weight, bias=None, stride=8)
++    x = x.reshape(B, N, 1024, H // 8, W // 8)
++    x = x.permute(0, 1, 3, 4, 2)
++
++    # 3. Flatten spatial and view dims -> [B, N*H/8*W/8, 1024]
++    H8, W8 = x.shape[2], x.shape[3]
++    x = x.reshape(B, -1, 1024)
++
++    # 4. Transformer encoding (24 Pre-LN blocks, MHA 16 heads, MLP 4096)
++    mha = torch.nn.MultiheadAttention(1024, 16, batch_first=True)
++    mlp1 = torch.nn.Linear(1024, 4096)
++    mlp2 = torch.nn.Linear(4096, 1024)
++    for _ in range(24):
++        x_norm = F.layer_norm(x, x.shape[-1:])
++        attn_out, _ = mha(x_norm, x_norm, x_norm)
++        x = x + attn_out
++        x_mlp = F.layer_norm(x, x.shape[-1:])
++        x = x + mlp2(F.gelu(mlp1(x_mlp)))
++
++    # 5. Reshape back -> [B, N, H/8, W/8, 1024]
++    x = x.reshape(B, N, H8, W8, 1024)
++
++    # 6. Unpatchify: transposed conv kernel=8, stride=8 -> [B, N, H, W, 12]
++    unpatchify_weight = torch.nn.Parameter(torch.randn(12, 1024, 8, 8))
++    x = F.conv_transpose2d(x.permute(0, 1, 4, 2, 3).reshape(-1, 1024, H8, W8),
++                           weight=unpatchify_weight, bias=None, stride=8)
++    x = x.reshape(B, N, 12, H, W)
++    x = x.permute(0, 1, 3, 4, 2)
++
++    # 7. Split and parameterize Gaussian attributes
++    dist, rgb, scale, rot, op = torch.split(x, [1, 3, 3, 4, 1], dim=-1)
++    w = torch.sigmoid(dist)
++    xyz = rays_o + rays_d * (near * (1 - w) + far * w)
++    scale = torch.clamp(torch.exp(scale - 2.3), max=0.3)
++    rot = rot / torch.norm(rot, dim=-1, keepdim=True)
++    op = torch.sigmoid(op - 2.0)
++
++    return {"xyz": xyz, "rgb": rgb, "scale": scale, "rotation": rot, "opacity": op}
++```
++
+ ## Subtopics
+ 
+@@ -66,3 +120,5 @@
+ 
+ ## Background
+-The family originates from the need to accelerate 3D Gaussian Splatting, which traditionally requires per-scene optimization . Large Reconstruction Models (LRMs) were initially developed for NeRF and triplane representations . The adaptation to 3DGS primitives allows for real-time rendering of the predicted Gaussians . Key datasets include Objaverse and Objaverse-XL for training .
++The family originates from the need to accelerate 3D Gaussian Splatting, which traditionally requires per-scene optimization [G]. Large Reconstruction Models (LRMs) were initially developed for NeRF and triplane representations [G]. The adaptation to 3DGS primitives allows for real-time rendering of the predicted Gaussians [G]. Key datasets include Objaverse and Objaverse-XL for training [G].
++
++## Sources

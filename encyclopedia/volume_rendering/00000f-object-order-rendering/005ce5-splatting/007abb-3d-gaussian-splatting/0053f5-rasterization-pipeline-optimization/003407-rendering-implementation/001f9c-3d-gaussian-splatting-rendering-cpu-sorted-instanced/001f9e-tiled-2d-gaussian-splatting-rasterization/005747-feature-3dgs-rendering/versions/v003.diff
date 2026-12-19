@@ -1,0 +1,154 @@
+--- v002.md
++++ v003.md
+@@ -14,6 +14,6 @@
+ Each 3D Gaussian $i$ stores the following fields [S1]:
+ *   **Center:** $x \in \mathbb{R}^3$ [S1].
+-*   **Rotation:** Quaternion $q \in \mathbb{R}^4$ (representing rotation matrix $R$) [S1].
+-*   **Scaling:** Factor $s \in \mathbb{R}^3$ (representing scaling matrix $S$) [S1].
++*   **Rotation:** Quaternion $q \in \mathbb{R}^4$ (stored to represent rotation matrix $R$) [S1].
++*   **Scaling:** Factor $s \in \mathbb{R}^3$ (stored to represent scaling matrix $S$) [S1].
+ *   **Opacity:** $\alpha \in \mathbb{R}$ [S1].
+ *   **Appearance:** Spherical Harmonics (SH) coefficients up to 3rd order (4 bands) [S1].
+@@ -38,9 +38,21 @@
+ import math
+ 
+-def render_feature_3dgs(gaussians, camera, image_h, image_w, teacher_encoder, decoder, N, M, epsilon=1e-4):
+-    # Initialize output buffers
++def mat_mul(A, B):
++    return [[sum(A[i][k] * B[k][j] for k in range(len(B))) for j in range(len(B[0]))] for i in range(len(A))]
++
++def transpose(M):
++    return [[M[j][i] for j in range(len(M))] for i in range(len(M[0]))]
++
++def inverse_2x2(M):
++    det = M[0][0] * M[1][1] - M[0][1] * M[1][0]
++    if abs(det) < 1e-8:
++        return [[1.0, 0.0], [0.0, 1.0]]
++    return [[M[1][1] / det, -M[0][1] / det], [-M[1][0] / det, M[0][0] / det]]
++
++def render_feature_3dgs(gaussians, camera, image_h, image_w, target_h, target_w, decoder, N, M, epsilon=1e-4):
++    # Initialize output buffers for thread-per-pixel model [S1]
+     rendered_rgb = [[0.0, 0.0, 0.0] for _ in range(image_h * image_w)]
+     rendered_feature_raw = [[0.0] * N for _ in range(image_h * image_w)]
+-    
++
+     tile_size = 16
+     for ty in range(0, image_h, tile_size):
+@@ -48,68 +60,60 @@
+             y_min, y_max = ty, min(ty + tile_size, image_h)
+             x_min, x_max = tx, min(tx + tile_size, image_w)
+-            
+-            active_gaussians = cull_gaussians(gaussians, x_min, x_max, y_min, y_max, camera)
+-            
++
++            # Cull against frustum and tile AABB [S1]
++            active_gaussians = [g for g in gaussians if intersects_tile(g, x_min, x_max, y_min, y_max, camera)]
++
+             for y in range(y_min, y_max):
+                 for x in range(x_min, x_max):
+-                    sorted_gs = sort_by_depth(active_gaussians, camera)
++                    # Sort by depth for correct alpha blending [S1]
++                    sorted_gs = sorted(active_gaussians, key=lambda g: g.center[2])
+                     color_acc = [0.0, 0.0, 0.0]
+                     feature_acc = [0.0] * N
+                     transmittance = 1.0
+-                    
++
+                     for g in sorted_gs:
+                         sigma_2d = project_covariance(g, camera)
+                         alpha_g = evaluate_gaussian_alpha(g, x, y, sigma_2d)
+-                        
++
+                         if alpha_g < epsilon:
+                             continue
+-                            
++
+                         c_i = evaluate_sh(g.sh_coeffs, g.center, camera.view_direction)
+                         weight = alpha_g * transmittance
+-                        
++
+                         for k in range(3): color_acc[k] += c_i[k] * weight
+                         for k in range(N): feature_acc[k] += g.f[k] * weight
+-                        
++
+                         transmittance *= (1.0 - alpha_g)
+                         if transmittance < epsilon:
+                             break
+-                            
++
+                     idx = y * image_w + x
+                     rendered_rgb[idx] = color_acc
+                     rendered_feature_raw[idx] = feature_acc
+-                    
++
+     # Reshape to H x W x C
+     rendered_rgb = [[rendered_rgb[y * image_w + x] for x in range(image_w)] for y in range(image_h)]
+     rendered_feature_raw = [[[rendered_feature_raw[y * image_w + x][k] for k in range(N)] for x in range(image_w)] for y in range(image_h)]
+-    
+-    # Upsampling
++
++    # Upsample if N < M using 1x1 conv decoder [S1]
+     rendered_feature = decoder(rendered_feature_raw) if N < M else rendered_feature_raw
+-    
+-    # Resize to match teacher resolution
+-    teacher_res = teacher_encoder.resolution
+-    rendered_feature = bilinear_resize(rendered_feature, teacher_res[0], teacher_res[1])
++
++    # Resize to match teacher resolution via bilinear interpolation [S1]
++    rendered_feature = bilinear_resize(rendered_feature, target_h, target_w)
+     return rendered_rgb, rendered_feature
+ 
+-def cull_gaussians(gaussians, x_min, x_max, y_min, y_max, camera):
+-    return [g for g in gaussians if intersects(get_screen_bbox(g, camera), x_min, x_max, y_min, y_max) and is_in_frustum(g, camera)]
+-
+-def quaternion_to_rotation_matrix(q):
+-    x, y, z, w = q
+-    return [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)], [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)], [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
+-
+-def compute_jacobian(camera):
+-    return [[camera.fx, 0, camera.cx], [0, camera.fy, camera.cy]]
+-
+-def get_screen_bbox(g, camera):
+-    return (g.center[0]-3.0, g.center[1]-3.0, g.center[0]+3.0, g.center[1]+3.0)
+-
+-def intersects(bbox, x_min, x_max, y_min, y_max):
+-    return bbox[0] <= x_max and bbox[2] >= x_min and bbox[1] <= y_max and bbox[3] >= y_min
++def intersects_tile(g, x_min, x_max, y_min, y_max, camera):
++    if not is_in_frustum(g, camera):
++        return False
++    sigma_2d = project_covariance(g, camera)
++    # Approximate bounding box from 2D covariance diagonal (3-sigma rule)
++    extent_x = 3.0 * math.sqrt(sigma_2d[0][0])
++    extent_y = 3.0 * math.sqrt(sigma_2d[1][1])
++    cx, cy = g.center[0], g.center[1]
++    return cx - extent_x <= x_max and cx + extent_x >= x_min and cy - extent_y <= y_max and cy + extent_y >= y_min
+ 
+ def is_in_frustum(g, camera):
+     return g.center[2] > 0.0
+-
+-def sort_by_depth(gs, camera):
+-    return sorted(gs, key=lambda g: g.center[2])
+ 
+ def project_covariance(gaussian, camera):
+@@ -121,4 +125,11 @@
+     return mat_mul(mat_mul(J, mat_mul(W, Sigma_3d)), mat_mul(transpose(W), transpose(J)))
+ 
++def quaternion_to_rotation_matrix(q):
++    x, y, z, w = q
++    return [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)], [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)], [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
++
++def compute_jacobian(camera):
++    return [[camera.fx, 0, camera.cx], [0, camera.fy, camera.cy]]
++
+ def evaluate_gaussian_alpha(g, x, y, sigma_2d):
+     dist = [x - g.center[0], y - g.center[1]]
+@@ -128,7 +139,9 @@
+ 
+ def evaluate_sh(coeffs, center, view_dir):
++    # Standard SH evaluation omitted; returns color c_i from coefficients and view direction [G]
+     return [0.5, 0.5, 0.5]
+ 
+ def bilinear_resize(feature_map, target_h, target_w):
++    # Standard bilinear interpolation omitted; resizes feature_map to target dimensions [G]
+     return feature_map
+ ```

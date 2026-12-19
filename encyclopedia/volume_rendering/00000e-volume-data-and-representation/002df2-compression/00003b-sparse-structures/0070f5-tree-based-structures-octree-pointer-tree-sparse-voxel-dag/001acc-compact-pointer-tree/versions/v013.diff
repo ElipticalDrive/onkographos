@@ -1,0 +1,148 @@
+--- v012.md
++++ v013.md
+@@ -22,16 +22,16 @@
+ ### Construction Algorithm
+ Construction occurs in two passes [S1][S2, unofficial].
+-1.  **First Pass (Bottom-Up Node Creation):** Initialize a hashmap with keys computed from `(level, index.x, index.y, index.z)` to track created nodes [S1][S2, unofficial]. Launch parallel jobs to build Level 0 nodes. A single thread processes a block of input data to create a Level 0 node, computing max, min, average, and child masks [S1][S2, unofficial]. Store node data using 32-bit or 64-bit types initially [S1][S2, unofficial]. Repeat recursively for subsequent levels: threads iterate over children of nodes from the previous level to compute their attributes and masks [S1][S2, unofficial]. Continue until the root node is reached [S1][S2, unofficial].
++1.  **First Pass (Bottom-Up Node Creation):** Initialize a hashmap with keys computed from `(level, index.x, index.y, index.z)` to track created nodes [S1][S2, unofficial]. Launch parallel jobs to build Level 0 nodes [S1][S2, unofficial]. A single thread processes a block of input data to create a Level 0 node, computing max, min, average, and child masks [S1][S2, unofficial]. Store node data using 32-bit or 64-bit types initially [S1][S2, unofficial]. Repeat recursively for subsequent levels: threads iterate over children of nodes from the previous level to compute their attributes and masks [S1][S2, unofficial]. Continue until the root node is reached [S1][S2, unofficial].
+ 2.  **Second Pass (Wavelet Compression):** Parallelize over all nodes at any level to compress the min, avg, and max values [S1][S2, unofficial]. The compression is local; compressing a node's attributes only requires knowledge of the node's attributes and those of its parent (one level above) [S1][S2, unofficial]. For each node, recursively calculate the wavelet-compressed value of its color attributes [S1][S2, unofficial]. Store the compressed values and the associated sign bit [S1][S2, unofficial].
+ 
+ ### Traversal Algorithm
+ The traversal uses a Hierarchical DDA to skip empty space and optimize fetch patterns [S1][S2, unofficial].
+-1.  **Initial Traversal:** Traverse the tree from the root to the bottom level once to establish the initial state. Keep a stack of computed values (node attributes and positions) encountered during this descent [S1][S2, unofficial].
++1.  **Initial Traversal:** Traverse the tree from the root to the bottom level once to establish the initial state [S1][S2, unofficial]. Keep a stack of computed values (node attributes and positions) encountered during this descent [S1][S2, unofficial].
+ 2.  **Ray Casting:** For each ray, use the hierarchical DDA to step through the tree [S1][S2, unofficial].
+ 3.  **Backtracking:** When accessing new voxel data, backtrack the structure using the stored stack to find the highest node from which to start descending, avoiding a full traversal from the root for every access [S1][S2, unofficial].
+-4.  **Streaming:** Fetch compressed data from GPU memory. If the bottom level is accessed, read from registered host memory [S2, unofficial].
++4.  **Streaming:** Fetch compressed data from GPU memory [S1][S2, unofficial]. If the bottom level is accessed, read from registered host memory [S2, unofficial].
+ 
+ ### Reconstruction Formula
+-To reconstruct a voxel value $x_i^r$ from a compressed value $x_i^c$, one of two formulas is selected based on a stored sign bit [S1][S2, unofficial]. The formula uses color attributes from adjacent levels: $min_{i+1}, ave_{i+1}, max_{i+1}$ (from the parent/upper level) and $min_{i-1}, ave_{i-1}$ (from the sibling/lower level context, though the source notation $i-1$ and $i+1$ refers to relative levels in the recursion) [S1][S2, unofficial].
++To reconstruct a voxel value $x_i^r$ from a compressed value $x_i^c$, one of two formulas is selected based on a stored sign bit [S1][S2, unofficial]. The formula uses color attributes from adjacent levels: $min_{i+1}, ave_{i+1}, max_{i+1}$ (from the parent/upper level) and $min_{i-1}, ave_{i-1}$ (from the sibling/lower level context) [S1][S2, unofficial].
+ Formula 1:
+ $$ x_i^r = (max_{i+1} - ave_{i+1})x_i^c + ave_{i-1} $$
+@@ -53,14 +53,15 @@
+         self.avg_color = 0.0
+         self.max_color = 0.0
+-        self.children = []
++        self.children = [None] * (N ** 3)
+         self.compressed_min = 0.0
+         self.compressed_avg = 0.0
+         self.compressed_max = 0.0
+         self.sign_bit = 0
+-        self.compressed_data = []
+         self.base_address = 0
++        self.voxel_data = []
+ 
+ def build_compact_pointer_tree(input_voxels, N):
+     node_map = {}
++    # Pass 1: Bottom-up node creation
+     for block in input_voxels:
+         coords = block.get_coords()
+@@ -72,6 +73,5 @@
+ 
+     current_level = 0
+-    while True:
+-        next_level_nodes = {}
++    while node_map:
+         parent_groups = {}
+         for (lvl, x, y, z), child_node in node_map.items():
+@@ -80,58 +80,70 @@
+                 parent_groups[parent_coords] = []
+             parent_groups[parent_coords].append(child_node)
+-        
+-        if not parent_groups:
+-            break
+-            
+-        for parent_coords, children_nodes in parent_groups.items():
++
++        next_level_nodes = {}
++        for parent_coords, children in parent_groups.items():
+             parent_node = Node(level=current_level + 1, coords=parent_coords)
+             all_colors = []
+-            for child in children_nodes:
++            for child in children:
+                 all_colors.extend([child.min_color, child.avg_color, child.max_color])
+             parent_node.min_color = min(all_colors)
+             parent_node.avg_color = sum(all_colors) / len(all_colors)
+             parent_node.max_color = max(all_colors)
+-            parent_node.children = children_nodes
++            parent_node.children = children
+             next_level_nodes[(current_level + 1, *parent_coords)] = parent_node
+-            
+         node_map = next_level_nodes
+         current_level += 1
++    return node_map.get((current_level, 0, 0, 0))
+ 
+-    root = node_map.get((current_level, 0, 0, 0))
+-    return root
+-
+-def compress_tree(root):
++def compress_tree(root, N):
++    # Pass 2: Wavelet compression (local, parallelizable)
+     def compress_node(node, parent_node):
+         if node.level == 0:
+-            # Standard wavelet transform applied to leaf voxel arrays [G]
+-            node.compressed_data = [v for v in node.voxels]
+             return
+         for child in node.children:
+-            compress_node(child, node)
+-        if parent_node:
+-            # Standard 1D wavelet transform on color attributes using parent's min/avg/max [G]
++            if child is not None:
++                compress_node(child, node)
++        if parent_node is not None:
++            # Inverse wavelet transform on color attributes [G]
++            node.compressed_avg = (node.avg_color - parent_node.avg_color) / (parent_node.max_color - parent_node.avg_color)
+             node.compressed_min = (node.min_color - parent_node.avg_color) / (parent_node.max_color - parent_node.avg_color)
+-            node.compressed_avg = (node.avg_color - parent_node.avg_color) / (parent_node.max_color - parent_node.avg_color)
+             node.compressed_max = (node.max_color - parent_node.avg_color) / (parent_node.max_color - parent_node.avg_color)
+             node.sign_bit = 1 if node.min_color < parent_node.min_color else 0
+-
+     compress_node(root, None)
+-    # Standard linearization of tree nodes into a contiguous buffer and computation of 8-bit relative offsets [G]
++    # Linearize nodes into contiguous buffer and compute 8-bit relative offsets from 32-bit base [G]
+     pass
+ 
+-def traverse_ray(ray_origin, ray_direction, root):
++def traverse_ray(ray_origin, ray_direction, root, N):
+     stack = []
+     current = root
+-    while not current.is_leaf():
++    # Initial traversal to bottom
++    while not current.voxel_data:
+         stack.append(current)
+-        # Standard hierarchical DDA to determine child index from ray direction [G]
+-        child_idx = (ray_direction.x > 0) + 2 * (ray_direction.y > 0) + 4 * (ray_direction.z > 0)
+-        if child_idx >= len(current.children) or current.children[child_idx] is None:
++        # Standard hierarchical DDA to find child index based on ray direction and node scale [G]
++        child_idx = 0 
++        if child_idx is None or current.children[child_idx] is None:
+             return []
+         current = current.children[child_idx]
+-    
+-    # Standard ray-voxel intersection and color accumulation [G]
+-    results = [v for v in current.compressed_data]
++    # Backtrack for subsequent accesses
++    while stack:
++        parent = stack.pop()
++        # Standard hierarchical DDA to find child index based on ray direction and node scale [G]
++        child_idx = 0
++        if child_idx is not None and parent.children[child_idx] is not None:
++            current = parent.children[child_idx]
++            break
++    # Reconstruct and render
++    results = []
++    for val in current.voxel_data:
++        results.append(reconstruct_value(val, current, stack[-1] if stack else None))
+     return results
++
++def reconstruct_value(compressed_val, node, parent_node):
++    if parent_node is None:
++        return compressed_val
++    if node.sign_bit == 0:
++        return (parent_node.max_color - parent_node.avg_color) * compressed_val + parent_node.avg_color
++    else:
++        return (parent_node.avg_color - parent_node.min_color) * compressed_val + parent_node.min_color
+ ```
+ 

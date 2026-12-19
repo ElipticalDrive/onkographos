@@ -1,0 +1,188 @@
+--- v001.md
++++ v002.md
+@@ -8,15 +8,15 @@
+ ## How it works
+ **Inputs and Outputs:**
+-- **Inputs:** Gaussian parameters (position, scale, rotation, opacity, color, velocity), photometric loss gradients, temperature schedule parameters.
+-- **Outputs:** Binary gate values $g_i \in \{0, 1\}$ for each Gaussian, where $g_i=1$ indicates dynamic and $g_i=0$ indicates static.
++- **Inputs:** Gaussian parameters (position, scale, rotation, opacity, color, velocity $v_i$ when available), learnable gate logits $\ell_i$, photometric loss gradients $\frac{\partial L}{\partial \ell_i}$, and training hyperparameters [S1, unofficial].
++- **Outputs:** Binary gate values $g_i \in \{0, 1\}$ for each Gaussian, where $g_i=1$ indicates dynamic and $g_i=0$ indicates static [S1, unofficial].
+ 
+ **Data Structures:**
+ Each Gaussian $i$ maintains:
+-- $\ell_i$: Learnable gate logit (scalar).
+-- $g_i$: Binary gate value (scalar, 0 or 1).
+-- $g_{bi}$: Relaxed gate value for gradients (scalar, continuous).
+-- $e_i$: Promotion evidence accumulator (scalar, exponential moving average).
+-- `forced_dynamic`: Boolean flag.
+-- `committed_label`: Boolean flag indicating if the partition is frozen.
++- $\ell_i$: Learnable gate logit (scalar) [S1, unofficial].
++- $g_i$: Binary gate value (scalar, 0 or 1) [S1, unofficial].
++- $g_{bi}$: Relaxed gate value for gradients (scalar, continuous) [S1, unofficial].
++- $e_i$: Promotion evidence accumulator (scalar, exponential moving average) [S1, unofficial].
++- `forced_dynamic`: Boolean flag [S1, unofficial].
++- `committed_label`: Boolean flag indicating if the partition is frozen [S1, unofficial].
+ 
+ **Parameters:**
+@@ -30,11 +30,11 @@
+ 
+ 1. **Initialization:**
+-   - Initialize $\ell_i$ for all Gaussians.
+-   - If velocity initialization $v_i$ is available and $\|v_i\|_2 > \tau_m$, set `forced_dynamic` = True and $g_i = 1$.
+-   - If no velocity initialization, start with strong dynamic prior (or static prior depending on implementation details, but typically dynamic to avoid freezing) [S1, unofficial].
+-   - Initialize $e_i = 0$.
++   - Initialize $\ell_i$ for all Gaussians [S1, unofficial].
++   - If velocity initialization $v_i$ is available and $\|v_i\|_2 > \tau_m$, set `forced_dynamic` = True and $g_i = 1$ [S1, unofficial].
++   - If no velocity initialization, start with a strong dynamic prior to avoid freezing [S1, unofficial].
++   - Initialize $e_i = 0$ [S1, unofficial].
+ 
+ 2. **Forward Pass (Training):**
+-   - Sample $u_i \sim U(0, 1)$.
++   - Sample $u_i \sim U(0, 1)$ [S1, unofficial].
+    - Compute relaxed sigmoid:
+      $$ s_i = \text{sigmoid}\left(\frac{\ell_i + \log \frac{u_i}{1-u_i}}{T}\right) $$
+@@ -48,5 +48,5 @@
+ 
+ 3. **Backward Pass:**
+-   - Compute loss gradients $\frac{\partial L}{\partial \ell_i}$.
++   - Compute loss gradients $\frac{\partial L}{\partial \ell_i}$ [S1, unofficial].
+    - Remove gradient contribution from gate regularizers before computing evidence [S1, unofficial].
+ 
+@@ -61,5 +61,5 @@
+ 5. **Sparsity Regularization:**
+    - Apply sparsity loss to free Gaussians (excluding forced/promoted dynamic ones):
+-     $$ L_{sparse} = \frac{1}{|F|} \sum_{i \in F} \text{sigmoid}\left(\frac{\ell_i - T \log \frac{-\gamma}{\zeta}}{T}\right) $$
++     $$ L_{sparse} = \frac{1}{|F|} \sum_{i \in F} \text{sigmoid}\left(\frac{\ell_i - T \log(-\gamma/\zeta)}{T}\right) $$
+      $$ L_{bin} = \frac{1}{|F|} \sum_{i \in F} p_i(1 - p_i), \quad p_i = \text{sigmoid}(\ell_i) $$
+    - Introduce sparsity loss gradually from iterations 5k to 20k [S1, unofficial].
+@@ -69,5 +69,5 @@
+ 
+ 7. **Commitment:**
+-   - At iteration 25k, freeze the static-dynamic partition.
++   - At iteration 25k, freeze the static-dynamic partition [S1, unofficial].
+    - Renderer and compression operate on fixed binary partition $g_i$ [S1, unofficial].
+ 
+@@ -75,61 +75,39 @@
+ 
+ ```python
+-def update_gate(gaussian, loss_grad, T, eta, iteration, total_gaussians):
+-    """
+-    Update the static-dynamic partition for a single Gaussian.
+-    gaussian: object with attributes l_i, g_i, g_bi, e_i, forced_dynamic, committed_label
+-    loss_grad: gradient of loss w.r.t. l_i (after removing regularizer contributions)
+-    T: current temperature
+-    eta: EMA momentum
+-    iteration: current training iteration
+-    total_gaussians: total number of Gaussians in scene
+-    """
++import math
++import random
++
++def sigmoid(x):
++    return 1.0 / (1.0 + math.exp(-x))
++
++def clamp(x, lo, hi):
++    return max(lo, min(hi, x))
++
++def update_gate_forward(gaussian, T, iteration):
+     if gaussian.committed_label:
+-        return  # Partition is frozen
++        return
++    u_i = random.random()
++    s_i = sigmoid((gaussian.l_i + math.log(u_i / (1.0 - u_i))) / T)
++    gamma, zeta = -0.1, 1.1
++    s_tilde = clamp(s_i * (zeta - gamma) + gamma, 0.0, 1.0)
++    gaussian.g_i = 1 if s_tilde >= 0.5 else 0
++    # Straight-through: forward uses binary g_i, backward uses s_tilde
++    gaussian.g_bi = gaussian.g_i
+ 
+-    # Forward pass
+-    u_i = random.uniform(0, 1)
+-    s_i = sigmoid((gaussian.l_i + log(u_i / (1 - u_i))) / T)
+-    gamma, zeta = -0.1, 1.1
+-    s_tilde = clamp(s_i * (zeta - gamma) + gamma, 0, 1)
+-    gaussian.g_i = 1 if s_tilde >= 0.5 else 0
+-    gaussian.g_bi = gaussian.g_i - s_tilde + s_tilde  # Straight-through: sg(g_i) - sg(s_tilde) + s_tilde
+-
+-    # Evidence update (only if not forced dynamic)
+-    if not gaussian.forced_dynamic:
+-        # Remove regularizer gradient contribution from loss_grad here [G]
+-        evidence_grad = -loss_grad
+-        gaussian.e_i = eta * gaussian.e_i + (1 - eta) * max(0, evidence_grad)
+-
+-    # Promotion check (every 500 iterations after 2k warmup)
+-    if iteration > 2000 and iteration % 500 == 0:
+-        if not gaussian.forced_dynamic and gaussian.g_i == 0:
+-            # Check if this Gaussian should be promoted
+-            # Note: In practice, this requires global quantile calculation
+-            # Here we simulate the logic for a single Gaussian
+-            pass  # Global promotion logic handled externally
+-
+-    # Forced dynamic initialization
++def update_evidence(gaussian, loss_grad_l_i, eta):
+     if gaussian.forced_dynamic:
+-        gaussian.g_i = 1
+-        gaussian.g_bi = 1
++        return
++    # Remove regularizer gradient contribution from loss_grad_l_i before calling [G]
++    evidence_grad = -loss_grad_l_i
++    gaussian.e_i = eta * gaussian.e_i + (1.0 - eta) * max(0.0, evidence_grad)
+ 
+ def promote_gaussians(gaussians, iteration, total_gaussians):
+-    """
+-    Promote static Gaussians to dynamic based on evidence.
+-    """
+     if iteration <= 2000 or iteration % 500 != 0:
+         return
+-
+-    # Collect static, non-forced Gaussians
+     static_candidates = [g for g in gaussians if not g.forced_dynamic and g.g_i == 0]
+     if not static_candidates:
+         return
+-
+-    # Calculate 0.995 quantile of evidence
+-    evidence_values = [g.e_i for g in static_candidates]
+-    threshold = np.percentile(evidence_values, 99.5)
+-
+-    # Promote up to 1% of total Gaussians
++    evidence_values = sorted([g.e_i for g in static_candidates])
++    threshold = evidence_values[int(0.995 * len(evidence_values))]
+     max_promotions = int(0.01 * total_gaussians)
+     promoted = 0
+@@ -142,11 +120,8 @@
+ 
+ def commit_partition(gaussians, iteration):
+-    """
+-    Freeze the static-dynamic partition at iteration 25k.
+-    """
+     if iteration == 25000:
+         for g in gaussians:
+             g.committed_label = True
+-            g.g_bi = g.g_i  # Ensure forward pass uses binary value
++            g.g_bi = g.g_i
+ ```
+ 
+@@ -157,15 +132,15 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(N)$ per iteration for gate updates, where $N$ is the number of Gaussians. Promotion check is $O(N \log N)$ due to quantile calculation, but only every 500 iterations.
+-- **Memory Complexity:** $O(N)$ for storing $\ell_i$, $g_i$, $e_i$, and flags per Gaussian.
++- **Time Complexity:** Not given in the sources.
++- **Memory Complexity:** Not given in the sources.
+ - **Measured Performance:** Not given in the sources.
+-- **Scaling:** Scales linearly with the number of Gaussians. The commitment at 25k iterations allows for efficient rendering without temporal overhead for static Gaussians.
+-- **Strengths:** Prevents frozen artifacts of moving objects; enables efficient rendering of static scenes; sparse dynamic partition reduces computational cost for temporal updates.
+-- **Limitations:** Requires careful tuning of temperature schedule and promotion thresholds; commitment is irreversible, so misclassifications after 25k cannot be corrected.
+-- **When to use:** When rendering scenes with both static and dynamic elements, especially on mobile or resource-constrained devices where temporal updates are expensive.
+-- **When not to use:** When all Gaussians are known to be static or dynamic, or when real-time adaptation to changing dynamics is required after training.
++- **Scaling:** Not given in the sources.
++- **Strengths:** Not given in the sources.
++- **Limitations:** Not given in the sources.
++- **When to use:** Not given in the sources.
++- **When not to use:** Not given in the sources.
+ 
+ ## Background
+-Originated in Mobile-4DGS: Unified Static-Dynamic Real-time Mobile Gaussian Splatting [S1, unofficial]. The method addresses the inefficiency of modeling temporal variation for static background elements like floors and stationary objects, while avoiding the artifact of frozen moving objects [S1, unofficial]. It builds on [Bézier-boundary gradient approximation](13137-b-zier-boundary-gradient-approximation.md) to handle the non-differentiable binary gate.
++Originated in Mobile-4DGS: Unified Static-Dynamic Real-time Mobile Gaussian Splatting [S1, unofficial]. The method addresses the inefficiency of modeling temporal variation for static background elements like floors and stationary objects, while avoiding the artifact of frozen moving objects [S1, unofficial]. It builds on [Bézier-boundary gradient approximation](13137-b-zier-boundary-gradient-approximation.md) to handle the non-differentiable binary gate [G].
+ 
+ ## Sources

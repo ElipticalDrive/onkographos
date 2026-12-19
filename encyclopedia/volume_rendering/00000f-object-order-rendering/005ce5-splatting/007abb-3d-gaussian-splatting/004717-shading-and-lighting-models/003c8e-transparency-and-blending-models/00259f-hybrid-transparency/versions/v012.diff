@@ -1,0 +1,196 @@
+--- v011.md
++++ v012.md
+@@ -7,9 +7,9 @@
+ 
+ ## How it works
+-**Inputs:** A set of 3D Gaussians defined by mean $\mu$, opacity $o$, orientation vectors $t_u, t_v, t_w$, and scales $s_u, s_v, s_w$; camera parameters (view and projection matrices); screen resolution.
+-**Outputs:** Final pixel color $C_{final}$ and alpha $\alpha_{final}$.
++**Inputs:** A set of 3D Gaussians defined by mean $\mu$, opacity $o$, orientation vectors $t_u, t_v, t_w$, and scales $s_u, s_v, s_w$; camera parameters (view and projection matrices); screen resolution [S1, S2].
++**Outputs:** Final pixel color $C_{final}$ and alpha $\alpha_{final}$ [S1].
+ 
+ **Data Structures:**
+-*   **Tile Fragment List:** An unordered list of fragments per tile. Each fragment stores screen-space coordinates, depth, and precomputed splat contributions.
++*   **Tile Fragment List:** An unordered list of fragments per tile. Each fragment stores screen-space coordinates, depth, and precomputed splat contributions [S2].
+ *   **Core Buffer:** A compact 64-bit data structure per thread used to store the top $K$ fragments for a pixel during insertion sort, reducing register usage and swaps [S2].
+ *   **Tail Accumulators:** Per-pixel accumulators for RGB color and alpha of the tail contributions [S1].
+@@ -22,5 +22,5 @@
+ 
+ 1.  **Splat Staging and Culling:**
+-    *   Project 3D Gaussians to screen space.
++    *   Project 3D Gaussians to screen space [S2].
+     *   Compute exact bounding boxes using plane-fitting in screen space [S2].
+     *   Create unordered per-tile fragment lists. Depth ordering is omitted at this stage as it is resolved during blending [S2].
+@@ -29,10 +29,8 @@
+ 2.  **Per-Pixel Depth Evaluation:**
+     *   For each splat contributing to a pixel, compute the pixel-specific depth value $x_{view}$ (z-value in view space) at the point of maximum contribution along the pixel viewing ray [S1].
+-    *   Formula for $x_{view}$:
+-        $$ x_{view} = \frac{z_{mean} - \mathbf{v}^T \mathbf{C} \mathbf{R}^T \mathbf{t}}{\mathbf{v}^T \mathbf{C} \mathbf{R}^T \mathbf{u}} $$
+-        Where $\mathbf{u}$ and $\mathbf{t}$ are derived from the Gaussian's orientation and scale, and $\mathbf{v}$ is the view direction [S1]. *Note: The exact derivation reuses intermediate values from the splat evaluation to ensure numerical stability and compatibility with perspective-correct evaluation* [S1].
++    *   Formula for $x_{view}$: Computed efficiently by reusing intermediate values from the splat evaluation to ensure numerical stability and perspective-correctness [S1].
+ 
+ 3.  **Core Identification and Sorting:**
+-    *   Identify the initial $K$ splats contributing to the pixel color based on $x_{view}$.
++    *   Identify the initial $K$ splats contributing to the pixel color based on $x_{view}$ [S1].
+     *   Filter splats: Only splats with alpha $\ge \tau_K$ are candidates for the core [S1].
+     *   Sort the candidate splats by $x_{view}$ (depth) in ascending order (front to back) [S1].
+@@ -45,5 +43,5 @@
+ 5.  **Tail Accumulation:**
+     *   Accumulate the contributions of all remaining fragments (the tail, $N-K$ splats) without sorting [S1].
+-    *   The tail is treated as an order-independent residual.
++    *   The tail is treated as an order-independent residual [S1].
+     *   Compute the tail transmittance $T_{tail}$ and tail color $C_{tail}$ [S1].
+     *   *Optimization:* Since the partial derivative of the blending function is the same for all splats in the tail, partial derivatives can be pre-computed during the forward pass for efficient backward pass in differentiable rendering [S1].
+@@ -59,78 +57,73 @@
+ ```python
+ def hybrid_transparency_render(gaussians, camera, resolution, K=16, tau_K=0.05):
+-    # 1. Initialize per-pixel accumulators
+-    # core_buffer: list of (depth, color, alpha) for top K fragments per pixel
+-    # tail_color: RGB accumulator per pixel
+-    # tail_alpha: Alpha accumulator per pixel
+-    # Initialize tail_color = (0,0,0), tail_alpha = 0
+-    
+-    # 2. Process each tile
+-    for tile in tiles:
+-        # Create unordered fragment list for tile
++    # Initialize per-pixel accumulators
++    core_buffers = {}
++    tail_colors = {}
++    tail_alphas = {}
++
++    # 1. Splat staging and culling
++    # Project 3D Gaussians to screen space and compute exact bounding boxes via plane-fitting [S2]
++    # Create unordered per-tile fragment lists; depth ordering is omitted [S2]
++    # Apply load balancing during tile fragment creation [S2]
++    tile_size = 8  # Mitigates divergence from insertion sort [S1]
++    tiles = {}
++    for g in gaussians:
++        screen_pos = project_to_screen(g, camera)  # [G] standard projection
++        bbox = compute_bounding_box(g, camera)      # [G] plane-fitting [S2]
++        tile_id = (screen_pos.x // tile_size, screen_pos.y // tile_size)
++        if tile_id not in tiles: tiles[tile_id] = []
++        tiles[tile_id].append(g)
++
++    for tile_id, tile_gaussians in tiles.items():
+         fragments = []
+-        for g in gaussians_in_tile:
+-            # Project Gaussian to screen space
+-            # Compute exact bounding box via plane-fitting [S2]
+-            # Compute x_view (depth of max contribution) [S1]
++        for g in tile_gaussians:
++            # Compute pixel-specific depth x_view at point of maximum contribution along pixel ray [S1]
++            x_view = compute_x_view(g, camera)  # [G] reuses splat evaluation intermediates [S1]
+             # Compute splat contribution (color, alpha)
+-            fragments.append({
+-                'g': g,
+-                'x_view': x_view,
+-                'color': color,
+-                'alpha': alpha
+-            })
+-        
+-        # 3. Process each pixel in tile
+-        for pixel in tile_pixels:
+-            # Get fragments contributing to this pixel
+-            pixel_fragments = get_fragments_for_pixel(fragments, pixel)
+-            
+-            # Sort candidates by x_view
+-            pixel_fragments.sort(key=lambda f: f['x_view'])
+-            
+-            # Initialize core buffer and tail accumulators
+-            core_buffer = []
+-            tail_color = (0.0, 0.0, 0.0)
+-            tail_alpha = 0.0
+-            
+-            # 4. Iterate through sorted fragments
+-            for frag in pixel_fragments:
+-                if frag['alpha'] < tau_K:
+-                    # Not eligible for core, add to tail
+-                    tail_color += frag['color'] * frag['alpha']
+-                    tail_alpha += frag['alpha']
+-                    continue
+-                
+-                # Try to insert into core buffer
+-                if len(core_buffer) < K:
+-                    insert_sorted(core_buffer, frag)
+-                else:
+-                    # If buffer is full, check if this fragment is closer than the farthest in core
+-                    if frag['x_view'] < core_buffer[-1]['x_view']:
+-                        # Replace the farthest core fragment with this one
+-                        removed_frag = core_buffer.pop()
+-                        insert_sorted(core_buffer, frag)
+-                        # The removed fragment goes to tail
+-                        tail_color += removed_frag['color'] * removed_frag['alpha']
+-                        tail_alpha += removed_frag['alpha']
++            color, alpha = evaluate_splat(g, camera)  # [G] standard Gaussian evaluation
++            fragments.append({'x_view': x_view, 'color': color, 'alpha': alpha})
++
++        # 2. Process each pixel in tile
++        for px in range(tile_id[0] * tile_size, min((tile_id[0] + 1) * tile_size, resolution.x)):
++            for py in range(tile_id[1] * tile_size, min((tile_id[1] + 1) * tile_size, resolution.y)):
++                # Get fragments contributing to this pixel
++                pixel_fragments = [f for f in fragments if point_in_bbox((px, py), f['bbox'])]  # [G] standard rasterization
++
++                # Sort candidates by x_view (depth) in ascending order [S1]
++                pixel_fragments.sort(key=lambda f: f['x_view'])
++
++                core_buffer = []
++                tail_color = [0.0, 0.0, 0.0]
++                tail_alpha = 0.0
++
++                # 3. Split into core and tail
++                for i, frag in enumerate(pixel_fragments):
++                    if frag['alpha'] < tau_K:
++                        # Not eligible for core, add to tail
++                        tail_color = [c + fc * frag['alpha'] for c, fc in zip(tail_color, frag['color'])]
++                        tail_alpha += frag['alpha']
++                    elif i < K:
++                        # First K eligible splats form the core
++                        core_buffer.append(frag)
+                     else:
+-                        # Fragment is behind all core fragments, add to tail
+-                        tail_color += frag['color'] * frag['alpha']
++                        # Remaining splats form the tail
++                        tail_color = [c + fc * frag['alpha'] for c, fc in zip(tail_color, frag['color'])]
+                         tail_alpha += frag['alpha']
+-            
+-            # 5. Blend Core
+-            core_color = (0.0, 0.0, 0.0)
+-            core_alpha = 0.0
+-            for frag in core_buffer:
+-                # Standard alpha blending
+-                core_color = core_color * (1 - frag['alpha']) + frag['color'] * frag['alpha']
+-                core_alpha = core_alpha + frag['alpha'] * (1 - core_alpha)
+-            
+-            # 6. Compose Final
+-            T_core = 1 - core_alpha
+-            final_color = core_color + T_core * tail_color
+-            final_alpha = core_alpha + T_core * tail_alpha
+-            
+-            write_pixel(pixel, final_color, final_alpha)
++
++                # 4. Blend Core
++                core_color = [0.0, 0.0, 0.0]
++                core_alpha = 0.0
++                for frag in core_buffer:
++                    # Standard alpha blending
++                    core_color = [c * (1 - a) + fc * a for c, fc in zip(core_color, frag['color'])]
++                    core_alpha = core_alpha + frag['alpha'] * (1 - core_alpha)
++
++                # 5. Compose Final
++                T_core = 1.0 - core_alpha
++                final_color = [c + T_core * tc for c, tc in zip(core_color, tail_color)]
++                final_alpha = core_alpha + T_core * tail_alpha
++
++                # Write result
++                write_pixel(px, py, final_color, final_alpha)  # [G] standard framebuffer write
+ ```
+ 
+@@ -145,7 +138,7 @@
+ *   **Performance:** Achieves a training speedup of 2.1× and 1.6× faster rendering on average compared to standard 3DGS [S1]. On the Mip-NeRF360 dataset, it renders in ~2.19ms per frame (vs 3.42ms for 3DGS) with 4.35M splats [S1].
+ *   **Strengths:** Eliminates popping artifacts caused by approximate sorting in standard 3DGS [S1]. Provides temporally stable rendering and improved viewing experience, especially in VR/AR [S1, S2]. Perspective-correct splat evaluation [S1].
+-*   **Limitations:** Cannot use early stopping based on transmittance threshold by default, as all non-core splats must be accumulated [S1]. Slightly lower PSNR than 3DGS, potentially due to the absence of screen-space aliasing filters [S1]. Processing all particles for the tail can be slow in highly complex scenes without optimizations [S3].
++*   **Limitations:** While standard alpha blending allows early stopping based on a transmittance threshold, hybrid transparency does not support this by default because all non-core splats must be accumulated [S1]. Slightly lower PSNR than 3DGS, potentially due to the absence of screen-space aliasing filters [S1]. Processing all particles for the tail can be slow in highly complex scenes without optimizations [S3].
+ *   **When to use:** VR/AR applications, fast-paced games, or any scenario requiring high frame rates and temporal stability where popping artifacts are distracting [S1, S2].
+-*   **When not to use:** Scenes with extreme depth complexity where accumulating all tail fragments becomes a bottleneck, or when maximum possible PSNR is required over performance [S1].
++*   **When not to use:** Scenes with extreme depth complexity where accumulating all tail fragments becomes a bottleneck, or when maximum possible PSNR is strictly required, as the method achieves slightly lower PSNR than standard 3DGS [S1].
+ 
+ ## Background

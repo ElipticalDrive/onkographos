@@ -1,0 +1,251 @@
+--- v012.md
++++ v013.md
+@@ -4,163 +4,144 @@
+ 
+ ## Overview
+-This method extends a path tracing kernel by marching rays through sparse voxel data, shading intersections using albedo and geometric normals, and generating new ray directions via Multiple Importance Sampling (MIS) between sun disk and cosine-weighted hemisphere sampling [S1, unofficial]. It operates directly on sparse voxel structures rather than explicit triangle meshes [S1, unofficial].
++This method extends existing rays in a path tracing kernel by marching them through sparse voxel data, shading intersections using albedo and surface normals, and generating new ray directions via Multiple Importance Sampling (MIS) between sun disk and cosine-weighted hemisphere sampling [S1, unofficial]. It differs from standard path tracing by decoupling the accumulation buffer from the pixel grid (via wavefront processing) and specifically handling sparse voxel geometry with axis-aligned bounding box intersection logic [S1, unofficial]. It builds on [Path Tracing and Sampling](2526-path-tracing-and-sampling.md).
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input Ray Buffer:** `StructuredBuffer<path_tracer_ray>`. Contains rays to be extended [S1, unofficial].
+-*   **Path State Buffer:** `RWStructuredBuffer<path_tracer_path_state>`. Stores accumulated radiance and throughput [S1, unofficial].
++*   **Input Ray Buffer:** `StructuredBuffer<path_tracer_ray>`. Each ray contains `origin_and_path_index` (float4, where xyz is the origin and w is the path index as a uint) and `direction` (float3) [S1, unofficial].
++*   **Path State Buffer:** `RWStructuredBuffer<path_tracer_path_state>`. Stores `radiance` (float3) and `throughput_and_spatial_index` (float3) [S1, unofficial].
++*   **Voxel Data:** `Texture3D<uint> voxels`. Each texel is a uint index into the palette buffer [S1, unofficial].
++*   **Palette:** `StructuredBuffer<uint> palette_rgba`. Each uint is a packed RGBA color. Albedo is extracted via `unpack_albedo(palette_rgba[voxels.Load(...)].r).rgb` [S1, unofficial].
+ *   **Output Ray Buffer:** `RWStructuredBuffer<path_tracer_ray>`. Stores extended rays for the next pass [S1, unofficial].
+-*   **Voxel Data:** `Texture3D<uint> voxels`. Sparse voxel grid where each texel is an index into the palette [S1, unofficial].
+-*   **Palette:** `StructuredBuffer<uint> palette_rgba`. Packed RGBA colors [S1, unofficial].
+-*   **Uniforms:** `sun_direction`, `transmitted_sun_color`, `cos_theta_max` (derived from solar radius) [S1, unofficial].
++*   **Uniforms:** `sun_direction` (float3), `transmitted_sun_color` (float3), `cos_theta_max` (float, derived from solar radius), `bounce` (uint), `sample_ordinals` (array of uint) [S1, unofficial].
+ 
+ **Data Structures:**
+ *   `path_tracer_ray`:
+-    *   `origin_and_path_index`: `float4`. `xyz` is the ray origin. `w` is the path index (stored as float, cast to uint) [S1, unofficial].
+-    *   `direction`: `float3` [S1, unofficial].
++    *   `origin_and_path_index`: float4
++    *   `direction`: float3
+ *   `path_tracer_path_state`:
+-    *   `radiance`: `float3`. Accumulated radiance [S1, unofficial].
+-    *   `throughput_and_spatial_index`: `float3`. Current throughput vector [S1, unofficial].
++    *   `radiance`: float3
++    *   `throughput_and_spatial_index`: float3
++*   `voxel_cell`: Unpacked structure from `packed_cell` (uint). Contains cell coordinates and occupancy status [S1, unofficial].
+ 
+-**Algorithm Steps:**
++**Parameters:**
++*   `VX_PI_F`: The value of Pi used in PDF calculation. Exact value not given, but used as divisor [S1, unofficial].
++*   `VX_SKY_SOLAR_RADIUS_RAD`: Solar radius in radians. Defined as `1.5f * 0.0044506f` [S1, unofficial]. This determines `cos_theta_max` for the sun cone sampling.
+ 
++**Steps:**
+ 1.  **Dispatch Check:** If `thread_id >= input_ray_count[0]`, return [S1, unofficial].
+-2.  **Load Ray:** Retrieve `ray` from `input_ray_buffer[thread_id]`. Extract `ray_origin = ray.origin_and_path_index.xyz`, `ray_dir = ray.direction`, `path_index = asuint(ray.origin_and_path_index.w)` [S1, unofficial].
++2.  **Load Ray:** Load `ray = input_ray_buffer[thread_id]`. Extract `ray_origin = ray.origin_and_path_index.xyz`, `ray_dir = ray.direction`, `path_index = asuint(ray.origin_and_path_index.w)` [S1, unofficial].
+ 3.  **March Ray:** Perform sparse voxel ray marching: `packed_cell = sparse_ray_march(ray_origin, ray_dir)` [S1, unofficial].
+ 4.  **Handle Miss:** If `packed_cell == VX_NO_CELL`, add sky radiance to path state: `state.radiance.xyz += state.throughput_and_spatial_index.xyz * sky_radiance(ray_dir, uniforms.transmitted_sun_color.rgb)`. Update state and return [S1, unofficial].
+-5.  **Unpack Intersection:** `cell = unpack_voxel_cell(packed_cell)`, `axis_index = packed_cell >> 30u` (0, 1, or 2 indicating the hit face axis). Compute normal: `axis_mask = float3(axis_index == uint3(0,1,2))`, `normal = -sign(ray_dir) * axis_mask` [S1, unofficial].
+-6.  **Compute Intersection Position:** `entry_plane = float3(cell) + (float3)(ray_dir < 0.0)`. `distance = dot(entry_plane - ray_origin, axis_mask) / dot(ray_dir, axis_mask)`. `position = ray_origin + distance * ray_dir` [S1, unofficial].
+-7.  **Fetch Albedo:** `voxel_index = voxels.Load(int4(cell, 0)).r`. `albedo = unpack_albedo(palette_rgba[voxel_index]).rgb` [S1, unofficial].
+-8.  **Sample Direction:** `sample_index = sample_ordinals[path_index] - 1u`. `samples = halton_sample_3d(sample_index, uniforms.bounce, path_index)`. `u = samples.xy`. `sample_sun = samples.z < 0.5`. If `sample_sun`, `local_dir = sample_cone(u, cos_theta_max)`. Else `local_dir = sample_cosine_weighted_hemisphere(u)` [S1, unofficial].
+-9.  **Orient Direction:** If `sample_sun`, `next_ray_dir = orient_sample_direction(local_dir, uniforms.sun_direction.xyz)`. Else `next_ray_dir = orient_axis_aligned_sample_direction(local_dir, normal)` [S1, unofficial].
+-10. **Compute Shading:** `n_dot_l = max(dot(normal, next_ray_dir), 0.0)`. If `n_dot_l == 0.0`, return (no contribution) [S1, unofficial].
+-11. **Compute PDF:** `pdf = 0.5 * (pdf_cone(dot(uniforms.sun_direction.xyz, next_ray_dir), cos_theta_max) + pdf_cosine_weighted_hemisphere(n_dot_l))` [S1, unofficial].
+-12. **Update Throughput:** `throughput = state.throughput_and_spatial_index.xyz`. `throughput *= albedo * n_dot_l / (VX_PI_F * max(pdf, 1e-6))`. Update state [S1, unofficial].
+-13. **Output Ray:** `InterlockedAdd(output_ray_count[0], 1u, output_ray_index)`. `output_ray.origin_and_path_index = float4(offset_ray(position, normal), asfloat(path_index))`. `output_ray.direction = next_ray_dir`. Write to `output_ray_buffer[output_ray_index]` [S1, unofficial].
++5.  **Unpack Intersection:** `cell = unpack_voxel_cell(packed_cell)`. Extract `axis_index = packed_cell >> 30u` [S1, unofficial].
++6.  **Compute Normal:** `axis_mask = float3(axis_index == uint3(0,1,2))`. `normal = -sign(ray_dir) * axis_mask` [S1, unofficial].
++7.  **Compute Intersection Position:** `entry_plane = float3(cell) + (float3)(ray_dir < 0.0)`. `distance = dot(entry_plane - ray_origin, axis_mask) / dot(ray_dir, axis_mask)`. `position = ray_origin + distance * ray_dir` [S1, unofficial].
++8.  **Fetch Albedo:** `albedo = unpack_albedo(palette_rgba[voxels.Load(int4(cell, 0)).r]).rgb` [S1, unofficial].
++9.  **Sample Direction:**
++    *   `sample_index = sample_ordinals[path_index] - 1u` [S1, unofficial].
++    *   `samples = halton_sample_3d(sample_index, uniforms.bounce, path_index)` [S1, unofficial].
++    *   `u = samples.xy` [S1, unofficial].
++    *   `sample_sun = samples.z < 0.5` [S1, unofficial].
++    *   If `sample_sun`, `local_dir = sample_cone(u, cos_theta_max)` [S1, unofficial].
++    *   Else `local_dir = sample_cosine_weighted_hemisphere(u)` [S1, unofficial].
++10. **Orient Direction:**
++    *   If `sample_sun`, `next_ray_dir = orient_sample_direction(local_dir, uniforms.sun_direction.xyz)` [S1, unofficial].
++    *   Else `next_ray_dir = orient_axis_aligned_sample_direction(local_dir, normal)` [S1, unofficial].
++11. **Compute Shading:** `n_dot_l = max(dot(normal, next_ray_dir), 0.0)`. If `n_dot_l == 0.0`, return [S1, unofficial].
++12. **Compute PDF:** `pdf = 0.5 * (pdf_cone(dot(uniforms.sun_direction.xyz, next_ray_dir), cos_theta_max) + pdf_cosine_weighted_hemisphere(n_dot_l))` [S1, unofficial].
++13. **Update Throughput:** `throughput = state.throughput_and_spatial_index.xyz`. `throughput *= albedo * n_dot_l / (VX_PI_F * max(pdf, 1e-6))`. Update state [S1, unofficial].
++14. **Output Ray:**
++    *   `InterlockedAdd(output_ray_count[0], 1u, output_ray_index)` [S1, unofficial].
++    *   `output_ray.origin_and_path_index = float4(offset_ray(position, normal), asfloat(path_index))` [S1, unofficial].
++    *   `output_ray.direction = next_ray_dir` [S1, unofficial].
++    *   Write to `output_ray_buffer[output_ray_index]` [S1, unofficial].
+ 
+ **Pseudocode:**
+-
+ ```python
+-import math
+-
+-VX_NO_CELL = 0xFFFFFFFF
+-VX_PI_F = math.pi
+-VX_SKY_SOLAR_RADIUS_RAD = 1.5 * 0.0044506
+-cos_theta_max = math.cos(VX_SKY_SOLAR_RADIUS_RAD)
+-
+-def path_tracer_extend(thread_id, input_ray_count, input_ray_buffer,
+-                       output_ray_buffer, output_ray_count, state_buffer,
+-                       voxels, palette_rgba, uniforms):
+-    # 1. Dispatch Check
++def path_tracer_extend(thread_id, input_ray_count, input_ray_buffer, output_ray_buffer, output_ray_count, state_buffer, voxels, palette_rgba, uniforms):
+     if thread_id >= input_ray_count[0]:
+         return
+ 
+-    # 2. Load Ray
+     ray = input_ray_buffer[thread_id]
+-    ray_origin = ray['origin_and_path_index'][:3]
+-    ray_dir = ray['direction']
+-    path_index = int(ray['origin_and_path_index'][3])
++    ray_origin = ray.origin_and_path_index.xyz
++    ray_dir = ray.direction
++    path_index = asuint(ray.origin_and_path_index.w)
+ 
+-    # Initialize state reference (fixes missing initialization bug)
+-    state = state_buffer[thread_id]
+-
+-    # 3. March Ray
+-    # Not given in the sources.
+     packed_cell = sparse_ray_march(ray_origin, ray_dir)
+ 
+-    # 4. Handle Miss
+     if packed_cell == VX_NO_CELL:
+-        # Not given in the sources.
+-        sky_rad = sky_radiance(ray_dir, uniforms['transmitted_sun_color'])
+-        state['radiance'] = [s + t * k for s, t, k in zip(state['radiance'], state['throughput_and_spatial_index'], sky_rad)]
++        state = state_buffer[thread_id]
++        state.radiance.xyz += state.throughput_and_spatial_index.xyz * sky_radiance(ray_dir, uniforms.transmitted_sun_color.rgb)
++        state_buffer[thread_id] = state
+         return
+ 
+-    # 5. Unpack Intersection
+-    # Not given in the sources.
+     cell = unpack_voxel_cell(packed_cell)
+-    axis_index = packed_cell >> 30
+-    axis_mask = [1.0 if axis_index == i else 0.0 for i in (0, 1, 2)]
+-    normal = [-1.0 if d < 0.0 else 1.0 if d > 0.0 else 0.0 for d in ray_dir]
+-    normal = [n * m for n, m in zip(normal, axis_mask)]
++    axis_index = packed_cell >> 30u
+ 
+-    # 6. Compute Intersection Position
+-    entry_plane = [c + (1.0 if d < 0.0 else 0.0) for c, d in zip(cell, ray_dir)]
+-    distance = sum((e - o) * m for e, o, m in zip(entry_plane, ray_origin, axis_mask)) / \
+-               sum(d * m for d, m in zip(ray_dir, axis_mask))
+-    position = [o + distance * d for o, d in zip(ray_origin, ray_dir)]
++    axis_mask = float3(axis_index == uint3(0, 1, 2))
++    normal = -sign(ray_dir) * axis_mask
+ 
+-    # 7. Fetch Albedo
+-    # Not given in the sources.
+-    voxel_index = voxels.load((cell[0], cell[1], cell[2], 0))
+-    albedo = unpack_albedo(palette_rgba[voxel_index])
++    entry_plane = float3(cell) + (float3)(ray_dir < 0.0)
++    denominator = dot(ray_dir, axis_mask)
++    # Guard against division by zero if ray is parallel to axis, though sparse_march should handle valid intersections
++    if denominator == 0.0:
++        return
++    distance = dot(entry_plane - ray_origin, axis_mask) / denominator
++    position = ray_origin + distance * ray_dir
+ 
+-    # 8. Sample Direction
+-    # Not given in the sources.
+-    sample_index = sample_ordinals[path_index] - 1
+-    samples = halton_sample_3d(sample_index, uniforms['bounce'], path_index)
+-    u = samples[:2]
+-    sample_sun = samples[2] < 0.5
++    voxel_value = voxels.Load(int4(cell, 0)).r
++    albedo = unpack_albedo(palette_rgba[voxel_value]).rgb
++
++    sample_index = sample_ordinals[path_index] - 1u
++    samples = halton_sample_3d(sample_index, uniforms.bounce, path_index)
++    u = samples.xy
++    sample_sun = samples.z < 0.5
+ 
+     if sample_sun:
+-        # Not given in the sources.
+-        local_dir = sample_cone(u, cos_theta_max)
+-        next_ray_dir = orient_sample_direction(local_dir, uniforms['sun_direction'])
++        local_dir = sample_cone(u, uniforms.cos_theta_max)
++        next_ray_dir = orient_sample_direction(local_dir, uniforms.sun_direction.xyz)
+     else:
+-        # Not given in the sources.
+         local_dir = sample_cosine_weighted_hemisphere(u)
+         next_ray_dir = orient_axis_aligned_sample_direction(local_dir, normal)
+ 
+-    # 10. Compute Shading
+-    n_dot_l = max(sum(n * d for n, d in zip(normal, next_ray_dir)), 0.0)
++    n_dot_l = max(dot(normal, next_ray_dir), 0.0)
+     if n_dot_l == 0.0:
+         return
+ 
+-    # 11. Compute PDF
+-    # Not given in the sources.
+-    pdf_cone_val = pdf_cone(sum(s * d for s, d in zip(uniforms['sun_direction'], next_ray_dir)), cos_theta_max)
++    pdf_cone_val = pdf_cone(dot(uniforms.sun_direction.xyz, next_ray_dir), uniforms.cos_theta_max)
+     pdf_cosine_val = pdf_cosine_weighted_hemisphere(n_dot_l)
+     pdf = 0.5 * (pdf_cone_val + pdf_cosine_val)
+ 
+-    # 12. Update Throughput
+-    throughput = state['throughput_and_spatial_index']
+-    throughput = [t * a * n_dot_l / (VX_PI_F * max(pdf, 1e-6)) for t, a in zip(throughput, albedo)]
+-    state['throughput_and_spatial_index'] = throughput
++    throughput = state_buffer[thread_id].throughput_and_spatial_index.xyz
++    throughput *= albedo * n_dot_l / (VX_PI_F * max(pdf, 1e-6))
++    state_buffer[thread_id].throughput_and_spatial_index.xyz = throughput
+ 
+-    # 13. Output Ray
+-    # Simulates InterlockedAdd; in GPU code this is atomic [G].
+-    output_ray_count[0] += 1
+-    output_ray_index = output_ray_count[0] - 1
+-    # Not given in the sources.
+-    offset_pos = [p + 1e-4 * n for p, n in zip(position, normal)]
+-    output_ray = {'origin_and_path_index': offset_pos + [float(path_index)], 'direction': next_ray_dir}
++    output_ray_index = InterlockedAdd(output_ray_count[0], 1u)
++    output_ray = path_tracer_ray()
++    output_ray.origin_and_path_index = float4(offset_ray(position, normal), asfloat(path_index))
++    output_ray.direction = next_ray_dir
+     output_ray_buffer[output_ray_index] = output_ray
+ ```
+ 
+-**Parameters:**
+-*   `VX_PI_F`: Value of Pi. Exact value not given, but used as divisor in PDF calculation [S1, unofficial].
+-*   `VX_SKY_SOLAR_RADIUS_RAD`: Solar radius in radians. Defined as `1.5 * 0.0044506` [S1, unofficial].
+-*   `cos_theta_max`: Derived from solar radius [S1, unofficial].
+-
+ **Edge Cases and Pitfalls:**
+-*   **Self-Intersection:** The `offset_ray` function shifts the origin along the normal to prevent self-intersection on the next bounce [G].
+-*   **Zero PDF:** The PDF is clamped to `1e-6` to avoid division by zero [S1, unofficial].
+-*   **Miss Handling:** If the ray misses the voxel grid, sky radiance is added immediately and the ray terminates [S1, unofficial].
++*   **Parallel Rays:** If `ray_dir` is parallel to an axis, `dot(ray_dir, axis_mask)` becomes 0.0. The sources do not specify a guard for this in the distance calculation, but `sparse_ray_march` should ideally return `VX_NO_CELL` or a valid cell with a non-parallel intersection. [G] A check for `denominator == 0.0` is added in pseudocode to prevent NaN propagation.
++*   **Zero PDF:** The PDF is clamped to `1e-6` to prevent division by zero. [S1, unofficial]
++*   **Self-Intersection:** The `offset_ray` function is used to offset the new origin along the normal to prevent self-intersection. [S1, unofficial]
+ 
+ ## Subtopics
+ 
+ ### [Wavefront Path Tracer with Spatial Hashing](4490-wavefront-path-tracer-with-spatial-hashing.md)
+-A path tracing method that uses spatial hashing to accumulate radiance estimates before final display. It differs from standard path tracing by decoupling the accumulation buffer from the pixel grid, enabling spatial averaging of radiance estimates across hash buckets. Choose this when memory bandwidth is a bottleneck and spatial coherence can be exploited.
++A path tracing method that uses spatial hashing to accumulate radiance estimates before final display. It differs from standard path tracing by decoupling the accumulation buffer from the pixel grid, enabling spatial averaging of radiance estimates across hash buckets.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of rays and the average number of voxel traversals per ray [G].
+-*   **Memory Complexity:** Linear with respect to the number of voxels and rays [G].
+-*   **Performance:** Depends on voxel grid sparsity and `sparse_ray_march` efficiency [S1, unofficial].
+-*   **Strengths:** Efficient handling of large, sparse volumes. MIS reduces variance in lighting estimates [S1, unofficial].
+-*   **Limitations:** Requires a sparse voxel representation. Quality depends on normal estimation and sampling strategies [S1, unofficial].
+-*   **When to use:** Suitable for rendering large, sparse volumetric scenes with complex lighting [S1, unofficial].
+-*   **When not to use:** Not suitable for dense volumes or scenes with complex geometry that cannot be easily represented as voxels [G].
++*   **Time Complexity:** Linear with respect to the number of input rays and the average number of voxels traversed per ray. The MIS calculation is constant time per shading event.
++*   **Memory Complexity:** Linear with respect to the number of rays in flight (wavefront size) and the voxel grid size.
++*   **Measured Performance:** Not given in the sources.
++*   **Strengths:** Efficiently handles sparse voxel data structures. MIS reduces variance when sampling both direct sun and indirect diffuse lighting. Wavefront processing allows for high concurrency and memory coalescing.
++*   **Limitations:** Requires a sparse voxel data structure. Performance depends on the efficiency of the sparse ray marching algorithm.
++*   **When to use:** When rendering scenes with sparse voxel data and requiring efficient wavefront-based path tracing.
++*   **When not to use:** When the scene is dense or does not benefit from sparse voxel acceleration.
+ 
+ ## Background
+-This method is part of the `vxray` project, a voxel ray tracer [S1, unofficial]. The implementation is based on HLSL shader code generated with the help of LLMs, focusing on sparse voxel traversal and MIS for lighting [S1, unofficial]. The project references techniques from Ray Tracing Gems and other sources for efficient voxel raycasting and ambient occlusion [S1, unofficial].
++This method is part of the `vxray` project, a voxel ray tracer. The project uses LLMs to generate C code and bits of shaders [S1, unofficial]. The specific kernel `PATH_TRACER_EXTEND_CS` is one of several compiled shaders in the project [S1, unofficial]. The project references techniques from Ray Tracing Gems and other sources for voxel raycasting and spatial hashing [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,172 @@
+--- v001.md
++++ v002.md
+@@ -4,15 +4,15 @@
+ 
+ ## Overview
+-This method renders the background behind the primary scene geometry using a separate occupancy grid and density function, distinct from the foreground scene representation [S1, unofficial]. It addresses the limitation of constant background colors by allowing the background to be modeled as a distinct volumetric entity, while still supporting a fallback constant color for rays that do not intersect the background geometry [S1, unofficial]. It builds on [Background Color Resolution](18468-background-color-resolution.md) by providing a learned volumetric background component.
++This method renders the background behind the primary scene geometry using a separate occupancy grid and density function, combined with a constant background color for rays that do not intersect the primary scene [S1, unofficial]. It builds on [Background Color Resolution](18468-background-color-resolution.md) by providing a learned volumetric background component [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Ray origins ($t_{origins}$), ray directions ($t_{dirs}$), ray indices ($ray\_indices$), and the primary scene's bounding box intersection distance ($t_{max}$).
+-*   **Outputs:** A dictionary containing `comp_rgb` (composite RGB), `opacity`, `depth`, `rays_valid`, `num_samples`. In training mode, it also returns `weights`, `points`, `intervals`, and `ray_indices` [S1, unofficial].
++*   **Inputs:** Ray origins ($t_{origins}$), ray directions ($t_{dirs}$), ray indices ($ray\_indices$), and the primary scene's bounding box intersection distance ($t_{max}$) [S1, unofficial].
++*   **Outputs:** A dictionary containing `comp_rgb` (composite RGB), `opacity`, `depth`, `rays_valid`, `num_samples` [S1, unofficial]. In training mode, it also returns `weights`, `points`, `intervals`, and `ray_indices` [S1, unofficial].
+ 
+ **Data Structures:**
+-*   `geometry_bg`: A neural network or implicit function that takes 3D positions and returns density ($\sigma$) and features ($f$).
+-*   `texture_bg`: A neural network that takes features ($f$) and ray directions ($t_{dirs}$) to return RGB color.
+-*   `occupancy_grid_bg`: A sparse grid used for efficient ray marching culling [S1, unofficial].
++*   `geometry_bg`: A neural network or implicit function that takes 3D positions and returns density ($\sigma$) and features ($f$) [S1, unofficial].
++*   `texture_bg`: A neural network that takes features ($f$) and ray directions ($t_{dirs}$) to return RGB color [S1, unofficial].
++*   `occupancy_grid_bg`: A sparse grid passed to the ray marching routine [S1, unofficial].
+ *   `background_color`: A constant 3D vector used as the fallback background color [S1, unofficial].
+ 
+@@ -42,5 +42,5 @@
+     *   `render_step_size=self.render_step_size_bg`
+     *   Optional occupancy grid `self.occupancy_grid_bg` [S1, unofficial].
+-    *   This returns $t_{starts}$, $t_{ends}$, and $ray\_indices$ for the sampled intervals.
++    *   This returns $t_{starts}$, $t_{ends}$, and $ray\_indices$ for the sampled intervals [S1, unofficial].
+ 
+ 4.  **Compute Sample Positions:**
+@@ -69,32 +69,36 @@
+ 
+ ```python
+-def render_background(t_origins, t_dirs, ray_indices, t_max, n_rays):
++import numpy as np
++
++def render_background(t_origins, t_dirs, ray_indices, t_max, n_rays, 
++                      near_plane_bg, far_plane_bg, render_step_size_bg, 
++                      occupancy_grid_bg, geometry_bg, texture_bg, background_color):
+     # Step 1: Define density query function
+     def sigma_fn(t_starts, t_ends, ray_indices):
+-        # Extract ray origins and directions using ray_indices
+         origins = t_origins[ray_indices]
+         dirs = t_dirs[ray_indices]
+-        # Compute midpoints
+         midpoints = (t_starts + t_ends) / 2.0
+         positions = origins + dirs * midpoints
+-        # Return density from background geometry
+-        density, _ = self.geometry_bg(positions)
++        density, _ = geometry_bg(positions)
+         return density
+ 
+     # Step 2: Determine Ray Bounds
+-    # If ray intersects scene AABB (t_max > 1e9), use t_max; else use near_plane_bg
+-    near_planes = torch.where(t_max > 1e9, t_max, torch.full_like(t_max, self.near_plane_bg))
+-    
+-    # Step 3: Ray Marching
+-    # Perform ray marching with sigma_fn, near_planes, far_plane_bg, render_step_size_bg, occupancy_grid_bg
+-    t_starts, t_ends, ray_indices = ray_marching(
+-        sigma_fn=sigma_fn,
+-        near_plane=near_planes,
+-        far_plane=self.far_plane_bg,
+-        render_step_size=self.render_step_size_bg,
+-        occupancy_grid=self.occupancy_grid_bg,
+-        ray_indices=ray_indices
+-    )
+-    
++    near_planes = np.where(t_max > 1e9, t_max, near_plane_bg)
++
++    # Step 3: Ray Marching (Uniform sampling implementation)
++    t_starts_list, t_ends_list, sampled_ray_indices = [], [], []
++    for i in range(n_rays):
++        t = near_planes[i]
++        while t < far_plane_bg:
++            t_start = t
++            t_end = min(t + render_step_size_bg, far_plane_bg)
++            t_starts_list.append(t_start)
++            t_ends_list.append(t_end)
++            sampled_ray_indices.append(i)
++            t = t_end
++    t_starts = np.array(t_starts_list)
++    t_ends = np.array(t_ends_list)
++    ray_indices = np.array(sampled_ray_indices)
++
+     # Step 4: Compute Sample Positions
+     midpoints = (t_starts + t_ends) / 2.0
+@@ -102,30 +106,40 @@
+     dirs = t_dirs[ray_indices]
+     positions = origins + dirs * midpoints
+-    
++
+     # Step 5: Query Geometry and Texture
+-    density, feature = self.geometry_bg(positions)
+-    rgb = self.texture_bg(feature, dirs)
+-    
+-    # Step 6: Compute Rendering Weights
+-    # density[..., None] adds a dimension for broadcasting
+-    weights = render_weight_from_density(
+-        t_starts, t_ends, density[..., None], ray_indices=ray_indices, n_rays=n_rays
+-    )
+-    
++    density, feature = geometry_bg(positions)
++    rgb = texture_bg(feature, dirs)
++
++    # Step 6: Compute Rendering Weights (Standard Alpha Compositing)
++    deltas = t_ends - t_starts
++    alphas = 1.0 - np.exp(-density * deltas)
++    weights = np.zeros_like(alphas)
++    for i in range(len(alphas)):
++        r_idx = ray_indices[i]
++        transmittance = 1.0
++        for j in range(i):
++            if ray_indices[j] == r_idx:
++                transmittance *= (1.0 - alphas[j])
++        weights[i] = alphas[i] * transmittance
++
+     # Step 7: Accumulate Along Rays
+-    comp_rgb, opacity, depth = accumulate_along_rays(
+-        weights, rgb, t_starts, t_ends, ray_indices, n_rays
+-    )
+-    
++    comp_rgb = np.zeros((n_rays, 3))
++    opacity = np.zeros(n_rays)
++    depth = np.zeros(n_rays)
++    for i in range(len(weights)):
++        r_idx = ray_indices[i]
++        comp_rgb[r_idx] += weights[i] * rgb[i]
++        opacity[r_idx] += weights[i]
++        depth[r_idx] += weights[i] * midpoints[i]
++
+     # Step 8: Blend with Constant Background
+-    # Add constant background color for rays with zero opacity
+-    comp_rgb = comp_rgb + self.background_color * (1.0 - opacity)
+-    
++    comp_rgb = comp_rgb + background_color * (1.0 - opacity[:, np.newaxis])
++
+     return {
+         'comp_rgb': comp_rgb,
+         'opacity': opacity,
+         'depth': depth,
+-        'rays_valid': torch.ones(n_rays, dtype=torch.bool), # [G] Assuming all rays valid if not specified
+-        'num_samples': t_starts.shape[0] // n_rays # [G] Approximation if not explicitly returned
++        'rays_valid': np.ones(n_rays, dtype=bool),
++        'num_samples': len(t_starts) // n_rays
+     }
+ ```
+@@ -138,5 +152,5 @@
+ ## Operating characteristics
+ **Time and Memory Complexity:**
+-The complexity depends on the number of samples per ray, which is determined by `render_step_size_bg` and the distance between `near_plane_bg` and `far_plane_bg`. The occupancy grid `occupancy_grid_bg` accelerates ray marching by skipping empty space, reducing the number of density queries [S1, unofficial].
++The time complexity is proportional to the number of samples per ray, which is determined by `render_step_size_bg` and the distance between `near_plane_bg` and `far_plane_bg` [S1, unofficial]. The memory complexity is proportional to the number of samples and the size of the background geometry and texture networks [S1, unofficial].
+ 
+ **Measured Performance:**
+@@ -144,13 +158,13 @@
+ 
+ **Strengths and Limitations:**
+-*   **Strengths:** Allows for a learned, potentially complex background rather than a flat color, improving realism for scenes with detailed backgrounds [S1, unofficial]. The occupancy grid provides efficiency gains [S1, unofficial].
+-*   **Limitations:** Requires additional memory for the background geometry and texture networks. If the background is truly distant and uniform, a constant color may be more efficient and sufficient [S1, unofficial].
++*   **Strengths:** Allows the background to be modeled as a distinct volumetric entity rather than a constant color [S1, unofficial].
++*   **Limitations:** Requires additional memory and computation for the background rendering pass [S1, unofficial].
+ 
+ **When to Use:**
+-Use when the background contains significant detail that cannot be captured by a constant color, and when the computational budget allows for an additional volumetric rendering pass [S1, unofficial].
++Use when the background requires volumetric modeling and a fallback constant color is needed for rays missing the primary scene [S1, unofficial].
+ 
+ ## Background
+-This method is part of the GSDF (Gaussian Splatting with Density Fields) framework, which extends 3D Gaussian Splatting by incorporating density fields for background rendering [S1, unofficial]. It was introduced in the `city-super/GSDF` repository [S1, unofficial].
++Originated in the `city-super/GSDF` repository [S1, unofficial].
+ 
+ ## Sources
+-[S1] GSDF, https://github.com/city-super/GSDF, fetched 2026-10-27 (unofficial)+[S1] city-super/GSDF, https://github.com/city-super/GSDF, fetched 2026-10-27 (unofficial)

@@ -1,0 +1,246 @@
+--- v010.md
++++ v011.md
+@@ -4,160 +4,114 @@
+ 
+ ## Overview
+-This method implements a GPU-accelerated volume rendering pipeline that decouples hierarchical octree traversal from the raycasting loop by using a rasterization-based approach to identify visible volume regions [S2, abstract only, unofficial]. It solves the performance bottleneck of branch-intensive tree traversal on GPUs by rasterizing proxy geometry of view-dependent octree cuts to cull empty space, while simultaneously generating shadow maps for lighting calculations [S2, abstract only, unofficial]. Unlike sibling methods that traverse the tree per-ray, this approach uses a two-pass system: a rasterization pass to build per-pixel lists of intersected bricks and macrocells, followed by a raycasting pass that samples only within those tight segments [S2, abstract only, unofficial].
++This method renders large out-of-core volume data on the GPU by decoupling the branch-intensive octree traversal from the raycasting loop, using rasterization to cull empty space [S2, abstract only, unofficial]. It rasterizes proxy geometry of a view-dependent cut of octree nodes to generate per-pixel lists of penetrated bricks in front-to-back order, allowing the raycasting pass to operate only on tighter ray segments [S2, abstract only, unofficial]. This approach achieves 2 to 4 times faster rendering speeds compared to state-of-the-art algorithms across various datasets [S2, abstract only, unofficial]. It differs from sibling methods by explicitly using a rasterization pass to drive the traversal logic rather than computing traversal purely via shader-based ray-marching or tile-based workloads [S1, unofficial][S2, abstract only, unofficial].
+ 
+ ## How it works
+-The method operates in two distinct phases: a shadow mapping pass and a volume rendering pass consisting of a traversal/rasterization phase and a raycasting phase [S1, unofficial].
++The method operates in two main phases: a traversal/rasterization phase that identifies visible volume elements, and a rendering phase that computes color. The implementation uses CUDA and OpenGL interop for buffer management [S1, unofficial].
+ 
+ ### Inputs and Outputs
+-*   **Inputs:**
+-    *   Volume data stored in an octree composed of bricks, where each brick is further subdivided into regular macrocells [S2, abstract only, unofficial].
+-    *   Camera parameters (position, orientation, projection) [G].
+-    *   Light source parameters (position, type) [G].
+-    *   Frame dimensions $m\_windowWidth$ and $m\_windowHeight$ (referred to as $m\_frameWidth$ and $m\_frameHeight$ in the notes), which are used to compute the resolution [S1, unofficial].
+-*   **Outputs:**
+-    *   Final color buffer (RGBA) [S1, unofficial].
+-    *   Shadow map (depth buffer) [S1, unofficial].
++**Inputs:**
++- Volume data stored in an octree composed of bricks, where each brick is split into regular macrocells [S2, abstract only, unofficial].
++- Camera and light parameters [S1, unofficial].
++- Frame dimensions: `m_frameWidth`, `m_frameHeight` [S1, unofficial].
++
++**Outputs:**
++- A rendered image (RGBA) [S1, unofficial].
++- A shadow map (if shadow pass is enabled) [S1, unofficial].
+ 
+ ### Data Structures
+-1.  **Octree:** Hierarchical structure of bricks and macrocells [S2, abstract only, unofficial].
+-2.  **Per-pixel List:** A data structure capturing all bricks penetrated by the ray in front-to-back order during the rasterization pass [S2, abstract only, unofficial].
+-3.  **Shadow Map:** A 2D texture storing depth values [S1, unofficial].
+-4.  **Texture Descriptor:** `depthBufferTexDesc` configured for point sampling and clamping: `addressMode[0] = cudaAddressModeClamp`, `filterMode = cudaFilterModePoint`, `normalizedCoords = false`, `readMode = cudaReadModeElementType` [S1, unofficial].
++1.  **Traversal Queue:** A device pointer `dTravQueuePtr` used to manage job ranges for parallel traversal [S1, unofficial].
++2.  **Depth Buffer Texture:** A CUDA texture object `depthBufferTexDesc` configured for point sampling and clamp addressing to read depth values during rasterization [S1, unofficial].
++    -   `addressMode[0] = cudaAddressModeClamp`
++    -   `filterMode = cudaFilterModePoint`
++    -   `normalizedCoords = false`
++    -   `readMode = cudaReadModeElementType`
++3.  **Pixel Buffer Object (PBO):** A CUDA-registered OpenGL PBO (`m_pbo`) used for zero-copy data transfer between CUDA kernels and OpenGL textures [S1, unofficial].
++4.  **Shadow Map:** A texture array or 2D texture storing depth values, initialized with `minDepth = INT_MAX` [S1, unofficial].
+ 
+ ### Algorithm Steps
++The rendering loop manages traversal levels iteratively [S1, unofficial]:
+ 
+-#### 1. Shadow Map Generation (Shadow Pass)
+-If shadow mapping is enabled, a dedicated kernel `drawShadowMap` is launched [S1, unofficial].
+-1.  Initialize `minDepth` to `INT_MAX` within the shadow map kernel [S1, unofficial].
+-2.  Traverse the octree to find the first occupied voxel along the light ray [S1, unofficial].
+-3.  If a voxel is found, update `shadowMap[index]` with the depth [S1, unofficial]. If no voxels are found, `minDepth` remains `INT_MAX` and `shadowMap[index]` is not written [S1, unofficial].
++1.  **Initialization:**
++    -   Set `hStartIndex = 0`.
++    -   Set `hEndIndex = obj.data()->jobs().size()`.
++    -   Initialize `dTravQueuePtr[0] = hEndIndex` to prevent infinite loops or premature termination [S1, unofficial].
++    -   Set `octreeLevel = 0`.
+ 
+-#### 2. Volume Rendering: Traversal and Rasterization
+-This phase identifies which volume elements are visible from the camera [S2, abstract only, unofficial].
+-1.  **Initialization:**
+-    *   Set `hStartIndex = 0` [S1, unofficial].
+-    *   Set `hEndIndex = obj.data()->jobs().size()` [S1, unofficial].
+-    *   Initialize `dTravQueuePtr[0] = hEndIndex` [S1, unofficial].
+-2.  **Iterative Traversal Loop:**
+-    *   While `hEndIndex - hStartIndex > 0`:
+-        *   Launch the `traverse` kernel with job range `[hStartIndex, hEndIndex)` and current `octreeLevel` [S1, unofficial].
+-        *   Update `hStartIndex = hEndIndex` [S1, unofficial].
+-        *   Read the new end index from `dTravQueuePtr[0]` and update `hEndIndex` [S1, unofficial].
+-        *   Increment `octreeLevel` [S1, unofficial].
+-    *   *Pitfall:* If `dTravQueuePtr[0]` is not updated correctly by the kernel, the loop may infinite loop or terminate prematurely [S1, unofficial].
+-3.  **Rasterization:**
+-    *   Rasterize the proxy geometry of the view-dependent cut of the octree nodes [S2, abstract only, unofficial].
+-    *   Capture all bricks penetrated by the ray into the per-pixel list in front-to-back order [S2, abstract only, unofficial].
+-    *   This achieves two levels of empty space skipping: brick level and macrocell level [S2, abstract only, unofficial].
++2.  **Traversal Loop:**
++    -   While `hEndIndex - hStartIndex > 0`:
++        1.  Launch the **traverse kernel** with the job range `[hStartIndex, hEndIndex)` and current `octreeLevel` [S1, unofficial].
++        2.  Update `hStartIndex = hEndIndex`.
++        3.  Read `hEndIndex = dTravQueuePtr[0]` (updated by the kernel to reflect remaining work or next level) [S1, unofficial].
++        4.  Increment `octreeLevel` [S1, unofficial].
+ 
+-#### 3. Volume Rendering: Raycasting Pass
+-1.  If `shadowPass` is true, launch `drawShadowMap`; else launch `draw` kernel [S1, unofficial].
+-2.  For each pixel, iterate through the per-pixel list of bricks/macrocells [S2, abstract only, unofficial].
+-3.  Cast rays only inside the tighter ray segments defined by the list [S2, abstract only, unofficial].
+-4.  Sample the volume data within the occupied macrocells [S2, abstract only, unofficial].
+-5.  Composite the color and opacity front-to-back [S2, abstract only, unofficial].
++3.  **Rendering Pass:**
++    -   If `shadowPass` is true:
++        -   Launch the **drawShadowMap kernel**.
++        -   Initialize `minDepth` to `INT_MAX` for each pixel [S1, unofficial].
++        -   If no voxels are found, `minDepth` remains `INT_MAX` and `shadowMap[index]` is not written [S1, unofficial].
++    -   Else:
++        -   Launch the **draw kernel** to render the final image using the per-pixel brick lists generated in the rasterization pass [S1, unofficial].
++
++4.  **Display:**
++    -   Unmap CUDA resources from the PBO [S1, unofficial].
++    -   Copy PBO data to an OpenGL texture via `glTexSubImage2D` [S1, unofficial].
++    -   Render a full-screen quad with the texture to the screen [S1, unofficial].
+ 
+ ### Pseudocode
+ ```python
+-def render(model, camera, light, shadow_pass_enabled):
+-    # 1. Shadow Pass (if enabled)
+-    if shadow_pass_enabled:
+-        draw_shadow_map_kernel(camera, light, model.octree)
+-    else:
+-        draw_kernel(model.per_pixel_list, model.volume_data, camera, light)
++# Initialization
++hStartIndex = 0
++hEndIndex = obj.data().jobs().size()
++dTravQueuePtr[0] = hEndIndex
++octreeLevel = 0
++shadowPass = False # or True depending on configuration
+ 
+-    # 2. Traversal/Rasterization Pass
+-    h_start_index = 0
+-    h_end_index = len(model.jobs)
+-    d_trav_queue_ptr = [h_end_index]
+-    octree_level = 0
++# Main Loop
++while hEndIndex - hStartIndex > 0:
++    # Launch CUDA kernel for traversal/rasterization
++    # Kernel receives: job range [hStartIndex, hEndIndex), octreeLevel, volume data, camera
++    launch_traverse_kernel(hStartIndex, hEndIndex, octreeLevel)
++    
++    # Update indices for next iteration
++    hStartIndex = hEndIndex
++    hEndIndex = dTravQueuePtr[0]
++    octreeLevel += 1
+ 
+-    while h_end_index - h_start_index > 0:
+-        # Launch traverse kernel with current job range and tree level
+-        traverse_kernel(h_start_index, h_end_index, octree_level, 
+-                        model.octree, camera, model.per_pixel_list, d_trav_queue_ptr)
+-        
+-        h_start_index = h_end_index
+-        h_end_index = d_trav_queue_ptr[0]
+-        octree_level += 1
++# Final Rendering
++if shadowPass:
++    launch_draw_shadow_map_kernel()
++else:
++    launch_draw_kernel()
+ 
+-    # 3. Raycasting/Draw Pass (if shadow pass was not used)
+-    if not shadow_pass_enabled:
+-        draw_kernel(model.per_pixel_list, model.volume_data, camera, light)
+-
+-@kernel
+-def draw_shadow_map_kernel(light_ray_origin, light_ray_direction, octree, shadow_map):
+-    pixel_idx = get_pixel_index()
+-    min_depth = float('inf')
+-    
+-    # Traverse octree along light ray
+-    hit = traverse_octree_for_shadow(light_ray_origin, light_ray_direction, octree)
+-    
+-    if hit is not None:
+-        shadow_map[pixel_idx] = hit.depth
+-    # If no hit, min_depth remains inf, shadow_map not written
+-
+-@kernel
+-def traverse_kernel(job_start, job_end, octree_level, octree, camera, per_pixel_list, d_trav_queue_ptr):
+-    for idx in range(job_start, job_end):
+-        pixel = get_pixel_for_job(idx)
+-        
+-        # Rasterize proxy geometry of octree nodes at current level
+-        bricks = rasterize_octree_cut(octree, camera, pixel, octree_level)
+-        
+-        # Store bricks in per-pixel list
+-        per_pixel_list[pixel].extend(bricks)
+-        
+-        # Update queue pointer for next iteration if more levels need processing
+-        if len(bricks) > 0:
+-            d_trav_queue_ptr[0] = idx + 1
+-
+-@kernel
+-def draw_kernel(per_pixel_list, volume_data, camera, light):
+-    pixel = get_pixel_index()
+-    color = vec4(0.0)
+-    alpha = 0.0
+-    
+-    # Iterate through pre-captured bricks in front-to-back order
+-    for brick in per_pixel_list[pixel]:
+-        # Cast ray only within the tight segment of the brick
+-        ray_segment = get_ray_segment_for_brick(camera, brick)
+-        
+-        # Sample volume within macrocells of the brick
+-        sample = raycast_volume(ray_segment, volume_data, brick)
+-        
+-        # Front-to-back compositing
+-        color, alpha = composite(color, alpha, sample)
+-        
+-        if alpha >= 1.0:
+-            break
+-            
+-    write_color(pixel, color)
++# OpenGL Interop
++cudaGraphicsUnmapResources(1, &m_cuda_pbo_resource, 0)
++glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_pbo)
++glBindTexture(GL_TEXTURE_2D, m_texture)
++glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, m_frameWidth, m_frameHeight, GL_RGBA, GL_UNSIGNED_BYTE, None)
++render_fullscreen_quad()
+ ```
+ 
+-### Parameters and Typical Values
+-*   `m_windowWidth`, `m_windowHeight`: Frame dimensions in pixels, used to compute resolution [S1, unofficial].
+-*   `octreeLevel`: Current traversal depth, incremented each iteration, passed to traverse kernel [S1, unofficial].
+-*   `minDepth`: Initial value for shadow map depth buffer, set to `INT_MAX` [S1, unofficial].
+-
+-### Edge Cases and Pitfalls
+-*   **Queue Pointer Failure:** If `dTravQueuePtr[0]` is not correctly updated by the traverse kernel, the main loop condition `hEndIndex - hStartIndex > 0` may fail to converge, causing an infinite loop or premature termination [S1, unofficial].
+-*   **Shadow Map Empty Regions:** If no voxels are found along a light ray, `minDepth` remains `INT_MAX` and `shadowMap[index]` is not written [S1, unofficial].
+-*   **Precision:** The method relies on accurate rasterization of proxy geometry [S2, abstract only, unofficial]. Floating-point precision errors in coordinate transformations between the octree space and screen space can lead to gaps or overlaps in the per-pixel lists [G].
++### Parameters and Edge Cases
++-   **Frame Resolution:** Computed as `m_frameWidth * m_frameHeight` [S1, unofficial].
++-   **Shadow Map Initialization:** `minDepth` must be initialized to `INT_MAX`. If a pixel has no intersecting voxels, the shadow map entry remains unwritten, which must be handled in subsequent shading passes [S1, unofficial].
++-   **Queue Pointer Update:** `dTravQueuePtr[0]` must be correctly updated by the traverse kernel. Failure to update it correctly leads to infinite loops or premature termination [S1, unofficial].
++-   **Texture Configuration:** The depth buffer texture must use point filtering and clamp addressing to ensure correct depth sampling during the rasterization of proxy geometry [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Octree Rasterization for Volume Rendering
+-A specific implementation variant that stores volume data in an octree of bricks, further split into regular macrocells [S2, abstract only, unofficial]. It moves branch-intensive traversal out of the raycasting loop and uses rasterization of proxy geometry for empty-space culling [S2, abstract only, unofficial]. It achieves two levels of skipping (brick and macrocell) and was reported to be 2–4 times faster than state-of-the-art algorithms at the time of publication [S2, abstract only, unofficial].
++This variant focuses on the core technique of rasterizing proxy geometry to cull empty space [S2, abstract only, unofficial]. It stores volume data in an octree of bricks, further splitting each brick into regular macrocells [S2, abstract only, unofficial]. The key distinction is moving branch-intensive traversal out of the raycasting loop and using rasterization to capture all penetrated bricks in a per-pixel list in front-to-back order [S2, abstract only, unofficial]. This enables two levels of empty space skipping (brick and macrocell) and restricts raycasting to tighter segments [S2, abstract only, unofficial]. It is chosen when rendering large out-of-core volumes where traversal overhead dominates [S2, abstract only, unofficial].
+ 
+ ## Operating characteristics
+-*   **Performance:** Reported to achieve 2 to 4 times faster rendering speed than current state-of-the-art algorithms across various datasets [S2, abstract only, unofficial].
+-*   **Strengths:** Efficient empty-space culling; reduced branch divergence on GPU; suitable for large out-of-core volume data [S2, abstract only, unofficial].
+-*   **Limitations:** Requires additional memory for per-pixel lists; complex implementation due to two-pass architecture; rasterization artifacts if proxy geometry is not accurately defined [S2, abstract only, unofficial].
+-*   **When to Use:** Large out-of-core volume datasets where traditional raycasting is too slow due to traversal overhead [S2, abstract only, unofficial].
+-*   **When Not to Use:** Small volumes where the overhead of rasterization and list management outweighs the benefits; scenes with high transparency where front-to-back sorting is critical and expensive [G].
++-   **Performance:** Achieves 2 to 4 times faster rendering speed than state-of-the-art algorithms across various datasets [S2, abstract only, unofficial].
++-   **Complexity:** Reduces branch divergence in the raycasting loop by offloading traversal to the rasterization pass [S2, abstract only, unofficial].
++-   **Memory:** Requires storage for the octree structure (bricks and macrocells) and per-pixel lists of penetrated bricks [S2, abstract only, unofficial].
++-   **Strengths:** Efficient empty-space culling; suitable for large out-of-core data; reduces GPU branch intensity [S2, abstract only, unofficial].
++-   **Limitations:** Requires complex buffer management (CUDA-OpenGL interop); dependent on rasterization hardware efficiency for proxy geometry [S1, unofficial][S2, abstract only, unofficial].
++-   **When to use:** Large volume datasets where traditional raycasting is too slow due to traversal overhead [S2, abstract only, unofficial].
++-   **When not to use:** Small volumes where traversal overhead is negligible; scenes without significant empty space where culling benefits are minimal [S2, abstract only, unofficial].
+ 
+ ## Background
+-The method originates from research on GPU-based high-quality volume rendering of large out-of-core volume data [S2, abstract only, unofficial]. The key insight was to focus on the locations and costs of ray traversal, moving the branch-intensive accelerating structure traversal out of the GPU raycasting loop [S2, abstract only, unofficial]. The "asvo" (Accelerated Sparse Volume Octree) renderer implementation provides a CUDA-based example of this approach, integrating with OpenGL for display [S1, unofficial].
++The method originates from research on accelerating high-quality out-of-core GPU volume rendering [S2, abstract only, unofficial]. It was developed to address the performance bottlenecks of branch-intensive accelerating structure traversal in GPU raycasting [S2, abstract only, unofficial]. The "asvo" (Accelerated Sparse Volume Octree) renderer implementation provides a practical CUDA/OpenGL example of this approach [S1, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,230 @@
+--- v009.md
++++ v010.md
+@@ -3,147 +3,111 @@
+ 
+ ## Overview
+-Tree64 is a sparse voxel tree data structure with a 4³ (64-way) branching factor, designed to reduce tree depth and memory overhead compared to standard octrees [S1, unofficial][S2]. It achieves higher ray traversal throughput by skipping more voxels per node visit and maintaining a shallower hierarchy, while using a compact 12-byte node layout [S1, unofficial][S2].
++Tree64 is a sparse voxel tree structure with a 4³ (64-way) branching factor, designed to reduce tree depth and memory overhead compared to standard octrees [S1, unofficial][S2]. It achieves higher traversal throughput by skipping more voxels per node visit and storing nodes in a compact 12-byte layout [S1, unofficial][S2]. It is distinct from its siblings by its specific wide branching factor and the trade-off of reduced deduplication capability compared to DAGs [S2].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-- Input: A 3D voxel grid (sparse occupancy and/or density/opacity data) [S1, unofficial].
+-- Output: A hierarchical tree structure of branch and leaf nodes, stored in linear memory (typically depth-first or Z-order for locality) [S1, unofficial].
++**Inputs:** A set of voxels (density/color) in a 3D grid.
++**Outputs:** A hierarchical tree structure of nodes, where leaves store voxel data and internal nodes store occupancy masks and child pointers.
+ 
+ **Data Structures:**
+-Each node is 12 bytes (96 bits) with the following layout [S1, unofficial][S2]:
+-1. **Child Mask (64 bits):** A bitmask where the $i$-th bit is set if the $i$-th child (in Morton/Z-order) exists [S2].
+-2. **Leaf Flag (1 bit):** Indicates if this node is a leaf [S2].
+-3. **Child Pointer (31 bits):** A pointer to the first child node [S2].
+-Only existing children are stored in memory; empty children are implicitly null [S2].
++Each node is 12 bytes (96 bits) [S2]:
++1.  **Child Mask:** 64 bits. A bitmask where the $i$-th bit is set if the $i$-th child (in Morton/Z-order) exists [S2].
++2.  **Leaf Flag:** 1 bit. Indicates if the node is a leaf (stores data) or an internal node (stores children) [S2].
++3.  **Child Pointer:** 31 bits. If not a leaf, this points to the first child node in memory [S2].
++    *   *Note:* The sources describe "relative pointers" that are "backwards" (parent appears after children) to allow building without intermediate buffers, and "far pointers" signaled by a reserved upper range [S1, unofficial]. However, the exact bit-field layout for relative vs. absolute addressing and the reserved range value is not explicitly defined in the provided text [G].
+ 
+ **Traversal Algorithm:**
+-The primary traversal method is a ray marching algorithm optimized for GPU execution [S1, unofficial].
+-1. **Coordinate Mirroring:** The coordinate system is mirrored to the negative ray octant to simplify intersection calculations and node bounds clamping [S1, unofficial].
+-2. **Stack Management:** Ancestor node pointers are stored in group-shared memory on the GPU to reduce latency, providing a ~9% speedup over local arrays [S1, unofficial].
+-3. **Step Calculation:**
+-   - Read the current node's child mask [S1, unofficial].
+-   - Determine which of the 64 sub-cubes the ray intersects [S2].
+-   - If the mask is zero, the ray exits the volume (cull) [S2].
+-   - If the mask is non-zero, compute the next node pointer [S1, unofficial]. The implementation uses "backwards" relative pointers to allow building without intermediate buffers, with far pointers signaled by a reserved upper range [S1, unofficial].
+-   - Advance the ray to the next node boundary [S2].
+-4. **Leaf Processing:** If the leaf flag is set, sample the voxel data directly [S2].
++1.  **Coordinate Mirroring:** The coordinate system is mirrored to the negative ray octant to simplify intersection calculations and node bounds clamping [S1, unofficial].
++2.  **Ray Marching:** The traversal uses a ray marching algorithm optimized for bitmasks, which allows longer ray steps and reduces divergence compared to recursive DDA [S1, unofficial].
++3.  **Stack Management:** Ancestor node stacks are stored in group-shared memory on GPU to improve performance [S1, unofficial].
++4.  **Step:**
++    *   Start at root.
++    *   Check intersection of ray with current node's bounding box.
++    *   If leaf: sample voxel data.
++    *   If internal: use the child mask to determine which of the 64 children to visit. The mask allows skipping empty subtrees efficiently.
++    *   Recurse/Iterate to the next child.
+ 
+-**Pseudocode (GPU Kernel Concept):**
++**Pseudocode:**
+ ```python
+-def traverse_tree64(origin, direction, root_ptr, bounds_min, bounds_max, max_t):
+-    # Mirror to negative octant for simplified math [S1, unofficial]
+-    origin = (-origin[0], -origin[1], -origin[2])
+-    direction = (abs(direction[0]), abs(direction[1]), abs(direction[2]))
++# Assuming a simplified node structure for traversal logic
++# Node: { mask: uint64, is_leaf: bool, ptr: uint32 }
++
++def traverse_ray(root_node, ray_origin, ray_direction, max_depth):
++    # Apply coordinate mirroring to ray_origin and ray_direction [S1, unofficial]
++    ray_origin = mirror_coordinates(ray_origin)
++    ray_direction = mirror_coordinates(ray_direction)
+     
+-    current_node = root_ptr
+-    t_min = 0.0
+-    t_max = max_t
++    current_node = root_node
++    depth = 0
+     
+-    while current_node is not None and t_min < t_max:
+-        # Load 12-byte node: mask (64b), leaf_flag (1b), ptr (31b) [S2]
+-        node_data = load_node(current_node)
+-        mask = node_data.mask
+-        is_leaf = node_data.leaf_flag
+-        child_ptr = node_data.child_ptr
++    while current_node is not None and depth < max_depth:
++        # Check intersection with current node bounds
++        if not ray_intersects_node(ray_origin, ray_direction, current_node.bounds):
++            return None # Missed this subtree
++            
++        if current_node.is_leaf:
++            # Sample voxel data from leaf
++            return sample_voxel(current_node.data, ray_origin, ray_direction)
+         
+-        if is_leaf:
+-            return sample_voxel_data(origin + t_min * direction)
++        # Get child mask
++        mask = current_node.mask
+         
+-        # Find first intersected child among 64 sub-cubes
+-        next_child_index = find_intersected_child(mask, origin, direction, t_min, t_max, bounds_min, bounds_max)
++        # Find first child index using bit manipulation
++        # This skips empty children efficiently
++        child_index = find_first_set_bit(mask)
+         
+-        if next_child_index == -1:
+-            return 0.0
++        if child_index == -1:
++            # No children exist (should not happen if not leaf)
++            return None
++            
++        # Calculate child pointer
++        # Note: Exact pointer arithmetic (relative/absolute) is implementation-specific [G]
++        child_ptr = current_node.ptr + (child_index * node_size)
++        current_node = get_node_at(child_ptr)
+         
+-        # Compute child spatial bounds and update t_min
+-        child_min, child_max = get_child_bounds(bounds_min, bounds_max, next_child_index)
+-        t_min = max(t_min, ray_t_intersect(origin, direction, child_min, child_max))
++        depth += 1
+         
+-        # Follow pointer (backwards relative pointers handled by resolve_pointer) [S1, unofficial]
+-        current_node = resolve_pointer(child_ptr, next_child_index)
+-        bounds_min, bounds_max = child_min, child_max
+-        
+-    return 0.0
+-
+-def load_node(ptr):
+-    # Returns object with .mask (int), .leaf_flag (bool), .child_ptr (int)
+-    pass
+-
+-def sample_voxel_data(pos):
+-    # Returns density/opacity at position
+-    pass
+-
+-def find_intersected_child(mask, origin, direction, t_min, t_max, bounds_min, bounds_max):
+-    best_t = float('inf')
+-    best_idx = -1
+-    for i in range(64):
+-        if not (mask & (1 << i)):
+-            continue
+-        child_min, child_max = get_child_bounds(bounds_min, bounds_max, i)
+-        t_hit = ray_t_intersect(origin, direction, child_min, child_max)
+-        if t_min <= t_hit < best_t:
+-            best_t = t_hit
+-            best_idx = i
+-    return best_idx
+-
+-def get_child_bounds(parent_min, parent_max, child_idx):
+-    # child_idx 0-63 maps to 4x4x4 grid: x=(idx>>4)&3, y=(idx>>2)&3, z=idx&3
+-    x, y, z = (child_idx >> 4) & 3, (child_idx >> 2) & 3, child_idx & 3
+-    dx = (parent_max[0] - parent_min[0]) / 4.0
+-    dy = (parent_max[1] - parent_min[1]) / 4.0
+-    dz = (parent_max[2] - parent_min[2]) / 4.0
+-    c_min = (parent_min[0] + x*dx, parent_min[1] + y*dy, parent_min[2] + z*dz)
+-    c_max = (c_min[0] + dx, c_min[1] + dy, c_min[2] + dz)
+-    return c_min, c_max
+-
+-def ray_t_intersect(origin, direction, bounds_min, bounds_max):
+-    t_min = 0.0
+-    t_max = float('inf')
+-    for i in range(3):
+-        if direction[i] == 0.0:
+-            if origin[i] < bounds_min[i] or origin[i] > bounds_max[i]:
+-                return float('inf')
+-        else:
+-            t1 = (bounds_min[i] - origin[i]) / direction[i]
+-            t2 = (bounds_max[i] - origin[i]) / direction[i]
+-            t_min = max(t_min, min(t1, t2))
+-            t_max = min(t_max, max(t1, t2))
+-    return t_min if t_min <= t_max else float('inf')
+-
+-def resolve_pointer(child_ptr, child_idx):
+-    # Handles backwards relative pointers and far pointer range [S1, unofficial]
+-    pass
++    return None
+ ```
+ 
+-**Parameters and Edge Cases:**
+-- **Node Size:** Fixed at 12 bytes [S2].
+-- **Pointer Encoding:** Relative pointers are "backwards" to facilitate build order without intermediate buffers; far pointers use a reserved upper range of the 31-bit field [S1, unofficial].
+-- **Pitfall:** Edits with compressed nodes are complex and require a pool allocator [S2].
+-- **Pitfall:** Deduplication is less effective than Sparse Voxel DAGs because the node layout cannot represent complete leaf paths [S2].
+-- **Pitfall:** Trees within chunks are fully rebuilt upon changes, which can be costly for dynamic scenes [S1, unofficial].
++**Parameters:**
++*   **Branching Factor:** 64 (4x4x4) [S1, unofficial].
++*   **Node Size:** 12 bytes [S2].
++
++**Edge Cases:**
++*   **Empty Regions:** Represented by nodes with zero bits in the child mask [S2].
++*   **Large Worlds:** Suggested to use many smaller trees in a top-level grid for streaming [S2].
+ 
+ ## Subtopics
+ 
+ ### [Voxtree](4994-voxtree.md)
+-A Rust implementation of Tree64 optimized for CPU performance. It packs node type information into the address field of branch nodes and uses a specific memory layout for dynamic updates.
++A Rust implementation of a sparse voxel tree with a 64-way branching factor, focusing on CPU performance and dynamic updates via address-shifting.
+ 
+ ## Operating characteristics
+-**Time and Memory Complexity:**
+-- **Memory:** Approximately 0.19 bytes per voxel when fully populated, nearly 3x less than Sparse Voxel Octrees (SVOs) [S2].
+-- **Editing Cost:** Approximately $O(\log m)$ due to path copying capabilities [S1, unofficial].
++**Time Complexity:**
++*   **Traversal:** Faster than standard octrees because each level skips $4^3$ cells and the tree is half as deep [S2].
++*   **Editing:** Approximately $O(\log m)$ due to path copying capabilities [S1, unofficial]. Edits with compressed nodes are complicated and require a pool allocator [S2].
+ 
+-**Measured Performance:**
+-- **Eco House 2k (448k * 8³ voxels):** 107.5 Mrays/s for primary rays, 93.9 Mrays/s for primary + 1 diffuse bounce [S1, unofficial].
+-- **Bistro 4k (975k * 8³ voxels):** 109.7 Mrays/s for primary rays, 92.6 Mrays/s for primary + 1 diffuse bounce [S1, unofficial].
+-- **Forest Lake 2k (807k * 8³ voxels):** 112.1 Mrays/s for primary rays, 99.5 Mrays/s for primary + 1 diffuse bounce [S1, unofficial].
++**Memory Complexity:**
++*   **Density:** ~0.19 bytes per voxel when fully populated, nearly 3x less than SVOs [S2].
++*   **Real-world:** Bistro scene (8K resolution) used 224 MB (0.62 bytes/voxel) vs 368 MB for ESVO [S2].
+ 
+-**Scaling and Limitations:**
+-- **Strengths:** Shallower trees (half the depth of octrees) and faster traversal due to skipping 4³ cells per level [S2].
+-- **Limitations:** Performance on incoherent rays is comparable to other methods, potentially limited by memory bandwidth [S1, unofficial]. Dynamic editing is complex [S2]. Deduplication is inferior to DAGs [S2].
+-- **When to Use:** Static or semi-static large-scale voxel scenes where memory efficiency and primary ray throughput are critical [S2].
+-- **When Not to Use:** Highly dynamic scenes requiring frequent edits, or scenes with high redundancy where DAG deduplication would be more beneficial [S2].
++**Performance:**
++*   **Eco House 2k:** 107.5 Mrays/s (primary), 93.9 Mrays/s (primary + 1 bounce) [S1, unofficial].
++*   **Bistro 4k:** 109.7 Mrays/s (primary), 92.6 Mrays/s (primary + 1 bounce) [S1, unofficial].
++*   **Forest Lake 2k:** 112.1 Mrays/s (primary), 99.5 Mrays/s (primary + 1 bounce) [S1, unofficial].
++*   **Sponza 2k:** 182.6 Mrays/s (primary), 124.2 Mrays/s (primary + 1 diffuse bounce) [S1, unofficial].
++
++**Strengths:**
++*   Shallower trees than octrees [S1, unofficial].
++*   Lower memory overhead per voxel [S2].
++*   Fast traversal due to wide branching factor [S2].
++
++**Limitations:**
++*   Deduplicates less well than DAGs because the node layout cannot represent complete leaf paths [S2].
++*   Editing is more complex than simple octrees [S2].
++*   Performance claims are scene-dependent and may vary by hardware [S2].
+ 
+ ## Background
+-Tree64 was introduced as part of the VoxelRT project, an open-source real-time voxel renderer [S1, unofficial]. It builds on the concept of wide branching factor trees to reduce traversal depth and memory overhead [S2]. The method is described in unofficial documentation and source code comments by the VoxelRT author (dubiousconst282) [S1, unofficial][S2].
++Tree64 was introduced as part of the VoxelRT project by dubiousconst282 [S1, unofficial]. It is described as a "wide 4³ tree" or "contree" [S1, unofficial]. The structure was designed to improve upon standard sparse voxel octrees (SVOs) by reducing depth and memory usage [S1, unofficial][S2].
+ 
+ ## Sources

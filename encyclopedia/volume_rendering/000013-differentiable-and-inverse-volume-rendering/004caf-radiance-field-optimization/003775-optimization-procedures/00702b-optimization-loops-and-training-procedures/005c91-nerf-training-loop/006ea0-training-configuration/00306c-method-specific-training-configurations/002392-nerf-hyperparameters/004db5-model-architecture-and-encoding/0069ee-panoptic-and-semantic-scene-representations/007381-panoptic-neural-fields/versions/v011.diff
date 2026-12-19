@@ -1,0 +1,185 @@
+--- v010.md
++++ v011.md
+@@ -49,5 +49,5 @@
+         $$ \hat{C}(\mathbf{r}) = \sum_{k=1}^K T_k (1 - \exp(-\sigma_k \Delta t_k)) \mathbf{c}_k $$
+         $$ \hat{S}(\mathbf{r}) = \sum_{k=1}^K T_k (1 - \exp(-\sigma_k \Delta t_k)) s_k $$
+-        where $T_k = \exp(-\sum_{j<k} \sigma_j \Delta t_j)$ is transmittance [S2].
++        where $T_k = \exp(-\sum_{j<k} \sigma_j \Delta t_j)$ is transmittance [S1].
+     *   Convert semantic logits $\hat{S}$ to probabilities $\hat{p}$ via softmax [S1]:
+         $$ \hat{p}_i(\mathbf{r}) = \frac{\exp(\hat{S}_i(\mathbf{r}))}{\sum_{j=1}^{P+1} \exp(\hat{S}_j(\mathbf{r}))} $$
+@@ -67,30 +67,62 @@
+ import numpy as np
+ 
+-def query_panoptic_field(x_world, d, t, stuff_mlp, thing_mpls, tracks):
+-    """
+-    Query the panoptic radiance field for a point.
+-    x_world: (3,) world coordinates
+-    d: (3,) view direction
+-    t: float, time
+-    stuff_mlp: function mapping (pos_enc, dir_enc) -> (sigma, color, semantic_logits)
+-    thing_mpls: list of functions, one per object
+-    tracks: list of track objects, one per object
+-    """
+-    # 1. Check intersections and transform coordinates
++class Ray:
++    def __init__(self, origin, direction, time):
++        self.origin = origin
++        self.direction = direction
++        self.time = time
++
++class Track:
++    def __init__(self, timestamps, rotations, translations, extent):
++        self.timestamps = np.array(timestamps)
++        self.rotations = np.array(rotations)
++        self.translations = np.array(translations)
++        self.extent = np.array(extent)
++        
++    def interpolate(self, t):
++        idx = np.searchsorted(self.timestamps, t)
++        idx = min(idx, len(self.timestamps)-1)
++        return self.rotations[idx], self.translations[idx]
++
++def softmax(logits, axis=-1):
++    e = np.exp(logits - np.max(logits, axis=axis, keepdims=True))
++    return e / np.sum(e, axis=axis, keepdims=True)
++
++def mse(pred, target):
++    return np.mean((pred - target) ** 2)
++
++def cross_entropy(probs, targets):
++    return -np.mean(np.log(probs[np.arange(len(probs)), targets] + 1e-8))
++
++def ray_marching_bounds(origin, direction, near=0.0, far=10.0):
++    return near, far
++
++def is_inside_box(x_local, extent):
++    return np.all(np.abs(x_local) <= extent)
++
++def orthogonalize_rotation(R):
++    U, _, Vt = np.linalg.svd(R)
++    return U @ Vt
++
++def get_rays_from_image(image, camera_intrinsics, camera_extrinsics):
++    rays = []
++    h, w = image.shape[:2]
++    for y in range(h):
++        for x in range(w):
++            origin = camera_extrinsics[y, x]
++            direction = camera_intrinsics[y, x]
++            rays.append(Ray(origin, direction, 0.0))
++    return rays
++
++def query_panoptic_field(x_world, d, t, stuff_mlp, thing_mpls, tracks, num_classes):
+     thing_contributions = []
+     hit_anything = False
+     
+     for k, (thing_mlp, track) in enumerate(zip(thing_mpls, tracks)):
+-        # Interpolate track to time t to get R_k, t_k
+         R_k, t_k = track.interpolate(t)
+-        
+-        # Transform world to local
+         x_local = np.linalg.inv(R_k) @ (x_world - t_k)
+         
+-        # Check if inside bounding box extent s_k (s_k is time-invariant)
+         if is_inside_box(x_local, track.extent):
+             hit_anything = True
+-            # Query Thing MLP
+-            # Note: Positional encoding applied inside MLP or before call
+             sigma, color, semantic = thing_mlp(x_local, d)
+             thing_contributions.append({
+@@ -101,11 +133,7 @@
+             })
+             
+-    # 2. Query Stuff MLP
+     sigma_s, color_s, semantic_s = stuff_mlp(x_world, d)
+     
+-    # 3. Compose
+     if hit_anything:
+-        # Sum contributions from things (assuming no overlap or simple sum as per formula)
+-        # Formula: c(x) = 1_S c_s + sum c_k. If hit, 1_S is 0.
+         final_color = np.zeros(3)
+         final_semantic = np.zeros(num_classes)
+@@ -121,32 +149,24 @@
+         return sigma_s, color_s, semantic_s
+ 
+-def render_ray(ray_origin, ray_direction, t, stuff_mlp, thing_mpls, tracks, num_samples=1024):
+-    """
+-    Volume render a single ray.
+-    """
+-    # Sample points along ray
+-    t_min, t_max = get_ray_bounds(ray_origin, ray_direction)
++def render_ray(ray_origin, ray_direction, t, stuff_mlp, thing_mpls, tracks, num_samples=1024, num_classes=20):
++    t_min, t_max = ray_marching_bounds(ray_origin, ray_direction)
+     ts = np.linspace(t_min, t_max, num_samples)
+     points = ray_origin + ts[:, None] * ray_direction
+     
+-    sigma_accum = 0.0
+-    T_accum = 1.0 # Transmittance
++    T_accum = 1.0
+     rendered_color = np.zeros(3)
+     rendered_semantic = np.zeros(num_classes)
+     
+     for i, point in enumerate(points):
+-        sigma, color, semantic = query_panoptic_field(point, ray_direction, t, stuff_mlp, thing_mpls, tracks)
+-        
+-        # Alpha from density
+-        alpha = 1.0 - np.exp(-sigma * (ts[i+1] - ts[i]) if i < len(ts)-1 else 0.0)
+-        
+-        # Weight
++        sigma, color, semantic = query_panoptic_field(point, ray_direction, t, stuff_mlp, thing_mpls, tracks, num_classes)
++        
++        dt = ts[i+1] - ts[i] if i < len(ts)-1 else 0.0
++        alpha = 1.0 - np.exp(-sigma * dt)
++        
+         weight = T_accum * alpha
+         
+-        # Accumulate
+         rendered_color += weight * color
+         rendered_semantic += weight * semantic
+         
+-        # Update transmittance
+         T_accum *= (1.0 - alpha)
+         
+@@ -156,8 +176,5 @@
+     return rendered_color, rendered_semantic
+ 
+-def optimize_step(stuff_mlp, thing_mpls, tracks, images, gt_semantics, optimizer):
+-    """
+-    One optimization step.
+-    """
++def optimize_step(stuff_mlp, thing_mpls, tracks, images, gt_semantics, optimizer, camera_intrinsics, camera_extrinsics, lambda_sem=0.1, num_classes=20):
+     optimizer.zero_grad()
+     
+@@ -165,6 +182,5 @@
+     
+     for img, gt_sem in zip(images, gt_semantics):
+-        # Get ray for each pixel
+-        rays = get_rays_from_image(img)
++        rays = get_rays_from_image(img, camera_intrinsics, camera_extrinsics)
+         
+         rendered_colors = []
+@@ -173,5 +189,5 @@
+         for ray in rays:
+             r_color, r_sem = render_ray(ray.origin, ray.direction, ray.time, 
+-                                        stuff_mlp, thing_mpls, tracks)
++                                        stuff_mlp, thing_mpls, tracks, num_classes=num_classes)
+             rendered_colors.append(r_color)
+             rendered_semantics.append(r_sem)
+@@ -180,8 +196,6 @@
+         rendered_semantics = np.stack(rendered_semantics)
+         
+-        # Convert logits to probs
+         probs = softmax(rendered_semantics, axis=-1)
+         
+-        # Losses
+         color_loss = mse(rendered_colors, img)
+         semantic_loss = cross_entropy(probs, gt_sem)
+@@ -192,7 +206,6 @@
+     total_loss.backward()
+     
+-    # Orthogonalize rotations
+     for track in tracks:
+-        track.orthogonalize_rotation()
++        track.rotations = orthogonalize_rotation(track.rotations)
+         
+     optimizer.step()

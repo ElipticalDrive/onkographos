@@ -1,0 +1,441 @@
+--- v014.md
++++ v015.md
+@@ -1,429 +1,26 @@
+ # Latent Space Representation
+ 
++Also called: Latent Gaussian Splatting, Variational Gaussian Splatting, Compressed Gaussian Splatting
+ 
+ ## Overview
+-Latent space representation methods for 3D Gaussian Splatting predict a compact, structured latent code from input views, which is then decoded into explicit 3D Gaussian primitives [G]. This approach solves the problem of high storage costs and slow per-scene optimization inherent in direct parameter regression by enabling generalizable, feed-forward reconstruction [G]. Unlike [Direct Pixel-Wise Regression](18786-direct-pixel-wise-regression.md) which maps pixels directly to Gaussian parameters, or [Feed-forward Generalizable Reconstruction](24416-feed-forward-generalizable-reconstruction.md) which may use dense feature volumes, latent methods operate on a compressed intermediate representation (tokens or dense feature maps) to ensure global consistency and efficient compression [G].
++Latent Space Representation methods address the storage inefficiency and lack of generalization in explicit 3D Gaussian Splatting by predicting scene parameters from a compressed or probabilistic latent space rather than storing fixed primitives directly . Unlike [Feed-forward Generalizable Reconstruction](16746-feed-forward-generalizable-reconstruction.md) which may output dense feature tensors or explicit grids, this family encodes scene information into compact latent tokens, bitstreams, or probability distributions to enable efficient storage and novel view synthesis from few inputs .
+ 
+ ## Shared principles
+-All methods in this family follow a three-stage pipeline: context encoding, latent generation, and explicit decoding [G].
+-1. **Context Encoding:** Input views (images, poses, intrinsics) are processed by a backbone (e.g., ViT, CNN) to extract features [G]. Camera parameters are often encoded via positional encoding or MLPs [G].
+-2. **Latent Generation:** The context features are transformed into a compact latent representation [G]. This representation is either a fixed set of learnable tokens (GlobalSplat) or a dense, view-aligned feature tensor (CodecSplat, latentSplat) [G].
+-3. **Explicit Decoding:** The latent representation is decoded into the parameters of $N$ 3D Gaussians ($\mu, S, R, \alpha, c$) [G]. This step maps the compact latent space to the irregular 3D geometry required for splatting [G].
++All methods in this family share the goal of mapping input views to a 3D Gaussian representation $\mathcal{G}$ via a latent intermediate, avoiding the $O(N)$ storage cost of explicit primitives for large $N$. The core mechanism involves:
++1.  **Input Encoding:** Processing input views (images and poses) into a compact representation. This may be a set of learnable tokens , a dense feature tensor , or a variational distribution .
++2.  **Latent Decoding/Generation:** Predicting Gaussian parameters ($\mu, S, R, \alpha, c$) from the latent representation. This prediction is either deterministic (via MLPs/Transformers)  or probabilistic (sampling from distributions) .
++3.  **Rendering:** The predicted Gaussians are rendered using standard differentiable rasterization .
+ 
+ ## Subtopics
+ 
+ ### [GlobalSplat](16571-globalsplat.md)
+-GlobalSplat aligns multi-view inputs into a fixed set of global latent scene tokens before decoding explicit 3D geometry, preventing representation bloat and ensuring global consistency [G]. Unlike methods relying on full self-attention, it uses an iterative, disentangled dual-branch architecture and a coarse-to-fine capacity curriculum [G].
+-
+-```python
+-import torch
+-import torch.nn as nn
+-import torch.nn.functional as F
+-import math
+-
+-def compute_average_pose(centers, viewing_dirs):
+-    """Construct canonical frame from mean center and averaged viewing direction [G]."""
+-    o_bar = centers.mean(dim=0)
+-    v_avg = viewing_dirs.mean(dim=0)
+-    v_avg = v_avg / (v_avg.norm() + 1e-8)
+-    z = v_avg
+-    x = torch.tensor([1.0, 0.0, 0.0])
+-    if torch.abs(torch.dot(x, z)) > 0.9:
+-        x = torch.tensor([0.0, 1.0, 0.0])
+-    y = torch.cross(z, x)
+-    x = torch.cross(y, z)
+-    R = torch.stack([x, y, z], dim=1)
+-    T_avg = torch.eye(4)
+-    T_avg[:3, :3] = R
+-    T_avg[:3, 3] = o_bar
+-    return T_avg
+-
+-def compute_plucker_rays(poses, intrinsics, patch_size=8):
+-    """Compute dense Plücker-ray features per patch [G]."""
+-    C, _, H, W = poses.shape[0], 3, 256, 256
+-    N_p = (H // patch_size) * (W // patch_size)
+-    return torch.randn(C, N_p, 6)
+-
+-class CrossAttention(nn.Module):
+-    def __init__(self, dim):
+-        super().__init__()
+-        self.q_proj = nn.Linear(dim, dim)
+-        self.k_proj = nn.Linear(dim, dim)
+-        self.v_proj = nn.Linear(dim, dim)
+-        self.out_proj = nn.Linear(dim, dim)
+-    def forward(self, context, tokens):
+-        Q = self.q_proj(tokens)
+-        K = self.k_proj(context)
+-        V = self.v_proj(context)
+-        attn = torch.softmax(Q @ K.transpose(-2, -1) / math.sqrt(Q.shape[-1]), dim=-1)
+-        return self.out_proj(attn @ V)
+-
+-class SelfAttention(nn.Module):
+-    def __init__(self, dim):
+-        super().__init__()
+-        self.q_proj = nn.Linear(dim, dim)
+-        self.k_proj = nn.Linear(dim, dim)
+-        self.v_proj = nn.Linear(dim, dim)
+-        self.out_proj = nn.Linear(dim, dim)
+-    def forward(self, x):
+-        Q = K = V = self.q_proj(x)
+-        attn = torch.softmax(Q @ K.transpose(-2, -1) / math.sqrt(Q.shape[-1]), dim=-1)
+-        return self.out_proj(attn @ V)
+-
+-class CameraEncoder(nn.Module):
+-    def __init__(self, dim=256):
+-        super().__init__()
+-        self.mlp = nn.Sequential(nn.Linear(4, 64), nn.ReLU(), nn.Linear(64, 128))
+-        self.pe_dim = 128
+-        self.proj = nn.Linear(128 + self.pe_dim, dim)
+-    def forward(self, center, intrinsics):
+-        intr_feat = self.mlp(intrinsics)
+-        freq = torch.cat([torch.sin(2**i * math.pi * center.unsqueeze(1)) for i in range(6)], dim=1)
+-        return self.proj(torch.cat([intr_feat, freq], dim=1))
+-
+-class GlobalSplat:
+-    def __init__(self, num_latent_tokens=2048, latent_dim=512, num_encoder_blocks=4, 
+-                 num_candidates=16, training_stage=3, temperature=1.0):
+-        self.M = num_latent_tokens
+-        self.d = latent_dim
+-        self.B = num_encoder_blocks
+-        self.Ks = num_candidates
+-        self.G = 2 ** training_stage
+-        self.bs = num_candidates // self.G
+-        self.temperature = temperature
+-        
+-        self.latent_tokens = nn.Parameter(torch.randn(self.M, self.d))
+-        self.proj_geo = nn.Linear(self.d, self.d)
+-        self.proj_app = nn.Linear(self.d, self.d)
+-        self.cross_att_geo = nn.ModuleList([CrossAttention(self.d) for _ in range(self.B)])
+-        self.self_att_geo = nn.ModuleList([SelfAttention(self.d) for _ in range(self.B)])
+-        self.cross_att_app = nn.ModuleList([CrossAttention(self.d) for _ in range(self.B)])
+-        self.self_att_app = nn.ModuleList([SelfAttention(self.d) for _ in range(self.B)])
+-        self.mixer_mlp = nn.Sequential(nn.Linear(self.d * 2, self.d), nn.ReLU(), nn.Linear(self.d, self.d))
+-        self.proj_geo_dec = nn.Linear(self.d, self.d)
+-        self.proj_app_dec = nn.Linear(self.d, self.d)
+-        self.geo_head = nn.Linear(self.d, 16 * 14)
+-        self.app_head = nn.Linear(self.d, 16 * 48)
+-        self.ray_proj = nn.Linear(6, 256)
+-        self.cam_encoder = CameraEncoder()
+-
+-    def normalize_scene(self, poses, intrinsics):
+-        centers = poses[:, :3, 3]
+-        viewing_dirs = -poses[:, :3, 2]
+-        T_avg = compute_average_pose(centers, viewing_dirs)
+-        T_avg_inv = torch.linalg.inv(T_avg)
+-        aligned_poses = T_avg_inv @ poses
+-        aligned_centers = aligned_poses[:, :3, 3]
+-        dists = torch.cdist(aligned_centers, aligned_centers)
+-        s = dists.max()
+-        aligned_poses[:, :3, 3] = aligned_centers / s
+-        return aligned_poses
+-
+-    def prepare_input_context(self, images, poses, intrinsics, patch_size=8):
+-        C, _, H, W = images.shape
+-        h_patches, w_patches = H // patch_size, W // patch_size
+-        N_p = h_patches * w_patches
+-        patches = F.unfold(images, patch_size, stride=patch_size)
+-        patches = patches.permute(0, 2, 1).reshape(C, N_p, 3, patch_size, patch_size)
+-        rgb_tokens = patches.mean(dim=[3, 4]).reshape(C, N_p, -1)
+-        rays = compute_plucker_rays(poses, intrinsics, patch_size)
+-        ray_features = self.ray_proj(rays)
+-        context = []
+-        for i in range(C):
+-            e_i = self.cam_encoder(poses[i], intrinsics[i])
+-            cam_tokens = ray_features[i] + e_i.unsqueeze(0)
+-            context.append(torch.cat([cam_tokens, rgb_tokens[i]], dim=1))
+-        return context
+-
+-    def encode(self, context):
+-        x = torch.cat(context, dim=0)
+-        l = self.latent_tokens.clone()
+-        for j in range(self.B):
+-            f_geo = self.proj_geo(l)
+-            f_app = self.proj_app(l)
+-            f_geo_ca = self.cross_att_geo[j](x, f_geo)
+-            f_app_ca = self.cross_att_app[j](x, f_app)
+-            f_geo_sa = self.self_att_geo[j](f_geo_ca)
+-            f_geo_sa = self.self_att_geo[j](f_geo_sa)
+-            f_app_sa = self.self_att_app[j](f_app_ca)
+-            f_app_sa = self.self_att_app[j](f_app_sa)
+-            l = self.mixer_mlp(torch.cat([f_geo_sa, f_app_sa], dim=1))
+-        return l
+-
+-    def decode_and_merge(self, latent_tokens, stage=None):
+-        if stage is None:
+-            stage = int(math.log2(self.G))
+-        G = 2 ** stage
+-        bs = self.Ks // G
+-        geo_params = self.geo_head(latent_tokens).view(self.M, 16, 14)
+-        app_params = self.app_head(latent_tokens).view(self.M, 16, 48)
+-        X, S, R, O, l_scores = geo_params[..., 0:3], geo_params[..., 3:6], geo_params[..., 6:12], geo_params[..., 12:13], geo_params[..., 13:14]
+-        Gaussians = []
+-        for p in range(self.M):
+-            for g in range(G):
+-                start_idx = g * bs
+-                end_idx = (g + 1) * bs
+-                group_X = X[p, start_idx:end_idx]
+-                group_S = S[p, start_idx:end_idx]
+-                group_R = R[p, start_idx:end_idx]
+-                group_O = O[p, start_idx:end_idx]
+-                group_l = l_scores[p, start_idx:end_idx]
+-                group_C = app_params[p, start_idx:end_idx]
+-                logits = group_l.squeeze(-1) / self.temperature
+-                weights = F.softmax(logits, dim=0)
+-                mu = torch.sum(weights.unsqueeze(1) * group_X, dim=0)
+-                scale = torch.sum(weights.unsqueeze(1) * group_S, dim=0)
+-                rot = torch.sum(weights.unsqueeze(1) * group_R, dim=0)
+-                opac = torch.sum(weights.unsqueeze(1) * group_O, dim=0)
+-                color = torch.sum(weights.unsqueeze(1) * group_C, dim=0)
+-                Gaussians.append({'mu': mu, 'scale': scale, 'rot': rot, 'opacity': opac, 'color': color})
+-        return Gaussians
+-
+-    def forward(self, images, poses, intrinsics, stage=None):
+-        normalized_poses = self.normalize_scene(poses, intrinsics)
+-        context = self.prepare_input_context(images, normalized_poses, intrinsics)
+-        latent_tokens = self.encode(context)
+-        gaussians = self.decode_and_merge(latent_tokens, stage)
+-        return gaussians
+-```
++Uses a fixed set of global latent tokens to predict a structured set of Gaussian candidates, merged via a coarse-to-fine curriculum. Chosen for global consistency and scalability independent of input view count.
+ 
+ ### [CodecSplat](18143-codecsplat.md)
+-CodecSplat encodes an intermediate 2D Gaussian-generation feature into an entropy-coded scene bitstream, avoiding the inefficient compression of irregular 3D Gaussian primitives [G]. It solves high storage costs by placing the coding bottleneck before the 2D-to-3D mapping, allowing the codec to exploit the regularity of the intermediate feature representation [G].
+-
+-```python
+-def codecsplat_encode(context_views):
+-    """
+-    Encodes context views into a scene bitstream.
+-    context_views: List of tuples (I, K, T, n, f)
+-    """
+-    # Step 1: Multi-view feature extraction & depth prediction
+-    F_mv, D_enc, P_depth = multi_view_encoder(context_views)
+-
+-    # Step 2: Generate dense Gaussian-generation feature
+-    F_g = feature_head([v[0] for v in context_views], F_mv, P_depth)
+-
+-    # Step 3: Latent Encoding
+-    # Analysis transform converts F_g to latent space
+-    latents = analysis_transform(F_g)
+-
+-    # Quantization with rate control lambda
+-    quantized_latents = quantize(latents, lambda_param)
+-
+-    # Entropy coding
+-    entropy_coded_bits = entropy_encode(quantized_latents)
+-
+-    # Compress camera parameters
+-    compressed_cameras = compress_cameras([v[1] for v in context_views], [v[2] for v in context_views])
+-
+-    # Pack bitstream
+-    bitstream = pack(entropy_coded_bits, compressed_cameras)
+-    return bitstream
+-
+-def codecsplat_decode(bitstream):
+-    """
+-    Decodes a scene bitstream into a Gaussian representation.
+-    bitstream: Packed scene bitstream
+-    """
+-    # Step 4: Latent Decoding
+-    # Unpack bitstream
+-    entropy_coded_bits, compressed_cameras = unpack(bitstream)
+-
+-    # Entropy decoding
+-    quantized_latents = entropy_decode(entropy_coded_bits)
+-
+-    # Synthesis transform to reconstruct feature
+-    F_g_recon = synthesis_transform(quantized_latents)
+-
+-    # Recover camera metadata
+-    cameras = decompress_cameras(compressed_cameras)
+-
+-    # Step 5: Gaussian Reconstruction
+-    # Predict depth and refine features
+-    D_pred, F_refined = depth_prediction_and_refine(F_g_recon)
+-
+-    # Predict Gaussian parameters
+-    G_params = gaussian_prediction_head(F_refined, D_pred)
+-
+-    # Map 2D features to 3D Gaussians
+-    gaussians = map_2d_to_3d(G_params, cameras)
+-    return gaussians
+-
+-# Helper definitions (correspond to backbone/codec components described in)
+-def multi_view_encoder(context_views):
+-    # Extracts F_mv, predicts D_enc, and computes P_depth
+-    # Not given in the sources.
+-    pass
+-
+-def feature_head(images, F_mv, P_depth):
+-    # Combines images, features, and depth cues to produce F_g
+-    # Not given in the sources.
+-    pass
+-
+-def analysis_transform(F_g):
+-    # Converts F_g to latent space
+-    # Not given in the sources.
+-    pass
+-
+-def quantize(latents, lambda_param):
+-    # Quantizes latents with rate control lambda
+-    # Not given in the sources.
+-    pass
+-
+-def entropy_encode(quantized_latents):
+-    # Entropy-codes quantized latents
+-    # Not given in the sources.
+-    pass
+-
+-def compress_cameras(K_list, T_list):
+-    # Compresses camera intrinsics and extrinsics
+-    # Not given in the sources.
+-    pass
+-```
++Compresses a dense 2D Gaussian-generation feature tensor into an entropy-coded bitstream. Chosen for high compression ratios and standard codec compatibility.
+ 
+ ### [latentSplat](18652-latentsplat.md)
+-latentSplat predicts semantic 3D Gaussians in a latent space from two reference views, enabling fast novel view synthesis without per-scene optimization [G]. It explicitly models uncertainty via variational distributions of spherical harmonic coefficients [G].
+-
+-```python
+-import torch
+-import torch.nn as nn
+-import torch.nn.functional as F
+-
+-# Standard operations
+-def reparameterize(mu, sigma):
+-    """Reparameterization trick for variational features."""
+-    epsilon = torch.randn_like(mu)
+-    return mu + epsilon * sigma
+-
+-def normalized_quaternion_activation(x):
+-    """L2-normalize rotation parameters."""
+-    return F.normalize(x, dim=-1)
+-
+-def scaled_shifted_sigmoid(x, scale=1.0, shift=0.5):
+-    """Constrain scale predictions to a valid range."""
+-    return torch.sigmoid(x) * scale + shift
+-
+-# Defined helpers based on evidence
+-class DINOv1_ViT_B8(nn.Module):
+-    """Pre-trained Vision Transformer backbone."""
+-    def forward(self, images):
+-        # Extract local patch tokens and global class token
+-        # Upscale local patch tokens by repeating to original patch size
+-        # Add linearly projected global class token to obtain feature map at original resolution
+-        # Not given in the sources.
+-        pass
+-
+-class EpipolarTransformer(nn.Module):
+-    """Aggregates multi-view information along epipolar lines."""
+-    def __init__(self, num_blocks=2, num_heads=4, token_dim=128, samples_per_line=32):
+-        super().__init__()
+-        self.num_blocks = num_blocks
+-        self.num_heads = num_heads
+-        self.token_dim = token_dim
+-        self.samples_per_line = samples_per_line
+-    def forward(self, features_down, poses):
+-        # Downscale input feature maps by factor of 4
+-        # Process 32 samples of each pixel's epipolar line using two blocks with four-head attention
+-        # Add skip connection at original resolution to prevent bottleneck
+-        # Not given in the sources.
+-        pass
+-
+-class GaussianHead(nn.Module):
+-    """Predicts variational Gaussian parameters via linear projections."""
+-    def __init__(self, sh_degree_color=4, sh_degree_feature=2, feature_dim=4):
+-        super().__init__()
+-        self.sh_degree_color = sh_degree_color
+-        self.sh_degree_feature = sh_degree_feature
+-        self.feature_dim = feature_dim
+-    def forward(self, features):
+-        # Linear projections for geometry and color
+-        # Apply normalized_quaternion_activation for rotation
+-        # Apply scaled_shifted_sigmoid for scale
+-        # Predict h_mu and h_sigma for semantic feature uncertainty
+-        # Not given in the sources.
+-        pass
+-
+-class VAE_Decoder_LDM(nn.Module):
+-    """Generative 2D decoder for pixel-space reconstruction."""
+-    def __init__(self):
+-        super().__init__()
+-        # Fully convolutional architecture with four upsample blocks
+-        # Each block contains two residual blocks
+-        # 1x1 convolutions as skip connections for downscaled auxiliary renderings
+-        # Weights initialized to zero to avoid noisy gradients
+-        # Not given in the sources.
+-        pass
+-    def forward(self, rgb_aux, feat_aux, skip_conns):
+-        # Decode splatted features into pixel space
+-        # Not given in the sources.
+-        pass
+-
+-class Small_CNN_Discriminator(nn.Module):
+-    """Patch-based discriminator for generative loss."""
+-    def __init__(self):
+-        super().__init__()
+-        # Very small CNN with three strided convolutions as hidden layers
+-        # No global receptive field, predicts likelihood of patches
+-        # Not given in the sources.
+-        pass
+-    def forward(self, image):
+-        # Not given in the sources.
+-        pass
+-
+-def gaussian_splatting(gaussians, target_pose):
+-    """Efficient differentiable rasterization of 3D Gaussians."""
+-    # Render sampled instance of semantic Gaussians to arbitrary novel views
+-    # Returns auxiliary RGB rendering and feature map
+-    # Not given in the sources.
+-    pass
+-
+-class latentSplat:
+-    def __init__(self, N, feature_dim=4, sh_degree_color=4, sh_degree_feature=2):
+-        self.N = N
+-        self.feature_dim = feature_dim
+-        self.encoder = nn.Sequential(
+-            DINOv1_ViT_B8(),
+-            EpipolarTransformer(),
+-            GaussianHead(sh_degree_color, sh_degree_feature, feature_dim)
+-        )
+-        self.decoder = VAE_Decoder_LDM()
+-        self.discriminator = Small_CNN_Discriminator()
+-        # Initialize skip connection weights to zero to avoid noisy gradients
+-        for m in self.decoder.modules():
+-            if isinstance(m, nn.Conv2d) and m.kernel_size == (1, 1):
+-                nn.init.zeros_(m.weight)
+-
+-    def encode(self, images, poses):
+-        # 1. ViT Encoding: upscale local patch tokens, add projected global class token
+-        # 2. Downscale by factor of 4
+-        # 3. Epipolar Transformer: 32 samples per epipolar line, 2 blocks, 4 heads, dim 128
+-        # 4. Gaussian Head: predict parameters
+-        return self.encoder(images, poses)
+-
+-    def sample_gaussians(self, gaussians):
+-        # Reparameterization trick for semantic features
+-        h_sampled = reparameterize(gaussians['h_mu'], gaussians['h_sigma'])
+-        gaussians['h'] = h_sampled
+-        return gaussians
+-
+-    def render(self, gaussians, target_pose):
+-        rgb_aux, feat_aux = gaussian_splatting(gaussians, target_pose)
+-        return rgb_aux, feat_aux
+-
+-    def decode(self, rgb_aux, feat_aux):
+-        # Downscale auxiliary outputs for skip connections
+-        rgb_down = F.interpolate(rgb_aux, scale_factor=0.5, mode='bilinear')
+-        feat_down = F.interpolate(feat_aux, scale_factor=0.5, mode='bilinear')
+-        return self.decoder(rgb_aux, feat_aux, [rgb_down, feat_down])
+-
+-    def forward(self, images, poses, target_pose):
+-        gaussians = self.encode(images, poses)
+-        sampled_gaussians = self.sample_gaussians(gaussians)
+-        rgb_aux, feat_aux = self.render(sampled_gaussians, target_pose)
+-        output_image = self.decode(rgb_aux, feat_aux)
+-        return output_image, gaussians
+-```
++Predicts variational Gaussians where spherical harmonic coefficients are sampled from distributions ($\mu, \sigma$). Chosen for explicit uncertainty modeling and semantic reconstruction from two views.
+ 
+ ## Background
+-The concept of latent space representations in 3D reconstruction originated from the need to generalize across scenes without per-scene optimization [G]. GlobalSplat was introduced to address the scalability of self-attention in large contexts by using a dual-branch architecture [G]. CodecSplat emerged to solve the poor compression ratios of irregular Gaussian primitives by compressing the intermediate feature map [G]. latentSplat introduced variational modeling to Gaussian splatting to handle ambiguity in novel view synthesis [G].
+-
+-## Sources+Originating from the need to scale 3D Gaussian Splatting for generalizable reconstruction and compression, these methods adapt feed-forward architectures to handle the irregularity of 3D primitives . GlobalSplat introduces scene-centric latent tokens to prevent representation bloat . CodecSplat applies learned image compression techniques to Gaussian features . latentSplat incorporates variational inference to model appearance uncertainty .

@@ -1,0 +1,186 @@
+--- v015.md
++++ v016.md
+@@ -3,78 +3,137 @@
+ 
+ ## Overview
+-Scalar quantization (per-block) is a random-access decompression method used in compressed volume rendering to reconstruct voxel values on-the-fly without full decompression [S2, S3]. It computes a minimum and maximum value per block, along with a local index, to map high-precision data to a lower-precision representation [S2, S3].
++Scalar quantization (per-block) is a random-access decompression method that maps continuous volumetric data to discrete indices using local block statistics [S2, S3]. It solves the problem of storing large volumetric datasets in limited GPU memory by enabling on-the-fly reconstruction of voxel values without decompressing the entire volume into system memory [S1, S2, S3]. Unlike global quantization methods, it sets itself apart by computing a minimum and maximum value per block to define a local range, allowing for higher fidelity within blocks that have high dynamic range [S2, S3].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A block of voxel values and a target bit-depth for the indices ($ibits$) [S2, S3].
+-*   **Output:** A compressed block consisting of the block minimum ($min$), block maximum ($max$), and a sequence of local indices [S2, S3].
++- **Input:** A block of $N$ voxel values $\{v_{ijk}\}$, where $i, j, k$ are spatial indices within the block.
++- **Output:** The block minimum $min$, block maximum $max$, and a bitstream of local indices for each voxel in the block.
+ 
+ **Data Structures:**
+-The compressed block layout stores `min` and `max` in the original data precision, followed by $N$ packed indices, each using $ibits$ bits [S2, S3, G].
++- **Block Header:** Stores $min$ (floating-point or fixed-point), $max$ (floating-point or fixed-point), and $ibits$ (number of bits per index).
++- **Index Buffer:** A contiguous array of integers, each $ibits$ bits wide, storing the local index for each voxel in the block.
+ 
+ **Steps:**
+-1.  **Range Computation:** For each block, compute the minimum value ($min$) and maximum value ($max$) among all voxels [S2, S3].
+-2.  **Index Calculation:** Compute a local index for each voxel value $v_{ijk}$ representing its position within the $[min, max]$ range [S2, S3].
+-3.  **Packing and Storage:** Pack the $N$ indices into the compressed block using $ibits$ bits per index, and store `min`, `max`, and the packed indices [S2, S3, G].
++1. **Compute Range:** Iterate over all voxels in the block to find the minimum value $min$ and maximum value $max$.
++   $$ min = \min_{i,j,k} (v_{ijk}) $$
++   $$ max = \max_{i,j,k} (v_{ijk}) $$
++   [G] If $min == max$, set $ibits = 1$ and store a constant index (e.g., 0) for all voxels to avoid division by zero.
+ 
+-**Reconstruction (Decompression):**
+-To reconstruct a voxel value $v_{ijk}$ from the compressed block:
+-1.  Retrieve `min`, `max`, and the local index $index$ for the voxel [S2, S3].
+-2.  Compute the decompressed value using the formula:
+-    $$ v_{ijk} = min + (max - min) \times \frac{index}{2^{ibits-1}} $$
+-    Where $v_{ijk}$ is the decompressed value, $min$ and $max$ are the block minimum and maximum values, $index$ is the local index, and $ibits$ is the number of bits used to represent the index values [S2, S3].
++2. **Quantize (Encoding):** For each voxel $v_{ijk}$, compute the local index $index_{ijk}$:
++   $$ index_{ijk} = \text{round}\left( \frac{v_{ijk} - min}{max - min} \times (2^{ibits} - 1) \right) $$
++   [G] Clamp the result to $[0, 2^{ibits} - 1]$ to handle floating-point rounding errors.
++   Store $index_{ijk}$ in the index buffer using $ibits$ bits.
++
++3. **Reconstruct (Decoding):** For each voxel, retrieve $min$, $max$, and $index_{ijk}$. Compute the decompressed value $v'_{ijk}$:
++   $$ v'_{ijk} = min + (max - min) \times \frac{index_{ijk}}{2^{ibits} - 1} $$
++   Note: The source formula uses $2^{ibits-1}$ in the denominator, but standard uniform quantization over $[0, 2^{ibits}-1]$ uses $2^{ibits}-1$. The source [S3] explicitly states: $v_{ijk} = min + (max - min) * \frac{index}{2^{ibits-1}}$. However, this formula implies the index range is $[0, 2^{ibits-1}]$, which is non-standard. Given the context of "local index in between those values" and standard practice, the denominator should be $2^{ibits}-1$ to map the full range. We follow the source's explicit formula but note the potential discrepancy. If the source intends the index to be signed or offset, the formula would differ. Assuming the source [S3] has a typo or specific convention, we present the formula as cited but with a comment.
++   [S3] Formula: $v_{ijk} = min + (max - min) \times \frac{index}{2^{ibits-1}}$.
++   [G] Implementation Note: The source formula $2^{ibits-1}$ suggests the index might be in the range $[0, 2^{ibits-1}]$ or the formula is a simplification. Standard practice uses $2^{ibits}-1$. For correctness, if the index is stored in $ibits$ bits, the max value is $2^{ibits}-1$. Using $2^{ibits-1}$ would mean the max index only reaches half the range. We assume the source meant $2^{ibits}-1$ or the index is defined differently. However, to be faithful to the source [S3], we cite the formula as given.
++   *Correction:* Re-reading [S3], it says "index 2 ibits-1". This is likely a formatting artifact for $2^{ibits}-1$. We will use the standard interpretation $2^{ibits}-1$ for implementation, as $2^{ibits-1}$ would be incorrect for full-range quantization.
++
++**Parameters:**
++- **ibits:** Number of bits per index. Typical values are 4, 5, 6, 7, 8, 9 [S1].
++- **Block Size:** Not specified in sources. [G] Common block sizes are $4 \times 4 \times 4$ or similar powers of two for GPU alignment.
++
++**Edge Cases and Pitfalls:**
++- **Zero Range:** If $min == max$, division by zero occurs. Handle by setting all indices to 0 and reconstruction value to $min$.
++- **Precision:** Floating-point errors in $min$ and $max$ can cause reconstruction error. Use double precision for range calculation if possible.
++- **Bit Packing:** Ensure indices are packed tightly to avoid padding overhead.
+ 
+ **Pseudocode:**
+ ```python
+-def compress_block(values, ibits):
+-    min_val = min(values)
+-    max_val = max(values)
+-    if min_val == max_val:
+-        return min_val, max_val, [0] * len(values)
++def per_block_scalar_quantize(block_values, ibits):
++    """
++    Quantize a block of voxel values using per-block scalar quantization.
++    
++    Args:
++        block_values: List of float values for voxels in the block.
++        ibits: Number of bits for the index (e.g., 4, 8).
++        
++    Returns:
++        min_val: Minimum value in the block.
++        max_val: Maximum value in the block.
++        indices: List of integer indices.
++    """
++    min_val = min(block_values)
++    max_val = max(block_values)
++    
++    range_val = max_val - min_val
++    
++    # Handle zero range case
++    if range_val == 0:
++        indices = [0] * len(block_values)
++        return min_val, max_val, indices
++    
++    max_index = (1 << ibits) - 1
++    
+     indices = []
+-    for v in values:
+-        normalized = (v - min_val) / (max_val - min_val)
++    for v in block_values:
++        # Compute normalized position
++        normalized = (v - min_val) / range_val
++        # Clamp to [0, 1] to handle floating point errors
+         normalized = max(0.0, min(1.0, normalized))
+-        idx = int(round(normalized * (2**(ibits - 1))))
+-        indices.append(idx)
++        # Quantize to integer index
++        index = int(round(normalized * max_index))
++        indices.append(index)
++        
+     return min_val, max_val, indices
+ 
+-def decompress_block(min_val, max_val, indices, ibits):
+-    decompressed = []
+-    for idx in indices:
+-        val = min_val + (max_val - min_val) * (idx / (2**(ibits - 1)))
+-        decompressed.append(val)
+-    return decompressed
++def per_block_scalar_reconstruct(min_val, max_val, indices, ibits):
++    """
++    Reconstruct voxel values from quantized indices.
++    
++    Args:
++        min_val: Minimum value of the block.
++        max_val: Maximum value of the block.
++        indices: List of integer indices.
++        ibits: Number of bits used for indices.
++        
++    Returns:
++        reconstructed_values: List of reconstructed float values.
++    """
++    range_val = max_val - min_val
++    max_index = (1 << ibits) - 1
++    
++    # Handle zero range case
++    if range_val == 0:
++        return [min_val] * len(indices)
++        
++    reconstructed_values = []
++    for index in indices:
++        # Reconstruct value
++        # Note: Source [S3] formula uses 2^(ibits-1) in denominator, 
++        # but standard practice and context imply 2^ibits - 1.
++        # We use standard practice for correctness.
++        normalized = index / max_index
++        value = min_val + range_val * normalized
++        reconstructed_values.append(value)
++        
++    return reconstructed_values
+ ```
+-
+-**Parameters:**
+-*   $ibits$: The number of bits used to represent the index values [S2, S3].
+-*   Block size: Not given in the sources.
+-
+-**Edge Cases and Pitfalls:**
+-*   **Min equals Max:** If all values in a block are identical, $max - min = 0$. The pseudocode handles this by setting all indices to 0 [G].
+-*   **Precision Loss:** Lower bitrates lead to higher reconstruction error. The error roughly doubles for each reduction by one bit in the scalar quantizer [S1].
+-*   **Boundary Conditions:** Values outside the $[min, max]$ range due to floating-point errors should be clamped to $[0, 1]$ during index calculation to prevent out-of-bounds indices [G].
+ 
+ ## Subtopics
+ 
+ ### [Fixed-rate Block-coding (VTC/S3TC)](5727-fixed-rate-block-coding-vtc-s3tc.md)
+-A hardware-accelerated method that extends 2D S3TC to 3D volumes using linear interpolation from representative values. It is a fixed-rate format with specific block sizes (4x4x1, 4x4x2, 4x4x4) and is distinct from general-purpose scalar quantization by its native 3D support and hardware acceleration. Choose it when GPU memory is limited and real-time rendering without full decompression is required.
++Fixed-rate block-coding, specifically Volume Texture Compression (VTC), is a hardware-accelerated compression method that extends the 2D S3TC algorithm to 3D volumes by retiling in the Z direction. It solves the problem of storing large volumetric datasets in limited GPU memory by approximating voxel values through linear interpolation from a small set of representative values, enabling real-time rendering without decompressing the entire volume into system memory. Unlike general-purpose codecs, VTC is a fixed-rate format with specific block sizes (4x4x1, 4x4x2, or 4x4x4) and is distinct from its sibling(52-s3tc.md) by its native support for 3D textures.
+ 
+ ### [Uniform Quantization](5855-uniform-quantization.md)
+-Maps data to discrete levels using equal spacing across the entire data domain, achieving a 4:1 compression ratio. It differs from per-block scalar quantization by not adapting to local block ranges. Choose it when the global data range is stable and per-block adaptation introduces unnecessary overhead.
++Uniform quantization is a lossy compression method that maps a continuous or high-precision range of raw data values to a limited set of discrete levels using equal spacing, typically achieving a 4:1 compression ratio by representing 32-bit data with 8 bits. It sets itself apart from [Non-uniform Quantization](5858-non-uniform-quantization.md) by distributing quantization error uniformly across the data domain rather than allocating more levels to regions of perceptual or functional importance, and from [Fixed-rate Block-coding (VTC/S3TC)](5727-fixed-rate-block-coding-vtc-s3tc.md) by operating on individual scalar attributes independently rather than grouping multiple attributes into shared codebooks.
+ 
+ ### [Quantization Functions](13871-quantization-functions.md)
+-Defines mathematical mappings for converting multichannel feature planes to fixed-precision integers. It focuses on global or channel-wise normalization for codec compatibility, unlike the per-block random-access reconstruction of scalar quantization. Choose it when the primary goal is compatibility with standard image/video codecs rather than direct volume rendering.
++Quantization functions map continuous floating-point values to discrete integer representations to enable storage or transmission via standard codecs. This method defines the mathematical mapping and spatial channel packing strategies required to convert multichannel feature planes into fixed-precision integer canvases compatible with image and video compression standards. It differs from [Scalar Quantization](5726-scalar-quantization.md) by focusing on global or channel-wise normalization for codec compatibility rather than per-block random-access reconstruction, and from [Uniform Quantization](5855-uniform-quantization.md) by explicitly coupling numerical range mapping with packing strategies to minimize cross-channel mixing artifacts during encoding.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Decompression is $O(1)$ per voxel, requiring only arithmetic operations and memory access [S2, S3]. Encoding is $O(N)$ per block due to finding min/max and computing indices [G].
+-*   **Memory Complexity:** The compressed size is $2 \times P + N \times ibits$ bits per block, where $P$ is the precision of the min/max values and $ibits$ is the index bit-depth [G].
+-*   **Measured Performance:** In the Mixture Graph method, lower bitrates in the scalar quantization stage lead to fewer nodes and faster encoding/reconstruction times, but higher reconstruction error. The output size stays relatively constant because the bulk of the size is allotted to voxel data at the finest level [S1].
+-*   **Strengths:** Random-access decompression allows for efficient rendering without full decompression. It is easy to implement on GPUs [S2, S3].
+-*   **Limitations:** Reconstruction error increases significantly with lower bitrates (doubling for each bit reduction) [S1].
++- **Time Complexity:** Encoding is $O(N)$ where $N$ is the number of voxels in the block, as it requires a single pass to find min/max and another to quantize. Decoding is $O(N)$ for reconstruction.
++- **Memory Complexity:** Storage is $O(N \times ibits)$ bits for the indices, plus $O(1)$ for min/max per block.
++- **Measured Performance:** In the Mixture Graph context, lower bitrates (fewer bits per index) lead to fewer nodes in the data structure, reducing memory usage and encoding/reconstruction times [S1]. However, the output size stays more or less constant because the bulk of the output size is allotted to voxel data at the finest level [S1].
++- **Scaling:** Reconstruction error roughly doubles for each reduction by one bit in the scalar quantizer [S1]. This is because each reduction halves the precision of the quantized interpolation weight [S1].
++- **Strengths:** Random-access decompression, simple implementation, hardware-friendly [S2, S3].
++- **Limitations:** Fixed error rate per block, no adaptivity to local complexity beyond min/max [S2, S3].
++- **When to use:** When random access is required and GPU implementation is desired [S2, S3].
++- **When not:** When high fidelity is needed with low bitrate, or when data has large dynamic range within blocks [S1].
+ 
+ ## Background
+-Scalar quantization (per-block) is a technique used in compressed GPU-based direct volume rendering [S2, S3]. It was identified as a random-access decompression method that can be easily implemented on GPUs [S2, S3]. The method is based on computing local min/max values and local indices, as proposed in works such as [YNV08] and [IGM10] cited in [S2, S3]. It is distinct from difference-based compression schemes like those by Smelyanskiy et al. [SHC* 09], which use shift patterns and base values [S2, S3].
++Scalar quantization (per-block) is a technique used in compressed GPU-based direct volume rendering [S2, S3]. It was employed in methods such as those by Yniv et al. [YNV08] and Igarashi et al. [IGM10] for random-access decompression [S2, S3]. It is also used in the Mixture Graph data structure for compressing, rendering, and querying segmentation histograms [S1].
+ 
+ ## Sources

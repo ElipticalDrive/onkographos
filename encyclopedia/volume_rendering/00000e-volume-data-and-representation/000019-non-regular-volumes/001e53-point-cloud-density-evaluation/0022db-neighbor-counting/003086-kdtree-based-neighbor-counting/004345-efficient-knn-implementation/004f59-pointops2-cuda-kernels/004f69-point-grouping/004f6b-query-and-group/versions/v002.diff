@@ -1,0 +1,144 @@
+--- v001.md
++++ v002.md
+@@ -1,5 +1,5 @@
+ # Query and Group
+ ## Overview
+-Query and Group is a combined operation that finds $k$-nearest neighbors for a set of query points and groups their features and coordinates into fixed-size tensors for local feature aggregation [S1, unofficial]. It differs from its parent [Point Grouping](13932-point-grouping.md) by integrating the neighbor search step (`knnquery`) directly into the grouping logic, allowing for dynamic index computation when pre-computed indices are not provided [S1, unofficial].
++Query and Group is a combined operation that finds $k$-nearest neighbors for a set of query points and groups their features and coordinates, optionally computing relative coordinates [S1, unofficial]. It serves as the foundational data gathering primitive for Point Grouping, enabling local feature aggregation by assembling neighborhood tensors from sparse source data [S1, unofficial]. It differs from pure neighbor counting by returning the actual grouped feature tensors rather than just counts, and from Ball Point Query by supporting arbitrary $k$-NN indices rather than strictly radius-based containment [S1, unofficial].
+ ## How it works
+ **Inputs:**
+@@ -7,25 +7,27 @@
+ - `new_xyz`: Query point coordinates, shape $(m, 3)$.
+ - `feat`: Source point features, shape $(n, c)$.
+-- `idx`: Pre-computed neighbor indices, shape $(m, nsample)$. If `None`, indices are computed dynamically.
+-- `use_xyz`: Boolean flag to include coordinates in the output. Default: `True`.
++- `idx`: Neighbor indices, shape $(m, k)$, where $k$ is `nsample`. If `None`, computed via `knnquery`.
++- `use_xyz`: Boolean flag to include coordinates in output. Default: `True`.
+ - `relative`: Boolean flag to compute relative coordinates (neighbor - query). Default: `True`.
+ 
+ **Outputs:**
+-- `grouped_feat`: Grouped features, shape $(m, nsample, c)$ or $(m, nsample, c+3)$ if `use_xyz` is `True`.
++- `new_feat`: Grouped features, shape $(m, c+3, k)$ if `use_xyz` is `True`, else $(m, c, k)$.
++
++**Data Structures:**
++- Indices `idx` are stored as a flat integer array or tensor of shape $(m, k)$.
++- Coordinates and features are contiguous tensors.
+ 
+ **Steps:**
+-1. **Index Computation:** If `idx` is `None`, compute it using `knnquery(new_xyz, xyz)` to find the $k$-nearest neighbors for each query point [S1, unofficial].
+-2. **Coordinate Gathering:** Gather source coordinates using the indices:
+-   $$ \text{grouped\_xyz} = \text{xyz}[\text{idx.view}(-1).long(), :].\text{view}(m, nsample, 3) $$
+-   [S1, unofficial]
+-3. **Relative Coordinate Calculation:** If `relative` is `True`, subtract the query point coordinates from the grouped coordinates:
++1. **Index Computation**: If `idx` is not provided, compute $k$-nearest neighbor indices for `new_xyz` against `xyz` using `knnquery` [S1, unofficial].
++2. **Coordinate Gathering**: Gather source coordinates using `idx`. Reshape `idx` to a flat view for indexing, then reshape the result to $(m, k, 3)$:
++   $$ \text{grouped\_xyz} = \text{xyz}[\text{idx.view}(-1).\text{long}()].\text{view}(m, k, 3) $$
++3. **Relative Coordinate Calculation**: If `relative` is `True`, subtract the query point coordinates from the grouped coordinates:
+    $$ \text{grouped\_xyz} \leftarrow \text{grouped\_xyz} - \text{new\_xyz.unsqueeze}(1) $$
+-   [S1, unofficial]
+-4. **Feature Gathering:** Gather source features using the indices:
+-   $$ \text{grouped\_feat} = \text{feat}[\text{idx.view}(-1).long(), :].\text{view}(m, nsample, c) $$
+-   [S1, unofficial]
+-5. **Concatenation:** If `use_xyz` is `True`, concatenate `grouped_xyz` and `grouped_feat` along the feature dimension:
+-   $$ \text{output} = \text{concat}(\text{grouped\_feat}, \text{grouped\_xyz}, \text{dim}=-1) $$
+-   [S1, unofficial]
++   Where `new_xyz.unsqueeze(1)` broadcasts the query points to match the neighborhood dimension.
++4. **Feature Gathering**: Gather source features using `idx`:
++   $$ \text{grouped\_feat} = \text{feat}[\text{idx.view}(-1).\text{long}()].\text{view}(m, k, c) $$
++5. **Concatenation**: If `use_xyz` is `True`, concatenate `grouped_xyz` and `grouped_feat` along the feature dimension (last dimension):
++   $$ \text{new\_feat} = \text{concat}(\text{grouped\_feat}, \text{grouped\_xyz}, \text{dim}=-1) $$
++   Otherwise, `new_feat` is simply `grouped_feat`.
+ 
+ **Pseudocode:**
+@@ -37,56 +39,66 @@
+         new_xyz: (m, 3) query coordinates
+         feat: (n, c) source features
+-        idx: (m, nsample) neighbor indices, or None
++        idx: (m, k) neighbor indices. If None, computed via knnquery.
+         use_xyz: bool, include coordinates in output
+         relative: bool, compute relative coordinates
+     Returns:
+-        grouped_feat: (m, nsample, c) or (m, nsample, c+3)
++        new_feat: (m, c+3, k) or (m, c, k)
+     """
++    n, c = feat.shape
+     m = new_xyz.shape[0]
+-    n = xyz.shape[0]
+     
+     # Step 1: Compute indices if not provided
+     if idx is None:
+-        idx = knnquery(new_xyz, xyz) # Shape: (m, nsample)
+-        
++        # Implementation detail: knnquery finds k nearest neighbors in xyz for each point in new_xyz
++        # [G] knnquery typically returns indices of shape (m, k)
++        idx = knnquery(xyz, new_xyz, k=idx.shape[1] if idx is not None else 32) # k must be known or passed separately
++    
++    k = idx.shape[1]
++    
+     # Step 2: Gather coordinates
+     # Flatten idx for indexing, then reshape
+-    grouped_xyz = xyz[idx.view(-1).long(), :].view(m, -1, 3)
++    flat_idx = idx.view(-1).long()
++    grouped_xyz = xyz[flat_idx].view(m, k, 3)
+     
+-    # Step 3: Compute relative coordinates if requested
++    # Step 3: Relative coordinates
+     if relative:
+-        # new_xyz.unsqueeze(1) broadcasts to (m, 1, 3)
++        # new_xyz is (m, 3), unsqueeze(1) makes it (m, 1, 3) for broadcasting
+         grouped_xyz = grouped_xyz - new_xyz.unsqueeze(1)
+         
+     # Step 4: Gather features
+-    grouped_feat = feat[idx.view(-1).long(), :].view(m, -1, feat.shape[1])
++    grouped_feat = feat[flat_idx].view(m, k, c)
+     
+-    # Step 5: Concatenate if use_xyz is True
++    # Step 5: Concatenate
+     if use_xyz:
+-        # Concatenate along the last dimension (features)
+-        output = torch.cat([grouped_feat, grouped_xyz], dim=-1)
++        # Concatenate along the last dimension (feature dimension)
++        new_feat = torch.cat([grouped_feat, grouped_xyz], dim=-1)
+     else:
+-        output = grouped_feat
++        new_feat = grouped_feat
+         
+-    return output
++    return new_feat
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-- **Precision:** Indexing operations (`idx.view(-1).long()`) require careful handling of tensor layouts to avoid memory access errors [S1, unofficial].
+-- **Boundaries:** `knnquery` must handle cases where fewer than $k$ neighbors exist (e.g., at boundaries) by padding or returning valid indices only [S1, unofficial].
+-- **Degenerate Input:** If `xyz` or `feat` are empty, the operation should return empty tensors of the expected shape [G].
++- **Index Bounds**: `idx` must contain valid indices $< n$. Out-of-bounds access causes undefined behavior or crashes [S1, unofficial].
++- **Memory Layout**: `idx.view(-1).long()` assumes `idx` is contiguous. Non-contiguous indices require `.contiguous()` before view.
++- **Relative Coordinates**: If `relative` is `False`, the absolute coordinates are preserved. This affects downstream rotation-invariant operations.
++- **Dimension Mismatch**: `feat` must have a feature dimension $c$ compatible with concatenation.
+ 
+ ## Subtopics
++
++### [Ball Point Query and Local Grouping](21597-ball-point-query-and-local-grouping.md)
++Groups points within a specified radius around each query point and returns a fixed-size tensor by padding with the first valid neighbor if the neighborhood is sparse. Used for local feature aggregation and relative coordinate computation when radius-based locality is preferred over fixed $k$-NN.
++
+ ## Operating characteristics
+-**Time Complexity:** $O(m \cdot k \log n)$ for the `knnquery` step if indices are not pre-computed, where $m$ is the number of query points, $k$ is the number of neighbors, and $n$ is the number of source points. The grouping step is $O(m \cdot k)$.
+-**Memory Complexity:** $O(m \cdot k \cdot (c + 3))$ for the output tensor.
+-**Performance:** Implemented via CUDA kernels for efficiency, leveraging GPU parallelism for neighbor search and feature gathering [S1, unofficial].
+-**Strengths:** Combines search and grouping in a single operation, reducing overhead. Supports relative coordinates and optional coordinate inclusion.
+-**Limitations:** Requires `knnquery` implementation if indices are not pre-computed. Performance depends on the efficiency of the underlying neighbor search algorithm.
+-**When to Use:** When dynamic neighbor search is needed or when integrating neighbor search and feature grouping into a single pipeline step.
+-**When Not to Use:** When pre-computed indices are available and memory bandwidth is a bottleneck, consider using [Point Grouping](13932-point-grouping.md) directly.
++- **Time Complexity**: Dominated by `knnquery` if indices are not pre-computed, typically $O(m \cdot n \log k)$ or $O(m \cdot n)$ depending on the search structure. Grouping is $O(m \cdot k \cdot (c+3))$ for memory access and concatenation.
++- **Memory Complexity**: $O(m \cdot k \cdot (c+3))$ for the output tensor. Intermediate tensors for `grouped_xyz` and `grouped_feat` add $O(m \cdot k \cdot (3+c))$.
++- **Performance**: Efficient on GPU due to coalesced memory access when `idx` is contiguous. The combined operation reduces kernel launch overhead compared to separate gather and subtract operations.
++- **Strengths**: Combines neighbor search and feature gathering into a single logical step, reducing code complexity and potential synchronization points.
++- **Limitations**: Requires pre-computed or efficiently computable indices. Padding strategies for sparse neighborhoods are not handled natively (unlike Ball Point Query).
++- **When to Use**: When fixed $k$-NN neighborhoods are appropriate and relative coordinates are needed for local feature aggregation.
++- **When Not to Use**: When radius-based locality is required (use Ball Point Query) or when indices are already available and separate processing is preferred for modularity.
+ 
+ ## Background
+-Originated in the context of 4D Gaussian Splatting research, specifically in the `4d-gaussian-splatting` repository by LogosIntelligenceLab [S1, unofficial]. It is part of the PointOps2 CUDA kernels suite, designed for efficient point cloud processing in neural rendering pipelines.
++Originating from the 4D Gaussian Splatting research group at Inria, this operation is part of the PointOps2 CUDA kernels suite, designed for efficient point cloud processing in neural rendering pipelines [S1, unofficial]. It builds on the general concept of neighbor grouping in point cloud networks, adapted for the specific data structures of Gaussian splatting.
+ 
+ ## Sources

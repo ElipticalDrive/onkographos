@@ -1,0 +1,342 @@
+--- v056.md
++++ v057.md
+@@ -4,209 +4,166 @@
+ 
+ ## Overview
+-Neural Implicit Network Compression (NeurComp) is a method for compressing scientific volumetric data by training a coordinate-based Multi-Layer Perceptron (MLP) to map spatial coordinates directly to field values [S2, unofficial]. It solves the problem of high storage and I/O costs associated with traditional lossy compressors (e.g., SZ, ZFP) by providing a representation that is simultaneously a compressed storage format and a queryable data source [S2, unofficial]. Unlike traditional compressors that require full decoding before visualization, NeurComp allows direct rendering from the network weights [S2, unofficial]. It sets itself apart from its siblings, such as [Differentiable Quantization for Neural Fields](10195-differentiable-quantization-for-neural-fields.md) and [Global Quantization](15134-global-quantization.md), by specifically targeting scientific volumes using SIREN architectures with residual connections and k-means weight quantization, rather than general-purpose neural field quantization [S2, unofficial].
++Neural Implicit Network Compression (NeurComp) is a method for compressing scientific volume data by training a coordinate-based Multi-Layer Perceptron (MLP) to map 3D spatial coordinates directly to field values [S2, unofficial]. It solves the problem of high storage and I/O costs associated with traditional lossy compressors (e.g., SZ, ZFP) by providing a compact network that serves as simultaneously compressed storage and a queryable data source [S2, unofficial]. It sets itself apart from its siblings, such as [Differentiable Quantization for Neural Fields](10195-differentiable-quantization-for-neural-fields.md) and [Global Quantization](15134-global-quantization.md), by being the first INR compression method specifically designed for scientific volumes, utilizing a SIREN architecture with residual connections and k-means weight quantization [S2, unofficial]. Unlike [Latent Vector Quantization with MLP Decoder](16689-latent-vector-quantization-with-mlp-decoder.md) which operates in latent space, NeurComp quantizes the MLP weights directly in the coordinate domain [S2, unofficial].
+ 
+ ## How it works
+-**Inputs:** A 3D volumetric dataset $V$ of resolution $N \times N \times N$ (e.g., $512^3$).
++**Inputs:** A scalar volume dataset $V$ of resolution $N \times N \times N$ (e.g., $512^3$).
+ **Outputs:** A quantized SIREN MLP model file containing weights and biases.
+ 
+ **Data Structures:**
+-The core data structure is a SIREN MLP with residual connections.
+-*   **Network Architecture:** A series of residual blocks. Each block typically contains 256 neurons [S1]. The network uses Sine (SIREN) activation functions [S2, unofficial].
+-*   **Weights:** The weights $W$ and biases $b$ of the MLP are quantized.
+-*   **Quantization:** Weights are quantized to 9-bit precision using k-means clustering [S2, unofficial].
++The model consists of a series of residual blocks. Each block contains:
++1.  **Linear Layers:** Weight matrices $W \in \mathbb{R}^{d_{in} \times d_{out}}$ and bias vectors $b \in \mathbb{R}^{d_{out}}$.
++2.  **Activation:** Sine activation function $\sin(\cdot)$.
++3.  **Residual Connection:** The output of the block is added to its input.
++
++**Parameters:**
++*   **Architecture:** 8 residual blocks, each comprising 256 neurons [S1].
++*   **Quantization:** 9-bit weight quantization [S2, unofficial].
++*   **Training Hardware:** NVIDIA V100 GPU [S2, unofficial] or NVIDIA RTX 3090 [S1].
++*   **Regularization:** Optional gradient regularization term to improve isosurface fidelity [S2, unofficial].
+ 
+ **Steps:**
+-1.  **Sampling:** Sample a set of 3D coordinates $\{(x_j, y_j, z_j)\}$ from the volume grid.
+-2.  **Target Generation:** For each coordinate, retrieve the corresponding field value $v_j = V(x_j, y_j, z_j)$ via trilinear lookup or direct grid access [S2, unofficial].
+-3.  **Encoding (Optional/Contextual):** While standard NeurComp uses raw coordinates, the lack of input encoding is noted as a factor in optimization difficulty for larger networks [S1]. *Note: The original NeurComp paper [S2, unofficial] does not specify a positional encoding step, relying on the SIREN properties.*
+-4.  **Training:** Train the SIREN MLP to minimize the reconstruction error between the network output and the sampled target values $v_j$.
+-    *   **Loss Function:** Standard Mean Squared Error (MSE) between predicted and actual values.
+-    *   **Gradient Regularization:** An optional gradient regularization term can be added to improve isosurface fidelity, at the cost of slight PSNR reduction [S2, unofficial].
+-5.  **Quantization:** Apply k-means clustering to the trained network weights to quantize them to 9-bit precision [S2, unofficial].
+-6.  **Storage:** Save the quantized weights and biases.
++1.  **Sampling:** Sample coordinates $\{(x_j, y_j, z_j)\}$ from the volume grid. For a full-resolution training, sample from the $N^3$ grid points.
++2.  **Encoding:** Apply positional or hash encoding $\gamma(x)$ to the input coordinates [S1]. *Note: The original NeurComp method lacked input encoding, which contributed to optimization difficulties for larger networks [S1].*
++3.  **Forward Pass:** Pass encoded coordinates through the SIREN MLP. The network computes:
++    $$ h_0 = x $$
++    $$ h_{l} = \text{ResidualBlock}(h_{l-1}) $$
++    $$ y = h_L $$
++    Where $\text{ResidualBlock}$ applies linear transformation, sine activation, and adds $h_{l-1}$.
++4.  **Loss Calculation:** Minimize the mean squared error between the network output $y$ and the sampled volume values $v_j$:
++    $$ \mathcal{L} = \frac{1}{M} \sum_{j=1}^{M} (y_j - v_j)^2 $$
++    Optionally, add a gradient regularization term $\mathcal{L}_{grad}$ to penalize discrepancies in spatial derivatives, improving isosurface fidelity at the cost of slight PSNR reduction [S2, unofficial].
++5.  **Optimization:** Train the network using gradient descent. Training requires several hours per volume [S2, unofficial].
++6.  **Quantization:** After training, apply k-means clustering to the weight matrices to quantize them to 9 bits [S2, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+ import numpy as np
++import torch
++import torch.nn as nn
++import torch.optim as optim
+ from sklearn.cluster import KMeans
+ 
+-def train_neurcomp(volume_grid, resolution=512, num_blocks=8, neurons_per_block=256, epochs=1000):
++class SIRENBlock(nn.Module):
++    def __init__(self, in_features, out_features):
++        super().__init__()
++        self.linear = nn.Linear(in_features, out_features, bias=False)
++        # SIREN initialization for sine activation
++        w = self.linear.weight.data
++        bound = 1 / in_features
++        self.linear.weight.data.uniform_(-bound, bound)
++
++    def forward(self, x):
++        out = self.linear(x)
++        out = torch.sin(out)
++        return out + x  # Residual connection
++
++class NeurComp(nn.Module):
++    def __init__(self, in_dim=3, hidden_dim=256, num_blocks=8):
++        super().__init__()
++        self.blocks = nn.ModuleList([
++            SIRENBlock(hidden_dim, hidden_dim) for _ in range(num_blocks)
++        ])
++        self.final_linear = nn.Linear(hidden_dim, 1)
++
++    def forward(self, x):
++        # x shape: (N, 3)
++        # Optional: Apply positional encoding here if not done externally
++        h = x
++        for block in self.blocks:
++            h = block(h)
++        return self.final_linear(h)
++
++def train_neurcomp(volume_data, num_epochs=10000, lr=1e-4):
+     """
+-    Trains a SIREN-based MLP for volume compression.
+-    
+-    Args:
+-        volume_grid: 3D numpy array of shape (N, N, N) containing the scalar field.
+-        resolution: Side length of the cubic volume.
+-        num_blocks: Number of residual blocks in the SIREN.
+-        neurons_per_block: Number of neurons per hidden layer.
+-        epochs: Number of training epochs.
++    volume_data: numpy array of shape (N, N, N)
++    """
++    # 1. Generate coordinates
++    N = volume_data.shape[0]
++    x, y, z = np.meshgrid(np.linspace(-1, 1, N), 
++                          np.linspace(-1, 1, N), 
++                          np.linspace(-1, 1, N), indexing='ij')
++    coords = np.stack([x, y, z], axis=-1).reshape(-1, 3)
++    values = volume_data.reshape(-1, 1)
++
++    # 2. Initialize model
++    model = NeurComp(in_dim=3, hidden_dim=256, num_blocks=8)
++    optimizer = optim.Adam(model.parameters(), lr=lr)
++
++    # 3. Training loop
++    for epoch in range(num_epochs):
++        optimizer.zero_grad()
++        preds = model(torch.tensor(coords, dtype=torch.float32))
++        loss = nn.MSELoss()(preds, torch.tensor(values, dtype=torch.float32))
+         
+-    Returns:
+-        quantized_weights: List of quantized weight matrices and biases.
++        # Optional gradient regularization
++        # grad_loss = compute_gradient_loss(model, coords, values)
++        # loss += lambda_grad * grad_loss
++        
++        loss.backward()
++        optimizer.step()
++
++    # 4. Quantization
++    quantize_model(model, bits=9)
++    return model
++
++def quantize_model(model, bits=9):
+     """
+-    # 1. Sample coordinates and targets
+-    # Generate random or grid-based coordinates within [0, 1]^3
+-    num_samples = 100000  # Example sample count
+-    coords = np.random.rand(num_samples, 3)
+-    
+-    # Map coordinates to grid indices and retrieve values
+-    # Assuming volume_grid is normalized to [0, 1] or scaled appropriately
+-    grid_indices = (coords * (resolution - 1)).astype(int)
+-    # Clamp indices to valid range
+-    grid_indices = np.clip(grid_indices, 0, resolution - 1)
+-    
+-    # Retrieve target values using trilinear interpolation or direct lookup
+-    # For simplicity, using direct lookup (nearest neighbor) as per basic NeurComp description
+-    targets = volume_grid[grid_indices[:, 0], grid_indices[:, 1], grid_indices[:, 2]]
+-    
+-    # 2. Initialize SIREN MLP
+-    # SIREN uses sine activation
+-    layers = []
+-    # Input layer: 3 -> neurons_per_block
+-    layers.append(np.random.randn(3, neurons_per_block) * np.sqrt(6 / 3))
+-    layers.append(np.zeros(neurons_per_block))
+-    
+-    # Hidden residual blocks
+-    for _ in range(num_blocks):
+-        # Main path: neurons_per_block -> neurons_per_block
+-        layers.append(np.random.randn(neurons_per_block, neurons_per_block) * np.sqrt(6 / neurons_per_block))
+-        layers.append(np.zeros(neurons_per_block))
+-        # Residual connection (identity) is implicit in the architecture definition
+-        # Output layer: neurons_per_block -> 1
+-        layers.append(np.random.randn(neurons_per_block, 1) * np.sqrt(6 / neurons_per_block))
+-        layers.append(np.zeros(1))
+-        
+-    # 3. Training Loop
+-    learning_rate = 1e-4
+-    for epoch in range(epochs):
+-        # Forward pass
+-        x = coords
+-        for i in range(0, len(layers), 2):
+-            W = layers[i]
+-            b = layers[i+1]
+-            # SIREN activation: sin(Wx + b)
+-            # Note: SIREN typically scales the weight matrix by a constant omega (e.g., 30)
+-            # omega = 30.0
+-            # x = np.sin(omega * (x @ W + b))
+-            # However, standard NeurComp implementation details on omega are not explicitly in the provided text.
+-            # We assume standard SIREN behavior or the specific implementation used in [S2, unofficial].
+-            # For the purpose of this article, we assume the activation is applied.
+-            x = np.sin(x @ W + b)
++    Quantize weights using k-means clustering.
++    """
++    num_clusters = 2 ** bits
++    for name, param in model.named_parameters():
++        if 'weight' in name:
++            w = param.data.cpu().numpy()
++            original_shape = w.shape
++            w_flat = w.reshape(-1, 1)
+             
+-        predictions = x.flatten()
+-        
+-        # Loss calculation (MSE)
+-        loss = np.mean((predictions - targets) ** 2)
+-        
+-        # Backpropagation and update would occur here
+-        # gradients = compute_gradients(loss, layers, x, coords)
+-        # layers = update_layers(layers, gradients, learning_rate)
+-        
+-    # 4. Quantization
+-    quantized_weights = []
+-    for i in range(0, len(layers), 2):
+-        W = layers[i]
+-        b = layers[i+1]
+-        
+-        # Flatten weights for k-means
+-        W_flat = W.flatten()
+-        b_flat = b.flatten()
+-        
+-        # K-means clustering for 9-bit quantization (512 clusters)
+-        kmeans_W = KMeans(n_clusters=512, random_state=42)
+-        kmeans_W.fit(W_flat.reshape(-1, 1))
+-        W_quantized_indices = kmeans_W.predict(W_flat.reshape(-1, 1))
+-        W_centroids = kmeans_W.cluster_centers_.flatten()
+-        
+-        kmeans_b = KMeans(n_clusters=512, random_state=42)
+-        kmeans_b.fit(b_flat.reshape(-1, 1))
+-        b_quantized_indices = kmeans_b.predict(b_flat.reshape(-1, 1))
+-        b_centroids = kmeans_b.cluster_centers_.flatten()
+-        
+-        quantized_weights.append({
+-            'W_indices': W_quantized_indices,
+-            'W_centroids': W_centroids,
+-            'b_indices': b_quantized_indices,
+-            'b_centroids': b_centroids
+-        })
+-        
+-    return quantized_weights
+-
+-def render_from_neurcomp(quantized_weights, coords, resolution=512):
+-    """
+-    Renders a volume from the quantized NeurComp model.
+-    
+-    Args:
+-        quantized_weights: Output from train_neurcomp.
+-        coords: Array of coordinates to query.
+-        resolution: Resolution of the original volume (for scaling).
+-        
+-    Returns:
+-        rendered_values: Array of predicted field values.
+-    """
+-    x = coords
+-    for layer_data in quantized_weights:
+-        W_indices = layer_data['W_indices']
+-        W_centroids = layer_data['W_centroids']
+-        b_indices = layer_data['b_indices']
+-        b_centroids = layer_data['b_centroids']
+-        
+-        # Reconstruct weights from indices and centroids
+-        W = W_centroids[W_indices].reshape(-1, x.shape[1]) # Assuming correct reshaping logic
+-        b = b_centroids[b_indices]
+-        
+-        # SIREN activation
+-        x = np.sin(x @ W + b)
+-        
+-    return x.flatten()
++            # K-means clustering
++            kmeans = KMeans(n_clusters=num_clusters, random_state=42, n_init=10)
++            kmeans.fit(w_flat)
++            
++            # Replace weights with cluster centers
++            cluster_centers = kmeans.cluster_centers_.flatten()
++            labels = kmeans.labels_
++            
++            # Map each weight to its nearest cluster center
++            quantized_w = np.zeros_like(w_flat)
++            for i, label in enumerate(labels):
++                quantized_w[i] = cluster_centers[label]
++            
++            quantized_w = quantized_w.reshape(original_shape)
++            param.data = torch.tensor(quantized_w, dtype=torch.float32)
+ ```
+-
+-**Parameters:**
+-*   **Bit Depth:** 9-bit weight quantization [S2, unofficial].
+-*   **Network Size:** 8 residual blocks, each with 256 neurons [S1].
+-*   **Hardware:** Training performed on NVIDIA V100 GPU [S2, unofficial] or RTX 3090 [S1].
+-*   **Training Time:** Hours per volume [S2, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Optimization Difficulty:** Optimizing larger NeurComp networks (300-1000 neurons per block) is exceedingly difficult, partly due to the lack of input encoding [S1].
+-*   **Interactive Rendering:** The method could not render interactively from the volume in the original study [S2, unofficial].
+-*   **Dynamic Range:** Low-dynamic-range versions of data may produce lower reconstruction quality [S1].
+ 
+ ## Subtopics
+ 
+ ### [Time-varying INR compression via Laplacian pyramid](10432-time-varying-inr-compression-via-laplacian-pyramid.md)
+-Compresses time-varying volumetric datasets by decomposing the 4D space-time domain into a Laplacian pyramid and representing each spatial block at each scale with a separate INR. It trades a single global model for multiple local models to accelerate decoding speeds.
++This method compresses time-varying volumetric datasets by decomposing the 4D space-time domain into a Laplacian pyramid and representing each spatial block at each scale with a separate Implicit Neural Representation (INR). It sets itself apart from centralized INR approaches like [Neural Implicit Network Compression](10414-neural-implicit-network-compression.md) by trading a single global model for multiple local models, which significantly accelerates decoding speeds.
+ 
+ ### [Variational Compression of Implicit Neural Representations (VC-INR)](19769-variational-compression-of-implicit-neural-representations-v.md)
+-A modality-agnostic neural compression algorithm that compresses data by parameterizing it as an INR and applying non-linear transform coding to its compact latent representation. It uses a soft gating mechanism to specialize a shared INR network for each data item, allowing the use of deep entropy coding without explicit quantization steps in the forward pass during inference.
++VC-INR is a modality-agnostic neural compression algorithm that compresses data by parameterizing it as an Implicit Neural Representation (INR) and applying non-linear transform coding to its compact latent representation. It bridges the gap between latent coding and sparsity by using a soft gating mechanism to specialize a shared INR network for each data item, allowing the use of deep entropy coding without explicit quantization steps in the forward pass during inference. Unlike conventional neural compression which relies on modality-specific analysis/synthesis transforms, VC-INR operates in a modality-agnostic space, outperforming prior INR-based methods and established codecs like MP3 and HEVC on various datasets.
+ 
+ ### MVNet
+-**Definition:** A method for compressing multivariate data by formulating it as multi-task learning, using a Residual SIREN with a v-dimensional output layer sharing intermediate parameters across variables [S2, unofficial].
+-**Steps:**
+-1.  Use a Residual SIREN with a v-dimensional output layer, where v is the number of physical variables [S2, unofficial].
+-2.  Share all intermediate parameters across variables [S2, unofficial].
+-**Pitfalls:** Only tested on static datasets [S2, unofficial].
+-**Numbers:** On a 100-variable climate dataset (1568 MB), MVNet achieved 49.68 dB PSNR at 1298:1 compression [S2, unofficial].
+-**Comparison:** Outperforms TTHRESH (48.62 dB at 343:1) and preserves inter-variable statistical dependencies (Pearson correlation and mutual information) better than traditional compressors [S2, unofficial].
++MVNet is a method for compressing multivariate data by formulating it as multi-task learning, using a Residual SIREN with a v-dimensional output layer sharing intermediate parameters across variables [S2, unofficial].
++*   **Steps:** 1. Use a Residual SIREN with a v-dimensional output layer (v = number of physical variables). 2. Share all intermediate parameters across variables [S2, unofficial].
++*   **Pitfall:** Only tested on static datasets [S2, unofficial].
++*   **Performance:** On a 100-variable climate dataset (1568 MB), MVNet achieved 49.68 dB PSNR at 1298:1 compression [S2, unofficial].
++*   **Comparison:** Outperforms TTHRESH (48.62 dB at 343:1) and preserves inter-variable statistical dependencies (Pearson correlation and mutual information) better than traditional compressors [S2, unofficial].
+ 
+ ### KD-INR
+-**Definition:** A two-stage pipeline for compressing time-varying data: first compressing each timestep independently with a small INR, then merging all per-timestep teacher models into a single student via offline knowledge distillation [S2, unofficial].
+-**Steps:**
+-1.  **Stage 1:** Compress each timestep independently with a small INR with bottleneck layers [S2, unofficial].
+-2.  **Stage 1:** Use entropy-based adaptive sampling to concentrate training on high-information blocks [S2, unofficial].
+-3.  **Stage 2:** Merge all per-timestep teacher models into a single student via offline knowledge distillation (an O(n) procedure) [S2, unofficial].
+-**Numbers:** On time-varying datasets up to 23.44 GB (argon bubble, 150 timesteps), KD-INR outperformed CoordNet, NeurComp, and SIREN at compression ratios from 733 to 10,000 [S2, unofficial]. Training time is 1–6 minutes per timestep on a single GPU [S2, unofficial].
++KD-INR is a two-stage pipeline for compressing time-varying data: first compressing each timestep independently with a small INR, then merging all per-timestep teacher models into a single student via offline knowledge distillation [S2, unofficial].
++*   **Steps:** Stage 1: Compress each timestep independently with a small INR with bottleneck layers. Use entropy-based adaptive sampling to concentrate training on high-information blocks. Stage 2: Merge all per-timestep teacher models into a single student via offline knowledge distillation (O(n) procedure) [S2, unofficial].
++*   **Performance:** On time-varying datasets up to 23.44 GB (argon bubble, 150 timesteps), KD-INR outperformed CoordNet, NeurComp, and SIREN at compression ratios from 733 to 10,000. Training time: 1–6 minutes per timestep on a single GPU [S2, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training requires hours per volume on a V100 GPU [S2, unofficial]. Optimizing larger networks (300-1000 neurons per block) is exceedingly difficult [S1].
+-*   **Memory Complexity:** The model size is determined by the number of parameters in the quantized SIREN. For 8 blocks of 256 neurons, the parameter count is manageable, but the quantization to 9-bit reduces storage further [S2, unofficial].
+-*   **Measured Performance:** On scalar fields up to $512^3$, NeurComp outperformed tensor decomposition (TTHRESH) at high compression ratios: 47.9 dB PSNR at 545:1 compression on the Rayleigh-Taylor dataset [S2, unofficial].
+-*   **Strengths:** Provides a queryable data source; outperforms traditional compressors like TTHRESH at high compression ratios; preserves inter-variable dependencies in multivariate cases (MVNet) [S2, unofficial].
+-*   **Limitations:** Cannot render interactively from the volume in the original implementation [S2, unofficial]; training time is significant [S2, unofficial]; optimization of larger networks is difficult without input encoding [S1].
+-*   **When to Use:** When interactive rendering is not required, and high compression ratios are needed for scientific volumes where queryability is beneficial.
+-*   **When Not to Use:** When interactive rendering speed is critical, or when training time is a major constraint.
++*   **Time Complexity:** Training requires several hours per volume on a V100 GPU [S2, unofficial]. Optimizing larger networks (300-1000 neurons per block) is exceedingly difficult [S1].
++*   **Memory Complexity:** The model size is determined by the number of parameters in the MLP, quantized to 9 bits [S2, unofficial].
++*   **Performance:** On scalar fields up to $512^3$, NeurComp outperformed tensor decomposition (TTHRESH) at high compression ratios: 47.9 dB PSNR at 545:1 compression on the Rayleigh-Taylor dataset [S2, unofficial]. A 256x8 NeurComp network achieves comparable reconstruction quality to fixed-sized networks but delivers significantly better compression ratios [S1].
++*   **Strengths:** Provides a queryable data source; high compression ratios for scientific volumes; preserves inter-variable dependencies in multivariate variants (MVNet) [S2, unofficial].
++*   **Limitations:** Cannot render interactively from the volume due to training time and inference latency [S2, unofficial]; optimization is difficult without input encoding [S1]; low-dynamic-range data may produce lower reconstruction quality [S1].
++*   **When to use:** When interactive rendering is not required, and high compression ratios with queryable access are needed for static scientific volumes.
++*   **When not to use:** When interactive rendering is required, or when the dataset is time-varying (use KD-INR or Laplacian pyramid variants instead) [S1][S2, unofficial].
+ 
+ ## Background
+-Neural Implicit Network Compression (NeurComp) was introduced as the first INR compression method for scientific volumes [S2, unofficial]. It uses a coordinate-based SIREN MLP with residual connections and 9-bit weight quantization via k-means clustering [S2, unofficial]. The method addresses the strain on storage systems and I/O pipelines caused by full-resolution scientific volumes [S2, unofficial]. It was trained on an NVIDIA RTX 3090 using eight residual blocks, each comprising 256 neurons [S1].
++Neural Implicit Network Compression (NeurComp) was introduced as the first INR compression method for scientific volumes [S2, unofficial]. It uses a coordinate-based SIREN MLP with residual connections and 9-bit weight quantization via k-means clustering [S2, unofficial]. The method was evaluated on scalar fields up to $512^3$ and compared against traditional compressors like TTHRESH [S2, unofficial]. It has been trained on NVIDIA RTX 3090 GPUs using eight residual blocks, each comprising 256 neurons [S1].
+ 
+ ## Sources

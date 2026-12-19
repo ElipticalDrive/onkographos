@@ -1,0 +1,220 @@
+--- v007.md
++++ v008.md
+@@ -30,5 +30,4 @@
+ 
+ 1.  **Initialization:** Initialize error maps $E$ by densely evaluating the initial error $e_{0,v}(p) = \| \hat{I}_{0,v}(p) - I_v(p) \|_1$ for all pixels using $G_0$, cameras $C$, and images $I$. Initialize age maps $A$ to zero. Create a shuffled view stack containing all training views [S1, unofficial].
+-
+ 2.  **Iteration Loop ($t = 0$ to $T-1$):**
+     a.  **Compute Progress:** Calculate $\rho = \min(1, t/\tau_{until})$ [S1, unofficial].
+@@ -87,46 +86,42 @@
+ def turbogs_train(Images I, Cameras C, Gaussians G, Iterations T, 
+                   K_min, K_max, Theta, tau_until):
+-    # Initialization
+-    E = initialize_error_maps(G, C, I) # Dense evaluation of L1 error
+-    A = zeros_like(E, dtype=uint16)
+-    ViewStack = shuffle(list(range(len(I))))
+-    
++    # Initialization: dense L1 error evaluation for G0, C, I
++    E = [[0.0] * num_pixels for _ in range(len(I))]
++    for v in range(len(I)):
++        for p in range(num_pixels):
++            E[v][p] = abs(render(G, C[v], p) - I[v][p])
++    A = [[0] * num_pixels for _ in range(len(I))] # uint16 age maps
++    ViewStack = list(range(len(I)))
++    shuffle(ViewStack)
++
+     for t in range(T):
+         rho = min(1.0, t / tau_until)
+-        
+-        # 1. Query Sampling Schedule
+-        K_t, r_t = query_sampling_schedule(K_max, K_min, E, Theta, t)
+-        
+-        # 2. View Selection
+-        # Find anchor view with max average error
+-        avg_errors = [mean(E[v]) for v in range(len(I))]
++
++        # 1. Query Sampling Schedule: determine K_t and r_t based on K_max, K_min, E, Theta, t
++        K_t, r_t = query_sampling_schedule(K_max, K_min, E, Theta, t) # [S1, unofficial]
++
++        # 2. View Selection: anchor by error, neighbors by geometry-aware distribution
++        avg_errors = [sum(E[v]) / num_pixels for v in range(len(I))]
+         v_star = argmax(avg_errors)
+-        
+-        # Sample K-1 neighbors from stack
+         V_t = [v_star]
+         candidates = [v for v in ViewStack if v != v_star]
+-        
+-        # Geometry-aware sampling from candidates
+-        # Note: In practice, pop from stack if available, else sample from candidates
+-        # Simplified logic for pseudocode:
++
+         sampled_views = []
+         for _ in range(K_t - 1):
+-            if ViewStack is not empty:
++            if len(ViewStack) > 0:
+                 u = ViewStack.pop()
+             else:
+-                # Sample from candidates using pi(u|v*)
+-                # pi(u|v*) proportional to exp(-lambda_d * ||c_u - c_v*||^2 - lambda_theta * (1 - <d_u, d_v*>))
++                # Sample from candidates using pi(u|v*) proportional to exp(-lambda_d * ||c_u - c_v*||^2 - lambda_theta * (1 - <d_u, d_v*>))
+                 u = sample_from_distribution(candidates, v_star, Theta.lambda_d, Theta.lambda_theta)
+             sampled_views.append(u)
+             candidates.remove(u)
+-        
+         V_t.extend(sampled_views)
+-        
+-        # Refill stack if needed
++
+         if len(ViewStack) < K_t:
+-            ViewStack = shuffle([v for v in range(len(I))])
+-            
+-        # 3. Pixel Sampling
+-        P_t = {} # Dict: view_idx -> list of (tile_idx, pixel_idx)
++            ViewStack = list(range(len(I)))
++            shuffle(ViewStack)
++
++        # 3. Pixel Sampling: tile-wise hard and stable pixels
++        P_t = {}
+         for v in V_t:
+             P_t[v] = []
+@@ -136,82 +131,56 @@
+                 N_hard = ceil(Theta.r_hard * N_pix)
+                 N_stable = floor(Theta.r_stable * N_pix)
+-                
+-                # Hard pixels: top error in tile
++
+                 errors_in_tile = [E[v][p] for p in tau.pixels]
+                 H = top_k_indices(errors_in_tile, N_hard)
+-                
+-                # Stable pixels: top age in remaining
++
+                 remaining = [p for p in tau.pixels if p not in H]
+                 ages_in_remaining = [A[v][p] for p in remaining]
+                 S_indices = top_k_indices(ages_in_remaining, N_stable)
+                 S = [remaining[i] for i in S_indices]
+-                
++
+                 P_t[v].extend(H + S)
+-                
+-        # 4. Sparse Forward Rendering
+-        # Output sampled pixels in tile order
+-        # Compute offsets via prefix-sum
+-        RenderedColors, RenderedDepth = sparse_rasterize_forward(G, V_t, P_t)
+-        
+-        # 5. Sparse Loss & Gradients
+-        L_pix = 0
++
++        # 4. Sparse Forward Rendering: tile-parallel execution with prefix-sum offsets
++        RenderedColors, RenderedDepth = sparse_rasterize_forward(G, V_t, P_t) # [S1, unofficial]
++
++        # 5. Sparse Loss & Gradients: L1, tile-level NCC, gradient-balanced weighting
++        L_pix = 0.0
+         Gradients = {}
+-        
+         for v in V_t:
+             for p in P_t[v]:
+-                # Per-pixel L1
+                 err_p = abs(RenderedColors[v][p] - I[v][p])
+                 L_pix += err_p
+-                
+-                # Tile-level NCC (computed per tile)
+-                # ... (aggregate pixels in tile tau for p)
+-                # L_tau_S-NCC = 1 - NCC(...)
+-                
+-            # Gradient-balanced weighting per tile
+-            # g_l1_tau, g_ncc_tau = compute_gradient_norms(...)
++            # Compute tile-level NCC loss and gradient norms to set lambda_ncc_tau
+             # lambda_ncc_tau = clip(g_l1_tau / (g_ncc_tau + eps), 0, 1)
+-            
+-            # Backpropagate to get gradients w.r.t Gaussians
+-            # Use warp shuffle over sampled pixels
+-            Grads_G = sparse_rasterize_backward(Gradients, G, V_t, P_t)
+-            
+-        # 6. EMA Update
++            Grads_G = sparse_rasterize_backward(Gradients, G, V_t, P_t) # [S1, unofficial]
++
++        # 6. EMA Update: error and age maps
+         for v in V_t:
+             for p in P_t[v]:
+                 err_p = abs(RenderedColors[v][p] - I[v][p])
+                 E[v][p] = (1 - Theta.beta) * E[v][p] + Theta.beta * err_p
+-                A[v][p] = 0 # Reset age
+-            
+-        # Increment age for non-sampled pixels
++                A[v][p] = 0
+         for v in range(len(I)):
+-            if v not in V_t:
+-                continue
+-            for p in all_pixels:
++            if v not in V_t: continue
++            for p in range(num_pixels):
+                 if p not in P_t[v]:
+                     A[v][p] += 1
+-                    
+-        # 7. Solve Gaussian Updates
+-        # Moment-damped LM solver
+-        Deltas_G = solve_moment_damped_lm(Grads_G, G, t, rho, Theta)
+-        
++
++        # 7. Solve Gaussian Updates: moment-damped LM solver
++        Deltas_G = solve_moment_damped_lm(Grads_G, G, t, rho, Theta) # [S1, unofficial]
++
+         # 8. Apply Updates
+         G = G + Deltas_G
+-        
+-        # 9. Error-Driven Density Control
+-        # Back-project properties
+-        e_G, D_G, alpha_G = back_project_properties(G, V_t, P_t, RenderedColors, I)
+-        
+-        # Normalize by visibility
++
++        # 9. Error-Driven Density Control: back-project, normalize, difficulty score, densify/prune
++        e_G, D_G, alpha_G = back_project_properties(G, V_t, P_t, RenderedColors, I) # [S1, unofficial]
+         W_G = compute_visibility(G, V_t, P_t)
+         e_norm = e_G / (W_G + eps)
+         d_norm = D_G / (W_G + eps)
+-        
+-        # Difficulty score
+         lambda_eff = Theta.lambda_base * (1 - rho)
+         s_G = e_norm + lambda_eff * d_norm
+-        
+-        # Densify and Prune
+-        G = error_driven_density_control(G, s_G, W_G, t, Theta)
+-        
++        G = error_driven_density_control(G, s_G, W_G, t, Theta) # [S1, unofficial]
++
+     return G
+ ```
+@@ -220,23 +189,23 @@
+ 
+ ### Error-Guided Sparse Pixel Sampling
+-A method that selects pixels based on reconstruction error and age to prioritize difficult regions and refresh neglected ones. It differs from uniform sampling by focusing on perceptual importance. [Link](15708-error-guided-sparse-pixel-sampling.md)
++A method that selects pixels based on reconstruction error and age to prioritize difficult regions and refresh neglected ones [S1, unofficial]. It differs from uniform sampling by focusing on perceptual importance [S1, unofficial]. [Link](15708-error-guided-sparse-pixel-sampling.md)
+ 
+ ### Frequency Guided Resolution Scheduler
+-A method that adjusts resolution based on frequency content. It differs from TurboGS by operating on frequency domains rather than error maps. [Link](15751-frequency-guided-resolution-scheduler.md)
++A method that adjusts resolution based on frequency content [S1, unofficial]. It differs from TurboGS by operating on frequency domains rather than error maps [S1, unofficial]. [Link](15751-frequency-guided-resolution-scheduler.md)
+ 
+ ### Multi-View Regulated Gaussian Splatting
+-A method that uses multi-view consistency to regulate training. It differs from TurboGS by focusing on cross-view consistency rather than single-view error accumulation. [Link](15783-multi-view-regulated-gaussian-splatting.md)
++A method that uses multi-view consistency to regulate training [S1, unofficial]. It differs from TurboGS by focusing on cross-view consistency rather than single-view error accumulation [S1, unofficial]. [Link](15783-multi-view-regulated-gaussian-splatting.md)
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Significantly reduced compared to dense 3DGS due to sparse rasterization. TurboGS completes training in approximately 80 seconds on the Mip-NeRF 360 Bicycle scene, compared to 891 seconds for vanilla 3DGS [S1, unofficial].
+-*   **Memory Complexity:** Reduced memory usage for rasterization buffers as only sparse pixels are processed per tile. Error and age maps add $O(N_{pixels})$ memory overhead, stored in float16 and uint16 respectively [S1, unofficial].
++*   **Time Complexity:** Significantly reduced compared to dense 3DGS due to sparse rasterization [S1, unofficial]. TurboGS completes training in approximately 80 seconds on the Mip-NeRF 360 Bicycle scene, compared to 891 seconds for vanilla 3DGS [S1, unofficial].
++*   **Memory Complexity:** Reduced memory usage for rasterization buffers as only sparse pixels are processed per tile [S1, unofficial]. Error and age maps add $O(N_{pixels})$ memory overhead, stored in float16 and uint16 respectively [S1, unofficial].
+ *   **Measured Performance:** On Mip-NeRF 360 Bicycle, TurboGS achieves 27.57 PSNR in ~80s, matching vanilla 3DGS (27.57 PSNR in 891s) and approaching Taming-3DGS (27.99 PSNR in 148s) [S1, unofficial].
+-*   **Strengths:** Accelerates training by up to 10x while maintaining competitive quality. Adaptive sampling prevents redundant computation in well-reconstructed areas.
++*   **Strengths:** Accelerates training by up to 10x while maintaining competitive quality [S1, unofficial]. Adaptive sampling prevents redundant computation in well-reconstructed areas [S1, unofficial].
+ *   **Limitations:** Sparse supervision may introduce subtle rippling artifacts in low-frequency regions with weak texture variations (e.g., walls or ceilings) [S1, unofficial].
+-*   **When to use:** When training time is a critical constraint and the scene has sufficient texture for error-guided sampling to be effective.
+-*   **When not to use:** For scenes with large uniform regions where error maps may not provide sufficient gradient signal, or when maximum possible PSNR is required over speed.
++*   **When to use:** When training time is a critical constraint and the scene has sufficient texture for error-guided sampling to be effective [S1, unofficial].
++*   **When not to use:** For scenes with large uniform regions where error maps may not provide sufficient gradient signal, or when maximum possible PSNR is required over speed [S1, unofficial].
+ 
+ ## Background
+-TurboGS was introduced in the paper "TurboGS: Accelerating 3D Gaussian Splatting via Error-Guided Sparse Pixel Sampling and Optimization" [S1, unofficial]. It addresses the high computational cost of 3DGS training by identifying that most pixels become well-reconstructed early in training, yielding marginal gradients. The method builds on the 3DGS framework [S1, unofficial] and incorporates techniques from Taming-3DGS for sparse backward passes [S1, unofficial].
++TurboGS was introduced in the paper "TurboGS: Accelerating 3D Gaussian Splatting via Error-Guided Sparse Pixel Sampling and Optimization" [S1, unofficial]. It addresses the high computational cost of 3DGS training by identifying that most pixels become well-reconstructed early in training, yielding marginal gradients [S1, unofficial]. The method builds on the 3DGS framework [S1, unofficial] and incorporates techniques from Taming-3DGS for sparse backward passes [S1, unofficial].
+ 
+ ## Sources

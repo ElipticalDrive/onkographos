@@ -1,0 +1,251 @@
+--- v004.md
++++ v005.md
+@@ -4,117 +4,161 @@
+ 
+ ## Overview
+-A GPU-friendly sparse voxel storage and lookup scheme that groups active voxels into 8x8x8 bricks, stores brick occupancy as 512-bit bitsets, and maps brick coordinates to compact voxel/QEF arrays via an open-addressing hash table [S1, unofficial].
++A GPU-friendly sparse voxel storage and lookup scheme that groups active voxels into 8x8x8 bricks, stores brick occupancy as 512-bit bitsets, and maps brick coordinates to compact voxel/QEF arrays via an open-addressing hash table [S1, unofficial]. It differs from its sibling [Hash-Map Voxel Storage](5782-hash-map-voxel-storage.md) by introducing a hierarchical brick structure to reduce hash table size and enable efficient batched memory access, while avoiding the uniform grid overhead of [Two-Level Sparse Voxel Grid Layout](5065-two-level-sparse-voxel-grid-layout.md) [S2, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs**
+-- Input: 3D voxel coordinates $(x, y, z)$ and grid specification [S1, unofficial].
+-- Output: Pointer to brick occupancy bits, base index in the voxel/QEF array, or $-1$ if the voxel is inactive or out of bounds [S1, unofficial].
++*   **Input:** A set of active voxel coordinates $(x, y, z)$ within a defined grid bounds $[grid\_min, grid\_max]$.
++*   **Output:** A `BrickLookup` structure containing hash keys, hash values, brick occupancy bitsets, and base indices for active voxels.
+ 
+ **Data Structures**
+-- `Int3`: Three integers `x`, `y`, `z`; `coords[i]` accesses `(&coords.x)[i]` [S1, unofficial].
+-- `GridSpec`: `voxel_size` (float3), `grid_min` (Int3), `grid_max` (Int3) [S1, unofficial].
+-- `SymQEF10`: 10 floats storing the upper-triangle of a symmetric 4x4 QEF matrix [S1, unofficial].
+-- `BrickLookup`: `hash_keys` (`uint64_t*`), `hash_vals` (`uint32_t*`), `brick_bits` (`uint32_t*`), `brick_base` (`int64_t*`), `hash_capacity` (`uint64_t`) [S1, unofficial].
++The core structure is `BrickLookup`, defined as [S1, unofficial]:
++```cpp
++struct BrickLookup {
++    const uint64_t* hash_keys;   // Open-addressing hash table keys
++    const uint32_t* hash_vals;   // Open-addressing hash table values (brick_base indices)
++    const uint32_t* brick_bits;  // Occupancy bitsets for each brick
++    const int64_t*  brick_base;  // Base index into the active voxel array for each brick
++    uint64_t        hash_capacity; // Capacity of the hash table (must be power of two)
++};
++```
++Supporting types [S1, unofficial]:
++*   `Int3`: Three integers $(x, y, z)$; `operator[]` accesses components via `(&x)[i]`.
++*   `GridSpec`: Contains `float3 voxel_size`, `Int3 grid_min`, and `Int3 grid_max`.
++*   `SymQEF10`: 10 floats storing the upper-triangle of a symmetric 4x4 QEF matrix.
+ 
+ **Constants**
+-- `kBrickSize = 8`: Brick dimension in voxels [S1, unofficial].
+-- `kBrickLocalCells = 512`: Total voxels per brick ($8^3$) [S1, unofficial].
+-- `kBrickBitWords = 16`: Number of 32-bit words per brick bitset ($512/32$) [S1, unofficial].
+-- `kEmptyBrickKey = 0xFFFFFFFFFFFFFFFF`: Sentinel for empty hash slots [S1, unofficial].
+-- `kEmptyBrickVal = 0xFFFFFFFF`: Sentinel for empty brick values [S1, unofficial].
+-- `kOverflowBrickVal = 0xFFFFFFFE`: Sentinel for overflow conditions [S1, unofficial].
++*   `kBrickSize = 8` [S1, unofficial]
++*   `kBrickLocalCells = 512` ($8 \times 8 \times 8$) [S1, unofficial]
++*   `kBrickBitWords = 16` ($512 / 32$) [S1, unofficial]
++*   `kEmptyBrickKey = UINT64_MAX` [S1, unofficial]
++*   `kEmptyBrickVal = UINT32_MAX` [S1, unofficial]
++*   `kOverflowBrickVal = UINT32_MAX - 1u` [S1, unofficial]
+ 
+-**Steps**
+-1. **Pack Voxel Key**: Convert 3D coordinates to a dense row-major key relative to `grid_min` [S1, unofficial]. Let $s_x = \text{grid\_max}.x - \text{grid\_min}.x$, $s_y = \text{grid\_max}.y - \text{grid\_min}.y$, $u_x = x - \text{grid\_min}.x$, $u_y = y - \text{grid\_min}.y$, $u_z = z - \text{grid\_min}.z$ [S1, unofficial]. Compute $\text{key} = u_x + s_x \cdot (u_y + s_y \cdot u_z)$ [S1, unofficial].
+-2. **Unpack Voxel Key**: Inverse of packing [S1, unofficial]. Compute $z = \text{key} / (s_x \cdot s_y)$, $\text{rem} = \text{key} - z \cdot (s_x \cdot s_y)$, $y = \text{rem} / s_x$, $x = \text{rem} - y \cdot s_x$ [S1, unofficial]. Add `grid_min` to each component $(x, y, z)$ [S1, unofficial].
+-3. **Lookup Brick Bits and Base**: Compute brick coordinates $(b_x, b_y, b_z)$ [S1, unofficial]. Hash the brick key using a splitmix64-like mix: $\text{slot\_key} \leftarrow \text{slot\_key} \oplus (\text{slot\_key} \gg 33)$, $\text{slot\_key} \leftarrow \text{slot\_key} \times 0\text{xff51afd7ed558ccd}$ [S1, unofficial]. Probe the open-addressing hash table linearly with mask $(\text{hash\_capacity} - 1)$ until `kEmptyBrickKey` or a match is found [S1, unofficial]. Return the `brick_bits` pointer and `brick_base` index [S1, unofficial].
+-4. **Lookup Voxel Row in Bricks**: Check bounds; return $-1$ if outside `grid_min`/`grid_max` [S1, unofficial]. Compute local voxel ID: $l_x = x \bmod 8$, $l_y = y \bmod 8$, $l_z = z \bmod 8$, $\text{local\_id} = l_x + 8 \cdot (l_y + 8 \cdot l_z)$ [S1, unofficial]. Call `lookup_brick_bits_and_base` [S1, unofficial]. Check occupancy: $\text{bits}[\text{word}] \ \& \ (1 \ll \text{bit})$ [S1, unofficial]. Compute rank using population count on preceding words and the current word masked by `local_id` [S1, unofficial]. Return $\text{base} + \text{rank}$ [S1, unofficial].
++**Algorithm Steps**
+ 
+-**Pseudocode**
+-```python
+-UINT64_MAX = 0xFFFFFFFFFFFFFFFF
+-UINT32_MAX = 0xFFFFFFFF
+-kBrickSize = 8
+-kBrickBitWords = 16
++1.  **Voxel Key Packing**
++    Convert a global voxel coordinate $(x, y, z)$ to a dense row-major integer key relative to `grid_min` [S1, unofficial]:
++    $$
++    \begin{aligned}
++    sx &= grid\_max.x - grid\_min.x \\
++    sy &= grid\_max.y - grid\_min.y \\
++    ux &= x - grid\_min.x \\
++    uy &= y - grid\_min.y \\
++    uz &= z - grid\_min.z \\
++    key &= ux + sx \cdot (uy + sy \cdot uz)
++    \end{aligned}
++    $$
++    *Note: The source code snippet in [S1, unofficial] shows a permutation step `permute.index()` before stacking, but the formula explicitly defines the row-major calculation using $sx, sy$. The formula is implemented as shown.*
+ 
+-def pack_voxel_key(x, y, z, grid_min, grid_max):
+-    sx = grid_max.x - grid_min.x
+-    sy = grid_max.y - grid_min.y
+-    ux = x - grid_min.x
+-    uy = y - grid_min.y
+-    uz = z - grid_min.z
+-    return ux + sx * (uy + sy * uz)
++2.  **Voxel Key Unpacking**
++    Inverse of packing. Given `key`, `sx`, `sy`, and `grid_min` [S1, unofficial]:
++    $$
++    \begin{aligned}
++    z &= key / (sx \cdot sy) \\
++    rem &= key - z \cdot (sx \cdot sy) \\
++    y &= rem / sx \\
++    x &= rem - y \cdot sx \\
++    x_{global} &= x + grid\_min.x \\
++    y_{global} &= y + grid\_min.y \\
++    z_{global} &= z + grid\_min.z
++    \end{aligned}
++    $$
+ 
+-def unpack_voxel_key(key, grid_min, grid_max):
+-    sx = grid_max.x - grid_min.x
+-    sy = grid_max.y - grid_min.y
+-    z = key // (sx * sy)
+-    rem = key - z * (sx * sy)
+-    y = rem // sx
+-    x = rem - y * sx
+-    return (x + grid_min.x, y + grid_min.y, z + grid_min.z)
++3.  **Brick Coordinate Calculation**
++    Given a voxel $(x, y, z)$, compute brick coordinates $(bx, by, bz)$ and local voxel ID `local_id` within the brick [S1, unofficial]:
++    $$
++    \begin{aligned}
++    bx &= \lfloor x / kBrickSize \rfloor \\
++    by &= \lfloor y / kBrickSize \rfloor \\
++    bz &= \lfloor z / kBrickSize \rfloor \\
++    lx &= x \pmod{kBrickSize} \\
++    ly &= y \pmod{kBrickSize} \\
++    lz &= z \pmod{kBrickSize} \\
++    local\_id &= lx + kBrickSize \cdot (ly + kBrickSize \cdot lz)
++    \end{aligned}
++    $$
+ 
+-def hash_brick_key(bx, by, bz):
+-    key = (bx << 32) | (by << 16) | bz
+-    key ^= key >> 33
+-    key *= 0xff51afd7ed558ccd
+-    return key
++4.  **Brick Hashing**
++    Compute a hash for the brick key (derived from $bx, by, bz$) using a splitmix64-like mix function [S1, unofficial]:
++    ```python
++    slot_key = brick_key # Derived from bx, by, bz
++    slot_key ^= slot_key >> 33
++    slot_key *= 0xff51afd7ed558ccdULL
++    slot_key ^= slot_key >> 33
++    # ... further mixing steps as per splitmix64 standard
++    ```
++    *Note: The source cites "splitmix64-like mix" and shows the first few lines. The full splitmix64 algorithm is assumed for the remaining steps.*
+ 
+-def lookup_brick_bits_and_base(bx, by, bz, lookup):
+-    slot_key = hash_brick_key(bx, by, bz)
+-    capacity = lookup.hash_capacity
+-    mask = capacity - 1
+-    slot = slot_key & mask
++5.  **Open-Addressing Lookup**
++    Probe the hash table linearly using the mask `hash_capacity - 1` [S1, unofficial]:
++    ```python
++    mask = hash_capacity - 1
++    index = hash_value & mask
+     while True:
+-        if lookup.hash_keys[slot] == UINT64_MAX:
+-            return None, None
+-        if lookup.hash_keys[slot] == slot_key:
+-            val = lookup.hash_vals[slot]
+-            bits_ptr = lookup.brick_bits + (slot * kBrickBitWords)
+-            return bits_ptr, val
+-        slot = (slot + 1) & mask
++        key = hash_keys[index]
++        if key == kEmptyBrickKey:
++            return None # Brick not found
++        if key == brick_key:
++            val = hash_vals[index]
++            if val == kOverflowBrickVal:
++                return None # Overflow/error
++            return val # Returns brick_base index
++        index = (index + 1) & mask
++    ```
+ 
+-def lookup_voxel_row_in_bricks(x, y, z, grid_min, grid_max, lookup):
+-    if x < grid_min.x or x >= grid_max.x or \
+-       y < grid_min.y or y >= grid_max.y or \
+-       z < grid_min.z or z >= grid_max.z:
+-        return -1
+-    bx, by, bz = x // kBrickSize, y // kBrickSize, z // kBrickSize
+-    lx, ly, lz = x % kBrickSize, y % kBrickSize, z % kBrickSize
+-    local_id = lx + kBrickSize * (ly + kBrickSize * lz)
+-    bits_ptr, base = lookup_brick_bits_and_base(bx, by, bz, lookup)
+-    if bits_ptr is None:
+-        return -1
+-    word_idx = local_id // 32
+-    bit_idx = local_id % 32
+-    word = bits_ptr[word_idx]
+-    if not (word & (1 << bit_idx)):
+-        return -1
+-    rank = 0
+-    for i in range(word_idx):
+-        rank += bin(bits_ptr[i]).count('1')  # [G] Standard Python popcount
+-    rank += bin(word & ((1 << bit_idx) - 1)).count('1')  # [G] Masked popcount
+-    return base + rank
+-```
++6.  **Voxel Lookup in Brick**
++    To find the index of a specific active voxel within a brick [S1, unofficial]:
++    1.  Check bounds: if $(x, y, z)$ is outside $[grid\_min, grid\_max]$, return -1.
++    2.  Compute brick coords and `local_id`.
++    3.  Call `lookup_brick_bits_and_base` to get `brick_bits` pointer and `brick_base`.
++    4.  Check occupancy:
++        ```python
++        word_idx = local_id // 32
++        bit_idx = local_id % 32
++        is_active = (brick_bits[word_idx] & (1u << bit_idx)) != 0
++        if not is_active:
++            return -1
++        ```
++    5.  Compute rank (number of active voxels before `local_id`):
++        ```python
++        rank = 0
++        for i in range(0, word_idx):
++            rank += popcount(brick_bits[i])
++        # Add popcount of the current word up to bit_idx
++        mask_pre = (1u << bit_idx) - 1
++        rank += popcount(brick_bits[word_idx] & mask_pre)
++        ```
++    6.  Return `brick_base + rank`.
++
++**Pitfalls**
++*   Hash table capacity must be a power of two for the bitwise mask `(hash_capacity - 1)` to function as a modulo operator [S1, unofficial].
++*   `lookup_voxel_row_in_bricks` returns -1 if the voxel is inactive or out of bounds; callers must check for this sentinel [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [GPU-based Hash Table for Ray Guidance](2824-gpu-based-hash-table-for-ray-guidance.md)
+-Provides an efficient mechanism for communicating ray guidance information (missing brick identifiers) from the GPU to the CPU I/O layer. It functions as a concurrent set where keys and values are identical (brick IDs), indicating the presence of a non-resident brick required for rendering.
++This method provides efficient communication of ray guidance information (specifically, brick IDs) from the GPU, where rays are cast, to the CPU I/O layer, which manages volume data residency. It solves the problem of identifying non-resident bricks required for ray continuation without the overhead of locks or complex synchronization primitives. Unlike a standard hash map, it functions as a set where keys are values, storing only the presence of requested bricks to trigger data loading.
+ 
+ ### [Two-Level Sparse Voxel Grid Layout](5065-two-level-sparse-voxel-grid-layout.md)
+-Stores a sparse voxel world using an outer grid of cells pointing to fixed-size inner bricks of packed voxels. It uses a fixed-size outer grid for coordinate mapping instead of a hash-based lookup, trading collision resolution for predictable memory layout and direct arithmetic access.
++Two-Level Sparse Voxel Grid Layout stores a sparse voxel world using an outer grid of cells pointing to fixed-size inner bricks of packed voxels. It differs from its parent [Brick-based Sparse Voxel Lookup with Open-Addressing Hash](2587-brick-based-sparse-voxel-lookup-with-open-addressing-hash.md) by using a uniform grid for the top level rather than a hash table, trading hash collision resolution overhead for simpler, direct indexing at the cost of potential empty top-level cells.
++
++### Block-hash allocation
++Stores voxel state as fixed 8×8×8 blocks with hash-based bookkeeping, allocating every cell within a block regardless of activity status [S2, unofficial]. Hash allocator resize step requests a single contiguous slot buffer. At fine voxel sizes or large trajectories, this contiguous allocation exceeds available GPU memory (e.g., 48 GB), causing out-of-memory crashes [S2, unofficial]. nvblox OOMs at Mai City 5 cm, KITTI 10 cm (all sequences), KITTI seq 02 5 cm, and KITTI Occupancy 1 cm. Open3D crashes at Replica 3 mm and KITTI 3 mm [S2, unofficial]. Per-block bookkeeping cost is roughly fixed per frame regardless of voxel size. Amortized efficiently over tightly packed contiguous allocations in Open3D, but penalizes time when sparse occupancy sidecars remain sparse [S2, unofficial].
++
++### Block-Sparse Hash Grid
++A sparse-volumetric representation where integer block coordinates (typically 8^3 voxels per block) are inserted into a parallel hash map. Each occupied block heap-allocates a dense voxel payload [S2, unofficial]. Built around a static fusion-and-query loop. They grow topology as new observations arrive but do not support bulk topological rewriting (dilation, union, pruning, refinement) [S2, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity**: Lookup is $O(1)$ average case for hash table access, plus $O(1)$ for bitset operations [S1, unofficial]. Worst case depends on hash collision resolution (linear probing) [S1, unofficial].
+-- **Memory Complexity**: Storage is proportional to the number of active bricks [S1, unofficial]. Each brick stores 16 words (64 bytes) for bits and a base index [S1, unofficial]. Hash table capacity must be a power of two for the bitwise mask to function as a modulo operator [S1, unofficial].
+-- **Strengths**: GPU-friendly, compact storage for sparse data, fast lookup for active voxels [S1, unofficial].
+-- **Limitations**: Hash collisions can degrade performance [S1, unofficial]. Capacity must be power of two [S1, unofficial]. Requires careful handling of empty/overflow sentinels [S1, unofficial].
+-- **When to use**: When voxel data is sparse and accessed randomly on the GPU, and brick-level granularity is acceptable [S1, unofficial].
+-- **When not to use**: When dense voxel access is required or when hash table overhead is prohibitive compared to the data size [S1, unofficial].
++*   **Time Complexity:** Lookup is $O(1)$ average case for hash table access, plus $O(1)$ for bitset rank calculation (bounded by brick size 512 bits).
++*   **Memory Complexity:** Proportional to the number of active bricks. Each brick stores 16 words (64 bytes) for bitsets plus hash table entries.
++*   **Performance:** On Mai City and KITTI, this approach is 3.6–5.7× faster than nvblox at every cell where both run [S2, unofficial]. The speedup narrows monotonically as voxel size shrinks (e.g., 5.7× at 40 cm Mai City to 3.6× at 10 cm Mai City) [S2, unofficial].
++*   **Scaling:** Scales through 1.25 cm on Mai City at 37.1 GB / 938.7 M voxels [S2, unofficial]. nvblox OOMs at 5 cm on Mai City and 10 cm on KITTI sequences due to contiguous buffer allocation limits [S2, unofficial].
++*   **Strengths:** Efficient GPU communication, no locks, handles large sparse volumes better than contiguous block allocators.
++*   **Limitations:** Hash table capacity must be power of two; potential for hash collisions requiring linear probing; not suitable for bulk topological rewriting [S2, unofficial].
+ 
+ ## Background
+-Designed for efficient volume rendering and mesh conversion from sparse voxel representations [S1, unofficial].
++Originated in the context of GPU-accelerated sparse voxel rendering and reconstruction. The specific implementation details are drawn from the `o-voxel-gpu` project [S1, unofficial]. The broader context of block-sparse hash grids was popularized by KinectFusion [S2, unofficial] and extended by Voxblox [S2, unofficial] and nvblox [S2, unofficial]. The open-addressing hash approach with brick-based occupancy is a variant designed to optimize for GPU memory bandwidth and parallel access patterns [S1, unofficial].
+ 
+ ## Sources
+-[S1] quantaji/o-voxel-gpu, https://github.com/quantaji/o-voxel-gpu, fetched 2026-10-29 (unofficial)+[S1] quantaji/o-voxel-gpu, https://github.com/quantaji/o-voxel-gpu, fetched 2026-10-29 (unofficial)
++[S2] Dynamic GPU Sparse Grids and Voxel-sequential ..., https://research.nvidia.com/labs/prl/sifakis2026dynamic/dynamic_grids.pdf, fetched 2026-10-29 (unofficial)

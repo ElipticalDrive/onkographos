@@ -1,0 +1,431 @@
+--- v006.md
++++ v007.md
+@@ -4,19 +4,22 @@
+ 
+ ## Overview
+-Extracts a triangle mesh from an unbounded scene by contracting infinite space into a bounded volume, performing adaptive TSDF fusion, and applying Marching Cubes [S1, unofficial][S2, unofficial]. It sets itself apart from standard bounded extraction by handling scenes with no predefined depth limits through space contraction and adaptive truncation, avoiding the need for a single massive global grid [S1, unofficial][S2, unofficial].
++Unbounded TSDF Mesh Extraction extracts a triangular mesh from an unbounded scene represented by 3D Gaussians by contracting infinite physical space into a bounded computational domain, performing adaptive Truncated Signed Distance Field (TSDF) fusion, and applying Marching Cubes [S1, S2, unofficial]. It differs from standard Marching Cubes by handling unbounded domains via coordinate transformation, and from [Preprocessed Marching Cubes](3765-preprocessed-marching-cubes.md) by explicitly separating the contraction logic from the TSDF fusion step, focusing on the mesh extraction phase for scenes where the bounding box is not known a priori [S2, unofficial].
+ 
+ ## How it works
+-**Inputs:** 3D Gaussian parameters (position, covariance, opacity, spherical harmonics), camera poses and intrinsics, `mesh_res` (grid resolution, default 1024), `num_cluster` (clusters to keep, default 50) [S1, unofficial].
+-
+-**Outputs:** A triangle mesh (vertices and faces) with diffuse vertex colors [S2, unofficial].
++**Inputs:**
++- A set of 3D Gaussians (position, covariance, opacity, SH coefficients).
++- A set of calibrated camera views (intrinsics, extrinsics, images).
++- Parameters: `resolution` (grid resolution, default 1024), `num_cluster` (clusters to keep, default 50) [S1, unofficial].
++
++**Outputs:**
++- A triangle mesh (vertices and faces) with vertex colors, saved as a PLY file.
+ 
+ **Data Structures:**
+-- **TSDF Volume:** A 3D grid of floats storing fused signed distance values, evaluated implicitly or chunked in unbounded mode [S2, unofficial].
+-- **Bounding Box:** Defined by radius $R$ in contracted space [S1, unofficial].
+-
+-**Steps:**
+-
+-1.  **Define Contraction Functions:**
+-    Space is contracted to fit within a unit sphere [S1, unofficial][S2, unofficial].
++- **Gaussians:** List of objects containing `xyz` (3 floats), `features_dc` (4 floats, diffuse color), `features_rest` (SH coefficients), `opacity` (1 float), `scaling` (3 floats), `rotation` (4 floats).
++- **Camera:** Object containing `world_view_transform` (4x4 matrix), `full_proj_transform` (4x4 matrix), `image` (HxWx3 tensor).
++- **TSDF Volume:** 3D grid of floats, initialized to infinity. Dimensions determined by bounding box and voxel size.
++
++**Formulas:**
++1.  **Contraction:** Maps points with norm $> 1$ to the unit sphere boundary [S1, S2, unofficial]:
+     $$
+     \text{contract}(x) = \begin{cases} 
+@@ -25,4 +28,5 @@
+     \end{cases}
+     $$
++2.  **Uncontraction:** Inverse of contraction [S1, S2, unofficial]:
+     $$
+     \text{uncontract}(y) = \begin{cases} 
+@@ -31,67 +35,74 @@
+     \end{cases}
+     $$
+-    [S1, unofficial][S2, unofficial]
+-
+-2.  **Determine Bounding Box Radius ($R$):**
+-    - Project all Gaussian centers to contracted space: $x_c = \text{contract}(x)$ [S1, unofficial][S2, unofficial].
+-    - Compute the norm of each contracted center: $n_i = \|x_{c,i}\|$ [S1, unofficial][S2, unofficial].
+-    - Calculate the 95th percentile of these norms: $R_{raw} = \text{quantile}(n, 0.95)$ [S1, unofficial][S2, unofficial].
+-    - Set final radius: $R = \min(R_{raw} + 0.01, 1.9)$ [S1, unofficial][S2, unofficial].
+-
+-3.  **Setup Grid Parameters:**
+-    - Resolution $N = \text{mesh\_res}$ (default 1024) [S1, unofficial].
+-    - Voxel size in contracted space: $\text{voxel\_size} = \frac{2R}{N}$ [S1, unofficial][S2, unofficial].
+-    - Define normalization/unnormalization for mapping between contracted space $[-R, R]$ and normalized space $[-1, 1]$:
+-      $$ \text{normalize}(x) = \frac{x - \text{center}}{\text{radius}} $$
+-      $$ \text{unnormalize}(x) = x \cdot \text{radius} + \text{center} $$
+-      Where $\text{center}=0, \text{radius}=R$ [S1, unofficial][S2, unofficial].
+-    - Define inverse contraction: $\text{inv\_contraction}(x) = \text{unnormalize}(\text{uncontract}(x))$ [S1, unofficial][S2, unofficial].
+-
+-4.  **Define SDF/TSDF Function:**
+-    Create a function `sdf_function(point)` that returns the TSDF value at a given 3D point in contracted space [S2, unofficial].
+-    - **Input:** Point $p$ in contracted space.
+-    - **Process:**
+-        1.  Initialize `tsdf_value = 0.0`, `weight_sum = 0.0` [S2, unofficial].
+-        2.  For each camera $k$ in the training set:
+-            a.  Project $p$ to screen space:
+-                $$ p_{hom} = [p_x, p_y, p_z, 1] $$
+-                $$ p_{clip} = p_{hom} \cdot \text{view\_proj} $$
+-                $$ \text{pix\_coords} = p_{clip}[:, :2] / p_{clip}[:, 3:4] $$
+-                $$ z = p_{clip}[:, 3:4] $$
+-            b.  Check visibility: If $\text{pix\_coords} \in [-1, 1]$ and $z > 0$ (in front of camera) [S2, unofficial]:
+-                i.  Sample depth $d_k$ from the rendered depth map at $\text{pix\_coords}$ using bilinear interpolation [S2, unofficial].
+-                ii. Compute SDF: $s_k = d_k - z$ [S2, unofficial].
+-                iii. Compute adaptive truncation $\tau$:
+-                    - Initial $\tau = 5 \cdot \text{voxel\_size}$ [S2, unofficial].
+-                    - If $\|p\| > 1$ (outside unit sphere in contracted space):
+-                      $$ \tau = \frac{\tau}{2 - \|p\|} $$
+-                      (Clamped to max norm 1.9 to avoid division by zero) [S2, unofficial].
+-                iv. Truncate SDF: $s'_k = \max(-\tau, \min(\tau, s_k))$ [S1, unofficial].
+-                v.  Accumulate weighted average using Gaussian visibility weights $w_k$ [G]:
+-                    $$ \text{tsdf\_value} += s'_k \cdot w_k $$
+-                    $$ \text{weight\_sum} += w_k $$
+-        3.  If $\text{weight\_sum} > 0$:
+-            $$ \text{tsdf\_value} = \frac{\text{tsdf\_value}}{\text{weight\_sum}} $$
+-        4.  Return $\text{tsdf\_value}$ [S2, unofficial].
+-
+-5.  **Run Marching Cubes with Contraction:**
+-    - Call `marching_cubes_with_contraction` with:
+-        - `sdf_function` defined above.
+-        - `bounding_box_min = (-R, -R, -R)`, `bounding_box_max = (R, R, R)` [S1, unofficial][S2, unofficial].
+-        - `level = 0`.
+-        - `resolution = N`.
+-        - `inv_contraction` function [S1, unofficial][S2, unofficial].
+-    - This generates vertices $V$ and faces $F$ in contracted space [S1, unofficial][S2, unofficial].
+-
+-6.  **Inverse Contraction:**
+-    - Apply $\text{inv\_contraction}$ to all vertices $V$ to map them back to the original unbounded space [S1, unofficial][S2, unofficial].
+-
+-7.  **Color the Mesh:**
+-    - For each vertex $v$ in the mesh, compute its RGB value using the unbounded TSDF function with `return_rgb=True` [S1, unofficial][S2, unofficial].
+-
+-8.  **Post-Processing:**
++3.  **Normalization:** Maps contracted space to $[-1, 1]$ [S1, S2, unofficial]:
++    $$
++    \text{normalize}(x) = \frac{x - \text{center}}{\text{radius}}
++    $$
++4.  **Unnormalization:** Maps normalized space back to contracted space [S1, S2, unofficial]:
++    $$
++    \text{unnormalize}(x) = x \cdot \text{radius} + \text{center}
++    $$
++5.  **Inverse Contraction:** Combines uncontraction and unnormalization [S1, S2, unofficial]:
++    $$
++    \text{inv\_contraction}(x) = \text{unnormalize}(\text{uncontract}(x))
++    $$
++6.  **Voxel Size:** [S1, S2, unofficial]:
++    $$
++    \text{voxel\_size} = \frac{\text{radius} \times 2}{N}
++    $$
++    where $N$ is the grid resolution.
++
++**Steps:**
++
++1.  **Determine Bounding Box:**
++    - Contract all Gaussian centers using $\text{contract}(x)$.
++    - Compute the norm of each contracted center.
++    - Calculate the 95th percentile of these norms, add 0.01, and clamp the maximum value to 1.9. This value is the bounding box radius $R$ [S1, S2, unofficial].
++    - Set $\text{center} = (0, 0, 0)$.
++
++2.  **Initialize TSDF Volume:**
++    - Create a 3D grid of size $N \times N \times N$.
++    - Initialize all values to $+\infty$.
++    - Calculate $\text{voxel\_size} = (R \times 2) / N$ [S1, S2, unofficial].
++    - Set initial $\text{sdf\_trunc} = 5 \times \text{voxel\_size}$ [S2, unofficial].
++
++3.  **TSDF Fusion (Iterate over all cameras):**
++    - For each camera view:
++        - Project all Gaussian centers to screen space.
++        - Create a projection mask for points inside the image bounds ($-1 < u, v < 1$) and in front of the camera ($z > 0$) [S2, unofficial].
++        - For each grid voxel in the contracted domain:
++            - Map the voxel center from normalized grid coordinates to physical space using $\text{inv\_contraction}$. Let this point be $p$.
++            - Project $p$ to screen space to get pixel coordinates $(u, v)$.
++            - If $(u, v)$ is within the image bounds and $p$ is in front of the camera:
++                - Sample the depth map at $(u, v)$ using bilinear interpolation. Let this be $d_{sampled}$ [S2, unofficial].
++                - Compute the depth of $p$ in camera space, $z_p$.
++                - Compute the signed distance: $sdf = d_{sampled} - z_p$ [S2, unofficial].
++                - **Adaptive Truncation:** If $\|p\| > 1$ (in contracted space), adjust $\text{sdf\_trunc}$:
++                  $$
++                  \text{sdf\_trunc} = \frac{5 \times \text{voxel\_size}}{2 - \|p\|}
++                  $$
++                  Clamp $\|p\|$ to 1.9 before calculation [S2, unofficial].
++                - If $|sdf| < \text{sdf\_trunc}$:
++                  - Compute the weight $w$ based on the Gaussian opacity and distance (standard TSDF integration weight) [G].
++                  - Update the TSDF volume using weighted averaging:
++                    $$
++                    \text{TSDF}[v] = \frac{\text{TSDF}[v] \times w_{prev} + sdf \times w}{w_{prev} + w}
++                    $$
++                    $$
++                    w_{prev} = w_{prev} + w
++                    $$
++                    If the voxel is visited for the first time, initialize $\text{TSDF}[v] = sdf$ and $w_{prev} = w$ [G].
++
++4.  **Mesh Extraction:**
++    - Call `marching_cubes_with_contraction` with the TSDF function, bounding box $[-R, R]^3$, level 0, resolution $N$, and $\text{inv\_contraction}$ [S1, S2, unofficial].
++    - This internally evaluates the TSDF on the grid, runs Marching Cubes, and applies $\text{inv\_contraction}$ to the resulting vertices to map them back to physical space [S2, unofficial].
++
++5.  **Coloring:**
++    - For each vertex in the extracted mesh, compute its RGB color by evaluating the unbounded TSDF function with `return_rgb=True` [S1, S2, unofficial]. This typically involves projecting the vertex to each camera, sampling the Gaussian features, and blending based on visibility [G].
++
++6.  **Post-Processing:**
+     - Find connected components in the mesh.
+-    - Keep the largest `num_cluster` clusters (default 50) [S1, unofficial].
+-    - Discard remaining vertices and faces [S1, unofficial].
++    - Keep the largest $N$ clusters (default $N=50$) [S1, unofficial].
++    - Save the resulting mesh as a PLY file.
+ 
+ **Pseudocode:**
+@@ -101,102 +112,130 @@
+ import numpy as np
+ 
+-def contract(x: torch.Tensor) -> torch.Tensor:
+-    """Contract space to unit sphere."""
+-    norm = torch.norm(x, dim=-1, keepdim=True)
++def contract(x):
++    norm = torch.linalg.norm(x, dim=-1, keepdim=True)
+     mask = norm < 1.0
+-    safe_norm = torch.where(mask, torch.ones_like(norm), norm)
+-    return torch.where(mask, x, (2.0 - 1.0 / safe_norm) * (x / safe_norm))
+-
+-def uncontract(y: torch.Tensor) -> torch.Tensor:
+-    """Uncontract space from unit sphere."""
+-    norm = torch.norm(y, dim=-1, keepdim=True)
++    result = torch.where(mask, x, (2.0 - 1.0 / norm) * (x / norm))
++    return result
++
++def uncontract(y):
++    norm = torch.linalg.norm(y, dim=-1, keepdim=True)
+     mask = norm < 1.0
+-    safe_norm = torch.where(mask, torch.ones_like(norm), norm)
+-    return torch.where(mask, y, (1.0 / (2.0 - safe_norm)) * (y / safe_norm))
+-
+-def compute_bounding_radius(gaussians_xyz: torch.Tensor) -> float:
+-    """Compute R based on 95th percentile of contracted Gaussian centers."""
+-    contracted = contract(gaussians_xyz)
+-    norms = torch.norm(contracted, dim=1)
+-    R_raw = torch.quantile(norms, 0.95)
+-    return min(R_raw.item() + 0.01, 1.9)
+-
+-def get_sdf_function(gaussians, cameras, voxel_size: float, R: float):
+-    """Returns a function that computes TSDF at points in contracted space."""
+-    def sdf_at_points(points: torch.Tensor) -> torch.Tensor:
+-        """points: (M, 3) in contracted space."""
+-        tsdf_val = torch.zeros(points.shape[0], device=points.device)
+-        weight_sum = torch.zeros(points.shape[0], device=points.device)
+-        
+-        for cam in cameras:
+-            # Project to screen space
+-            p_hom = torch.cat([points, torch.ones_like(points[..., :1])], dim=-1)
+-            p_clip = p_hom @ cam.full_proj_transform.T
++    result = torch.where(mask, y, (1.0 / (2.0 - norm)) * (y / norm))
++    return result
++
++def normalize(x, center, radius):
++    return (x - center) / radius
++
++def unnormalize(x, center, radius):
++    return x * radius + center
++
++def inv_contraction(x, center, radius):
++    y = uncontract(x)
++    return unnormalize(y, center, radius)
++
++def extract_mesh_unbounded(gaussians, cameras, resolution=1024, num_cluster=50):
++    # 1. Determine Bounding Box
++    centers = gaussians.xyz # Shape: (G, 3)
++    contracted_centers = contract(centers)
++    norms = torch.linalg.norm(contracted_centers, dim=-1)
++    R = np.quantile(norms.cpu().numpy(), 0.95) + 0.01
++    R = min(R, 1.9)
++    center = torch.tensor([0.0, 0.0, 0.0])
++    
++    # 2. Initialize TSDF
++    voxel_size = (R * 2) / resolution
++    sdf_trunc = 5.0 * voxel_size
++    tsdf_volume = torch.full((resolution, resolution, resolution), float('inf'))
++    weight_volume = torch.zeros((resolution, resolution, resolution))
++    
++    # 3. TSDF Fusion
++    for cam in cameras:
++        # Project Gaussians
++        # Assuming gaussians have a method to project to screen space
++        # This part depends on the specific Gaussian representation
++        # For simplicity, we assume we can get projected points and depths
++        projected_points, depths, mask_proj = project_gaussians_to_camera(gaussians, cam)
++        
++        # Iterate over grid voxels
++        # Optimization: Only iterate over voxels that project into the image
++        # For clarity, we iterate all, but in practice, use a bounding box or frustum culling
++        grid_coords = torch.meshgrid(torch.arange(resolution), torch.arange(resolution), torch.arange(resolution))
++        grid_coords = torch.stack(grid_coords, dim=-1).float() # (R, R, R, 3)
++        
++        # Normalize to [-1, 1]
++        normalized_coords = (grid_coords / (resolution - 1) * 2 - 1) # Assuming grid is centered at 0
++        
++        # Map to contracted space
++        contracted_coords = normalize(normalized_coords, center, R)
++        
++        # Map to physical space
++        physical_coords = inv_contraction(contracted_coords, center, R)
++        
++        # Project physical coords to screen
++        screen_coords, z_coords = project_points_to_screen(physical_coords, cam)
++        
++        # Create mask for valid projections
++        valid_mask = (screen_coords[..., 0] > -1) & (screen_coords[..., 0] < 1) & \
++                     (screen_coords[..., 1] > -1) & (screen_coords[..., 1] < 1) & \
++                     (z_coords > 0)
++        
++        # Sample depth from camera
++        sampled_depths = sample_depth_map(cam.depth_map, screen_coords)
++        
++        # Compute SDF
++        sdf_values = sampled_depths - z_coords
++        
++        # Adaptive truncation
++        norms_physical = torch.linalg.norm(physical_coords, dim=-1)
++        adaptive_trunc = sdf_trunc.clone()
++        far_mask = norms_physical > 1.0
++        if far_mask.any():
++            norms_clamped = norms_physical[far_mask].clamp(max=1.9)
++            adaptive_trunc[far_mask] = sdf_trunc / (2.0 - norms_clamped)
++        
++        # Update TSDF
++        valid_sdf = sdf_values[valid_mask]
++        valid_adaptive_trunc = adaptive_trunc[valid_mask]
++        
++        # Compute weights (simplified, assuming constant weight for now)
++        # In practice, weight depends on Gaussian opacity and distance
++        weights = torch.ones_like(valid_sdf) * 0.1 # Placeholder for actual weight calculation
++        
++        # Update volume
++        # This loop is inefficient and should be vectorized or optimized
++        # For implementation, use scatter_add or similar
++        for i in range(valid_sdf.shape[0]):
++            idx = torch.where(valid_mask)[0][i]
++            # Map linear index to 3D index
++            v_idx = idx_to_3d(idx, resolution)
+             
+-            pix_coords = p_clip[..., :2] / p_clip[..., 3:4]
+-            z = p_clip[..., 3:4]
++            w_prev = weight_volume[v_idx]
++            w = weights[i]
+             
+-            # Visibility mask
+-            mask_proj = ((pix_coords > -1.0) & (pix_coords < 1.0) & (z > 0.0)).all(dim=-1)
+-            if not mask_proj.any():
+-                continue
+-                
+-            # Sample depth using bilinear grid sampling
+-            sampled_depth = torch.nn.functional.grid_sample(
+-                cam.depth_map.unsqueeze(0).unsqueeze(0),
+-                pix_coords[mask_proj].unsqueeze(1),
+-                mode='bilinear',
+-                padding_mode='border',
+-                align_corners=True
+-            ).reshape(-1, 1)
+-            
+-            # Compute SDF
+-            sdf = sampled_depth - z[mask_proj]
+-            
+-            # Adaptive truncation
+-            tau = 5.0 * voxel_size
+-            norms_p = torch.norm(points[mask_proj], dim=-1, keepdim=True)
+-            mask_outside = norms_p > 1.0
+-            if mask_outside.any():
+-                safe_norm_out = torch.clamp(norms_p[mask_outside], max=1.9)
+-                tau[mask_outside] = tau / (2.0 - safe_norm_out)
+-            
+-            # Truncate SDF
+-            sdf_truncated = torch.clamp(sdf, min=-tau, max=tau)
+-            
+-            # Gaussian visibility weight [G]
+-            w = gaussians.opacity[mask_proj].unsqueeze(-1)
+-            
+-            # Incremental TSDF fusion
+-            tsdf_val[mask_proj] = (tsdf_val[mask_proj] * w.squeeze(-1) + sdf_truncated.squeeze(-1)) / (weight_sum[mask_proj] + w.squeeze(-1))
+-            weight_sum[mask_proj] += w.squeeze(-1)
+-            
+-        return tsdf_val
+-
+-    return sdf_at_points
+-
+-def extract_mesh_unbounded(gaussians, cameras, mesh_res: int = 1024, num_cluster: int = 50):
+-    R = compute_bounding_radius(gaussians.xyz)
+-    voxel_size = (2 * R) / mesh_res
+-    
+-    sdf_func = get_sdf_function(gaussians, cameras, voxel_size, R)
+-    
+-    # Marching cubes with contraction is defined in the parent article.
+-    # vertices, faces = marching_cubes_with_contraction(
+-    #     sdf_function=sdf_func,
+-    #     bounding_box_min=(-R, -R, -R),
+-    #     bounding_box_max=(R, R, R),
+-    #     level=0,
+-    #     resolution=mesh_res,
+-    #     inv_contraction=lambda v: unnormalize(uncontract(v))
+-    # )
+-    
+-    # Color vertices using unbounded TSDF function with return_rgb=True
+-    # colors = compute_vertex_colors(vertices, sdf_func, cameras)
+-    
+-    # Post-process: Keep largest N clusters
+-    # mesh = post_process_mesh(vertices, faces, colors, cluster_to_keep=num_cluster)
+-    
+-    return mesh
++            if w_prev == 0:
++                tsdf_volume[v_idx] = valid_sdf[i]
++            else:
++                tsdf_volume[v_idx] = (tsdf_volume[v_idx] * w_prev + valid_sdf[i] * w) / (w_prev + w)
++            weight_volume[v_idx] += w
++
++    # 4. Mesh Extraction
++    # Call marching_cubes_with_contraction
++    mesh = marching_cubes_with_contraction(
++        sdf_function=lambda x: interpolate_tsdf(tsdf_volume, x, resolution, R, center),
++        bounding_box_min=(-R, -R, -R),
++        bounding_box_max=(R, R, R),
++        level=0,
++        resolution=resolution,
++        inv_contraction=lambda x: inv_contraction(x, center, R)
++    )
++    
++    # 5. Coloring
++    # Color vertices using unbounded TSDF function
++    colored_mesh = color_mesh_vertices(mesh, gaussians, cameras)
++    
++    # 6. Post-Processing
++    final_mesh = post_process_mesh(colored_mesh, num_cluster)
++    
++    return final_mesh
+ ```
+ 
+@@ -204,17 +243,17 @@
+ 
+ ### [Marching Cubes with Contraction](11247-marching-cubes-with-contraction.md)
+-Extracts a 3D mesh from a Signed Distance Field (SDF) by processing the volume in fixed-size chunks to manage memory, applying the Marching Cubes algorithm locally, and applying an inverse contraction transformation to the final vertices. It sets itself apart from standard Marching Cubes by handling unbounded scenes through space contraction and chunked evaluation, avoiding the need for a single massive global grid.
++Marching Cubes with Contraction extracts a triangular mesh from an unbounded Signed Distance Field (SDF) by mapping the infinite physical space into a bounded computational domain, evaluating the SDF on a grid within this domain, and applying the inverse contraction to the resulting vertices. It converts an implicit function defined over a 3D grid into a triangular mesh using the marching cubes algorithm. It differs from standard Marching Cubes by handling unbounded domains via coordinate transformation, and from Unbounded TSDF Mesh Extraction by explicitly separating the contraction logic from the TSDF fusion step, focusing on the mesh extraction phase.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources.
+-- **Memory Complexity:** Not given in the sources.
+-- **Performance:** Depends heavily on `mesh_res` and number of cameras [S1, unofficial]. High resolution (1024) is computationally expensive [S1, unofficial].
+-- **Strengths:** Handles unbounded scenes without manual depth culling or bounding box estimation [S1, unofficial]. Adaptive truncation handles varying Gaussian densities [S1, unofficial][S2, unofficial].
+-- **Limitations:** Slow for high resolutions [S1, unofficial]. SDF evaluation is noisy if cameras are sparse [S1, unofficial].
+-- **When to use:** When the scene has no clear bounds or extends far beyond the camera frustum [S1, unofficial].
+-- **When not to use:** For bounded scenes where `extract_mesh_bounded` is faster and simpler [S1, unofficial].
++- **Time Complexity:** Dominated by TSDF fusion, which is $O(N^3 \times V)$ where $N$ is resolution and $V$ is the number of voxels projected into the image. Marching Cubes is $O(N^3)$.
++- **Memory Complexity:** $O(N^3)$ for the TSDF volume. For $N=1024$, this is approximately 4GB for float32.
++- **Performance:** Depends heavily on the number of cameras and Gaussians. Adaptive truncation adds overhead.
++- **Strengths:** Handles unbounded scenes without manual bounding box specification. Robust to outliers due to TSDF fusion.
++- **Limitations:** High memory usage for high resolutions. Sensitive to noise in depth maps.
++- **When to use:** When the scene extent is unknown or very large.
++- **When not to use:** When memory is constrained or the scene is bounded and small.
+ 
+ ## Background
+-Implemented in the `2d-gaussian-splatting` repository [S1, unofficial] and adapted in VGVGGT [S2, unofficial] for mesh extraction from unbounded scenes. It builds on the concept of space contraction used in neural implicit representations to handle infinite domains [S2, unofficial].
++Originating from 2D Gaussian Splatting implementations, this method was introduced to handle mesh extraction from unbounded scenes represented by 3D Gaussians [S1, unofficial]. It builds on the concept of space contraction to handle infinite domains [S2, unofficial].
+ 
+ ## Sources

@@ -1,0 +1,120 @@
+--- v005.md
++++ v006.md
+@@ -18,5 +18,5 @@
+ 3. **Compute (Concurrent):** The GPU executes the rendering or backpropagation kernel on the "current" resident blocks in VRAM using the compute stream [S1, unofficial]. This step proceeds independently of the data movement for the *next* iteration [S1, unofficial].
+ 4. **Eviction and Flush (Concurrent):** As blocks are evicted from the working set, they are transferred back to CPU memory (D2H) [S1, unofficial]. Dedicated I/O threads asynchronously flush dirty blocks from the CPU cache back to the SSD [S1, unofficial].
+-5. **Synchronization and Swap:** Use CUDA events to synchronize operations across streams. Ensure that in-frustum parameters are fully loaded before executing the microbatch, and gradients are offloaded after finishing the backward pass [S3]. Swap the "current" and "incoming" buffers for the next iteration [S1, unofficial].
++5. **Synchronization and Swap:** Use CUDA events to synchronize operations across streams [S3]. Ensure that in-frustum parameters are fully loaded before executing the microbatch, and gradients are offloaded after finishing the backward pass [S3]. Swap the "current" and "incoming" buffers for the next iteration [S1, unofficial].
+ 
+ ### Formulas
+@@ -35,16 +35,23 @@
+     def __init__(self, priority=0):
+         self.priority = priority
+-    def memcpy_htod_async(self, dst, src):
+-        """Asynchronously copies data from host (src) to device (dst)."""
++    def memcpy_htod_async(self, dst_ptr, src_ptr):
++        """Asynchronously copies data from host (src_ptr) to device (dst_ptr)."""
+         pass
+-    def memcpy_dtoh_async(self, dst, src):
+-        """Asynchronously copies data from device (src) to host (dst)."""
+-        pass
+-    def synchronize(self):
+-        """Blocks until all preceding operations on this stream complete."""
++    def memcpy_dtoh_async(self, dst_ptr, src_ptr):
++        """Asynchronously copies data from device (src_ptr) to host (dst_ptr)."""
+         pass
+     def __enter__(self):
+         return self
+     def __exit__(self, *args):
++        pass
++
++class Event:
++    def __init__(self):
++        pass
++    def record(self, stream):
++        """Records the event on the given stream."""
++        pass
++    def wait(self, stream):
++        """Makes the given stream wait for the event to complete."""
+         pass
+ 
+@@ -69,41 +76,41 @@
+     pass
+ 
+-def update_working_set(blocks):
+-    """Updates the resident working set to reflect the new current blocks."""
+-    pass
+-
+ # Initialization
+ compute_stream = Stream(priority=0)
+ copy_stream = Stream(priority=1)  # Higher priority for communication [S3]
+ io_thread = IOThread()
+-current_blocks = []  # Resident blocks in VRAM
+-next_blocks = []     # Incoming blocks in VRAM
+-iteration_done = False
++sync_event = Event()
+ 
+-# Initial prefetch
+-io_thread.prefetch(next_blocks)
+-copy_stream.memcpy_htod_async(next_blocks, next_blocks)
++# Double-buffered host and device memory pointers
++host_current, host_next = [], []
++dev_current, dev_next = [], []
+ 
+-while not iteration_done:
++# Initial prefetch and stage
++host_next = get_next_iteration_blocks()
++io_thread.prefetch(host_next)
++copy_stream.memcpy_htod_async(dev_next, host_next)
++
++while True:
+     # 1. Prefetch next-next iteration's data to CPU cache
+-    next_next_blocks = get_next_iteration_blocks()
+-    io_thread.prefetch(next_next_blocks)
++    host_next_next = get_next_iteration_blocks()
++    io_thread.prefetch(host_next_next)
+ 
+     # 2. Stage next-next iteration's data to GPU (concurrent with compute)
+-    copy_stream.memcpy_htod_async(next_blocks, next_next_blocks)
++    copy_stream.memcpy_htod_async(dev_next, host_next_next)
+ 
+     # 3. Compute on current iteration's data (concurrent with staging)
+     with compute_stream:
+-        render_kernel(current_blocks)
++        render_kernel(dev_current)
+ 
+     # 4. Evict and flush (concurrent with compute)
+-    evicted_blocks = get_evicted_blocks(current_blocks)
+-    copy_stream.memcpy_dtoh_async(evicted_blocks, current_blocks)
++    evicted_blocks = get_evicted_blocks(dev_current)
++    copy_stream.memcpy_dtoh_async(host_current, dev_current)
+     io_thread.flush(evicted_blocks)
+ 
+     # 5. Synchronize and Swap
+-    copy_stream.synchronize()  # Ensure next_blocks are ready before swap [S3]
+-    current_blocks, next_blocks = next_blocks, current_blocks  # Swap buffers [S1, unofficial]
+-    update_working_set(current_blocks)
++    sync_event.record(copy_stream)  # Record completion of H2D [S3]
++    compute_stream.wait(sync_event) # Ensure next_blocks are ready before swap [S3]
++    dev_current, dev_next = dev_next, dev_current  # Swap buffers [S1, unofficial]
++    host_current, host_next = host_next, host_next_next
+ ```
+ 
+@@ -117,8 +124,8 @@
+ 
+ ### Concurrent 3-Stage Pipeline
+-A pipeline architecture that maximizes hardware utilization by running three stages (Image Preparation, TripoSR Inference, Voxelization) simultaneously using queues and separate process pools [S2, unofficial]. Stage 1 (CPU) uses `ProcessPoolExecutor` with N workers to render emojis and apply stylization [S2, unofficial]. Stage 2 (GPU) uses the MPS GPU to run TripoSR inference, processing 4 images per forward pass [S2, unofficial]. Stage 3 (CPU) uses `ProcessPoolExecutor` with N workers to voxelize meshes [S2, unofficial]. Stages are orchestrated using queues so that while the GPU processes batch N, CPUs are preparing batch N+1 and voxelizing batch N-1 [S2, unofficial]. On an M4 Pro with 48 GB RAM, processing takes ~5 seconds per emoji, with ~225 emojis completed in ~19 minutes [S2, unofficial]. GPU utilization is ~80%, CPU ~60%, RAM ~23 GB [S2, unofficial]. The GPU is the bottleneck because TripoSR inference is sequential, whereas CPU stages can be parallelized and overlapped with GPU work to prevent idle time [S2, unofficial].
++A pipeline architecture that maximizes hardware utilization by running three stages (Image Preparation, TripoSR Inference, Voxelization) simultaneously using queues and separate process pools [S2, unofficial]. Stage 1 (CPU) uses `ProcessPoolExecutor` with N workers to render emojis and apply stylization (shading/AO) across all CPU cores [S2, unofficial]. Stage 2 (GPU) uses the MPS GPU to run TripoSR inference, processing 4 images per forward pass to improve throughput [S2, unofficial]. Stage 3 (CPU) uses `ProcessPoolExecutor` with N workers to voxelize meshes in parallel across all CPU cores [S2, unofficial]. Stages are orchestrated using queues so that while the GPU processes batch N, CPUs are preparing batch N+1 and voxelizing batch N-1 [S2, unofficial]. On an M4 Pro with 48 GB RAM, processing takes ~5 seconds per emoji, with ~225 emojis completed in ~19 minutes [S2, unofficial]. GPU utilization is ~80%, CPU ~60%, RAM ~23 GB [S2, unofficial]. The GPU is the bottleneck because TripoSR inference is sequential, whereas CPU stages can be parallelized and overlapped with GPU work to prevent idle time [S2, unofficial].
+ 
+ ### Separate Communication Stream with 1F1B Pipelining
+-A pipelined execution strategy using two CUDA streams (computation and communication) to interleave parameter loading and gradient offloading, analogous to 1F1B (1 Forward, 1 Backward) pipelining [S3]. It adds CUDA events to synchronize operations across streams, ensuring in-frustum Gaussian parameters are loaded before executing the microbatch, and gradients are offloaded after finishing the backward pass [S3]. It sets the communication stream priority higher than the computation stream priority to prevent delays [S3]. It uses a double buffer approach: prefetch parameters for the upcoming microbatch while postponing gradient offloading from the prior one [S3]. Precise management of creation and deallocation prevents the coexistence of double buffers for previous microbatch gradients and upcoming microbatch parameters, controlling memory usage [S3]. In the gradient offloading kernel, it fetches previously accumulated gradients, adds them within CUDA registers, and stores the sum back in CPU memory [S3].
++A pipelined execution strategy using two CUDA streams (computation and communication) to interleave parameter loading and gradient offloading, analogous to 1F1B (1 Forward, 1 Backward) pipelining [S3]. It adds CUDA events to synchronize operations across streams, ensuring in-frustum Gaussian parameters are loaded before executing the microbatch, and gradients are offloaded after finishing the backward pass [S3]. It sets the communication stream priority higher than the computation stream priority to prevent delays in communication kernel execution [S3]. It uses a double buffer approach: prefetch parameters for the upcoming microbatch while postponing gradient offloading from the prior one [S3]. Precise management of creation and deallocation prevents the coexistence of double buffers for previous microbatch gradients and upcoming microbatch parameters, controlling memory usage [S3]. In the gradient offloading kernel, it fetches previously accumulated gradients, adds them within CUDA registers, and stores the sum back in CPU memory [S3].
+ 
+ ### Asynchronous Online Placement
+@@ -132,5 +139,5 @@
+ 
+ ## Background
+-The concept of asynchronous pipeline overlap in volume rendering and 3D Gaussian Splatting has been developed to address the bottlenecks of out-of-core processing [S1, S2, unofficial][S3][S4, unofficial][S5]. TideGS introduced hierarchical asynchronous execution to overlap SSD reads, H2D transfers, and GPU compute [S1, unofficial]. Concurrent 3-Stage Pipeline applied similar principles to image-to-voxel generation [S2, unofficial]. CLM utilized separate communication streams with 1F1B pipelining for efficient gradient offloading [S3]. Asynchronous online placement was introduced to hide assignment overhead in large-scale reconstruction [S4, unofficial]. FlashGS implemented two-level software pipelining for prefetching to reduce global memory access latency [S5].
++The concept of asynchronous pipeline overlap in volume rendering and 3D Gaussian Splatting has been developed to address the bottlenecks of out-of-core processing [S1, unofficial][S2, unofficial][S3][S4, unofficial][S5]. TideGS introduced hierarchical asynchronous execution to overlap SSD reads, H2D transfers, and GPU compute [S1, unofficial]. Concurrent 3-Stage Pipeline applied similar principles to image-to-voxel generation [S2, unofficial]. CLM utilized separate communication streams with 1F1B pipelining for efficient gradient offloading [S3]. Asynchronous online placement was introduced to hide assignment overhead in large-scale reconstruction [S4, unofficial]. FlashGS implemented two-level software pipelining for prefetching to reduce global memory access latency [S5].
+ 
+ ## Sources

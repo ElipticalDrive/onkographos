@@ -1,0 +1,141 @@
+--- v023.md
++++ v024.md
+@@ -4,89 +4,73 @@
+ 
+ ## Overview
+-Opacity-Independent Gaussian Truncation is a modification to the fragment culling logic in 3D Gaussian Splatting that decouples the truncation threshold from the Gaussian's opacity parameter [S1, unofficial]. It solves the problem where the original implementation's opacity-dependent culling prevents consistent truncation at fewer than ~3.03 standard deviations and ignores valid opacity gradients when opacity is zero [S1, unofficial]. It sets itself apart from siblings like [Pruning and Reduction](14909-pruning-and-reduction.md) by operating during the forward rendering pass to filter fragments based on geometric response rather than post-training statistics, and from [Inverse Multiquadric Splatting](9910-inverse-multiquadric-splatting.md) by retaining the Gaussian density model while altering its evaluation cutoff [S1, unofficial].
++Opacity-Independent Gaussian Truncation is a modification to the fragment culling strategy in 3D Gaussian Splatting that decouples the truncation threshold from the Gaussian's opacity value [S1, unofficial]. It solves the problem where the original implementation prevents consistent truncation at fewer than ~3.03 standard deviations because low-opacity Gaussians are discarded before they can contribute to the image or receive gradients [S1, unofficial]. By checking the Gaussian response against the threshold *before* multiplying by opacity, this method allows for aggressive truncation (e.g., at 1σ or 2σ) and enables gradient flow for Gaussians that would otherwise be invisible [S1, unofficial].
+ 
+ ## How it works
++The method modifies the standard alpha-blending loop used in differentiable rendering to determine which Gaussian splats contribute to a pixel.
++
+ **Inputs and Outputs:**
+-*   **Input:** A set of 3D Gaussians $\{G_i\}$, each with mean $\boldsymbol{\mu}_i$, covariance $\boldsymbol{\Sigma}_i$, opacity $\alpha_i$, and color $\mathbf{c}_i$; a camera ray; and a truncation threshold $\tau_\alpha$ (typically $1/255$).
+-*   **Output:** A rendered pixel color and depth, with fragments below the threshold excluded from blending and gradient computation.
++- **Input:** A 3D Gaussian defined by mean $\mu$, covariance $\Sigma$, opacity $\alpha_{init}$, and color $C$. A pixel $p$ in screen space.
++- **Output:** A boolean indicating whether the Gaussian contributes to the pixel's color, and the computed transparency $\alpha$ for blending.
+ 
+ **Data Structures:**
+-*   **Gaussian Response:** The unnormalized density value $G(\mathbf{x})$ computed at the pixel center.
+-*   **Fragment Transparency:** The final alpha value $\alpha_{frag} = \alpha_i \cdot G(\mathbf{x})$.
++- The Gaussian response is the unnormalized 2D Gaussian function evaluated at the pixel's projected position.
++- The threshold $\tau_\alpha$ is a constant, typically $1/255$ [S1, unofficial].
+ 
+-**Numbered Steps:**
+-1.  Project the 3D Gaussian $G_i$ to 2D to obtain the 2D covariance matrix $\boldsymbol{\Sigma}_{2D}$ and mean $\boldsymbol{\mu}_{2D}$ [G].
+-2.  Compute the squared Mahalanobis distance $d^2$ from the pixel center $\mathbf{p}$ to $\boldsymbol{\mu}_{2D}$:
+-    $$ d^2 = (\mathbf{p} - \boldsymbol{\mu}_{2D})^\top \boldsymbol{\Sigma}_{2D}^{-1} (\mathbf{p} - \boldsymbol{\mu}_{2D}) $$
+-3.  Compute the Gaussian response (density) $G_{resp}$:
+-    $$ G_{resp} = \exp\left(-\frac{1}{2} d^2\right) $$
+-4.  **Check Truncation:** Compare $G_{resp}$ against the threshold $\tau_\alpha$.
+-    *   If $G_{resp} < \tau_\alpha$, discard the fragment immediately. Do not multiply by opacity $\alpha_i$.
+-    *   If $G_{resp} \ge \tau_\alpha$, proceed to step 5.
+-5.  Compute the fragment transparency $\alpha_{frag} = \alpha_i \cdot G_{resp}$.
+-6.  Perform alpha blending with the current accumulated color and depth.
+-7.  During the backward pass, compute gradients for $\alpha_i$ and other parameters using the full chain rule, including the opacity term, even if $\alpha_{frag}$ is small or zero (provided $G_{resp} \ge \tau_\alpha$) [S1, unofficial].
+-
+-**Parameters:**
+-*   $\tau_\alpha$: The transparency threshold. Default in original 3DGS is $1/255$ [S1, unofficial].
+-*   Truncation distance $\sigma_{cut}$: The number of standard deviations at which $G_{resp} = \tau_\alpha$. For $\tau_\alpha = 1/255$, $\sigma_{cut} \approx 3.33$ [S1, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Opacity Reset Conflict:** The original 3DGS implementation clips opacity to a maximum of $1/100$ during training resets [S1, unofficial]. This enforces an upper bound on the effective $\tau_\alpha$ for high-opacity Gaussians, limiting truncation to $\approx 3.03\sigma$ [S1, unofficial]. This method bypasses that limit by checking $G_{resp}$ before opacity multiplication.
+-*   **Aggressive Truncation:** Truncating at $1\sigma$ results in a minimum contributing fragment opacity of $\approx 0.61$, meaning only near-opaque Gaussians contribute [S1, unofficial]. This may degrade quality if the scene contains transparent objects.
+-*   **Gradient Ignorance:** The original method ignores non-zero opacity gradients when opacity is zero. This method preserves these gradients, allowing the optimizer to adjust opacity even for geometrically distant fragments that barely pass the threshold [S1, unofficial].
++**Steps:**
++1. **Project and Evaluate:** Compute the 2D projection of the Gaussian's mean $\mu$ onto the screen plane. Evaluate the 2D Gaussian response $G(p)$ at the pixel coordinate $p$ using the projected covariance $\Sigma_{2D}$ [S1, unofficial].
++   $$ G(p) = \exp\left(-\frac{1}{2} (p - \mu_{2D})^T \Sigma_{2D}^{-1} (p - \mu_{2D})\right) $$
++2. **Truncation Check:** Compare the raw Gaussian response $G(p)$ against the threshold $\tau_\alpha$.
++   - If $G(p) < \tau_\alpha$, skip the fragment (do not render).
++   - If $G(p) \ge \tau_\alpha$, proceed to blending.
++3. **Opacity Multiplication:** Only if the fragment passes the truncation check, compute the final transparency $\alpha$ by multiplying the response by the learned opacity parameter $\alpha_{init}$:
++   $$ \alpha = \alpha_{init} \cdot G(p) $$
++4. **Blending:** Use $\alpha$ for standard front-to-back alpha blending.
+ 
+ **Pseudocode:**
+ ```python
+-def render_gaussian_modified(gaussian, pixel_center, tau_alpha=1/255):
+-    # 1. Project Gaussian to 2D (assumed implemented in project_gaussian)
+-    mu_2d, sigma_2d = project_gaussian(gaussian)
++def render_gaussian_independent(gaussian, pixel_pos, threshold=1/255):
++    """
++    gaussian: object with attributes .mean_2d, .cov_2d, .opacity
++    pixel_pos: 2D vector (x, y)
++    threshold: float, typically 1/255
++    """
++    # 1. Compute Mahalanobis distance squared
++    diff = pixel_pos - gaussian.mean_2d
++    # Compute inverse covariance and quadratic form
++    # Assuming cov_2d is 2x2 matrix
++    inv_cov = inverse(gaussian.cov_2d)
++    dist_sq = dot(diff, multiply_matrix_vector(inv_cov, diff))
+     
+-    # 2. Compute Mahalanobis distance
+-    diff = pixel_center - mu_2d
+-    # Inverse of 2x2 matrix sigma_2d
+-    inv_sigma = inverse_2x2(sigma_2d)
+-    d_sq = dot(diff, multiply_matrix_vector(inv_sigma, diff))
++    # 2. Compute raw Gaussian response
++    response = exp(-0.5 * dist_sq)
+     
+-    # 3. Compute Gaussian response
+-    g_resp = exp(-0.5 * d_sq)
++    # 3. Check truncation BEFORE multiplying by opacity
++    if response < threshold:
++        return None # Skip fragment
+     
+-    # 4. Opacity-Independent Truncation Check
+-    if g_resp < tau_alpha:
+-        return None  # Fragment discarded, no gradient for opacity computed here
++    # 4. Multiply by opacity only if within truncation bounds
++    alpha = gaussian.opacity * response
+     
+-    # 5. Compute final transparency
+-    alpha_frag = gaussian.opacity * g_resp
+-    
+-    # 6. Return fragment for blending
+-    return Fragment(
+-        alpha=alpha_frag,
+-        color=gaussian.color,
+-        depth=gaussian.depth,
+-        g_resp=g_resp, # Pass g_resp for gradient computation
+-        opacity=gaussian.opacity
+-    )
++    return alpha
+ ```
+ 
+-## Subtopics
++**Parameters:**
++- $\tau_\alpha$: The transparency threshold. Default in original 3DGS is $1/255$ [S1, unofficial].
++- Truncation distance $p$: The number of standard deviations at which the Gaussian is truncated. The relationship is $p = \sqrt{-2 \ln(\tau_\alpha)}$ [S1, unofficial].
+ 
+-### Inverse Multiquadric Splatting
+-Uses a different kernel function (inverse multiquadric) instead of Gaussian. Chosen for different blurring characteristics. [Link](9910-inverse-multiquadric-splatting.md)
+-
+-### Pruning and Reduction
+-Removes Gaussians based on opacity or size after training. Chosen for model compression. [Link](14909-pruning-and-reduction.md)
+-
+-### Directed Distance Field (DDF) for Gaussian Splatting
+-Uses DDF for geometry representation. Chosen for better surface reconstruction. [Link](12854-directed-distance-field-ddf-for-gaussian-splatting.md)
++**Edge Cases and Pitfalls:**
++- **Original Implementation Limit:** The original 3DGS implementation checks $\alpha < \tau_\alpha$. Since $\alpha = \alpha_{init} \cdot G(p)$, if $\alpha_{init} < \tau_\alpha$, the Gaussian is never visible regardless of $G(p)$. Furthermore, the opacity reset clip value of $1/100$ enforces an upper bound on $\alpha_{init}$, resulting in a minimum truncation distance of $p \approx 3.03\sigma$ for high-opacity Gaussians ($\alpha_{init} \approx 1$) [S1, unofficial].
++- **Gradient Disregard:** In the original method, gradients for opacity are disregarded when $\alpha=0$ because opacity is interpreted as part of the response. This modification allows these gradients to be computed, as the opacity is separated from the spatial response check [S1, unofficial].
++- **Aggressive Truncation Artifacts:** Truncating at 1σ results in a minimum contributing fragment opacity of $\approx 0.61$, meaning Gaussians are effectively close to opaque. This can lead to lower PSNR (25.86 vs 27.54) but significantly faster training and lower VRAM usage [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Increases training time compared to default 3.33$\sigma$ truncation. At 1$\sigma$, training time drops to 2m26s (vs 4m31s default), but at 3.33$\sigma$ with modification, it increases to 5m07s (vs 4m31s default) [S1, unofficial].
+-*   **Memory Complexity:** Reduces VRAM usage and Gaussian count at lower truncation thresholds. At 1$\sigma$, VRAM is 4.5GiB and Gaussians are 1.39M (vs 6.1GiB and 2.70M default) [S1, unofficial].
+-*   **Quality:** PSNR decreases with more aggressive truncation. 1$\sigma$ yields 25.86 PSNR, 2$\sigma$ yields 27.23 PSNR, and 3.33$\sigma$ yields 27.54 PSNR (default) [S1, unofficial].
+-*   **Strengths:** Enables consistent truncation at fewer standard deviations; allows investigation of opacity gradients that were previously ignored.
+-*   **Limitations:** Slower training at standard truncation levels; aggressive truncation (1$\sigma$) significantly reduces PSNR and restricts contributions to near-opaque Gaussians.
++- **Time Complexity:** Training time increases with the modification compared to the default 3.33σ truncation. For example, 3.33σ with modification takes 5m07s vs 4m31s for default [S1, unofficial]. However, aggressive truncation (1σ) with modification reduces training time to 2m26s [S1, unofficial].
++- **Memory Complexity:** VRAM usage decreases with more aggressive truncation. 1σ uses 4.5GiB, 2σ uses 5.5GiB, and 3.33σ uses 6.1GiB (default) [S1, unofficial]. The number of Gaussians also decreases with aggressive truncation (1.39M at 1σ vs 2.70M at 3.33σ) [S1, unofficial].
++- **Performance:** PSNR generally decreases with more aggressive truncation. 1σ yields 25.86 PSNR, 2σ yields 27.23 PSNR, and 3.33σ yields 27.54 PSNR [S1, unofficial].
++- **Strengths:** Allows investigation of opacity gradients that were previously ignored; enables flexible truncation distances; reduces memory and training time for aggressive settings.
++- **Limitations:** Aggressive truncation (1σ) results in lower image quality (PSNR); training is slower than the default unmodified 3.33σ configuration [S1, unofficial].
+ 
+ ## Background
+-Originated in "Faster-GS: Analyzing and Improving Gaussian Splatting Optimization" (2026) as a modification to the original 3DGS implementation [S1, unofficial]. It addresses limitations in the original culling logic where opacity clipping prevented truncation below 3.03$\sigma$ and where opacity gradients were discarded when opacity was zero [S1, unofficial].
++This method was proposed in "Faster-GS: Analyzing and Improving Gaussian Splatting Optimization" to address limitations in the original 3D Gaussian Splatting (3DGS) implementation [S1, unofficial]. The original 3DGS by Kerbl et al. implicitly truncated Gaussians based on fragment transparency $\alpha$, which coupled the spatial truncation with the opacity value [S1, unofficial]. This modification was introduced to decouple these factors, allowing for consistent truncation at fewer standard deviations and enabling gradient flow for low-opacity Gaussians [S1, unofficial]. It was evaluated on the Mip-NeRF360 dataset [S1, unofficial].
+ 
+ ## Sources

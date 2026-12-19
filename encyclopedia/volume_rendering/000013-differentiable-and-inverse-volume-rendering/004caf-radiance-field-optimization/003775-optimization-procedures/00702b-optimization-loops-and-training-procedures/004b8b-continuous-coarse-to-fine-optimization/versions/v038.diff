@@ -1,0 +1,148 @@
+--- v037.md
++++ v038.md
+@@ -8,9 +8,9 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Scene geometry/radiance representation (e.g., multi-resolution hash grids or texture maps), camera poses, input images, and hyperparameters ($L_0$, $n_{ctf}$, max LOD).
+-*   **Outputs:** Optimized scene representation (emission, roughness, specular, albedo) at final resolution.
++*   **Inputs:** Scene geometry/radiance representation (e.g., multi-resolution hash grids or texture maps), camera poses, input images, and hyperparameters ($L_0$, $n_{ctf}$, max LOD) [S1, unofficial][S2].
++*   **Outputs:** Optimized scene representation (emission, roughness, specular, albedo) at final resolution [S2].
+ 
+ **Data Structures:**
+-*   **LOD Grids:** Hierarchical grid structures where each level $l$ has a specific resolution. The method supports continuous LOD scheduling.
++*   **LOD Grids:** Hierarchical grid structures where each level $l$ has a specific resolution. The method supports continuous LOD scheduling [S1, unofficial].
+ *   **Albedo Texture:** Initially $1024 \times 1024$ RGB, refined to $4096 \times 4096$ [S2].
+ *   **Emission/Roughness/Specular Parameters:** Optimized sequentially [S2].
+@@ -24,6 +24,6 @@
+ 3.  **LOD Scheduling:** During cone casting, clamp the samples' LOD up to a maximal LOD $L$. Grids of level $L + 1$ and above are set to zero and not optimized [S1, unofficial].
+ 4.  **LOD Update:** Update the maximal LOD $L$ per epoch using a linear scheduler [S1, unofficial]:
+-    $$ L = L_0 + \frac{n}{n_{ctf}} $$
+-    where $n$ is the current epoch, $n_{ctf}$ is a hyperparameter describing the speed of the process, and $L_0$ defines the number of used grids at initialization [S1, unofficial]. The value $L$ is in $\mathbb{R}^+$ [S1, unofficial].
++    $$ L = L_0 + \frac{n}{n_{ctf}} \in \mathbb{R}^+ $$
++    where $n$ is the current epoch, $n_{ctf}$ is a hyperparameter describing the speed of the process, and $L_0$ defines the number of used grids at initialization [S1, unofficial].
+ 5.  **Albedo Refinement:** Optimize albedo first as a $1024 \times 1024$ RGB texture, then refine in two stages to reach the final $4096 \times 4096$ resolution [S2].
+ 6.  **Emitter Pruning:** After the first albedo refinement stage, emitters contributing a small fraction of the total scene radiance are rounded to zero [S2].
+@@ -32,5 +32,5 @@
+ **Pseudocode:**
+ ```python
+-def continuous_coarse_to_fine_optimization(scene, images, poses, L0, n_ctf, max_lod):
++def continuous_coarse_to_fine_optimization(scene, images, poses, L0, n_ctf, max_lod, total_epochs, phase_boundaries):
+     """
+     Implements continuous coarse-to-fine optimization.
+@@ -43,50 +43,74 @@
+         n_ctf: Hyperparameter for scheduling speed.
+         max_lod: Maximum allowed LOD level.
++        total_epochs: Total number of training epochs.
++        phase_boundaries: Dictionary with keys 'emission', 'roughness_specular', 'albedo_coarse', 'albedo_refinement_1' indicating epoch indices.
+         
+     Returns:
+         Optimized scene representation.
+     """
+-    # Initialize parameters
+-    scene.set_emission_parameters() # Step 2: Start with emission
+-    scene.set_roughness_specular_to_zero()
+-    scene.set_albedo_to_zero()
+-    
+-    current_lod = L0
++    # Initialize parameters: start with emission only [S2]
++    scene.zero_all_parameters()
++    scene.initialize_emission()
+     
+     for epoch in range(total_epochs):
+-        # Update LOD continuously
++        # Update maximal LOD continuously using linear scheduler [S1, unofficial]
+         current_lod = min(max_lod, L0 + epoch / n_ctf)
++        render_lod = int(current_lod)
+         
+-        # Clamp LOD during rendering
+-        render_lod = floor(current_lod)
+-        
+-        # Zero out grids above render_lod
++        # Zero out grids of level render_lod + 1 and above [S1, unofficial]
+         for level in range(render_lod + 1, max_lod + 1):
+             scene.zero_out_grids(level)
+             
+-        # Forward pass and loss computation
+-        rendered_images = render(scene, poses, lod=render_lod)
+-        loss = compute_mse_loss(rendered_images, images)
++        # Forward pass: render scene at current LOD [G]
++        rendered_images = render_scene(scene, poses, lod=render_lod)
++        # Compute pixel-wise mean squared loss [S2]
++        loss = sum((rendered_images - images) ** 2) / len(images)
+         
+-        # Backward pass and optimization
+-        # Step 2: Sequential optimization
+-        if epoch < emission_epochs:
+-            optimize_emission(scene, loss)
+-        elif epoch < roughness_specular_epochs:
+-            optimize_roughness_specular(scene, loss)
++        # Backward pass: optimize active variables based on epoch [S2]
++        if epoch < phase_boundaries['emission']:
++            scene.optimize_emission(loss, lr=1.0)
++        elif epoch < phase_boundaries['roughness_specular']:
++            scene.optimize_roughness_specular(loss, lr=0.005)
+         else:
+-            # Albedo optimization
+-            if epoch < albedo_coarse_epochs:
+-                optimize_albedo_coarse(scene, loss) # 1024x1024
+-            elif epoch < albedo_refinement_1_epochs:
+-                optimize_albedo_refinement_1(scene, loss)
++            if epoch < phase_boundaries['albedo_coarse']:
++                scene.optimize_albedo(loss, lr=0.1, resolution=(1024, 1024))
++            elif epoch < phase_boundaries['albedo_refinement_1']:
++                scene.optimize_albedo(loss, lr=0.1, resolution=(2048, 2048)) # First refinement stage [G]
+             else:
+-                optimize_albedo_refinement_2(scene, loss) # 4096x4096
++                scene.optimize_albedo(loss, lr=0.1, resolution=(4096, 4096))
+                 
+-        # Step 6: Prune emitters after first refinement
+-        if epoch == albedo_refinement_1_epochs:
+-            prune_low_contributing_emitters(scene)
++        # Clamp gradients to prevent outliers from noisy Monte Carlo estimates [S2]
++        scene.clamp_gradients(-1e-8, 1e-8)
++        
++        # Prune emitters after first refinement stage [S2]
++        if epoch == phase_boundaries['albedo_refinement_1']:
++            scene.zero_low_contributing_emitters()
+             
+     return scene
++
++# Standard operations used in the pseudocode:
++def render_scene(scene, poses, lod):
++    """Renders images from the scene at the specified LOD level."""
++    pass
++
++def optimize_emission(loss, lr):
++    """Updates emission parameters using Adam with learning rate lr."""
++    pass
++
++def optimize_roughness_specular(loss, lr):
++    """Updates roughness and specular parameters using Adam with learning rate lr."""
++    pass
++
++def optimize_albedo(loss, lr, resolution):
++    """Updates albedo texture parameters using Adam with learning rate lr at the specified resolution."""
++    pass
++
++def clamp_gradients(min_val, max_val):
++    """Clamps all gradients in the scene representation to the range [min_val, max_val]."""
++    pass
++
++def zero_low_contributing_emitters():
++    """Sets emitter parameters contributing a small fraction of total scene radiance to zero."""
++    pass
+ ```
+ 
+@@ -102,9 +126,9 @@
+ *   **I-NGP Incompatibility:** This method is specifically designed for architectures like RING-NeRF. In I-NGP-based architectures, keeping grid values to zero leaves some decoder latent space dimensions unsupervised, causing global weight refinement issues when new grids are optimized [S1, unofficial].
+ *   **Noisy Gradients:** Path-traced samples can include extremely high-valued outliers. Clamping gradients is essential to prevent these from contaminating the optimization [S2].
+-*   **Uneven Convergence:** Unstructured capture can lead to uneven density of observations, causing uneven convergence. This method helps mitigate but does not fully eliminate the need for careful initialization [S2].
++*   **Uneven Convergence:** Unstructured capture can lead to uneven density of observations, causing uneven convergence [S2].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Depends on the number of epochs and the rate of LOD increase ($n_{ctf}$). Coarser LODs are faster to render, so early epochs are cheaper.
+-*   **Memory Complexity:** Requires storing all LOD grids, but only optimizes up to the current maximal LOD $L$.
++*   **Time Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources.
+ *   **Strengths:** Avoids shape-radiance ambiguity; ensures all decoder dimensions are supervised; allows dynamic addition of grid levels without modifying decoder weights [S1, unofficial].
+ *   **Limitations:** Requires careful tuning of $L_0$ and $n_{ctf}$; may not converge as quickly as full-resolution optimization if $n_{ctf}$ is too large [S1, unofficial][S2].

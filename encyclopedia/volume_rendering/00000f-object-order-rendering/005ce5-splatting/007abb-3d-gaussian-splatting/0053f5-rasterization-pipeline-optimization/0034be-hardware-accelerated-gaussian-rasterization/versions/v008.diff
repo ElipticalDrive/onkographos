@@ -1,0 +1,155 @@
+--- v007.md
++++ v008.md
+@@ -4,96 +4,79 @@
+ 
+ ## Overview
+-Hardware-Accelerated Gaussian Rasterization refers to a class of hardware-algorithm co-designs that augment standard triangle rasterizers with dedicated hardware units for Gaussian projection, sorting, and blending, achieving significant speedups over general-purpose GPU compute pipelines [S1, unofficial][S2][S3, unofficial]. Unlike the original 3D Gaussian Splatting (3DGS) method which relies entirely on CUDA cores for the entire pipeline [S3, unofficial], these designs isolate specific stages (such as culling or sorting) to specialized hardware or optimize the rasterization stage to run on fixed-function or semi-fixed-function units [S2][S3, unofficial]. This approach addresses the bottleneck of the rasterization stage, which is traditionally inefficient for point-based splatting due to irregular memory access patterns and complex blending logic [S1, unofficial].
++Hardware-Accelerated Gaussian Rasterization encompasses hardware-algorithm co-designs that augment standard triangle rasterizers or general-purpose compute pipelines with dedicated units for Gaussian projection, sorting, and blending [S1, unofficial][S2][S3, unofficial]. While the original 3D Gaussian Splatting (3DGS) relies entirely on CUDA cores for the full pipeline [S3, unofficial], hardware variants either offload specific stages to fixed-function units (e.g., GauRast augments the rasterizer for projection and blending while leaving sorting on CUDA cores [S3, unofficial]) or implement a complete four-stage pipeline in silicon [S2, S5]. This approach addresses the irregular memory access and complex blending bottlenecks of point-based splatting [S1, S3, unofficial].
+ 
+ ## How it works
+-The most detailed architectural description is provided by the four-stage pipeline design [S2]. The pipeline is divided into a preprocessing step (point-based) and a rendering step (tile-based) [S2].
+-
+ **Inputs and Outputs:**
+-*   **Input:** 3D Gaussian parameters (mean, covariance, opacity, spherical harmonics coefficients) and camera matrices.
+-*   **Output:** Final 2D image with alpha compositing.
++*   **Input:** 3D Gaussian parameters (mean, covariance, opacity, spherical harmonics coefficients) and camera view/projection matrices [S2][S3, unofficial].
++*   **Output:** Final 2D image with alpha compositing [S2].
+ 
+ **Data Structures:**
+ *   **Tile Assignment:** The image plane is divided into $16 \times 16$ pixel tiles [S2].
+-*   **SRAM Banks:** Each tile is assigned to an independent SRAM bank [S2].
+-*   **Codebook:** A lookup table used by the address offset controller to retrieve values [S2].
+-*   **Sorting Buffer:** Designed to output the current maximum value in a linear sorting delay to align with alpha-blending [S2].
++*   **SRAM Banks:** Each tile is assigned to an independent SRAM bank with a fixed entry depth and address offset controller [S2].
++*   **Codebook:** A lookup table used by the address offset controller to retrieve values via index [S2].
++*   **Sorting Buffer:** Designed to output the current maximum depth value in a linear sorting delay to align with alpha-blending [S2].
+ 
+ **Pipeline Stages:**
++1.  **Stage 0: Near-plane Culling (Preprocessing, point-based).** Eliminates parameter access for invisible regions using an AABB depth-interval test [S2]. This stage processes the largest number of Gaussian points and is isolated to optimize computational resources [S2].
++2.  **Stage 1: Projection (Preprocessing, point-based).** Projects 3D Gaussians onto the 2D image plane using a $6 \times 1$ multiplier-accumulator array [S2]. Implements zero-Jacobian skipping to bypass matrix multiplication when applicable [S2].
++3.  **Stage 2: Gaussian Sorting (Rendering, tile-based).** Sorts Gaussians within each tile by depth using a four-way sub-sorter parallelism based on a comparison-free design [S2]. Each sub-sorter processes 256 data elements at a time [S2]. The sorting delay is linear, outputting the current maximum value to facilitate immediate blending [S2].
++4.  **Stage 3: Rasterization (Rendering, tile-based).** Performs alpha-blending, processing one point at a time aligned with the sorting output [S2]. Evaluates candidates and accumulates pixel color and transmittance [S3, unofficial].
+ 
+-1.  **Stage 0: Near-plane Culling (Preprocessing)**
+-    *   Eliminates parameter access for invisible regions using an AABB (Axis-Aligned Bounding Box) depth-interval test [S2].
+-    *   This stage processes the largest number of Gaussian points and is isolated to optimize computational resources [S2].
++**Formulas:**
++*   Gaussian alpha: $\alpha_i = \sigma_i \exp(-0.5 d^T \Sigma_{2D,i}^{-1} d)$, where $\sigma_i$ is opacity, $d$ is the displacement from pixel to Gaussian center, and $\Sigma_{2D,i}^{-1}$ is the inverse 2D covariance [G].
++*   Front-to-back blending: $C = C + c_i \alpha_i T$, where $c_i$ is Gaussian color and $T$ is current transmittance [G].
++*   Transmittance update: $T = T(1 - \alpha_i)$ [G].
+ 
+-2.  **Stage 1: Projection (Preprocessing)**
+-    *   Projects 3D Gaussians onto the 2D image plane [S2].
+-    *   Implements zero-Jacobian skipping to optimize matrix multiplication [S2].
+-    *   Uses a $6 \times 1$ multiplier-accumulator array [S2].
++**Parameters:**
++*   **Tile Size:** $16 \times 16$ pixels [S2].
++*   **Sub-sorter Width:** 256 data elements [S2].
++*   **Interpolation Threshold:** 56 validly projected pixels per tile triggers interpolation instead of full re-rendering (LS-Gaussian) [S5].
+ 
+-3.  **Stage 2: Gaussian Sorting (Rendering)**
+-    *   Sorts Gaussians within each tile by depth [S2].
+-    *   Uses a four-way sub-sorter parallelism based on a comparison-free sorter design [S2].
+-    *   Each sub-sorter processes 256 data elements at a time [S2].
+-    *   The sorting delay is linear, outputting the current maximum value to facilitate immediate blending [S2].
+-
+-4.  **Stage 3: Rasterization (Rendering)**
+-    *   Performs alpha-blending [S2].
+-    *   Processes one point at a time, aligned with the sorting output [S2].
+-    *   Evaluates candidates and accumulates pixel color and transmittance [S3, unofficial].
++**Edge Cases and Pitfalls:**
++*   **Data Dependencies:** Pipeline data dependencies limit full parallelization, as certain computations must wait for completion of others [S2].
++*   **Zero-Jacobian Detection:** Skipping zero-Jacobian matrix multiplications requires robust detection logic to avoid incorrect projections [S2].
++*   **Tile Workload Imbalance:** Severe imbalance in tile workloads can reduce hardware utilization; addressed by early stopping depth prediction and light-to-heavy execution order (LS-Gaussian) [S5].
++*   **Precision:** Fixed-point or low-bit arithmetic in hardware units may require careful quantization to prevent alpha blending artifacts [G].
+ 
+ **Pseudocode (Conceptual Implementation of Stage 3 Blending):**
+ ```python
+-# Pseudocode representing the hardware rasterization stage logic
+-# Assumes sorted Gaussians for a tile are available in hardware registers/buffers
++def hardware_rasterization(tile_gaussians, tile_pixels):
++    # Initialize transmittance T and accumulated color C for all pixels in the tile
++    T = [1.0] * len(tile_pixels)
++    C = [0.0] * len(tile_pixels)
++    epsilon = 1e-4  # Small threshold for early exit and alpha culling
+ 
+-def hardware_rasterization(tile_gaussians, tile_pixels):
+-    # Initialize transmittance T for all pixels in the tile to 1.0
+-    T = [1.0] * len(tile_pixels)
+-    C = [0.0] * len(tile_pixels) # Accumulated color
+-    
+     # Iterate through sorted Gaussians (front-to-back)
+     for gaussian in tile_gaussians:
+         # 1. Evaluate Gaussian contribution for intersecting pixels
+         # Hardware unit computes alpha_i = sigma_i * exp(-0.5 * d^T * Sigma_inv * d)
+-        # where d is displacement from pixel to Gaussian center
+-        alpha_contributions = evaluate_gaussian_alpha(gaussian, tile_pixels)
+-        
++        alpha_contributions = []
++        for pixel in tile_pixels:
++            d = pixel.uv - gaussian.center
++            alpha_i = gaussian.opacity * math.exp(-0.5 * d.dot(gaussian.cov_inv.dot(d)))
++            alpha_contributions.append(alpha_i)
++
+         # 2. Update Transmittance and Color
+-        for i, pixel in enumerate(tile_pixels):
+-            alpha_i = alpha_contributions[i]
+-            
+-            # Skip if alpha is negligible (hardware optimization)
++        for i, alpha_i in enumerate(alpha_contributions):
+             if alpha_i < epsilon:
+                 continue
+-                
++
++            color_i = gaussian.color  # Pre-evaluated spherical harmonics color
++
+             # Front-to-back blending
+-            # C_new = C_old + c_i * alpha_i * T_old
+-            # T_new = T_old * (1 - alpha_i)
+-            
+-            color_i = get_gaussian_color(gaussian, pixel.uv)
+-            
+             C[i] = C[i] + color_i * alpha_i * T[i]
+             T[i] = T[i] * (1.0 - alpha_i)
+-            
++
+             # Early exit if transmittance is effectively zero
+             if T[i] < epsilon:
+                 T[i] = 0.0
+-                # Remaining Gaussians do not contribute to this pixel
+-                # Hardware may skip further processing for this pixel
+-                
++
+     return C, T
+ ```
+-
+-**Parameters:**
+-*   **Tile Size:** $16 \times 16$ pixels [S2].
+-*   **Sub-sorter Width:** 256 data elements [S2].
+-
+-**Edge Cases and Pitfalls:**
+-*   **Data Dependencies:** The pipeline has data dependencies that limit full parallelization, as certain computations must wait for completion of others [S2].
+-*   **Zero-Jacobian:** Skipping zero-Jacobian matrix multiplications is critical for performance but requires robust detection logic [S2].
+ 
+ ## Subtopics
+ 
+ ### Compressed 3D Gaussian Splatting Renderer
+-A renderer for compressed scenes that uses GPU sorting and hardware rasterization instead of the specialized compute pipeline used in original 3DGS [S4]. It differs from the original compute pipeline by using hardware rasterization, allowing seamless integration into VR/AR environments or games alongside polygon models [S4]. It enables real-time novel view synthesis on low-end devices with limited video memory, such as handhelds or head-mounted displays [S4]. The compression scheme reduces storage requirements by up to 31x using quantization-aware training and entropy encoding [S4].
++A renderer for compressed scenes that uses GPU sorting and hardware rasterization instead of the specialized compute pipeline used in original 3DGS [S4]. It differs from the original compute pipeline by using hardware rasterization, allowing seamless integration into VR/AR environments or games alongside polygon models [S4]. It enables real-time novel view synthesis on low-end devices with limited video memory, such as handhelds or head-mounted displays [S4]. The compression scheme reduces storage requirements by up to 31× using quantization-aware training and entropy encoding [S4].
+ 
+ ### LS-Gaussian Hardware Architecture
+@@ -104,9 +87,11 @@
+ *   **Complexity:** The hardware design involves complex inter-block and intra-block communication to minimize stalls [S5]. The sorting stage uses comparison-free sorters with linear delay characteristics [S2].
+ *   **Memory:** Tile-based assignment to independent SRAM banks reduces memory requirements for rasterization [S2].
+-*   **Strengths:** High throughput for real-time rendering; efficient handling of large numbers of Gaussians through specialized culling and sorting units [S2, S5].
+-*   **Limitations:** Requires custom hardware or significant FPGA/ASIC resources; less flexible than software-based solutions [S2, S5]. The original compute pipeline cannot be seamlessly integrated into existing graphics pipelines for polygonal rendering [S4].
++*   **Strengths:** High throughput for real-time rendering; efficient handling of large numbers of Gaussians through specialized culling and sorting units [S2, S5]. Seamless integration with polygonal rendering when combined with compression [S4].
++*   **Limitations:** Requires custom hardware or significant FPGA/ASIC resources; less flexible than software-based solutions [S2, S5]. Data dependencies limit full parallelization [S2]. The original compute pipeline cannot be seamlessly integrated into existing graphics pipelines for polygonal rendering [S4].
++*   **When to use:** When real-time novel view synthesis is required on constrained hardware or when integrating 3DGS into existing graphics engines that rely on hardware rasterization [S1, unofficial][S4].
++*   **When not to use:** When maximum flexibility for novel Gaussian parameter updates or non-standard blending operations is required, as fixed-function units may lack programmability [S2, S5].
+ 
+ ## Background
+-The concept of hardware-accelerated Gaussian rasterization emerged as a response to the computational demands of 3D Gaussian Splatting (3DGS), which initially relied on general-purpose GPU compute shaders [S1, unofficial][S4]. The need for integration with existing graphics pipelines (e.g., for VR/AR and gaming) drove the development of methods that leverage hardware rasterization [S4]. Key developments include GauRast, which augments triangle rasterizers [S1, S3, unofficial], and dedicated accelerators like LS-Gaussian, which optimize the streaming mechanism and pipeline efficiency [S5]. The survey by [S1, unofficial] categorizes these approaches as GPU extensions, integrated GPU designs, or dedicated accelerators.
++The concept of hardware-accelerated Gaussian rasterization emerged as a response to the computational demands of 3D Gaussian Splatting (3DGS), which initially relied on general-purpose GPU compute shaders [S1, unofficial][S4]. The need for integration with existing graphics pipelines for VR/AR and gaming drove the development of methods that leverage hardware rasterization [S4]. Key developments include GauRast, which augments triangle rasterizers [S1, S3, unofficial], and dedicated accelerators like LS-Gaussian, which optimize the streaming mechanism and pipeline efficiency [S5].
+ 
+ ## Sources

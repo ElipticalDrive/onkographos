@@ -1,0 +1,280 @@
+--- v008.md
++++ v009.md
+@@ -4,31 +4,13 @@
+ 
+ ## Overview
+-This method implements a parallel, chunk-based Marching Cubes algorithm designed for infinite, destructible voxel terrain generation. It processes volumetric density data into triangle meshes using Unity's Job System and Burst Compiler to enable real-time modification and destruction. Unlike standard static Marching Cubes, it divides the terrain into independent chunks, allowing for dynamic updates and infinite world generation by regenerating only affected chunks. It differs from [Voxel Chunk Meshing with Culling](2523-voxel-chunk-meshing-with-culling.md) by using a continuous density field and isosurface extraction rather than discrete face culling, and from [GPU Marching Cubes (Face-based)](3674-gpu-marching-cubes-face-based.md) by relying on CPU-side parallel jobs for mesh generation.
++Chunked Marching Cubes Terrain Generation is a parallel, chunk-based Marching Cubes algorithm designed for infinite, destructible voxel terrain generation [S1, unofficial]. It processes volumetric density data into triangle meshes using Unity's Job System and Burst Compiler to enable real-time modification and destruction [S1, unofficial]. Unlike standard static Marching Cubes, it divides the terrain into independent chunks, allowing for dynamic updates and infinite world generation by regenerating only affected chunks [S1, unofficial]. It differs from [Voxel Chunk Meshing with Culling](2523-voxel-chunk-meshing-with-culling.md) by using a continuous density field and isosurface extraction rather than discrete face culling, and from [GPU Marching Cubes (Face-based)](3674-gpu-marching-cubes-face-based.md) by relying on CPU-side parallel jobs for mesh generation [S1, unofficial].
+ 
+ ## How it works
+-The method operates on a 3D voxel grid of dimensions $W \times H \times D$ [G]. It assumes a material ID system where $0$ represents empty/air and non-zero values represent solid materials [G]. The core mechanism involves iterating through every voxel $(x, y, z)$ in the chunk [G]. For each solid voxel, the algorithm checks all six adjacent neighbors along the axes $\pm X, \pm Y, \pm Z$ [G].
+-
+-A face is exposed (and thus generated) if and only if the neighbor in that direction is empty (material ID $0$) [G]. If the neighbor is solid (non-zero), the face is internal and is culled (not generated) [G].
+-
+-Boundary conditions are handled via a `boundary_policy` parameter [G]. When a neighbor coordinate falls outside the chunk bounds ($<0$ or $\ge$ dimension), the policy determines the neighbor's material:
+-*   **"air"**: The neighbor is treated as empty ($0$), exposing the face [G].
+-*   **"solid"**: The neighbor is treated as solid (non-zero), culling the face [G].
+-
+-The output is a list of quads, where each quad represents a single unit face ($1 \times 1$) [G]. Each quad is defined by:
+-*   `axis`: The normal axis ($0=\text{X}, 1=\text{Y}, 2=\text{Z}$) [G].
+-*   `dir`: The direction sign ($+1$ for positive axis, $-1$ for negative axis) [G].
+-*   `slice`: The integer coordinate along the `axis` where the face lies [G].
+-*   `u, v`: The starting coordinates on the plane's local axes [G].
+-*   `material`: The ID of the voxel material [G].
+-
+-The local axes $u$ and $v$ for a given `axis` are determined by:
+-$$ u = (\text{axis} + 1) \pmod 3 $$
+-$$ v = (\text{axis} + 2) \pmod 3 $$
+-This order ensures the cross product $\hat{u} \times \hat{v}$ results in $+\hat{\text{axis}}$ [G].
++The method operates on a 3D voxel grid of dimensions $size \times size \times size$ [S1, unofficial]. It assumes a continuous volumetric density field where values below a threshold represent solid terrain and values above represent air [S1, unofficial]. The core mechanism involves iterating through every voxel $(x, y, z)$ in the chunk in parallel, sampling the density at the voxel's 8 corners, and extracting the isosurface via linear interpolation [S1, unofficial].
+ 
+ ### Inputs and Outputs
+ *   **Inputs**:
+     *   `densities`: A 1D `NativeArray<float>` of size $(size + 1)^3$ representing the voxel density field. The density at grid coordinate $(x, y, z)$ is stored at index $x \cdot (size + 1)^2 + y \cdot (size + 1) + z$ [S1, unofficial].
+-    *   `isolevel`: A float threshold. Densities below this are considered inside (solid), above are outside (air). Typically fixed at $0.0$ [S1, unofficial].
++    *   `isolevel`: A float threshold where a surface is created. Densities below this are inside (solid), above are outside (air). Typically fixed at $0.0$ [S1, unofficial].
+     *   `chunkSize`: The integer dimension of the chunk in voxels (e.g., 16 or 32) [S1, unofficial].
+ *   **Outputs**:
+@@ -74,148 +56,94 @@
+ 
+ ### Algorithm Steps
+-The core logic is executed in parallel jobs. The following pseudocode represents the `MarchingJob` logic executed per voxel.
++The core logic is executed in parallel jobs. The following pseudocode represents the `MarchingJob` logic executed per voxel. Standard Marching Cubes lookup tables (`EDGE_TABLE`, `TRIANGLE_TABLE`, `EDGE_INDEX_TABLE`) are assumed to be defined as constants.
+ 
+ ```python
+-# Constants for Marching Cubes lookup tables
+-# Tables.EdgeTable[cubeIndex] returns a 12-bit mask indicating which edges are intersected
+-# Tables.TriangleTable[cubeIndex * 16 + i] returns the vertex indices for the i-th triangle
+-# Tables.EdgeIndexTable[2*i] and [2*i+1] return the start and end corner indices for edge i
++# Standard Marching Cubes lookup tables (12-bit edge mask, 16-entry triangle list per cube index, 24-entry edge corner map)
++# EDGE_TABLE[cubeIndex] -> 12-bit mask
++# TRIANGLE_TABLE[cubeIndex * 16 + t] -> vertex index (0-11) or -1 to terminate
++# EDGE_INDEX_TABLE[2*i] and [2*i+1] -> start and end corner indices for edge i
+ 
+ def MarchingJob(densities, isolevel, chunkSize, counter, vertices, triangles):
+-    # Calculate global index to local voxel position
+-    # index is the linear index in the chunk's voxel grid (0 to size^3 - 1)
+-    # Note: In the source, the job iterates over size^3 voxels.
+-    # The local position is derived from the linear index.
+-    
+-    # However, the source code calculates local position from 'index' which seems to be 
+-    # the linear index of the voxel being processed.
+-    # voxelLocalPosition = int3(index / (chunkSize * chunkSize), index / chunkSize % chunkSize, index % chunkSize)
+-    
+-    # Get densities for the 8 corners of the voxel
+-    # The density grid is (chunkSize + 1)^3.
+-    # Corners are at localPosition + CubeCorners[i]
+-    
+-    cubeIndex = 0
+-    cornerPositions = [None] * 8
+-    cornerDensities = [None] * 8
+-    
+-    for i in range(8):
+-        # CubeCorners[i] is a vector like (0,0,0), (1,0,0), etc.
+-        voxelCorner = localPosition + Tables.CubeCorners[i]
++    # Iterate over each voxel in the chunk grid (0 to chunkSize^3 - 1)
++    for index in range(chunkSize * chunkSize * chunkSize):
++        # Calculate local voxel position (x, y, z) from linear index
++        x = index // (chunkSize * chunkSize)
++        y = (index // chunkSize) % chunkSize
++        z = index % chunkSize
++        localPos = (x, y, z)
+         
+-        # Calculate density index in the 1D array
+-        densityIndex = voxelCorner.x * (chunkSize + 1) * (chunkSize + 1) + \
+-                       voxelCorner.y * (chunkSize + 1) + \
+-                       voxelCorner.z
+-                       
+-        cornerDensities[i] = densities[densityIndex]
+-        cornerPositions[i] = voxelCorner # Assuming unit spacing
++        # Sample densities for the 8 corners of the voxel
++        cubeIndex = 0
++        cornerPositions = [None] * 8
++        cornerDensities = [None] * 8
+         
+-        # Set bit in cubeIndex if density < isolevel
+-        if cornerDensities[i] < isolevel:
+-            cubeIndex |= (1 << i)
++        for i in range(8):
++            # Standard Marching Cubes corner offsets: (0,0,0), (1,0,0), (0,1,0), (1,1,0), (0,0,1), (1,0,1), (0,1,1), (1,1,1)
++            cornerOffset = ((i & 1), (i & 2) >> 1, (i & 4) >> 2)
++            voxelCorner = (localPos[0] + cornerOffset[0], localPos[1] + cornerOffset[1], localPos[2] + cornerOffset[2])
+             
+-    # If cubeIndex is 0 or 255, the voxel is entirely inside or outside
+-    if cubeIndex == 0 or cubeIndex == 255:
+-        return
+-
+-    # Get edge index mask
+-    edgeIndex = Tables.EdgeTable[cubeIndex]
+-    
+-    # Generate vertex list for the 12 edges
+-    vertexList = [None] * 12
+-    
+-    for i in range(12):
+-        if (edgeIndex & (1 << i)) != 0:
+-            # Get start and end corner indices for this edge
+-            edgeStartIndex = Tables.EdgeIndexTable[2 * i + 0]
+-            edgeEndIndex = Tables.EdgeIndexTable[2 * i + 1]
++            # Density grid is (chunkSize + 1)^3, stored in 1D array
++            densityIndex = voxelCorner[0] * (chunkSize + 1) * (chunkSize + 1) + \
++                           voxelCorner[1] * (chunkSize + 1) + \
++                           voxelCorner[2]
++            density = densities[densityIndex]
+             
+-            corner1 = cornerPositions[edgeStartIndex]
+-            corner2 = cornerPositions[edgeEndIndex]
+-            density1 = cornerDensities[edgeStartIndex]
+-            density2 = cornerDensities[edgeEndIndex]
++            cornerPositions[i] = voxelCorner
++            cornerDensities[i] = density
+             
+-            # Interpolate vertex position
+-            vertexList[i] = VertexInterpolate(corner1, corner2, density1, density2, isolevel)
++            if density < isolevel:
++                cubeIndex |= (1 << i)
++                
++        if cubeIndex == 0 or cubeIndex == 255:
++            continue
+             
+-    # Generate triangles
+-    # Tables.TriangleTable is a 2D table indexed by [cubeIndex][triangle_index]
+-    # Each cubeIndex has up to 4 triangles (12 vertices)
+-    
+-    rowIndex = 15 * cubeIndex # Assuming 15 entries per cube index in the flat table structure described
+-    
+-    # Iterate through the triangle table for this cubeIndex
+-    # The source uses a loop starting at rowIndex and incrementing by 3
+-    # It stops when the vertex index is -1
+-    
+-    triangleIndex_base = counter.Increment() * 3
+-    
+-    # The source code implies a specific layout of Tables.TriangleTable
+-    # "Loop through Tables.TriangleTable starting at rowIndex = 15 * cubeIndex"
+-    # "For each triangle (i += 3), increment counter to get triangleIndex"
+-    
+-    # Standard Marching Cubes table lookup
+-    # We need to find the triangles for this cubeIndex
+-    # The source suggests a flat table where each cube index occupies 15 slots?
+-    # Or perhaps the table is accessed differently.
+-    # Let's assume standard lookup: Tables.TriangleTable[cubeIndex][t]
+-    
+-    # Re-reading source: "Loop through Tables.TriangleTable starting at rowIndex = 15 * cubeIndex"
+-    # This implies a specific encoding. Let's stick to the source's logic.
+-    
+-    current_row = 15 * cubeIndex
+-    t = 0
+-    while True:
+-        v0 = Tables.TriangleTable[current_row + t]
+-        v1 = Tables.TriangleTable[current_row + t + 1]
+-        v2 = Tables.TriangleTable[current_row + t + 2]
+-        
+-        if v0 == -1:
+-            break
++        # Interpolate vertices on the 12 intersected edges
++        edgeMask = EDGE_TABLE[cubeIndex]
++        vertexList = [None] * 12
++        for i in range(12):
++            if (edgeMask >> i) & 1:
++                edgeStart = EDGE_INDEX_TABLE[2 * i]
++                edgeEnd = EDGE_INDEX_TABLE[2 * i + 1]
++                p1 = cornerPositions[edgeStart]
++                p2 = cornerPositions[edgeEnd]
++                v1 = cornerDensities[edgeStart]
++                v2 = cornerDensities[edgeEnd]
++                vertexList[i] = VertexInterpolate(p1, p2, v1, v2, isolevel)
++                
++        # Generate triangles using the standard triangle table
++        # The source implementation uses a specific flat table layout: rowIndex = 15 * cubeIndex
++        rowIndex = 15 * cubeIndex
++        t = 0
++        while True:
++            v0 = TRIANGLE_TABLE[rowIndex + t]
++            v1 = TRIANGLE_TABLE[rowIndex + t + 1]
++            v2 = TRIANGLE_TABLE[rowIndex + t + 2]
+             
+-        # Assign vertices from vertexList
+-        # vertexList is indexed by edge index (0-11)
+-        # The triangle table indices refer to the vertex in vertexList?
+-        # Source: "Assign vertices[triangleIndex + 0/1/2] from vertexList indexed by Tables.TriangleTable[rowIndex + i + 0/1/2]"
+-        
+-        # Note: The source code says:
+-        # Assign vertices[triangleIndex + 0/1/2] from vertexList indexed by Tables.TriangleTable[rowIndex + i + 0/1/2]
+-        # This implies Tables.TriangleTable stores indices into vertexList.
+-        
+-        idx0 = Tables.TriangleTable[current_row + t]
+-        idx1 = Tables.TriangleTable[current_row + t + 1]
+-        idx2 = Tables.TriangleTable[current_row + t + 2]
+-        
+-        v0_pos = vertexList[idx0]
+-        v1_pos = vertexList[idx1]
+-        v2_pos = vertexList[idx2]
+-        
+-        # Store vertices
+-        vertices[triangleIndex_base + 0] = v0_pos
+-        vertices[triangleIndex_base + 1] = v1_pos
+-        vertices[triangleIndex_base + 2] = v2_pos
+-        
+-        # Store indices (assuming flat vertex array)
+-        # The source assigns triangles[triangleIndex + 0/1/2] to triangleIndex + 0/1/2
+-        # This implies the indices are just the local vertex indices within the chunk's output buffer
+-        # But wait, counter.Increment() returns a global count?
+-        # "counter.Increment() * 3" suggests it's a global vertex count.
+-        
+-        triangles[triangleIndex_base + 0] = triangleIndex_base + 0
+-        triangles[triangleIndex_base + 1] = triangleIndex_base + 1
+-        triangles[triangleIndex_base + 2] = triangleIndex_base + 2
+-        
+-        t += 3
+-        triangleIndex_base += 3 # This logic in source might be slightly different, 
+-                                # but the key is that each job writes to unique indices.
++            if v0 == -1:
++                break
++                
++            # Get interpolated vertex positions
++            pos0 = vertexList[v0]
++            pos1 = vertexList[v1]
++            pos2 = vertexList[v2]
++            
++            # Write to output buffers using atomic counter
++            baseIdx = counter.Increment() * 3
++            vertices[baseIdx] = pos0
++            vertices[baseIdx + 1] = pos1
++            vertices[baseIdx + 2] = pos2
++            triangles[baseIdx] = baseIdx
++            triangles[baseIdx + 1] = baseIdx + 1
++            triangles[baseIdx + 2] = baseIdx + 2
++            
++            t += 3
+ 
+ def VertexInterpolate(p1, p2, v1, v2, isolevel):
+-    # Linear interpolation
+-    # p1 + (isolevel - v1) * (p2 - p1) / (v2 - v1)
+     if v2 == v1:
+-        return p1 # Avoid division by zero
++        return p1
+     t = (isolevel - v1) / (v2 - v1)
+-    return p1 + t * (p2 - p1)
++    return (p1[0] + t * (p2[0] - p1[0]),
++            p1[1] + t * (p2[1] - p1[1]),
++            p1[2] + t * (p2[2] - p1[2]))
+ ```
+ 
+@@ -239,14 +167,14 @@
+ 
+ ### Ball-shaped Terrain Deformation
+-This variant modifies the density field of affected chunks to create spherical cutouts or fills, triggering a mesh regeneration [S1, unofficial]. It works by raycasting from the camera to get a hit point, calculating the affected chunk coordinates, and iterating over a 3D grid of chunks centered on the hit point. For each chunk, it schedules a `ChunkExplodeJob` to modify the density map within a specified radius and value, followed by the `MarchingJob` to regenerate the mesh [S1, unofficial].
++This variant modifies the density field of affected chunks to create spherical cutouts or fills, triggering a mesh regeneration [S1, unofficial]. It works by raycasting from the camera to get a hit point, calculating the affected chunk coordinates, and iterating over a 3D grid of chunks centered on the hit point. For each chunk, it sets deformation parameters and flags the chunk for update, which schedules a density modification job to alter the noise map within a spherical radius, followed by the `MarchingJob` to regenerate the mesh [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: The algorithm is $O(N)$ with respect to the number of voxels in the chunk, as each voxel is processed in parallel. The density generation is also $O(N)$.
++*   **Time Complexity**: The algorithm is $O(N)$ with respect to the number of voxels in the chunk, as each voxel is processed in parallel. The density generation is also $O(N)$ [S1, unofficial].
+ *   **Memory Complexity**: Memory usage is proportional to the chunk size. The density map requires $(size + 1)^3$ floats. The vertex and index buffers are allocated with size $(size \cdot size \cdot size) \cdot 3 \cdot 5$ [S1, unofficial].
+ *   **Measured Performance**: The implementation uses Unity's Job System and Burst Compiler for parallel execution. Performance is limited by the number of chunks and the cost of job synchronization. Render distances above 500 cause significant lag due to pooled chunks waiting for jobs [S1, unofficial].
+ *   **Strengths**: Real-time destruction and modification. Infinite terrain generation. Parallel processing.
+ *   **Limitations**: High draw calls if using full GameObjects for chunks. Lag at large render distances due to job synchronization. Potential for random crashes in builds.
+-*   **When to use**: Dynamic, destructible terrain where real-time modification is required.
+-*   **When not to use**: Static terrain where simpler meshing techniques suffice. Scenarios requiring extremely large render distances without optimization (e.g., indirect rendering).
++*   **When to use**: Dynamic, destructible terrain where real-time modification is required [S1, unofficial].
++*   **When not to use**: Static terrain where simpler meshing techniques suffice. Scenarios requiring extremely large render distances without optimization (e.g., indirect rendering) [S1, unofficial].
+ 
+ ## Background

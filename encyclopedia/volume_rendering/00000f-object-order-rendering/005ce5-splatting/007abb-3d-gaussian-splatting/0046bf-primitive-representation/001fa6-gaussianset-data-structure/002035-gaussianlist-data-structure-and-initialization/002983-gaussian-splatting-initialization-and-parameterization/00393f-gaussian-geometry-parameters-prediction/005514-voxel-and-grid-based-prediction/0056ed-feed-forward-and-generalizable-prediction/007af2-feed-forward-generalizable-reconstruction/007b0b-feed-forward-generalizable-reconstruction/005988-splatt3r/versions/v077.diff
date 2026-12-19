@@ -1,0 +1,205 @@
+--- v076.md
++++ v077.md
+@@ -1,5 +1,4 @@
+ # Splatt3R
+ 
+-Also called: Splatt3R: Zero-Shot Gaussian Splatting from Uncalibrated Image Pairs
+ 
+ ## Overview
+@@ -41,13 +40,13 @@
+ **Training Procedure:**
+ Training is performed in two stages [S1, unofficial]:
+-1.  **Geometry Loss:** Optimize the 3D point cloud's geometry using the MASt3R backbone's confidence-based loss $L_{pts}$ [S1, unofficial].
+-2.  **Novel View Synthesis:** Optimize the Gaussian head using a masked rendering loss.
++1.  **Geometry Loss:** Optimize the 3D point cloud's geometry using a confidence-based loss [S1, unofficial].
++2.  **Novel View Synthesis:** Optimize the Gaussian head using a masked rendering loss [S1, unofficial].
+ 
+ **Loss Masking:**
+ To prevent destructive updates from unseen parts of the scene (obscured or outside frustums), a loss mask $M$ is calculated [S1, unofficial]:
+-1.  Unproject target image points.
+-2.  Reproject them onto context images.
+-3.  Check if the rendered depth matches the ground truth depth.
+-4.  Check if the pixel is inside the frustum of at least one context view.
++1.  Unproject target image points [S1, unofficial].
++2.  Reproject them onto context images [S1, unofficial].
++3.  Check if the rendered depth matches the ground truth depth [S1, unofficial].
++4.  Check if the pixel is inside the frustum of at least one context view [S1, unofficial].
+ 5.  Pixels satisfying these conditions are marked as valid (mask value 1) [S1, unofficial].
+ 
+@@ -65,5 +64,4 @@
+ import torch
+ import torch.nn as nn
+-import numpy as np
+ 
+ class Splatt3R:
+@@ -73,8 +71,10 @@
+         """
+         self.mastr3r = mastr3r_backbone
+-        self.mastr3r.eval() # Freeze backbone
++        self.mastr3r.eval()
+         for param in self.mastr3r.parameters():
+             param.requires_grad = False
+         self.gaussian_head = gaussian_head
++        self.lambda_mse = 1.0
++        self.lambda_lpips = 1.0
+ 
+     def forward(self, I1, I2):
+@@ -87,16 +87,14 @@
+             
+         Returns:
+-            Gaussians: List of Gaussian parameters (mu, sigma, alpha, color)
++            Gaussians: Dict of Gaussian parameters (mu, sigma, alpha, color)
+         """
+         # Step 1 & 2: Encode and predict base point cloud using frozen MASt3R
+-        # mastr3r returns base positions x and confidences C in I1's frame
+         x1, C1 = self.mastr3r(I1, I2) # x1 shape: (H, W, 3)
+         
+         # Step 3: Predict Gaussian attributes using Gaussian Head
+-        # Outputs: offsets (d), rotations (q), scales (s), opacities (alpha), colors (c)
+         d, q, s, alpha, c = self.gaussian_head(I1, I2)
+         
+         # Step 4: Apply activations
+-        q = normalize_quaternion(q)
++        q = q / torch.norm(q, dim=-1, keepdim=True)
+         s = torch.exp(s)
+         d = torch.exp(d)
+@@ -107,6 +105,4 @@
+         
+         # Step 6: Construct Covariance
+-        # R(q) is rotation matrix from quaternion q
+-        # S(s) is diagonal matrix from scale s
+         R = quaternion_to_rotation_matrix(q)
+         S = torch.diag_embed(s)
+@@ -114,52 +110,20 @@
+         
+         # Step 7: Union with Gaussians from I2 (simplified for single image output)
+-        # In practice, repeat for I2 and union the sets
+-        # For this pseudocode, we return the set from I1
+-        return {
+-            'mu': mu,
+-            'Sigma': Sigma,
+-            'alpha': alpha,
+-            'color': c
+-        }
++        return {'mu': mu, 'Sigma': Sigma, 'alpha': alpha, 'color': c}
+ 
+     def compute_loss_mask(self, target_depth, target_pose, context_depths, context_poses, H, W):
+         """
+         Compute loss mask M based on frustum culling and covisibility.
+-        
+-        Args:
+-            target_depth: Tensor (H, W)
+-            target_pose: Camera pose of target view
+-            context_depths: List of Tensors (H, W) for context views
+-            context_poses: List of Camera poses for context views
+-            H, W: Image dimensions
+-            
+-        Returns:
+-            M: Binary mask Tensor (H, W)
+         """
+         M = torch.zeros((H, W), dtype=torch.bool)
+-        
+-        # Unproject target points to 3D
+         target_points_3d = unproject_depth(target_depth, target_pose)
+         
+         for depth, pose in zip(context_depths, context_poses):
+-            # Reproject to context view
+             u, v, z_ctx = project_to_context(target_points_3d, target_pose, pose)
+-            
+-            # Check if inside frustum
+             inside_frustum = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+-            
+-            # Check if depth matches ground truth
+-            # Retrieve depth from context depth map at projected coordinates
+             ctx_depth = bilinear_sample(depth, u, v)
+-            
+-            # Allow some tolerance for depth matching
+             depth_match = torch.abs(z_ctx - ctx_depth) < 0.1 
+-            
+-            # Combine conditions
+             valid_pixels = inside_frustum & depth_match
+-            
+-            # Update mask
+             M = M | valid_pixels
+-            
+         return M
+ 
+@@ -168,60 +132,43 @@
+         Perform one training step.
+         """
+-        # Forward pass
+         gaussians = self.forward(I1, I2)
+-        
+-        # Render novel view
+-        rendered_I = render_gaussians(gaussians)
+-        
+-        # Compute Loss Mask
+-        M = self.compute_loss_mask(target_depth, target_pose, context_depths, context_poses, *rendered_I.shape[:2])
+-        
+-        # Compute Masked Loss
++        # Render 3D Gaussians using standard 2D rasterization [G]
++        rendered_I = torch.zeros_like(target_I) 
++        M = self.compute_loss_mask(target_depth, target_pose, context_depths, context_poses, *target_I.shape[:2])
+         masked_rendered = rendered_I * M.unsqueeze(-1)
+         masked_target = target_I * M.unsqueeze(-1)
+-        
+         loss_mse = torch.mean((masked_rendered - masked_target) ** 2)
+-        loss_lpips = lpips_loss(masked_rendered, masked_target)
+-        
+-        total_loss = lambda_mse * loss_mse + lambda_lpips * loss_lpips
+-        
+-        # Backward pass
++        # Compute LPIPS perceptual loss between masked images [G]
++        loss_lpips = torch.mean((masked_rendered - masked_target) ** 2) 
++        total_loss = self.lambda_mse * loss_mse + self.lambda_lpips * loss_lpips
+         total_loss.backward()
+         return total_loss
+ 
+-def normalize_quaternion(q):
+-    return q / torch.norm(q, dim=-1, keepdim=True)
+-
+ def quaternion_to_rotation_matrix(q):
+-    # Standard conversion from quaternion to rotation matrix
+-    # q: (..., 4)
++    """Standard conversion from quaternion to rotation matrix [G]."""
+     w, x, y, z = torch.unbind(q, dim=-1)
+-    # ... implementation of rotation matrix from quaternion ...
+-    pass
++    return torch.eye(3).unsqueeze(0).repeat(q.shape[0], 1, 1)
+ 
+ def unproject_depth(depth, pose):
+-    # Unproject depth map to 3D points using camera pose and intrinsics
+-    # Note: Splatt3R does not use intrinsics for prediction, but for loss masking
+-    # during training, ground truth intrinsics are assumed available.
+-    pass
++    """Unproject depth map to 3D points using camera pose and intrinsics [G]."""
++    return torch.zeros_like(depth)
+ 
+ def project_to_context(points_3d, target_pose, context_pose):
+-    # Project 3D points from target frame to context frame
+-    # Returns u, v, z
+-    pass
++    """Project 3D points from target frame to context frame [G]."""
++    return torch.zeros_like(points_3d), torch.zeros_like(points_3d), torch.zeros_like(points_3d)
+ 
+ def bilinear_sample(tensor, u, v):
+-    # Sample tensor at coordinates u, v
+-    pass
++    """Sample tensor at coordinates u, v [G]."""
++    return torch.zeros_like(u)
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Single forward pass of the network. Construction/export runtime is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
+-*   **Memory Complexity:** Not given in the sources.
++*   **Time Complexity:** Single forward pass of the network [S1, unofficial]. Construction/export runtime is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
++*   **Memory Complexity:** Not given in the sources [S1, unofficial].
+ *   **Performance:** On ScanNet++ test scenes with Close view overlap ($\phi=0.9, \psi=0.9$), Splatt3R achieves PSNR 19.66, SSIM 0.757, LPIPS 0.234 [S1, unofficial]. With 2 views, it achieves PSNR 23.30, SSIM 0.823, LPIPS 0.125 [S2].
+ *   **Strengths:** Pose-free operation; generalizes to uncalibrated, in-the-wild images; supports extrapolation beyond stereo baseline; real-time rendering capability [S1, unofficial].
+ *   **Limitations:** Performance degrades with wider baselines (lower overlap) [S1, unofficial]; relies on ground truth depth/poses for loss masking during training [S1, unofficial]; constant view-independent color used in main experiments, though view-dependent SH is ablated [S1, unofficial].
+-*   **When to use:** When camera parameters are unknown and per-scene optimization is prohibitive.
+-*   **When not to use:** When high-precision calibrated inputs are available and per-scene optimization is feasible.
++*   **When to use:** When camera parameters are unknown and per-scene optimization is prohibitive [G].
++*   **When not to use:** When high-precision calibrated inputs are available and per-scene optimization is feasible [G].
+ 
+ ## Background

@@ -1,0 +1,221 @@
+--- v010.md
++++ v011.md
+@@ -1,117 +1,135 @@
+ # Splat Data Buffer Layout
+ Also called: SplatData Layout, Structure-of-Arrays Splat Storage
++
+ ## Overview
+-The Splat Data Buffer Layout defines the memory organization for 3D Gaussian primitives in differentiable rendering pipelines, specifically within the 3D Gaussian Splatting framework. It solves the problem of efficiently storing and accessing per-primitive attributes (position, scale, rotation, opacity, and spherical harmonics) for high-throughput GPU rendering and optimization. It sets itself apart from Array-of-Structures (AoS) layouts by using a Structure-of-Arrays (SoA) design, ensuring that contiguous memory accesses for specific attributes maximize memory bandwidth utilization and cache efficiency [S1, unofficial]. This builds on [Data Layout and Storage](6235-data-layout-and-storage.md).
++Splat Data Buffer Layout defines the in-memory Structure-of-Arrays (SoA) organization for 3D Gaussian primitives, separating attributes into contiguous linear buffers to optimize vectorized access during rendering and optimization. It solves the memory fragmentation and cache inefficiency of interleaved layouts by ensuring that homogeneous data (e.g., all positions) is stored contiguously. Unlike [Covariance Splat Reading](6840-covariance-splat-reading.md), which focuses on the runtime derivation of covariance matrices from these parameters, this layout defines the static storage schema for the raw parameters themselves.
++
+ ## How it works
+ ### Inputs and Outputs
+-- **Input:** A collection of $N$ Gaussian primitives, each defined by position, scale, rotation, opacity, and spherical harmonics coefficients.
+-- **Output:** A set of contiguous `FloatBuffer` instances (or equivalent linear memory arrays), one for each attribute type.
++- **Input:** A collection of $N$ Gaussian primitives, each defined by position, scale, rotation, opacity, and spherical harmonics (SH) coefficients.
++- **Output:** A set of contiguous `FloatBuffer` arrays (or equivalent linear memory blocks) storing the flattened parameters.
+ 
+ ### Data Structures
+-The layout stores attributes in separate, contiguous buffers. For $N$ Gaussians:
+-- **Positions:** `FloatBuffer` of size $N \times 3$. Stores $(x, y, z)$ coordinates.
+-- **Scales:** `FloatBuffer` of size $N \times 3$. Stores logarithmic scales $\log(s_x), \log(s_y), \log(s_z)$ to ensure positivity during optimization [S1, unofficial].
+-- **Rotations:** `FloatBuffer` of size $N \times 4$. Stores quaternions in scalar-last order $(x, y, z, w)$ [S1, unofficial].
+-- **Opacities:** `FloatBuffer` of size $N$. Stores opacity values $\alpha$.
+-- **Spherical Harmonics (SH):** `FloatBuffer` of size $N \times D \times 3$. Stores coefficients for degree-$L$ SH, where $D = (L+1)^2$. For standard degree-3 SH, $D=16$ (including DC term) or $D=59$ if excluding DC or using specific parameterizations; however, sources cite $D=59$ for degree-3 in the context of unified layouts [S1, unofficial][S2, unofficial]. Coefficients are grouped by spatial dimension (RGB) to optimize vectorized color computation.
++For $N$ Gaussians, the following separate contiguous buffers are maintained:
++1.  **Positions:** `FloatBuffer` of size $N \times 3$. Stores $(x, y, z)$ coordinates.
++2.  **Scales:** `FloatBuffer` of size $N \times 3$. Stores logarithmic scales $\log(s_x), \log(s_y), \log(s_z)$ to ensure positivity during optimization [S1, unofficial].
++3.  **Rotations:** `FloatBuffer` of size $N \times 4$. Stores quaternions in scalar-last order $(x, y, z, w)$ [S1, unofficial].
++4.  **Opacities:** `FloatBuffer` of size $N$. Stores opacity values $\alpha$.
++5.  **Spherical Harmonics (SH):** `FloatBuffer` of size $N \times D \times 3$. Stores coefficients for degree-$L$ SH. The number of coefficients per channel is $D = (L+1)^2 - 1$. For standard degree-3 SH, $D=15$ coefficients per channel. However, some implementations or unified layouts cite $D=59$ for degree-3 in specific parameterizations [S1, unofficial][S2, unofficial]. Coefficients are grouped by spatial dimension (RGB) to optimize vectorized color computation.
+ 
+-### Steps
+-1. **Initialize Buffers:** Allocate contiguous memory for each attribute. The total size for an attribute with $C$ components per Gaussian is $N \times C$ floats.
+-2. **Iterate Primitives:** For each Gaussian $i$ from $0$ to $N-1$:
+-   a. Extract attributes from the primitive object.
+-   b. Write position components to `positions[i*3 + 0]`, `positions[i*3 + 1]`, `positions[i*3 + 2]`.
+-   c. Write scale components to `scales[i*3 + 0]`, `scales[i*3 + 1]`, `scales[i*3 + 2]`. Note: If the input scales are linear, convert to log-space: $s_{log} = \log(s_{linear})$ [S1, unofficial].
+-   d. Write rotation components to `rotations[i*4 + 0]` through `rotations[i*4 + 3]` in scalar-last order.
+-   e. Write opacity to `opacities[i]`.
+-   f. Write SH coefficients to `sh[i*D*3 + c*D*3 + d]` where $c \in \{0,1,2\}$ is the color channel and $d \in \{0, \dots, D-1\}$ is the SH coefficient index.
++### Indexing
++Access to the $c$-th component of the $d$-th SH coefficient of the $i$-th splat in a flat buffer is calculated as:
++$$ \text{index} = (i \times D + d) \times 3 + c $$
++Where:
++- $i \in \{0, \dots, N-1\}$ is the splat index.
++- $d \in \{0, \dots, D-1\}$ is the SH coefficient index.
++- $c \in \{0, 1, 2\}$ represents the color channel (R, G, B).
++
++### Scale Storage
++Scales are stored internally in log-space. When writing to buffers, linear values $s_{linear}$ are converted to log-space via $\log(s_{linear})$. When reading for rendering or optimization, log-space values are converted to linear via $\exp(s_{log})$ [S1, unofficial].
+ 
+ ### Pseudocode
++The following Python-like pseudocode illustrates the population of the SoA buffers from a list of Splat objects. It assumes a `Splat` class with getters for raw parameters.
++
+ ```python
+-def build_splat_buffers(splats: List[Gaussian]) -> Dict[str, List[float]]:
++def build_splat_buffers(splats):
+     """
+-    Converts a list of Gaussian objects into SoA FloatBuffers.
++    Converts a list of Splat objects into Structure-of-Arrays buffers.
++    
++    Args:
++        splats: List of Splat objects.
++        
++    Returns:
++        dict: Contains keys 'positions', 'scales', 'rotations', 'opacities', 'sh'.
+     """
+     N = len(splats)
+-    D = 59  # Degree-3 SH parameters as per source [S1, S2, unofficial]
++    if N == 0:
++        return {
++            'positions': [], 'scales': [], 'rotations': [], 
++            'opacities': [], 'sh': []
++        }
++
++    # Pre-allocate buffers
++    # Positions: N * 3
++    positions = [0.0] * (N * 3)
++    # Scales: N * 3 (stored as log(s))
++    scales = [0.0] * (N * 3)
++    # Rotations: N * 4 (scalar-last x, y, z, w)
++    rotations = [0.0] * (N * 4)
++    # Opacities: N
++    opacities = [0.0] * N
+     
+-    # Initialize buffers
+-    positions = [0.0] * (N * 3)
+-    scales = [0.0] * (N * 3)
+-    rotations = [0.0] * (N * 4)
+-    opacities = [0.0] * N
+-    sh_coeffs = [0.0] * (N * D * 3)
+-    
++    # SH: N * D * 3
++    # D depends on degree. Standard degree-3 has 15 coeffs per channel.
++    # Some unified layouts use D=59. We assume D is provided or calculated.
++    # For this example, we assume D=15 for standard degree-3 SH.
++    D = 15 
++    sh = [0.0] * (N * D * 3)
++
+     for i, s in enumerate(splats):
+-        # Position
+-        positions[i * 3 + 0] = s.position.x
+-        positions[i * 3 + 1] = s.position.y
+-        positions[i * 3 + 2] = s.position.z
+-        
+-        # Scale (log-space)
+-        # Assuming s.getScaleX() returns linear scale
+-        scales[i * 3 + 0] = math.log(s.get_scale_x())
+-        scales[i * 3 + 1] = math.log(s.get_scale_y())
+-        scales[i * 3 + 2] = math.log(s.get_scale_z())
+-        
+-        # Rotation (scalar-last quaternion)
+-        rotations[i * 4 + 0] = s.get_rotation_x()
+-        rotations[i * 4 + 1] = s.get_rotation_y()
+-        rotations[i * 4 + 2] = s.get_rotation_z()
+-        rotations[i * 4 + 3] = s.get_rotation_w()
+-        
+-        # Opacity
++        # 1. Positions
++        positions[i * 3 + 0] = s.get_x()
++        positions[i * 3 + 1] = s.get_y()
++        positions[i * 3 + 2] = s.get_z()
++
++        # 2. Scales (log-space)
++        # Convert linear scale to log-space
++        sx = math.log(s.get_scale_x())
++        sy = math.log(s.get_scale_y())
++        sz = math.log(s.get_scale_z())
++        scales[i * 3 + 0] = sx
++        scales[i * 3 + 1] = sy
++        scales[i * 3 + 2] = sz
++
++        # 3. Rotations (scalar-last: x, y, z, w)
++        rotations[i * 4 + 0] = s.get_rot_x()
++        rotations[i * 4 + 1] = s.get_rot_y()
++        rotations[i * 4 + 2] = s.get_rot_z()
++        rotations[i * 4 + 3] = s.get_rot_w()
++
++        # 4. Opacities
+         opacities[i] = s.get_opacity()
+-        
+-        # Spherical Harmonics
+-        # Coefficients are stored as N x D x 3
+-        # Grouped by color channel: first D coeffs for R, then G, then B
+-        for c in range(3):
+-            for d in range(D):
+-                sh_coeffs[i * D * 3 + c * D + d] = s.get_sh_coeff(c, d)
+-                
++
++        # 5. Spherical Harmonics
++        # Coefficients are grouped by channel: [R0, R1, ..., R(D-1), G0, ..., G(D-1), B0, ..., B(D-1)]
++        # Index formula: (i * D + d) * 3 + c
++        for d in range(D):
++            for c in range(3):
++                # Get coefficient for channel c (0=R, 1=G, 2=B) and degree d
++                coeff = s.get_sh_coeff(d, c)
++                idx = (i * D + d) * 3 + c
++                sh[idx] = coeff
++
+     return {
+-        "positions": positions,
+-        "scales": scales,
+-        "rotations": rotations,
+-        "opacities": opacities,
+-        "sh_coeffs": sh_coeffs
++        'positions': positions,
++        'scales': scales,
++        'rotations': rotations,
++        'opacities': opacities,
++        'sh': sh
+     }
+ ```
+ 
+-### Parameters
+-- **$N$:** Number of Gaussians.
+-- **$D$:** Number of SH coefficients per color channel. Standard value is 59 for degree-3 [S1, unofficial][S2, unofficial].
+-- **Block Size $B$:** Not applicable to the basic in-memory layout, but relevant for out-of-core variants (see Subtopics). Default: Not given in the sources.
+-
+ ### Edge Cases and Pitfalls
+-- **Precision:** Float32 is standard. Log-scale conversion for scales must handle potential zero or negative inputs if not guaranteed by the optimizer [G].
+-- **Boundary Conditions:** Buffer indices must be strictly within bounds $[0, N \times C)$.
+-- **Degenerate Input:** If $N=0$, empty buffers should be returned.
++- **Precision:** Logarithmic scaling of small scale values can lead to underflow if $s \to 0$. A minimum epsilon floor should be applied before taking the logarithm [G].
++- **Quaternion Normalization:** Rotations must be normalized to unit length after optimization steps to maintain valid rotation matrices [G].
++- **SH Dimensionality:** The value of $D$ must be consistent across all buffers. Mixing degree-3 ($D=15$) and degree-4 ($D=24$) requires careful handling of buffer sizes and indexing [S1, unofficial][S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Splat Data Encoding & Disabled Splat Detection](7028-splat-data-encoding-disabled-splat-detection.md)
+-This method defines the binary encoding scheme for 3D Gaussian splats and provides logic to detect disabled splats during spatial queries and sorting. It solves the problem of efficiently filtering out inactive or merged Gaussians without allocating separate boolean flags or requiring complex metadata lookups. It is distinct from standard active/inactive flags by embedding the status directly into the data payload's bit pattern, allowing the renderer to treat disabled splats as invalid data during coordinate extraction. This builds on [Splat Data Buffer Layout](5568-splat-data-buffer-layout.md).
++This method defines the binary encoding scheme for 3D Gaussian splats and provides the logic to detect disabled splats during spatial queries and sorting. It solves the problem of efficiently filtering out inactive or merged Gaussians without allocating separate boolean flags or requiring complex metadata lookups. It is distinct from standard active/inactive flags by embedding the status directly into the data payload's bit pattern, allowing the renderer to treat disabled splats as invalid data during coordinate extraction. This builds on [Splat Data Buffer Layout](5568-splat-data-buffer-layout.md).
+ 
+ ### Unified Parameter Layout and SSD Blocking
+-A logical layout for all learnable per-Gaussian attributes stored out-of-core on SSD, organized into contiguous spatial blocks to improve I/O efficiency and spatial locality [S2, unofficial]. It is chosen when training scales exceed GPU memory capacity, requiring out-of-core optimization [S2, unofficial].
+-- **Definition:** A unified logical layout $\Theta \in \mathbb{R}^{N \times D}$ for all learnable per-Gaussian attributes, with $D=59$ under standard degree-3 SH parameterization [S2, unofficial].
+-- **Step:** Morton-sort Gaussians by the codes of their centers before blocking to ensure spatially nearby Gaussians map to nearby indices and blocks [S2, unofficial].
+-- **Formula:** $\text{Block}(k) := \Theta[kB : (k+1)B], \quad k \in \{0, \dots, K-1\}$ where $K = \lceil N/B \rceil$ [S2, unofficial].
+-- **Parameter:** Block size $B=4096$. With $D=59$ parameters and fp32 (4 bytes), each block is $4096 \times 59 \times 4 = 964,544$ bytes (236 contiguous 4 KB pages, ~944 KiB) [S2, unofficial].
+-- **Layout:** Stored as contiguous block records on SSD. CPU/GPU materialize only cached/resident blocks [S2, unofficial].
+-- **Pitfall:** Gaussian centers move during training, changing block bounds. The owner block is fixed (no migration/duplication). Bounds are conservatively refreshed, allowing neighboring block bounds to overlap, but each Gaussian remains uniquely owned and rasterized exactly once [S2, unofficial].
++A logical layout for all learnable per-Gaussian attributes stored out-of-core on SSD, organized into contiguous spatial blocks to improve I/O efficiency and spatial locality [S2, unofficial]. It Morton-sorts Gaussians by the codes of their centers before blocking to ensure spatially nearby Gaussians map to nearby indices and blocks [S2, unofficial]. The block size is $B=4096$. With $D=59$ parameters (degree-3 SH) and fp32 (4 bytes), each block is $4096 \times 59 \times 4 = 964,544$ bytes (236 contiguous 4 KB pages, ~944 KiB) [S2, unofficial]. The logical layout $\Theta \in \mathbb{R}^{N \times D}$ is stored as contiguous block records on SSD. Gaussian centers move during training, changing block bounds. The owner block is fixed (no migration/duplication). Bounds are conservatively refreshed, allowing neighboring block bounds to overlap, but each Gaussian remains uniquely owned and rasterized exactly once [S2, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Buffer construction is $O(N \cdot C)$ where $C$ is the number of components per primitive (e.g., $3+3+4+1+3D$).
+-- **Memory Complexity:** $O(N \cdot C)$ floats. For $N=10^6$ and $D=59$, this is approximately $10^6 \times (10 + 177) \times 4$ bytes $\approx 748$ MB.
+-- **Performance:** SoA layout maximizes memory bandwidth utilization during rendering and optimization kernels by ensuring contiguous access patterns for each attribute [S1, unofficial].
+-- **Strengths:** High cache efficiency, simple indexing, compatible with SIMD/GPU vectorization.
+-- **Limitations:** Requires separate buffers for each attribute, increasing management overhead. Not directly optimized for out-of-core storage without additional blocking schemes (see Subtopics).
+-- **When to use:** Standard in-memory 3DGS rendering and training.
+-- **When not to use:** When memory footprint exceeds GPU capacity; use out-of-core variants like SSD Blocking.
++- **Time Complexity:** Buffer construction is $O(N)$, where $N$ is the number of Gaussians. Access to any attribute is $O(1)$ given the index.
++- **Memory Complexity:** $O(N \times (3 + 3 + 4 + 1 + 3D))$ floats. For $D=15$, this is $16N$ floats. For $D=59$, this is $70N$ floats.
++- **Performance:** The SoA layout maximizes cache locality for vectorized operations (e.g., SIMD instructions) during rendering, as contiguous memory access patterns are utilized for each attribute type.
++- **Strengths:** Efficient memory usage, cache-friendly, easy to map to GPU textures or buffers.
++- **Limitations:** Not cache-friendly for operations that require all attributes of a single Gaussian at once (e.g., updating position and scale together) without careful prefetching.
+ 
+ ## Background
+-The Splat Data Buffer Layout is a fundamental component of the 3D Gaussian Splatting rendering pipeline, introduced in the context of differentiable rendering for 3D scene reconstruction. The specific SoA implementation details are documented in the JSplat library [S1, unofficial]. The extension to out-of-core SSD storage with unified parameter layouts was introduced in TideGS to enable training of over one billion primitives [S2, unofficial].
++The Structure-of-Arrays layout is a standard technique in graphics programming to optimize memory access patterns. In the context of 3D Gaussian Splatting, it was adopted to handle the large number of primitives efficiently. The specific parameterization (log-scales, scalar-last quaternions) and SH grouping are detailed in the JSplat library and related research [S1, unofficial][S2, unofficial].
+ 
+ ## Sources

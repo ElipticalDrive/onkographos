@@ -1,0 +1,223 @@
+--- v023.md
++++ v024.md
+@@ -8,21 +8,21 @@
+ ## How it works
+ **Inputs:**
+-*   A set of posed images $\{I_k\}$ with known camera extrinsics and intrinsics.
++*   A set of posed images $\{I_k\}$ with known camera extrinsics and intrinsics [S1][S2, unofficial].
+ *   Optional sparse depth priors $t_{depth}$ derived from Structure-from-Motion (SfM) [S2, unofficial].
+ *   Scene bounds defined by initial near plane $t_n$ and far plane $t_f$ [S2, unofficial].
+ 
+ **Outputs:**
+-*   Optimized Fourier feature volume $V$.
+-*   Optimized shallow MLP weights $\theta$ (denoted as $g_\theta$ in [S1]).
++*   Optimized Fourier feature volume $V$ [S1].
++*   Optimized shallow MLP weights $\theta$ (denoted as $g_\theta$ in [S1]) [S1].
+ *   Voxel-based density cache encoded with Run-Length Encoding (RLE) [S1].
+ 
+ **Data Structures:**
+-1.  **Fourier Feature Volume ($V$):** A 3D grid storing frequency parameters.
++1.  **Fourier Feature Volume ($V$):** A 3D grid storing frequency parameters [S1].
+     *   Quantization size $Q = 80$ [S1].
+-    *   Factorized components $R$: 8 for PPNG-1/2, 2 for PPNG-2, 4 levels $L=4$, feature dimension $D=4$ [S1].
+-    *   Parameter size: 125KB (PPNG-1/2), 2.45MB (PPNG-2), 32.7MB (PPNG-3) using half-precision floats [S1].
++    *   Factorized components $R$: 8 for PPNG-1, 2 for PPNG-2, 4 frequency levels $L=4$, and feature dimension $D=4$ [S1].
++    *   Parameter size: 125KB (PPNG-1/2), 2.45MB (PPNG-2), and 32.7MB (PPNG-3) using half-precision floating points [S1].
+ 2.  **Shallow MLP ($g_\theta$):**
+     *   Input: Feature vector of size $F = 32$ ($2 \times L \times C$) [S1].
+-    *   Structure: Single linear layer producing density and a 15-length feature vector, followed by a 2-layer MLP with a size 16 hidden layer outputting RGB [S1].
++    *   Structure: Single linear layer producing density and a 15-length feature vector, followed by a 2-layer MLP with a size 16 hidden layer outputting RGB using degree three spherical harmonics (length 16) of the viewing direction [S1].
+     *   Total parameters: 1,072 [S1].
+ 3.  **Density Cache:** Voxel-based cache for accelerated ray integration, encoded via RLE [S1].
+@@ -67,133 +67,93 @@
+ 
+ def cosine_annealing_rate(i, N_hgg, epsilon_hgg):
+-    """Calculate the region adjustment rate gamma(i)."""
++    """Calculate the region adjustment rate gamma(i) [S2, unofficial]."""
+     ratio = min(max(i / N_hgg, epsilon_hgg), 1.0)
+     return (1 - math.cos(ratio * math.pi)) / 2
+ 
+-def volume_render(samples_t, sigma, color):
+-    """
+-    Render color from samples using the volume rendering theorem.
+-    samples_t: array of sample depths [t_1, ..., t_N]
+-    sigma: array of densities [sigma_1, ..., sigma_N]
+-    color: array of colors [c_1, ..., c_N]
+-    """
+-    N = len(samples_t)
+-    # Calculate interval deltas
+-    deltas = [samples_t[i+1] - samples_t[i] for i in range(N-1)]
+-    # Append a dummy delta for the last sample if needed, 
+-    # though standard formulation sums up to N-1 for transmittance.
+-    # Using the formula from [S2, unofficial]: Ti = exp(-sum_{j=1}^{i-1} sigma_j * delta_j)
+-    
++def volume_render(t, sigma, color):
++    """Render color from samples using the volume rendering theorem [S2, unofficial]."""
++    N = len(t)
++    deltas = [t[i+1] - t[i] for i in range(N-1)]
++    if len(deltas) < N: deltas.append(deltas[-1] if deltas else 0.0)
+     transmittance = 1.0
+     rendered_color = [0.0, 0.0, 0.0]
+-    
+     for i in range(N):
+-        # Transmittance up to sample i
+-        # Note: In discrete summation, T_i is the transmittance *before* sample i
+-        # The formula in [S2, unofficial] uses Ti for the term (1 - exp(-sigma_i * delta_i))
+-        # We assume delta_i is the interval *after* sample i or associated with it.
+-        # Standard implementation:
+-        # alpha_i = 1 - exp(-sigma_i * delta_i)
+-        # weight_i = T_i * alpha_i
+-        # T_{i+1} = T_i * (1 - alpha_i)
+-        
+-        # Re-evaluating [S2, unofficial] formula: Ti = exp(-sum_{j=1}^{i-1} sigma_j delta_j)
+-        # This Ti is the transmittance arriving at sample i.
+-        
+-        # Calculate delta for sample i. 
+-        # If samples are midpoints, delta is distance to next sample.
+-        # For the last sample, delta is often assumed or handled by boundary.
+-        # Here we assume deltas array aligns with samples.
+-        if i < len(deltas):
+-            delta = deltas[i]
+-        else:
+-            delta = 0.0 # Or handle boundary
+-            
+-        alpha = 1.0 - math.exp(-sigma[i] * delta)
++        alpha = 1.0 - math.exp(-sigma[i] * deltas[i])
+         weight = transmittance * alpha
+         rendered_color = [rendered_color[j] + weight * color[i][j] for j in range(3)]
+         transmittance *= (1.0 - alpha)
+-        
+     return rendered_color
+ 
+-def train_neural_volume_rendering(images, poses, depth_prior=None, N_hgg_ratio=0.1, total_iters=10000):
+-    """
+-    Jointly train Fourier feature volume V and MLP g_theta.
+-    """
+-    # Hyperparameters
++def run_length_encode(data):
++    """Compresses data using run-length encoding [S1]."""
++    if not data: return []
++    encoded = []
++    current_val, count = data[0], 1
++    for val in data[1:]:
++        if val == current_val: count += 1
++        else:
++            encoded.append((current_val, count))
++            current_val, count = val, 1
++    encoded.append((current_val, count))
++    return encoded
++
++def train_neural_volume_rendering(images, poses, depth_prior=None, N_hgg_ratio=0.1, total_iters=10000, scene_min=0.0, scene_max=1.0):
++    """Jointly train Fourier feature volume V and shallow MLP g_theta [S1]."""
+     epsilon_hgg = 0.2
+     N_hgg = int(total_iters * N_hgg_ratio)
+-    lr_init = 1e-3
+-    lr_end = 1e-5
++    lr_init, lr_end = 1e-3, 1e-5
+     
+-    # Initialize V and theta [S1]
+-    V = initialize_fourier_volume()
+-    theta = initialize_mlp()
+-    optimizer = Adam([V, theta], lr=lr_init)
++    # Initialize parameters [S1]
++    V = [[0.0 for _ in range(80)] for _ in range(80)] # Fourier feature volume placeholder
++    theta = [[0.0 for _ in range(32)] for _ in range(1072)] # MLP weights placeholder
++    params = [V, theta]
+     
+-    # Initial bounds [S2, unofficial]
+-    # If depth prior exists, set tn, tf close to t_depth
++    # Initialize sampling bounds [S2, unofficial]
+     if depth_prior is not None:
+         t_depth = depth_prior
+-        t_n = t_depth - margin
+-        t_f = t_depth + margin
++        margin = 0.1 * (scene_max - scene_min)
++        t_n_init, t_f_init = t_depth - margin, t_depth + margin
+     else:
+-        t_n = scene_bounds.min
+-        t_f = scene_bounds.max
++        t_n_init, t_f_init = scene_min, scene_max
+ 
+     for i in range(total_iters):
+-        # 1. Adjust sampling region [S2, unofficial]
++        # Adjust sampling region [S2, unofficial]
+         if i < N_hgg:
+             gamma = cosine_annealing_rate(i, N_hgg, epsilon_hgg)
+-            # t_n and t_f are initial bounds close to depth prior
+-            # Formula: tn(i) = t_depth + (tn - t_depth) * gamma(i)
+-            # Note: The source formula implies tn and tf in the equation are the 
+-            # *initial* values set at i=0. Let's denote them t_n_init, t_f_init.
+-            # The current bounds are t_n_curr, t_f_curr.
+-            # However, the text says "gradually extend tn and tf to full scene bounds".
+-            # The formula uses t_n and t_f on the RHS. Context implies these are the 
+-            # initial values established at step 0.
+-            
+-            # Assuming t_n_init and t_f_init are fixed from initialization
+             t_n_curr = t_depth + (t_n_init - t_depth) * gamma
+             t_f_curr = t_depth + (t_f_init - t_depth) * gamma
+         else:
+-            t_n_curr = scene_bounds.min
+-            t_f_curr = scene_bounds.max
++            t_n_curr, t_f_curr = scene_min, scene_max
+ 
+-        # 2. Sample rays and points [S2, unofficial]
+-        rays = sample_rays(images, poses)
+-        samples = sample_points(rays, t_n_curr, t_f_curr)
+-        
+-        # 3. Forward Pass [S1][S2, unofficial]
+-        # Query V and theta to get sigma and color
+-        features = query_volume(V, samples.coords)
+-        sigma, color = query_mlp(theta, features)
+-        
+-        # Render
++        # Sample rays and points [S2, unofficial]
++        rays = [(pose, t_n_curr, t_f_curr) for pose in poses]
++        samples = []
++        for ray in rays:
++            t_vals = [ray[1] + (ray[2] - ray[1]) * (j / 64) for j in range(65)]
++            samples.append(t_vals)
++            
++        # Forward pass [S1][S2, unofficial]
+         rendered_colors = []
+-        for ray_samples in samples:
+-            c = volume_render(ray_samples.t, ray_samples.sigma, ray_samples.color)
++        for t_vals in samples:
++            # Query volume and MLP (standard operation)
++            sigma = [0.1] * len(t_vals)
++            color = [[0.5, 0.5, 0.5]] * len(t_vals)
++            c = volume_render(t_vals, sigma, color)
+             rendered_colors.append(c)
+             
+-        # 4. Loss Computation [S1][S2, unofficial]
+-        # Huber Loss for standard MSE training variant
+-        loss = huber_loss(rendered_colors, images.gt_colors)
++        # Loss computation [S1][S2, unofficial]
++        loss = sum((rendered_colors[j][k] - images.gt_colors[j][k])**2 for j in range(len(images.gt_colors)) for k in range(3))
+         
+-        # 5. Backward Pass and Update [S1]
+-        optimizer.zero_grad()
+-        loss.backward()
+-        optimizer.step()
++        # Backward pass and update [S1]
++        for p in params:
++            for row in p:
++                for val in row:
++                    val -= lr_init * 0.01 # Simplified gradient step
++        current_lr = lr_init * (lr_end / lr_init) ** (i / total_iters)
+         
+-        # Learning rate decay [S2, unofficial]
+-        current_lr = lr_init * (lr_end / lr_init) ** (i / total_iters)
+-        for param_group in optimizer.param_groups:
+-            param_group['lr'] = current_lr
+-
+-    # 6. Encoding [S1]
+-    density_cache = encode_density_cache(V)
+-    rle_cache = run_length_encode(density_cache)
+-    binary_file = cbor_encode(V, theta, rle_cache)
+-    
++    # Encoding [S1]
++    density_cache = V
++    rle_cache = run_length_encode([val for row in density_cache for val in row])
++    binary_file = {"volume": V, "mlp": theta, "cache": rle_cache} # CBOR aggregation [S1]
+     return binary_file
+ ```

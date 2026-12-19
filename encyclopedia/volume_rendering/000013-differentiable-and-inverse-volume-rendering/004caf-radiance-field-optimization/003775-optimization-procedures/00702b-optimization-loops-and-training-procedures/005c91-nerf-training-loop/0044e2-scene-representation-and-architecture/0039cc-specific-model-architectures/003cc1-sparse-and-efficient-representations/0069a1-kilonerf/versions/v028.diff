@@ -1,0 +1,339 @@
+--- v027.md
++++ v028.md
+@@ -4,83 +4,58 @@
+ 
+ ## Overview
+-KiloNeRF accelerates Neural Radiance Field (NeRF) rendering by three orders of magnitude without sacrificing visual quality by replacing a single large MLP with thousands of independent, small MLPs arranged in a regular 3D grid [S2]. Unlike [Mega-NeRF Spatial Partitioning](8776-mega-nerf-spatial-partitioning.md) which uses irregular Voronoi cells or [Sparse Radiance Field (SRF) Representation](8876-sparse-radiance-field-srf-representation.md) which caches features, KiloNeRF uses a dense uniform grid of tiny networks trained via knowledge distillation from a pre-trained teacher NeRF [S2]. This approach allows each network to represent only a small fraction of the scene, significantly reducing the capacity required per network while maintaining global consistency [S2].
++KiloNeRF accelerates Neural Radiance Field (NeRF) rendering by three orders of magnitude without sacrificing visual quality, replacing the single large MLP with thousands of independent, small MLPs arranged on a regular 3D grid [S2]. Unlike [NeRF](52-nerf.md) which queries one deep network for every sample, or [Neural Sparse Voxel Fields (NSVF)](8876-sparse-radiance-field-srf-representation.md) which uses a single feature-conditioned network, KiloNeRF decomposes the scene into thousands of tiny networks, each responsible for a small region, allowing for significantly lower capacity per network and faster evaluation [S2]. It achieves this speedup through a combination of spatial decomposition, teacher-student knowledge distillation, and efficient ray traversal with empty space skipping and early ray termination [S1, S2].
+ 
+ ## How it works
+-### Inputs and Outputs
+-**Inputs:**
+-- A set of $N$ training images with known camera poses [S2].
+-- An Axis-Aligned Bounding Box (AABB) defined by minimum bounds $\mathbf{b}_{min}$ and maximum bounds $\mathbf{b}_{max}$ enclosing the scene [S2].
+-- Grid resolution parameters $\mathbf{r} = (r_x, r_y, r_z)$ [S2].
++**Inputs:** A set of training images with known camera poses, an axis-aligned bounding box (AABB) defined by minimum bounds $b_{min}$ and maximum bounds $b_{max}$ enclosing the scene, and a target grid resolution $r = (r_x, r_y, r_z)$.
++**Outputs:** A set of $N$ independent MLP parameters $\{\theta(i)\}_{i=1}^N$, where $N = r_x r_y r_z$, and an occupancy grid for acceleration.
+ 
+-**Outputs:**
+-- A set of $N_{net}$ tiny MLPs, where each network $f_{\theta(i)}$ is associated with a grid cell index $i$ [S2].
+-- An occupancy grid for empty space skipping [S2].
+-- Rendered novel view images [S2].
++**Data Structures:**
++1.  **Network Grid:** A uniform 3D grid of resolution $r$. Each cell $(i_x, i_y, i_z)$ maps to a tiny MLP with parameters $\theta(i)$.
++2.  **Occupancy Grid:** A higher-resolution uniform 3D grid used for empty space skipping. Resolution is $16 \times r$. Cells are binary (occupied/unoccupied).
++3.  **Tiny MLP Architecture:**
++    *   Input: 3D position $x \in \mathbb{R}^3$ and viewing direction $d \in \mathbb{R}^3$.
++    *   Layers: 4 hidden layers, 32 hidden units each.
++    *   Activations: ReLU for all affine layers except:
++        *   Output layer for RGB color $c$: Sigmoid activation.
++        *   Feature vector input to the penultimate hidden layer: No activation.
++    *   View Dependency: Viewing direction $d$ is provided as an additional input to the last hidden layer. Density $\sigma$ is independent of $d$.
++    *   Output: Density $\sigma \in \mathbb{R}$ and RGB color $c \in \mathbb{R}^3$.
++    *   No skip connections.
+ 
+-### Data Structures
+-1.  **Network Grid:** A uniform 3D grid of resolution $\mathbf{r}$ [S2]. The total number of networks is $N_{net} = r_x \times r_y \times r_z$ [S2]. Each network $i$ has parameters $\theta(i)$ [S2].
+-2.  **Tiny MLP Architecture:**
+-    -   **Input:** Concatenation of positional encoding $\gamma(\mathbf{x})$ and viewing direction $\mathbf{d}$.
+-    -   **Hidden Layers:** 4 hidden layers, each with 32 units [S2].
+-    -   **Activations:** ReLU for all affine layers except:
+-        -   No activation on the feature vector input to the penultimate hidden layer [S2].
+-        -   Sigmoid activation on the output layer for RGB color $\mathbf{c}$ [S2].
+-    -   **View Dependency:** The viewing direction $\mathbf{d}$ is provided as an additional input to the last hidden layer (concatenated with the output of the previous layer) [S2].
+-    -   **Density Output:** The density $\sigma$ is predicted independently of the viewing direction [S2].
+-    -   **Skip Connections:** None [S2].
+-3.  **Occupancy Grid:** A uniform 3D grid with resolution $16 \times \mathbf{r}$ (upper bounded by $256 \times 256 \times 256$) [S2]. Each cell contains a binary value indicating if the scene has content [S2].
++**Numbered Steps:**
+ 
+-### Numbered Steps
++1.  **Teacher Training:** Train a standard NeRF model (the "teacher") on the training images for up to 600k iterations. This model serves as the ground truth for distillation [S2].
++2.  **Occupancy Grid Extraction:**
++    *   Instantiate an occupancy grid with resolution $16 \times r$ (upper bounded by $256 \times 256 \times 256$) [S2].
++    *   For each cell in the occupancy grid, sample densities on a $3 \times 3 \times 3$ subgrid using the teacher NeRF [S2].
++    *   Mark the cell as occupied if any evaluated density $\sigma > \tau$, where $\tau = 10$ [S2].
++3.  **Distillation Training (Student Initialization):**
++    *   For each tiny MLP $i$ in the network grid:
++        *   Randomly sample a batch of 3D points $x$ inside the 3D grid cell corresponding to network $i$ [S2].
++        *   Augment these points with viewing directions $d$ drawn randomly from the unit sphere [S2].
++        *   Query the teacher NeRF to obtain teacher density $\sigma_t$ and color $c_t$ [S2].
++        *   Query the student MLP $i$ to obtain student density $\sigma_s$ and color $c_s$ [S2].
++        *   Convert densities to alpha values using $\alpha = 1 - \exp(-\sigma \delta)$, where $\delta$ is the distance between samples (used for loss calculation to emphasize differences in large density values) [S2].
++        *   Optimize student parameters $\theta(i)$ using an L2 loss between student and teacher alpha values and colors:
++            $$ L_{distill} = \| \alpha_s - \alpha_t \|_2^2 + \| c_s - c_t \|_2^2 $$
++        *   Apply L2 regularization with weight $\lambda = 10^{-6}$ to the weights and biases of the last two layers (responsible for view-dependent color modeling) [S2].
++    *   Perform this distillation for 150k iterations [S2].
++4.  **Fine-tuning:**
++    *   Fine-tune all tiny MLPs on the original training images using photometric loss:
++        $$ L = \frac{1}{B} \sum_{b=1}^B \| c_b - \hat{c}_b \|_2^2 $$
++        where $B$ is the batch size (8192 pixels) [S2].
++    *   Use the occupancy grid for Empty Space Skipping (ESS) during this phase [S2].
++    *   Fine-tune for 1000k iterations [S2].
++5.  **Rendering (Inference):**
++    *   For each ray, sample up to $K=384$ equidistant points [S2].
++    *   **Empty Space Skipping (ESS):** Only query the network at point $x$ if the cell containing $x$ in the occupancy grid is marked as occupied [S2].
++    *   **Early Ray Termination (ERT):** During rendering, group queries by distance from the camera. If the transmittance $T_i < \epsilon$ (where $\epsilon = 0.01$), stop sampling further points for that ray [S2].
++    *   **Network Lookup:** For a query at position $x$, determine the network index $i$ using spatial binning:
++        $$ g(x) = \lfloor (x - b_{min}) / ((b_{max} - b_{min}) / r) \rfloor $$
++        where all operations are element-wise [S2].
++    *   Evaluate the specific tiny MLP: $(c, \sigma) = f_{\theta(g(x))}(x, d)$ [S2].
++    *   Perform volumetric rendering integration using the sampled $\sigma$ and $c$ values [S2].
+ 
+-#### Stage 1: Teacher Training
+-1.  Train a standard NeRF model (the "teacher") on the training images for up to 600k iterations [S2].
+-2.  Train a second NeRF model (the "teacher" for distillation) without hierarchical sampling for 600k iterations to ensure accurate density estimation in free space [S2].
+-
+-#### Stage 2: Occupancy Grid Extraction
+-1.  Instantiate the occupancy grid with resolution $16 \times \mathbf{r}$ [S2].
+-2.  For each cell in the occupancy grid, sample densities on a $3 \times 3 \times 3$ subgrid using the teacher model [S2].
+-3.  Mark the cell as occupied if any evaluated density $\sigma > \tau$, where $\tau = 10$ [S2].
+-
+-#### Stage 3: Distillation Training
+-1.  Initialize $N_{net}$ tiny MLPs with random parameters [S2].
+-2.  For each network $i$:
+-    a.  Randomly sample a batch of 3D points $\mathbf{x}$ inside the corresponding grid cell [S2].
+-    b.  Augment points with viewing directions $\mathbf{d}$ drawn randomly from the unit sphere [S2].
+-    c.  Query the teacher model to obtain target density $\sigma_{teacher}$ and color $\mathbf{c}_{teacher}$ [S2].
+-    d.  Query the student network $f_{\theta(i)}$ to obtain $\sigma_{student}$ and $\mathbf{c}_{student}$ [S2].
+-    e.  Convert densities to alpha values using $\alpha = 1 - \exp(-\sigma \delta)$, where $\delta$ is the distance between samples (used for loss calculation to put less emphasis on small differences between big density values) [S2].
+-    f.  Optimize $\theta(i)$ using L2 loss between student and teacher $\alpha$ values and color values [S2].
+-    g.  Apply L2 regularization with weight $10^{-6}$ to the weights and biases of the last two layers (responsible for view-dependent color modeling) [S2].
+-3.  Repeat for 150k iterations [S2].
+-
+-#### Stage 4: Fine-tuning
+-1.  Use the distilled networks to render training images [S2].
+-2.  Optimize network parameters using photometric loss (L2 loss between rendered color $\hat{\mathbf{c}}$ and ground truth $\mathbf{c}$) [S2]:
+-    $$
+-    L = \frac{1}{B} \sum_{b=1}^{B} \| \mathbf{c}_b - \hat{\mathbf{c}}_b \|_2^2
+-    $$
+-3.  Use Empty Space Skipping (ESS) and Early Ray Termination (ERT) during rendering [S2].
+-4.  Repeat for 1000k iterations [S2].
+-
+-### Rendering Algorithm
+-1.  **Sampling:** Sample a maximum of $K=384$ equidistant points along the ray using stratified sampling [S2].
+-2.  **Empty Space Skipping (ESS):** For each sample point $\mathbf{x}$, determine its grid cell index $i$ in the occupancy grid [S2]. Only query the tiny MLP if the cell is marked as occupied [S2].
+-3.  **Network Query:** Determine the network index $i$ for position $\mathbf{x}$ using spatial binning:
+-    $$
+-    g(\mathbf{x}) = \lfloor (\mathbf{x} - \mathbf{b}_{min}) / ((\mathbf{b}_{max} - \mathbf{b}_{min}) / \mathbf{r}) \rfloor
+-    $$
+-    where operations are element-wise [S2]. Evaluate the network:
+-    $$
+-    (\mathbf{c}, \sigma) = f_{\theta(g(\mathbf{x}))}(\mathbf{x}, \mathbf{d})
+-    $$
+-    [S2].
+-4.  **Early Ray Termination (ERT):** During inference, group queries by distance from the camera [S2]. If the transmittance $T_i < \epsilon$ (where $\epsilon = 0.01$), stop sampling further points for that ray [S2].
+-5.  **Volumetric Rendering:** Compute pixel color $C(\mathbf{r})$ using standard volume rendering:
+-    $$
+-    C(\mathbf{r}) = \sum_{i=1}^{N} T_i \alpha_i \mathbf{c}_i, \quad \alpha_i = 1 - \exp(-\sigma_i \delta_i), \quad T_i = \prod_{j=1}^{i-1} (1 - \alpha_j)
+-    $$
+-    [S2].
+-
+-### Pseudocode
++**Pseudocode:**
+ 
+ ```python
+@@ -90,121 +65,115 @@
+ 
+ class TinyMLP(nn.Module):
+-    """
+-    KiloNeRF tiny MLP architecture.
+-    4 hidden layers, 32 units each.
+-    Input: Positional Encoded Position (3D).
+-    Output: Density (1D) and Color (3D).
+-    """
+-    def __init__(self, pos_enc_dim, view_dep_dim=3):
++    def __init__(self):
+         super(TinyMLP, self).__init__()
+-        self.fc1 = nn.Linear(pos_enc_dim, 32)
++        # 4 hidden layers, 32 units each
++        self.fc1 = nn.Linear(3, 32) # Position input
+         self.fc2 = nn.Linear(32, 32)
+         self.fc3 = nn.Linear(32, 32)
+-        self.fc4 = nn.Linear(32 + view_dep_dim, 32)
++        # Last hidden layer takes position features and direction
++        self.fc4 = nn.Linear(32 + 3, 32) # 32 from fc3, 3 from direction
++        # Output layers
+         self.fc_sigma = nn.Linear(32, 1)
+         self.fc_color = nn.Linear(32, 3)
+-
++        
++        # No activation on feature vector input to penultimate layer (fc4 output)
++        # ReLU on fc1, fc2, fc3
++        # Sigmoid on fc_color output
++        
+     def forward(self, x, d):
+-        # x: [B, 3], d: [B, 3]
+-        x_enc = positional_encoding(x, num_frequencies=10)
++        # x: (N, 3), d: (N, 3)
++        h = torch.relu(self.fc1(x))
++        h = torch.relu(self.fc2(h))
++        h = torch.relu(self.fc3(h))
+         
+-        h = torch.relu(self.fc1(x_enc))
+-        h = torch.relu(self.fc2(h))
+-        # No activation applied to the feature vector input to the penultimate layer
+-        h = self.fc3(h)
+-        
++        # Concatenate direction to the feature vector before the last hidden layer
+         h = torch.cat([h, d], dim=-1)
+-        h = torch.relu(self.fc4(h))
++        h = self.fc4(h) # No activation
+         
+         sigma = self.fc_sigma(h)
+         color = torch.sigmoid(self.fc_color(h))
+         
+-        return sigma, color
++        return sigma.squeeze(-1), color
+ 
+-def positional_encoding(x, num_frequencies=10):
+-    """Standard NeRF positional encoding."""
+-    x_enc = x
+-    for i in range(num_frequencies):
+-        freq = 2**i * math.pi
+-        x_enc = torch.cat([x_enc, torch.sin(freq * x), torch.cos(freq * x)], dim=-1)
+-    return x_enc
++def get_network_index(x, b_min, b_max, r):
++    """
++    Map position x to grid cell index i.
++    x: (N, 3)
++    b_min, b_max: (3,)
++    r: (3,)
++    Returns: (N,) indices
++    """
++    # g(x) = floor((x - b_min) / ((b_max - b_min) / r))
++    cell_size = (b_max - b_min) / r
++    indices = torch.floor((x - b_min) / cell_size).long()
++    # Flatten 3D index to 1D index if needed, or keep as tuple
++    # Assuming linear indexing: i = ix * ry * rz + iy * rz + iz
++    # For simplicity, returning the 3D coordinates of the cell
++    return indices
+ 
+-def spatial_binning(x, b_min, b_max, r):
+-    """Map position x to grid index i."""
+-    cell_size = (b_max - b_min) / torch.tensor(r, dtype=torch.float32)
+-    indices = torch.floor((x - b_min) / cell_size)
+-    return indices.long()
+-
+-def render_ray(ray_o, ray_d, b_min, b_max, r, networks, occupancy_grid, K=384, epsilon=0.01):
++def render_ray(ray_origin, ray_direction, b_min, b_max, r, networks, occupancy_grid, K=384, epsilon=0.01):
+     """
+     Render a single ray using KiloNeRF.
+     """
+-    # 1. Ray-AABB Intersection (handle zero direction components)
+-    inv_d = 1.0 / (ray_d + 1e-8)
+-    t1 = (b_min - ray_o) * inv_d
+-    t2 = (b_max - ray_o) * inv_d
+-    t_min = torch.max(torch.min(t1, t2, dim=0)[0], dim=0)[0]
+-    t_max = torch.min(torch.max(t1, t2, dim=0)[0], dim=0)[0]
++    # 1. Determine sample points
++    # Sample K equidistant points along the ray within the AABB
++    # Calculate intersection of ray with AABB to get t_min, t_max
++    # t_vals = torch.linspace(t_min, t_max, K)
++    # points = ray_origin + ray_direction * t_vals.unsqueeze(1)
+     
+-    if t_min > t_max:
+-        return torch.zeros(3)
++    # 2. Empty Space Skipping & Network Lookup
++    # For each point, check occupancy grid
++    # Only evaluate network if occupied
+     
+-    # 2. Sampling
+-    t_vals = torch.linspace(t_min, t_max, steps=K)
+-    t_vals = t_vals + torch.rand_like(t_vals) / K
+-    points = ray_o.unsqueeze(0) + t_vals.unsqueeze(1) * ray_d.unsqueeze(0)
++    # 3. Early Ray Termination
++    # Transmittance T starts at 1.0
++    # T_new = T * (1 - alpha)
++    # If T < epsilon, stop
+     
+-    # 3. Empty Space Skipping
+-    indices = spatial_binning(points, b_min, b_max, r)
+-    linear_indices = indices[..., 0] * (r[1]*r[2]) + indices[..., 1] * r[2] + indices[..., 2]
+-    occupied = occupancy_grid[linear_indices]
++    # 4. Volumetric Rendering
++    # C = sum(T_i * alpha_i * c_i)
++    pass
++
++def train_distillation_step(teacher_model, student_networks, grid_cells, batch_size=8192):
++    """
++    One step of distillation training.
++    """
++    optimizer = torch.optim.Adam(student_networks.parameters(), lr=5e-4)
+     
+-    rendered_color = torch.zeros(3)
+-    transmittance = 1.0
+-    delta = (t_max - t_min) / K
+-    
+-    # 4. Ray Marching with ERT (processes points from near to far)
+-    for k in range(K):
+-        if transmittance < epsilon:
+-            break
+-        if not occupied[k]:
+-            continue
+-            
+-        sigma, color = networks[linear_indices[k]](points[k], ray_d)
+-        alpha = 1.0 - torch.exp(-sigma * delta)
+-        
+-        weight = alpha * transmittance
+-        rendered_color += weight * color
+-        transmittance *= (1.0 - alpha)
+-        
+-    return rendered_color
++    for network in student_networks:
++        # Sample points inside the network's grid cell
++        # Sample directions from unit sphere
++        # Query teacher and student
++        # Compute L2 loss on alpha and color
++        # Apply L2 reg on last two layers
++        pass
+ ```
+ 
+-### Parameters
+--   **Grid Resolution:** Largest dimension equals 16; other dimensions chosen for cubic cells [S2].
+--   **Occupancy Grid Resolution:** Network grid resolution multiplied by 16 [S2].
+--   **Occupancy Threshold $\tau$:** 10 [S2].
+--   **Max Samples $K$:** 384 [S2].
+--   **ERT Threshold $\epsilon$:** 0.01 [S2].
+--   **L2 Regularization Weight:** $10^{-6}$ on last two layers [S2].
+--   **Optimizer:** Adam, learning rate $5 \times 10^{-4}$, batch size 8192 pixels [S2].
++**Parameters:**
++*   **Grid Resolution ($r$):** Largest dimension equals 16; other dimensions chosen for cubic cells. Max resolution $16 \times 16 \times 16 = 4096$ networks [S2].
++*   **Occupancy Grid Resolution:** Network grid resolution multiplied by 16. Upper bounded by $256 \times 256 \times 256$ cells [S2].
++*   **Occupancy Threshold ($\tau$):** 10. No dataset-specific tuning needed [S2].
++*   **Max Samples ($K$):** 384. Controls distance $\delta$ between sample points [S2].
++*   **ERT Threshold ($\epsilon$):** 0.01 [S2].
++*   **L2 Regularization Weight:** $10^{-6}$ applied to weights and biases of the last two layers [S2].
++*   **Optimizer:** Adam, learning rate $5 \times 10^{-4}$, batch size 8192 pixels [S2].
+ 
+-### Edge Cases and Pitfalls
+--   **Free Space Artifacts:** Training KiloNeRF from scratch leads to noticeable artifacts in free space [S2].
+--   **Visual Quality Loss:** Reducing output features of the last hidden layer to mimic NeRF's view-dependent bias causes visual quality loss due to small network width [S2].
+--   **Memory Overhead:** Deploying thousands of MLPs incurs substantial memory overhead [S4].
+--   **Dynamic Parameter Loading:** During rendering, a ray goes through different sets of MLPs taking different numbers of samples, requiring dynamic parameter loading and custom CUDA kernels for efficiency [S5, unofficial].
++**Edge Cases and Pitfalls:**
++*   Training KiloNeRF from scratch naively leads to noticeable artifacts in free space [S2, S4]. This is mitigated by distillation from a pre-trained NeRF [S2].
++*   Reducing output features of the last hidden layer to mimic NeRF's view-dependent bias caused visual quality loss due to small network width. This is solved by L2 regularization on the last two layers instead [S2].
++*   Deploying a large number of MLPs incurs substantial memory overhead [S4].
++*   During rendering, a ray goes through different sets of MLPs taking different numbers of samples, requiring dynamic parameter loading and custom CUDA kernels for efficiency [S5, unofficial].
+ 
+ ## Operating characteristics
+--   **Time Complexity:** Rendering is accelerated by three orders of magnitude compared to the original NeRF [S2]. Specifically, 2548x speedup on BlendedMVS, 2165x on Synthetic-NeRF, 2167x on Synthetic-NSVF, and 2002x on Tanks&Temples [S2].
+--   **Memory Complexity:** High memory overhead due to storing thousands of independent MLPs [S4].
+--   **Measured Performance:** On an NVIDIA GTX 1080 Ti, KiloNeRF renders in 30ms (BlendedMVS), 26ms (Synthetic-NeRF), 26ms (Synthetic-NSVF), and 91ms (Tanks&Temples), compared to NeRF's 37266ms, 56185ms, 56185ms, and 182671ms respectively [S2].
+--   **Strengths:** Real-time rendering capability; maintains visual quality comparable to NeRF; simpler spatial decomposition than DeRF [S2].
+--   **Limitations:** High memory usage; requires pre-training a teacher model; relies on a dense grid which may be inefficient for very sparse scenes compared to octree-based methods [S2, S4].
+--   **When to Use:** When real-time or near-real-time rendering of complex scenes is required and memory is not the primary constraint [S2].
+--   **When Not to Use:** When memory is severely constrained or the scene is extremely sparse and an octree-based method would be more efficient [S4].
++*   **Time Complexity:** Rendering is accelerated by three orders of magnitude compared to the original NeRF [S2, S4]. Specifically, KiloNeRF achieves a 2548x speedup on BlendedMVS, 2165x on Synthetic-NeRF, 2167x on Synthetic-NSVF, and 2002x on Tanks&Temples [S2].
++*   **Memory Complexity:** Substantial memory overhead due to deploying thousands of MLPs [S4]. Each network is small (4 hidden layers, 32 units), but the total number of networks (up to 4096) adds up.
++*   **Measured Performance:** On an NVIDIA GTX 1080 Ti, KiloNeRF render times are 30ms (BlendedMVS), 26ms (Synthetic-NeRF), 26ms (Synthetic-NSVF), and 91ms (Tanks&Temples), compared to NeRF's 37266ms, 56185ms, 56185ms, and 182671ms respectively [S2].
++*   **Strengths:** Real-time rendering capability; maintains visual quality comparable to NeRF; simpler spatial decomposition than irregular Voronoi cells (DeRF) [S2].
++*   **Limitations:** High memory usage for the grid of networks; requires a pre-trained teacher model; dynamic parameter loading during rendering requires specialized implementation (e.g., custom CUDA kernels, MAGMA library) [S2][S5, unofficial].
++*   **When to use:** When real-time or near-real-time rendering of high-quality NeRFs is required and memory is not the primary constraint.
++*   **When not to use:** When memory is extremely limited, or when the scene is not bounded by a known AABB.
+ 
+ ## Background
+-KiloNeRF was introduced by Reiser et al. in 2021 at ICCV [S2]. It builds on the observation that a single large MLP is inefficient for rendering, as it must represent the entire scene [S2]. By decomposing the scene into thousands of small MLPs, each responsible for a small region, the method achieves significant speedups [S2]. The method uses knowledge distillation to train the small networks, ensuring they mimic the behavior of a pre-trained large NeRF [S1]. It combines this spatial decomposition with empty space skipping and early ray termination to further accelerate rendering [S3, unofficial].
++KiloNeRF was introduced by Reiser et al. in November 2021 [S1, S2]. It builds on the observation that a single large MLP is inefficient for rendering, as most of the scene is empty or simple. By decomposing the scene into thousands of small MLPs, each representing a small portion of space, the method achieves significant speedups. The method combines knowledge distillation from a large pretrained teacher MLP with empty space skipping and early ray termination [S1]. It is part of the broader effort to make NeRFs practical for interactive applications [S2].
+ 
+ ## Sources

@@ -1,0 +1,114 @@
+--- v006.md
++++ v007.md
+@@ -47,6 +47,6 @@
+ 
+ 3.  **Stage 1: Local Block Compaction:**
+-    *   Each block computes its local write count $k(c) = \sum w(c)$ [S1, unofficial].
+-    *   Each thread stores its valid element into the intermediate buffer $Y'$ at index: $\text{index} = (\text{block\_id} \times \text{threads\_per\_block}) + (w(i) \times w(s)) + t(u)$ [S1, unofficial].
++    *   Each block computes its local write count $k(c)$ as a by-product of the initial thread-warp synchronization [S1, unofficial].
++    *   Each thread stores its valid element into the intermediate buffer $Y'$ at index: $\text{index} = (\text{block\_id} \times \text{threads\_per\_block}) + w_i(u) + t(u)$ [S1, unofficial].
+     *   A single thread atomically increments the section counter: `atomicAdd(&S_i(c), 1)` [S1, unofficial].
+     *   All blocks within the section, except for the section controller block, are allowed to exit the compaction function [S1, unofficial].
+@@ -57,9 +57,9 @@
+     *   It performs a bit-wise prefix sum scan on these block counts to determine the starting offset for each block within the section [S1, unofficial].
+     *   The scan is performed using bit-decomposition over $\log_2(w(s) \times w(n))$ bits, fitting into a single warp if $S(N)=32$ [S1, unofficial].
+-    *   The total number of valid elements in the section, $t$, is computed [S1, unofficial].
++    *   The total number of output elements $t$ is computed [S1, unofficial].
+     *   The section offset is calculated: $S_i(u) = S_{i-1}(u) + t$ (for $i>0$). For $S_0$, $S_0(u) = 0$ [S1, unofficial].
+     *   The section controller sets the flag $S_i(f) = \text{true}$ after a memory fence [S1, unofficial].
+ 
+-5.  **Stage 3: Section Synchronization:**
++5.  **Stage 3/4: Section Synchronization and Scatter:**
+     *   Blocks in section $S_i$ (where $i>0$) wait for the flag $S_{i-1}(f)$ to become true [S1, unofficial].
+     *   Section $S_0$ proceeds immediately [S1, unofficial].
+@@ -71,16 +71,16 @@
+ ```python
+ def ink_compact(input_data, predicates, output_buffer, section_flags, section_offsets, section_counters, intermediate_buffer, block_counts_global):
+-    tid = get_thread_id()
+-    warp_id = tid // warp_size
+-    lane_id = tid % warp_size
++    thread_idx = cuda_thread_id()
++    warp_id = thread_idx // WARP_SIZE
++    lane_id = thread_idx % WARP_SIZE
+ 
+     # 1. Thread offset t(u)
+-    mask = (1 << warp_size) - 1 >> (warp_size - lane_id)  # MAXINT shr (w(s) - w(l))
+-    valid_mask = ballot(predicates[tid]) & mask
++    mask = ((1 << WARP_SIZE) - 1) >> (WARP_SIZE - lane_id)
++    valid_mask = ballot(predicates[thread_idx]) & mask
+     thread_offset = popc(valid_mask)
+ 
+     # Warp total w(c) by last thread
+-    if lane_id == warp_size - 1:
+-        warp_total = thread_offset + int(predicates[tid])
++    if lane_id == WARP_SIZE - 1:
++        warp_total = thread_offset + int(predicates[thread_idx])
+         shared_warp_totals[warp_id] = warp_total
+     syncthreads()
+@@ -88,16 +88,16 @@
+     # 2. Warp offset w_i(u) via bit-decomposition scan
+     warp_offset = 0
+-    for j in range(int(log2(warp_size))):
++    for j in range(int(log2(WARP_SIZE))):
+         b_j = ballot(shared_warp_totals[warp_id] & (1 << j))
+         warp_offset += popc(b_j & mask) >> j
+-    syncthreads_count(predicates[tid]) # Gather block total [G]
++    syncthreads_count(predicates[thread_idx])
+ 
+     # 3. Stage 1: Local block compaction
+-    local_idx = (get_block_id() * threads_per_block) + (warp_id * warp_size) + thread_offset
+-    if predicates[tid]:
+-        intermediate_buffer[local_idx] = input_data[tid]
+-    my_section_id = get_block_id() // section_size
++    local_idx = (block_idx * THREADS_PER_BLOCK) + warp_offset + thread_offset
++    if predicates[thread_idx]:
++        intermediate_buffer[local_idx] = input_data[thread_idx]
++    my_section_id = block_idx // SECTION_SIZE
+     old_count = atomic_add(section_counters[my_section_id], 1)
+-    is_controller = (old_count == section_size - 1)
++    is_controller = (old_count == SECTION_SIZE - 1)
+ 
+     if not is_controller:
+@@ -105,9 +105,8 @@
+ 
+     # 4. Stage 2: Block offset computation (Controller only)
+-    # Load block counts into shared memory
+-    for b in range(section_size):
+-        shared_block_counts[b] = block_counts_global[my_section_id * section_size + b]
+-    block_offsets = prefix_scan(shared_block_counts, section_size) # Standard parallel scan [G]
+-    total_valid = block_offsets[section_size - 1] + shared_block_counts[section_size - 1]
++    for b in range(SECTION_SIZE):
++        shared_block_counts[b] = block_counts_global[my_section_id * SECTION_SIZE + b]
++    block_offsets = prefix_scan(shared_block_counts, SECTION_SIZE)
++    total_valid = block_offsets[SECTION_SIZE - 1] + shared_block_counts[SECTION_SIZE - 1]
+ 
+     if my_section_id == 0:
+@@ -122,13 +121,17 @@
+ 
+     # 5. Stage 3/4: Scatter to final output
+-    block_offset = block_offsets[get_block_id() % section_size]
++    block_offset = block_offsets[block_idx % SECTION_SIZE]
+     final_base = section_offsets[my_section_id] + block_offset
+-    # Controller block copies compacted data from intermediate to final buffer
+     if is_controller:
+-        for i in range(threads_per_block):
+-            src_idx = (get_block_id() * threads_per_block) + i
++        for i in range(THREADS_PER_BLOCK):
++            src_idx = (block_idx * THREADS_PER_BLOCK) + i
+             if predicates[src_idx]:
+                 output_buffer[final_base + i] = intermediate_buffer[src_idx]
+ ```
++
++**Edge Cases and Pitfalls:**
++*   Register burden occurs because the method runs as a device function within an operation kernel, though architectures like Fermi reallocate registers used in the main work for the compaction code, mitigating this cost [S1, unofficial].
++*   An intermediate buffer is required to store block outputs, which allows blocks to exit without locking up GPU resources but increases memory usage for large data types [S1, unofficial].
++*   Section synchronization requires precise flag management to avoid deadlocks if blocks are not scheduled linearly [S1, unofficial].
+ 
+ ## Subtopics
+@@ -148,5 +151,5 @@
+ *   **Performance:** On an NVIDIA 480 GTX, InK-Compact is on average 99% faster than Thrust and 28% faster than Chag::PP in a ray-tracing pipeline [S1, unofficial]. When used out-of-kernel, it runs on par with Chag::PP [S1, unofficial].
+ *   **Strengths:** Eliminates kernel launch overhead, avoids writing invalid elements to global memory, and maintains high thread coherency in multi-kernel pipelines [S1, unofficial].
+-*   **Limitations:** Register burden due to running as a device function, though mitigated by register reallocation on architectures like Fermi [S1, unofficial]. Requires careful management of section synchronization [S1, unofficial].
++*   **Limitations:** Register burden due to running as a device function, though mitigated by register reallocation on architectures like Fermi [S1, unofficial]. Requires an intermediate buffer which increases memory usage for large data types [S1, unofficial].
+ 
+ ## Background

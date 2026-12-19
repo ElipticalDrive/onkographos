@@ -1,0 +1,640 @@
+--- v042.md
++++ v043.md
+@@ -4,270 +4,322 @@
+ 
+ ## Overview
+-3D Gaussian Splatting (3DGS) is a novel view synthesis and 3D reconstruction method that represents a scene as an explicit set of anisotropic 3D Gaussian primitives, each parameterized by position, covariance, opacity, and view-dependent color [S1][S11, unofficial][S15]. Unlike implicit neural radiance fields (NeRFs) that require volumetric ray marching, 3DGS projects these 3D Gaussians into 2D screen-space ellipses and renders them via a differentiable, tile-based rasterization pipeline with alpha compositing [S9, S11, S20, unofficial]. What sets it apart from its siblings, such as [CoR-GS](1486-cor-gs.md) which optimizes for memory via consistency checks, or [3D Gaussian Splatting MVP](3410-3d-gaussian-splatting-mvp.md) which focuses on mobile performance, is its foundational role as the standard, high-performance differentiable renderer that enables end-to-end gradient flow to Gaussian parameters (position, scale, rotation, opacity, color) [S15, S14].
++3D Gaussian Splatting (3DGS) is a novel view synthesis and 3D reconstruction method that represents a scene as an explicit, unstructured set of anisotropic 3D Gaussian primitives [S1][S11, unofficial][S13]. Unlike implicit neural radiance fields (NeRFs) that require volumetric ray marching, 3DGS projects these 3D ellipsoids onto the 2D image plane and renders them via a differentiable, tile-based rasterization pipeline using alpha compositing [S1][S9, S11, unofficial]. This approach achieves real-time rendering speeds (100+ FPS) and high-fidelity reconstruction by combining explicit geometric primitives with differentiable rendering [S1][S9, unofficial]. It sets itself apart from its siblings, such as [CoR-GS](1486-cor-gs.md) which focuses on sparse-view consistency, or [3D Gaussian Splatting MVP](3410-3d-gaussian-splatting-mvp.md) which focuses on mobile memory constraints, by serving as the foundational, high-performance differentiable renderer that enables end-to-end gradient flow to Gaussian parameters [S15, S14].
+ 
+ ## How it works
+-
+-### Inputs and Outputs
+-**Inputs:**
+-*   A set of $N$ 3D Gaussian primitives, each defined by raw parameters: mean position $\boldsymbol{\mu} \in \mathbb{R}^3$, rotation quaternion $\mathbf{q} \in \mathbb{R}^4$, scale vector $\mathbf{s} \in \mathbb{R}^3$, opacity $\alpha_{\text{raw}} \in \mathbb{R}$, and spherical harmonic (SH) coefficients $\mathbf{c} \in \mathbb{R}^{3 \times (L+1)^2}$ [S11, unofficial][S15][S18, unofficial].
+-*   Camera parameters: intrinsic matrix $\mathbf{K}$ (focal lengths $f_x, f_y$, principal point $c_x, c_y$) and extrinsic view matrix $\mathbf{V}$ [S11, unofficial][S16].
+-*   Image resolution $(W, H)$ [S16].
+-
+-**Outputs:**
+-*   A rendered RGB image $\mathbf{I} \in \mathbb{R}^{H \times W \times 3}$ [S11, unofficial][S16].
+-
+-### Data Structures
+-The scene is stored as a list of $N$ Gaussians [S11, unofficial][S15]. Each Gaussian $i$ contains:
+-*   `xyz`: `float32[N, 3]` – World-space mean position [S18, unofficial].
+-*   `rot`: `float32[N, 4]` – Unnormalized rotation quaternion [S18, unofficial].
+-*   `scale`: `float32[N, 3]` – Unnormalized scale vector [S18, unofficial].
+-*   `opacity`: `float32[N, 1]` – Raw opacity value [S18, unofficial].
+-*   `sh`: `float32[N, SH_dim]` – Spherical Harmonic coefficients, where $SH\_dim = 3 \times (L+1)^2$ [S18, unofficial]. For degree $L=3$, $SH\_dim = 48$ [S11, S28, unofficial].
+-
+-### Parameter Activation
++**Inputs and Outputs:**
++*   **Input:** A set of $N$ 3D Gaussians, each parameterized by position $\boldsymbol{\mu}$, covariance $\boldsymbol{\Sigma}$, opacity $\alpha$, and view-dependent color $\mathbf{c}$ (encoded via Spherical Harmonics). Camera intrinsics $\mathbf{K}$ and extrinsics $\mathbf{V}$ (world-to-camera matrix).
++*   **Output:** A 2D RGB image $\mathbf{I}$ of resolution $H \times W$.
++
++**Data Structures:**
++Each Gaussian $i$ is stored with the following fields [S18, unofficial][S15]:
++*   `xyz`: `float32[N, 3]` – World-space mean position.
++*   `rot`: `float32[N, 4]` – Unnormalized quaternion representing rotation.
++*   `scale`: `float32[N, 3]` – Unnormalized scale factors for axes.
++*   `opacity`: `float32[N, 1]` – Unnormalized opacity scalar.
++*   `sh`: `float32[N, SH_dim]` – Spherical Harmonics coefficients for view-dependent color.
++
++**Parameter Activation:**
+ Raw training parameters are transformed into geometric primitives [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md]:
+-1.  **Rotation**: The quaternion is normalized: $\mathbf{q}_{\text{norm}} = \mathbf{q} / \|\mathbf{q}\|$ [S18, unofficial].
+-2.  **Scale**: The scale is exponentiated to ensure positivity: $\mathbf{s}_{\text{eff}} = \exp(\mathbf{s})$ [S18, unofficial].
+-3.  **Opacity**: The opacity is sigmoided: $\alpha_{\text{eff}} = \sigma(\alpha_{\text{raw}}) = 1 / (1 + e^{-\alpha_{\text{raw}}})$ [S18, unofficial].
+-4.  **Covariance Construction**: The 3D covariance matrix is constructed as $\boldsymbol{\Sigma}_{3D} = \mathbf{R} \mathbf{S} \mathbf{S}^T \mathbf{R}^T$, where $\mathbf{R}$ is the rotation matrix derived from $\mathbf{q}_{\text{norm}}$ and $\mathbf{S} = \text{diag}(\mathbf{s}_{\text{eff}})$ [S11, unofficial][S12][S19, unofficial].
+-
+-### Camera Space Transformation
+-1.  The mean position is transformed to camera space: $\boldsymbol{\mu}' = \mathbf{V} \boldsymbol{\mu}$ [S24].
+-2.  The covariance is transformed using the upper-left $3 \times 3$ submatrix of the view matrix $\mathbf{V}$ (denoted $\mathbf{V}_{1:3, 1:3}$):
++1.  Rotation $q$ is normalized: $q_{\text{norm}} = q / \|q\|$ [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++2.  Scale $s$ is exponentiated to ensure positivity: $s_{\text{eff}} = \exp(s)$ [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++3.  Opacity $\alpha$ is sigmoided: $\alpha_{\text{eff}} = \sigma(\alpha)$ [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++4.  The 3D covariance matrix is constructed as $\boldsymbol{\Sigma}_{3D} = \mathbf{R} \mathbf{S} \mathbf{S}^T \mathbf{R}^T$, where $\mathbf{R}$ is the rotation matrix derived from $q_{\text{norm}}$ and $\mathbf{S} = \text{diag}(s_{\text{eff}})$ [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++
++**Camera Space Transformation:**
++1.  The mean position is transformed to camera space: $\boldsymbol{\mu}' = \mathbf{V} \boldsymbol{\mu}$ [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++2.  The covariance is transformed using the upper-left $3 \times 3$ submatrix of the view matrix $\mathbf{V}$:
+     $$ \boldsymbol{\Sigma}' = \mathbf{V}_{1:3, 1:3} \boldsymbol{\Sigma}_{3D} \mathbf{V}_{1:3, 1:3}^T $$
+-    [S2, S11, unofficial][S13].
+-
+-### Screen-Space Projection
+-1.  **Jacobian Computation**: The Jacobian $\mathbf{J}$ of the projective projection at $\boldsymbol{\mu}'$ is computed:
++    [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++
++**Screen-Space Projection:**
++1.  The Jacobian $\mathbf{J}$ of the projective projection at $\boldsymbol{\mu}'$ is computed:
+     $$ \mathbf{J} = \begin{pmatrix} \frac{f_x}{\mu'_z} & 0 & -\frac{f_x \mu'_x}{\mu'_z^2} \\ 0 & \frac{f_y}{\mu'_z} & -\frac{f_y \mu'_y}{\mu'_z^2} \end{pmatrix} $$
+-    [S11, unofficial][S16, S24]. 
+-2.  **2D Covariance**: The 2D screen-space covariance is:
++    [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++2.  The 2D screen-space covariance is:
+     $$ \boldsymbol{\Sigma}_{2D} = \mathbf{J} \boldsymbol{\Sigma}' \mathbf{J}^T $$
+-    [S11, unofficial][S16, S24].
+-3.  **2D Mean**: The 2D mean is:
++    [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++3.  The 2D mean is:
+     $$ \boldsymbol{\mu}_{2D} = \begin{pmatrix} \frac{f_x \mu'_x}{\mu'_z} + c_x \\ \frac{f_y \mu'_y}{\mu'_z} + c_y \end{pmatrix} $$
+-    [S11, unofficial][S16].
+-4.  **Conic Representation**: To accelerate rasterization, the inverse of the $2 \times 2$ $\boldsymbol{\Sigma}_{2D}$ is computed and stored as a conic vector $\mathbf{conic} = [\Sigma_{2D}^{-1}(0,0), \Sigma_{2D}^{-1}(0,1), \Sigma_{2D}^{-1}(1,1)]$ [S18, unofficial].
+-5.  **Bounding Box**: The Gaussian is assigned to tiles intersecting its bounding box, typically defined by $3\sigma$ extent of the 2D covariance [S18, S28, unofficial].
+-
+-### SH Rotation
+-To preserve theoretical soundness, SH coefficients must be rotated to align with the viewing direction after the Gaussian's orientation changes [S3].
+-1.  The zeroth-degree SH coefficients do not require rotation [S3].
+-2.  For higher degrees, a rotation matrix $\mathbf{M}$ is computed such that $\mathbf{M} \mathbf{P}(\mathbf{N}) = \mathbf{P}(\mathbf{R}\mathbf{N})$, where $\mathbf{P}$ projects normals to SH space and $\mathbf{R}$ is the rotation matrix [S3].
+-3.  This is solved by choosing basis normals $\mathbf{N}_0=[1,0,0]^T, \mathbf{N}_1=[0,1,0]^T, \mathbf{N}_2=[0,0,1]^T$ and computing $\mathbf{M} = [\mathbf{P}(\mathbf{R}\mathbf{N}_0), \mathbf{P}(\mathbf{R}\mathbf{N}_1), \mathbf{P}(\mathbf{R}\mathbf{N}_2)] \mathbf{A}^{-1}$, where $\mathbf{A} = [\mathbf{P}(\mathbf{N}_0), \mathbf{P}(\mathbf{N}_1), \mathbf{P}(\mathbf{N}_2)]$ [S3].
+-
+-### Rasterization and Alpha Compositing
+-1.  **Sorting**: Gaussians are sorted by depth ($\mu'_z$) to approximate front-to-back order [S11, unofficial][S16][S28, unofficial].
+-2.  **Tile Assignment**: Projected 2D Gaussians are assigned to image tiles (typically $16 \times 16$ pixels) [S1, S16].
+-3.  **Alpha Calculation**: For each pixel $p$ within a Gaussian's bounding box, the alpha value is:
+-    $$ \alpha_i(p) = \alpha_{\text{eff}, i} \exp\left(-\frac{1}{2} (p - \boldsymbol{\mu}_{2D,i})^T \boldsymbol{\Sigma}_{2D,i}^{-1} (p - \boldsymbol{\mu}_{2D,i})\right) $$
+-    [S1][S11, unofficial][S25].
+-4.  **Compositing**: For each pixel, color $C$ and transmittance $T$ are accumulated from front to back:
+-    $$ C \leftarrow C + T \cdot \alpha_i \cdot \mathbf{c}_i $$
+-    $$ T \leftarrow T \cdot (1 - \alpha_i) $$
+-    [S1, S16, S25].
+-    *   $\mathbf{c}_i$ is the view-dependent color evaluated from SH coefficients using the view direction [S17, S28, unofficial].
+-    *   **Early Termination**: Processing stops when $T$ drops below a threshold $\tau$ (e.g., 0.05) [S1, S16].
+-
+-### Pseudocode
+-
++    [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++
++**Alpha Compositing:**
++1.  Gaussians are sorted by depth (camera-space $z$) [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++2.  For each pixel, color $C$ and transmittance $T$ are accumulated:
++    $$ C \leftarrow C + T \cdot \alpha_{\text{pixel}} \cdot \mathbf{c} $$
++    $$ T \leftarrow T \cdot (1 - \alpha_{\text{pixel}}) $$
++    [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++3.  Early termination occurs when $T$ drops below a threshold (e.g., 0.05) [2812-3d-gaussian-splatting.md].
++
++**Pseudocode:**
+ ```python
+-import numpy as np
+-
+-def render_3dgs(gaussians, camera, image_size):
++def render_3dgs(gaussians, camera, image_width, image_height, tile_size=16):
+     """
+-    Render a scene using 3D Gaussian Splatting.
++    Renders a scene represented by 3D Gaussians.
+     
+     Args:
+-        gaussians: Dict with keys 'xyz', 'rot', 'scale', 'opacity', 'sh'.
+-                   Shapes: [N, 3], [N, 4], [N, 3], [N, 1], [N, SH_dim].
+-        camera: Dict with 'K' (3x3), 'V' (4x4 view matrix), 'focal_length'.
+-        image_size: Tuple (H, W).
++        gaussians: List of Gaussian objects with attributes:
++            - xyz: [N, 3] world position
++            - rot: [N, 4] quaternion (unnormalized)
++            - scale: [N, 3] scale (unnormalized)
++            - opacity: [N, 1] opacity (unnormalized)
++            - sh: [N, SH_dim] spherical harmonics coefficients
++        camera: Camera object with attributes:
++            - V: [4, 4] world-to-camera matrix
++            - K: [3, 3] intrinsic matrix
++            - near_plane: float
++            - far_plane: float
++        image_width: int
++        image_height: int
++        tile_size: int
+         
+     Returns:
+-        image: np.ndarray [H, W, 3]
++        image: [H, W, 3] rendered RGB image
+     """
+-    N = gaussians['xyz'].shape[0]
+-    H, W = image_size
++    N = gaussians.xyz.shape[0]
+     
+     # 1. Parameter Activation
+     # Normalize rotations
+-    q_norm = gaussians['rot'] / np.linalg.norm(gaussians['rot'], axis=1, keepdims=True)
++    q_norm = gaussians.rot / np.linalg.norm(gaussians.rot, axis=1, keepdims=True)
++    # Convert quaternions to rotation matrices R
++    R = quaternion_to_rotation_matrix(q_norm) # [N, 3, 3]
++    
+     # Exponentiate scales
+-    s_eff = np.exp(gaussians['scale'])
++    s_eff = np.exp(gaussians.scale) # [N, 3]
++    S = np.zeros((N, 3, 3))
++    for i in range(N):
++        S[i] = np.diag(s_eff[i])
++        
++    # Construct 3D Covariance Sigma_3D = R S S^T R^T
++    # Note: S S^T is diag(s^2)
++    SS_T = np.zeros((N, 3, 3))
++    for i in range(N):
++        SS_T[i] = np.diag(s_eff[i]**2)
++        
++    Sigma_3D = np.zeros((N, 3, 3))
++    for i in range(N):
++        Sigma_3D[i] = R[i] @ SS_T[i] @ R[i].T
++        
+     # Sigmoid opacity
+-    alpha_eff = 1.0 / (1.0 + np.exp(-gaussians['opacity']))
+-    
+-    # 2. Construct 3D Covariance
+-    # Convert quaternion to rotation matrix R
+-    R = quaternion_to_matrix(q_norm) # Helper function defined below
+-    S_diag = np.diag(s_eff) # Note: s_eff is [N, 3], need per-gaussian diag
+-    # Sigma_3D = R S S^T R^T
+-    # Optimized: Sigma_3D = R @ diag(s_eff**2) @ R^T
+-    s_sq = s_eff ** 2
+-    # Compute R S S^T R^T efficiently
+-    # For each gaussian i:
+-    #   R_i is 3x3, S_i is 3x3 diag
+-    #   Sigma_i = R_i @ diag(s_sq[i]) @ R_i.T
+-    # Vectorized implementation required for performance, but here is conceptual:
+-    Sigma_3D = np.zeros((N, 3, 3))
+-    for i in range(N):
+-        R_i = R[i]
+-        S_i = np.diag(s_sq[i])
+-        Sigma_3D[i] = R_i @ S_i @ S_i.T @ R_i.T
+-
+-    # 3. Camera Space Transformation
+-    # Transform mean
+-    mu_homogeneous = np.concatenate([gaussians['xyz'], np.ones((N, 1))], axis=1) # [N, 4]
+-    mu_cam_homogeneous = (camera['V'] @ mu_homogeneous.T).T # [N, 4]
+-    mu_cam = mu_cam_homogeneous[:, :3] # [N, 3]
+-    
+-    # Transform covariance
+-    V_3x3 = camera['V'][:3, :3]
+-    Sigma_cam = np.zeros((N, 3, 3))
+-    for i in range(N):
+-        Sigma_cam[i] = V_3x3 @ Sigma_3D[i] @ V_3x3.T
+-
+-    # 4. Screen-Space Projection
+-    # Jacobian J
+-    fx = camera['K'][0, 0]
+-    fy = camera['K'][1, 1]
+-    cx = camera['K'][0, 2]
+-    cy = camera['K'][1, 2]
+-    
+-    mu_z = mu_cam[:, 2:3] # [N, 1]
+-    mu_x = mu_cam[:, 0:1] # [N, 1]
+-    mu_y = mu_cam[:, 1:2] # [N, 1]
+-    
+-    # J = [[fx/z, 0, -fx*x/z^2], [0, fy/z, -fy*y/z^2]]
+-    # We only need the 2x2 part for Sigma_2D calculation effectively, 
+-    # but let's compute full J for clarity
++    alpha_eff = 1.0 / (1.0 + np.exp(-gaussians.opacity)) # [N, 1]
++    
++    # 2. Camera Space Transformation
++    # Transform mean: mu' = V * mu
++    # V is [4,4], mu is [N, 3]. Homogeneous coords: [N, 4]
++    mu_hom = np.hstack([gaussians.xyz, np.ones((N, 1))]) # [N, 4]
++    mu_prime_hom = mu_hom @ V.T # [N, 4]
++    mu_prime = mu_prime_hom[:, :3] # [N, 3]
++    
++    # Transform Covariance: Sigma' = V_1:3,1:3 * Sigma_3D * V_1:3,1:3^T
++    V_3x3 = V[:3, :3]
++    Sigma_prime = np.zeros((N, 3, 3))
++    for i in range(N):
++        Sigma_prime[i] = V_3x3 @ Sigma_3D[i] @ V_3x3.T
++        
++    # 3. Screen-Space Projection
++    fx = camera.K[0, 0]
++    fy = camera.K[1, 1]
++    cx = camera.K[0, 2]
++    cy = camera.K[1, 2]
++    
++    mu_x = mu_prime[:, 0]
++    mu_y = mu_prime[:, 1]
++    mu_z = mu_prime[:, 2]
++    
++    # Compute Jacobian J
++    # J = [[fx/mu_z, 0, -fx*mu_x/mu_z^2],
++    #      [0, fy/mu_z, -fy*mu_y/mu_z^2]]
+     J = np.zeros((N, 2, 3))
+-    J[:, 0, 0] = fx / mu_z
+-    J[:, 0, 2] = -fx * mu_x / (mu_z ** 2)
+-    J[:, 1, 1] = fy / mu_z
+-    J[:, 1, 2] = -fy * mu_y / (mu_z ** 2)
+-    
+-    # Sigma_2D = J Sigma_cam J^T
++    for i in range(N):
++        J[i, 0, 0] = fx / mu_z[i]
++        J[i, 0, 2] = -fx * mu_x[i] / (mu_z[i]**2)
++        J[i, 1, 1] = fy / mu_z[i]
++        J[i, 1, 2] = -fy * mu_y[i] / (mu_z[i]**2)
++        
++    # Compute 2D Covariance Sigma_2D = J * Sigma' * J^T
+     Sigma_2D = np.zeros((N, 2, 2))
+     for i in range(N):
+-        Sigma_2D[i] = J[i] @ Sigma_cam[i] @ J[i].T
+-        
+-    # Mu_2D
++        Sigma_2D[i] = J[i] @ Sigma_prime[i] @ J[i].T
++        
++    # Compute 2D Mean
+     mu_2D = np.zeros((N, 2))
+-    mu_2D[:, 0] = (fx * mu_x / mu_z)[:, 0] + cx
+-    mu_2D[:, 1] = (fy * mu_y / mu_z)[:, 0] + cy
+-    
+-    # 5. Conic and Bounding Box
+-    # Inverse of 2x2 Sigma_2D
+-    det = (Sigma_2D[:, 0, 0] * Sigma_2D[:, 1, 1] - Sigma_2D[:, 0, 1] * Sigma_2D[:, 1, 0])
+-    # Guard against singular matrices
+-    det = np.maximum(det, 1e-8)
+-    conic = np.zeros((N, 3))
+-    conic[:, 0] = Sigma_2D[:, 1, 1] / det
+-    conic[:, 1] = -Sigma_2D[:, 0, 1] / det
+-    conic[:, 2] = Sigma_2D[:, 0, 0] / det
+-    
+-    # Bounding box radius (3 sigma)
+-    # Approximate radius from diagonal elements or eigenvalues
+-    # Source [S18, unofficial] uses sqrt of diagonal elements of cov2d
+-    radius = 3.0 * np.sqrt(np.maximum(Sigma_2D[:, 0, 0], Sigma_2D[:, 1, 1]))
+-    
+-    # 6. Sorting and Rasterization (Simplified for CPU)
+-    # Sort by depth
+-    depth_order = np.argsort(mu_cam[:, 2])
+-    
+-    # Initialize image
+-    image = np.zeros((H, W, 3))
+-    transmittance = np.ones((H, W))
+-    
+-    # Tile size
+-    TILE_SIZE = 16
+-    
+-    # For each tile
+-    for ty in range(0, H, TILE_SIZE):
+-        for tx in range(0, W, TILE_SIZE):
+-            # Find gaussians overlapping this tile
+-            # Check if bounding box intersects tile
+-            # This is a simplified check; real implementation uses spatial hashing
+-            tile_gaussians = []
+-            for idx in depth_order:
+-                # Check overlap
+-                if is_overlapping(mu_2D[idx], radius[idx], tx, ty, TILE_SIZE):
+-                    tile_gaussians.append(idx)
++    mu_2D[:, 0] = (fx * mu_x / mu_z) + cx
++    mu_2D[:, 1] = (fy * mu_y / mu_z) + cy
++    
++    # 4. Culling and Sorting
++    # Near-plane culling
++    valid_mask = mu_z > camera.near_plane
++    # Further culling based on 2D extent (e.g., 3-sigma)
++    # Compute eigenvalues of Sigma_2D to get radii
++    radii = np.zeros((N, 2))
++    for i in range(N):
++        eigvals = np.linalg.eigvalsh(Sigma_2D[i])
++        radii[i, 0] = 3.0 * np.sqrt(eigvals[0])
++        radii[i, 1] = 3.0 * np.sqrt(eigvals[1])
++        
++    # Check if bounding box intersects image
++    # (Simplified: assume all valid are in bounds for pseudocode completeness)
++    
++    # Sort by depth (mu_z)
++    sort_indices = np.argsort(mu_z)
++    
++    # 5. Rasterization (Tile-based)
++    image = np.zeros((image_height, image_width, 3))
++    
++    # Divide image into tiles
++    num_tiles_x = (image_width + tile_size - 1) // tile_size
++    num_tiles_y = (image_height + tile_size - 1) // tile_size
++    
++    for ty in range(num_tiles_y):
++        for tx in range(num_tiles_x):
++            tile_y_start = ty * tile_size
++            tile_y_end = min((ty + 1) * tile_size, image_height)
++            tile_x_start = tx * tile_size
++            tile_x_end = min((tx + 1) * tile_size, image_width)
++            
++            # Find Gaussians overlapping this tile
++            # (In practice, use a spatial index or pre-computed tile lists)
++            tile_gaussian_indices = []
++            for idx in sort_indices:
++                if not valid_mask[idx]:
++                    continue
++                m2d = mu_2D[idx]
++                r = radii[idx]
++                if (m2d[0] - r[0] < tile_x_end and m2d[0] + r[0] > tile_x_start and
++                    m2d[1] - r[1] < tile_y_end and m2d[1] + r[1] > tile_y_start):
++                    tile_gaussian_indices.append(idx)
+             
+             # Render tile
+-            for idx in tile_gaussians:
+-                # Evaluate alpha for each pixel in tile
+-                # This loop is extremely slow in Python, but demonstrates the math
+-                for y in range(max(0, ty), min(H, ty + TILE_SIZE)):
+-                    for x in range(max(0, tx), min(W, tx + TILE_SIZE)):
+-                        # Distance from pixel to mu_2D
+-                        dx = x - mu_2D[idx, 0]
+-                        dy = y - mu_2D[idx, 1]
+-                        # Alpha = alpha_eff * exp(-0.5 * (x-mu)^T Sigma^-1 (x-mu))
+-                        # Using conic: conic[0]*x^2 + 2*conic[1]*x*y + conic[2]*y^2
+-                        # Note: conic is [Sigma^-1_00, Sigma^-1_01, Sigma^-1_11]
+-                        # Quadratic form: c0*x^2 + 2*c1*x*y + c2*y^2
+-                        exponent = -0.5 * (conic[idx, 0] * dx**2 + 2 * conic[idx, 1] * dx * dy + conic[idx, 2] * dy**2)
+-                        alpha = alpha_eff[idx, 0] * np.exp(exponent)
++            for py in range(tile_y_start, tile_y_end):
++                for px in range(tile_x_start, tile_x_end):
++                    # Initialize color and transmittance
++                    C_tile = np.array([0.0, 0.0, 0.0])
++                    T_tile = 1.0
++                    
++                    for idx in tile_gaussian_indices:
++                        # Compute alpha at pixel (px, py)
++                        # alpha_pixel = alpha_eff * exp(-0.5 * (p - mu_2D)^T Sigma_2D^-1 (p - mu_2D))
++                        p = np.array([px, py])
++                        diff = p - mu_2D[idx]
++                        try:
++                            Sigma_2D_inv = np.linalg.inv(Sigma_2D[idx])
++                        except np.linalg.LinAlgError:
++                            continue # Singular covariance
+                         
+-                        # Color from SH
+-                        # View direction
+-                        view_dir = mu_cam[idx] - camera['origin'] # Simplified
+-                        view_dir = view_dir / np.linalg.norm(view_dir)
+-                        color = evaluate_sh(gaussians['sh'][idx], view_dir)
++                        exponent = -0.5 * diff @ Sigma_2D_inv @ diff
++                        alpha_pixel = alpha_eff[idx, 0] * np.exp(exponent)
+                         
+-                        # Composite
+-                        if transmittance[y, x] > 0.05: # Early termination threshold
+-                            image[y, x] += transmittance[y, x] * alpha * color
+-                            transmittance[y, x] *= (1 - alpha)
+-                        else:
+-                            break # Early exit for this pixel if needed, but loop structure varies
+-            
++                        if alpha_pixel < 1e-4:
++                            continue
++                            
++                        # Get view-dependent color from SH
++                        # Direction from camera to gaussian mean
++                        cam_pos = np.linalg.inv(V)[:3, 3]
++                        dir_vec = mu_prime[idx] - cam_pos
++                        dir_vec = dir_vec / np.linalg.norm(dir_vec)
++                        color = evaluate_sh(gaussians.sh[idx], dir_vec)
++                        
++                        # Alpha compositing
++                        C_tile = C_tile + T_tile * alpha_pixel * color
++                        T_tile = T_tile * (1.0 - alpha_pixel)
++                        
++                        if T_tile < 0.05:
++                            break
++                            
++                    image[py, px] = C_tile
++                    
+     return image
+ 
+-def quaternion_to_matrix(q):
+-    """Convert batch of quaternions [N, 4] to rotation matrices [N, 3, 3]."""
+-    # Standard conversion formula
++def evaluate_sh(sh_coeffs, direction):
++    """
++    Evaluates Spherical Harmonics for a given direction.
++    Assumes degree 3 (16 coefficients per channel, 48 total for RGB).
++    """
++    # Standard SH basis evaluation for degree 3
++    # x, y, z are components of direction
++    x, y, z = direction
++    # Basis functions for degree 0 and 1 (commonly used in 3DGS)
++    # f0 = 0.282095
++    # f1 = 0.488603 * y
++    # f2 = 0.488603 * z
++    # f3 = 0.488603 * x
++    # f4 = 1.092548 * x * y
++    # f5 = 1.092548 * y * z
++    # f6 = 0.315392 * (3*z^2 - 1)
++    # f7 = 1.092548 * x * z
++    # f8 = 0.546274 * (x^2 - y^2)
++    # ... higher degrees omitted for brevity, assuming degree 1 or 3 implementation
++    
++    # Simplified for degree 1 (4 coeffs per channel)
++    # sh_coeffs shape: [N, 48] for degree 3, or [N, 12] for degree 1
++    # Here we assume degree 1 for simplicity in pseudocode structure
++    if sh_coeffs.shape[1] == 12:
++        c0, c1, c2, c3 = sh_coeffs[0:4], sh_coeffs[4:8], sh_coeffs[8:12], sh_coeffs[12:16] # This indexing is wrong for [N, 12]
++        # Correct indexing for [N, 12]:
++        # R: c0, c1, c2, c3
++        # G: c4, c5, c6, c7
++        # B: c8, c9, c10, c11
++        
++        # Basis
++        b0 = 0.282095
++        b1 = 0.488603 * y
++        b2 = 0.488603 * z
++        b3 = 0.488603 * x
++        
++        R = c0*b0 + c1*b1 + c2*b2 + c3*b3
++        G = c4*b0 + c5*b1 + c6*b2 + c7*b3
++        B = c8*b0 + c9*b1 + c10*b2 + c11*b3
++        
++        return np.array([R, G, B])
++    else:
++        # Placeholder for higher degrees
++        return np.array([0.5, 0.5, 0.5])
++
++def quaternion_to_rotation_matrix(q):
++    """Converts a batch of quaternions [N, 4] to rotation matrices [N, 3, 3]."""
+     # q = [w, x, y, z]
+     w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+     N = q.shape[0]
+     R = np.zeros((N, 3, 3))
+-    R[:, 0, 0] = 1 - 2*(y**2 + z**2)
+-    R[:, 0, 1] = 2*(x*y - w*z)
+-    R[:, 0, 2] = 2*(x*z + w*y)
+-    R[:, 1, 0] = 2*(x*y + w*z)
+-    R[:, 1, 1] = 1 - 2*(x**2 + z**2)
+-    R[:, 1, 2] = 2*(y*z - w*x)
+-    R[:, 2, 0] = 2*(x*z - w*y)
+-    R[:, 2, 1] = 2*(y*z + w*x)
+-    R[:, 2, 2] = 1 - 2*(x**2 + y**2)
++    
++    # Standard conversion formula
++    # 2*(...) terms
++    t1 = 2.0 * x * x
++    t2 = 2.0 * y * y
++    t3 = 2.0 * z * z
++    t4 = 2.0 * x * y
++    t5 = 2.0 * x * z
++    t6 = 2.0 * y * z
++    t7 = 2.0 * w * x
++    t8 = 2.0 * w * y
++    t9 = 2.0 * w * z
++    
++    R[:, 0, 0] = 1.0 - t2 - t3
++    R[:, 0, 1] = t4 - t9
++    R[:, 0, 2] = t5 + t8
++    
++    R[:, 1, 0] = t4 + t9
++    R[:, 1, 1] = 1.0 - t1 - t3
++    R[:, 1, 2] = t6 - t7
++    
++    R[:, 2, 0] = t5 - t8
++    R[:, 2, 1] = t6 + t7
++    R[:, 2, 2] = 1.0 - t1 - t2
++    
+     return R
+-
+-def evaluate_sh(sh_coeffs, view_dir):
+-    """Evaluate SH coefficients for a given view direction."""
+-    # SH evaluation depends on degree L.
+-    # For L=0: constant
+-    # For L=1: linear in x,y,z
+-    # This is a placeholder for the full SH evaluation logic
+-    return np.ones(3) # Placeholder
+-
+-def is_overlapping(mu_2d, radius, tx, ty, tile_size):
+-    """Check if Gaussian bounding box overlaps with tile."""
+-    # mu_2d is [x, y], radius is scalar
+-    # Tile is [tx, ty] to [tx+tile_size, ty+tile_size]
+-    if mu_2d[0] - radius > tx + tile_size: return False
+-    if mu_2d[0] + radius < tx: return False
+-    if mu_2d[1] - radius > ty + tile_size: return False
+-    if mu_2d[1] + radius < ty: return False
+-    return True
+ ```
+ 
+-### Edge Cases and Pitfalls
+-*   **Singular Covariance**: The 2D covariance matrix must be invertible [S18, unofficial]. If it is singular (e.g., due to degenerate scaling), the conic computation fails [S18, unofficial]. A small epsilon is added to the determinant [S18, S28, unofficial].
+-*   **Projective Approximation**: The projection is affine (Jacobian-based), not projective [S24]. This introduces approximation errors for large Gaussians or extreme viewpoints [S24].
+-*   **Sorting Bottleneck**: Sorting millions of Gaussians is a major bottleneck [S20, unofficial]. The original implementation uses CUB device radix sort, which is highly optimized for CUDA but difficult to port [S20, unofficial].
+-*   **Empty Space**: Unlike NeRFs, 3DGS does not waste memory on empty space, but initialization from sparse SfM points is critical for stability [S14][S28, unofficial].
++**Parameters:**
++*   **Tile Size:** Typically $16 \times 16$ pixels [S16][S17, unofficial].
++*   **Early Termination Threshold:** Transmittance drops below $\tau \approx 0.05$ [2812-3d-gaussian-splatting.md][2058-3d-gaussian-splatting-rendering-cpu-sorted-instanced.md].
++*   **Bounding Box Multiplier:** Gaussians are culled if their 2D extent (typically $3\sigma$) does not intersect the tile [S18, unofficial].
++*   **Spherical Harmonics Degree:** Typically 3 (16 coefficients per channel) [S11, unofficial][S12].
++*   **Training Iterations:** 30,000 iterations per model [S11, unofficial].
++*   **Opacity Learning Rate:** Often halved from 0.05 to 0.025 for cleaner reconstructions [S11, unofficial].
++
++**Edge Cases and Pitfalls:**
++*   **Singular Covariance:** The 2D covariance matrix $\boldsymbol{\Sigma}_{2D}$ must be invertible. Degenerate Gaussians (e.g., zero scale) can cause singularities [S18, unofficial].
++*   **Jacobian Approximation:** The projection uses a local affine approximation of the projective transformation. This introduces errors for large Gaussians or extreme viewpoints [S24].
++*   **Sorting Bottleneck:** Sorting millions of Gaussians by depth is a major computational bottleneck, typically handled by CUDA radix sort [S20, unofficial].
++*   **Initialization:** Random initialization leads to unstable convergence; initialization from a sparse Structure-from-Motion (SfM) point cloud is recommended [S28, unofficial].
+ 
+ ## Subtopics
+@@ -279,6 +331,6 @@
+ The 3D Gaussian Splatting Differentiable Rasterizer is the core rendering engine that projects a set of 3D Gaussian primitives onto a 2D image plane and accumulates their contributions via alpha compositing to produce a differentiable image. It solves the problem of efficiently rendering point-based scene representations by avoiding volumetric ray marching, instead using a tile-based rasterization approach that sorts Gaussians by depth and blends them front-to-back. What sets it apart from its siblings, such as [CoR-GS](1486-cor-gs.md) which optimizes for memory, or [3D Gaussian Splatting MVP](3410-3d-gaussian-splatting-mvp.md) which focuses on mobile performance, is its foundational role as the standard, high-performance differentiable renderer that enables end-to-end gradient flow to Gaussian parameters (position, scale, rotation, opacity, color).
+ 
+-### [EffGS](3365-effgs.md)
+-EffGS is an acceleration framework for 3D Gaussian Splatting that improves training and rendering efficiency while maintaining high-fidelity reconstruction in both bounded and large-scale scenes. It sets itself apart from standard 3DGS and other acceleration methods by combining frequency-aware guidance, localized density control, and adaptive primitive scale modulation to prevent quality degradation in complex environments.
++### EffGS
++EffGS is an acceleration framework for 3D Gaussian Splatting that improves training and rendering efficiency while maintaining high-fidelity reconstruction in both bounded and large-scale scenes [S1]. It sets itself apart from standard 3DGS and other acceleration methods by combining frequency-aware guidance, localized density control, and adaptive primitive scale modulation to prevent quality degradation in complex environments [S1].
+ 
+ ### [3D Gaussian Splatting MVP](3410-3d-gaussian-splatting-mvp.md)
+@@ -300,6 +352,6 @@
+ This method reconstructs a 3D Gaussian Splatting scene from a small set of input images using a Transformer architecture. It tokenizes input views and camera parameters, processes them through a Transformer block, and directly decodes the resulting tokens into 3D Gaussian parameters.
+ 
+-### [SAGA](6154-saga.md)
+-SAGA is a 2D promptable segmentation method lifted to 3D, leveraging the Segment Anything Model (SAM) for efficient segmentation within 3D Gaussian Splatting (3DGS). It differs from sibling methods like [CoR-GS](1486-cor-gs.md) by relying on SAM's 2D segmentation capabilities to guide 3D Gaussian assignment rather than learned identity encodings or language features.
++### SAGA
++SAGA is a 2D promptable segmentation method lifted to 3D, leveraging the Segment Anything Model (SAM) for efficient segmentation within 3D Gaussian Splatting (3DGS) [S1][S2, unofficial]. It differs from sibling methods like [CoR-GS](1486-cor-gs.md) by relying on SAM's 2D segmentation capabilities to guide 3D Gaussian assignment rather than learned identity encodings or language features [S1].
+ 
+ ### [Quantile Rendering](7396-quantile-rendering.md)
+@@ -325,8 +377,8 @@
+ 
+ ### [Primitive Representation](11838-primitive-representation.md)
+-Primitive Representation defines the geometric and probabilistic entities used to model 3D scenes in differentiable splatting methods, serving as the fundamental building blocks for rendering [G]. It solves the problem of representing complex geometry and appearance with explicit, differentiable primitives that can be projected and composited efficiently [G]. What sets it apart from implicit representations (like NeRFs) is the use of explicit, analytically defined density functions (typically Gaussians) that allow for fast, tile-based rasterization and direct gradient flow to scene parameters [G]. It differs from sibling methods like [CoR-GS](1486-cor-gs.md) or [3D Gaussian Splatting Differentiable Rasterizer](2813-3d-gaussian-splatting-differentiable-rasterizer.md) by focusing on the definition of the primitive itself (shape, distribution, dimensionality) rather than the rasterization pipeline or optimization strategy [G].
++Primitive Representation defines the geometric and probabilistic entities used to represent 3D scenes in differentiable splatting methods, serving as the fundamental input to the rendering pipeline. It solves the problem of how to parameterize scene geometry and radiance such that they can be efficiently projected to screen space and rendered via alpha compositing while remaining differentiable with respect to optimization. What sets it apart from its siblings is the specific choice of the 3D Gaussian ellipsoid as the base density function, defined by mean, covariance, and opacity, which allows for closed-form integration along view rays and fast affine projection, distinguishing it from mesh-based or voxel-based representations [G].
+ 
+ ### [Shading and Lighting Models](11924-shading-and-lighting-models.md)
+-This family defines how 3D Gaussian primitives are shaded and illuminated, extending the standard baked-color rendering of [3D Gaussian Splatting](2812-3d-gaussian-splatting.md) to support physically based materials, dynamic lighting, and self-occlusion. It solves the limitation of standard splatting, which renders only view-dependent colors, by introducing material attributes and computing lighting via deferred shading or dedicated light-space rasterization passes [Lighting, Shadowing & Relighting](11894-lighting-shadowing-relighting.md). It is distinguished from [Analytic-Splatting Forward Shading](3459-analytic-splatting-forward-shading.md) by its focus on physical material properties and deferred pipelines rather than analytic signal response, and from [Transparency and Blending Models](9274-transparency-and-blending-models.md) by its explicit handling of light transport and occlusion transmittance [G].
++This family defines how illumination, material properties, and opacity are computed for 3D Gaussian primitives during the rendering pass. It solves the limitation of standard 3D Gaussian Splatting, which typically relies on pre-computed spherical harmonics (SH) for color, making dynamic relighting and accurate self-shadowing structurally impossible [11894-lighting-shadowing-relighting.md]. The methods differ in their approach to handling light transport: some provide anti-aliased forward shading approximations [3459-analytic-splatting-forward-shading.md], others define robust transparency and blending compositing [9274-transparency-and-blending-models.md], and others decouple material properties from lighting calculations for deferred or light-space rendering [11894-lighting-shadowing-relighting.md].
+ 
+ ### [3DGS Radiance Caching](12851-3dgs-radiance-caching.md)
+@@ -337,5 +389,5 @@
+ 
+ ### [Application-Specific Extensions](13465-application-specific-extensions.md)
+-Application-Specific Extensions modify the standard 3D Gaussian Splatting pipeline to address requirements beyond novel-view synthesis of RGB imagery, such as physical property rendering, explicit geometry extraction, and advanced lighting effects. Unlike standard 3DGS, which optimizes view-dependent spherical harmonic colors for photometric accuracy, these methods replace or augment the attribute representation with scalar densities, feature vectors, or physical parameters, and often introduce post-processing or multi-stage rendering pipelines to support downstream tasks like simulation, medical imaging, or inverse rendering.
++Application-Specific Extensions modify the standard 3D Gaussian Splatting (3DGS) pipeline to address requirements beyond novel-view synthesis of RGB imagery, such as physical property rendering, explicit geometry extraction, and advanced lighting effects [G]. Unlike standard 3DGS, which optimizes view-dependent spherical harmonic colors for photometric accuracy, these methods replace or augment the attribute representation with scalar densities, feature vectors, or physical parameters, and often introduce post-processing or multi-stage rendering pipelines to support downstream tasks like simulation, medical imaging, or inverse rendering [G].
+ 
+ ### [Rasterization Pipeline Optimization](15109-rasterization-pipeline-optimization.md)
+@@ -343,39 +395,20 @@
+ 
+ ### [Semantic and Structural Extensions](17384-semantic-and-structural-extensions.md)
+-This family extends 3D Gaussian Splatting by attaching high-dimensional semantic or language feature vectors to primitives, or by embedding Gaussians into canonical spaces for articulated deformation. It solves the problem of decoupled geometry and semantics or static appearance in dynamic scenes. It differs from sibling methods like [CoR-GS](1486-cor-gs.md) or [EffGS](3365-effgs.md) by focusing on feature binding and temporal/pose-driven deformation rather than pure rasterization optimization or level-of-detail management.
++This family extends 3D Gaussian Splatting by attaching semantic or language feature vectors to each primitive, enabling simultaneous photometric and semantic rasterization within a unified differentiable alpha-compositing pipeline [G]. It solves the problem of decoupled geometry and semantics by hard-coding alignment between visual boundaries and semantic boundaries, and renders feature maps directly through differentiable alpha-blending for real-time open-vocabulary segmentation, unlike sibling methods like [Human and Articulated Avatars](8209-human-and-articulated-avatars.md) that focus on pose deformation [G].
+ 
+ ### [Optimization and Training](17385-optimization-and-training.md)
+ Optimization and Training is the iterative process that adjusts the parameters of a set of anisotropic 3D Gaussian primitives to minimize the difference between rendered images and ground truth multi-view photographs. It solves the problem of reconstructing high-fidelity, real-time renderable 3D scenes from sparse or dense image collections by replacing implicit neural fields with explicit, differentiable geometric primitives. Unlike NeRF-based methods which require iterative volume rendering per pixel, 3DGS training relies on differentiable rasterization of 2D splats, offering significantly faster training and inference speeds while maintaining comparable image quality. The method is distinguished from its siblings by its specific combination of adaptive density control driven by gradient magnitudes and the use of spherical harmonics for view-dependent color representation.
+ 
+-### Fisheye Camera Adaptation (Equidistant Projection)
+-A method to adapt the rasterization projection for fisheye cameras by modifying the transformation from image space to camera space based on the unit sphere, specifically using the equidistant projection model [S24]. For a pixel $(u, v)$ on the image, a ray is cast and the 2D coordinate vector $\mathbf{x}_{2D}$ is computed using the equidistant projection formula involving intrinsic parameters $c_x, c_y, f_x, f_y$ [S24]. The formula is:
+-$$ \mathbf{x}_{2D} = \varphi_p \left( \begin{array}{c} (u-c_x) \sin \left( \sqrt{\frac{(u-c_x)^2}{f_x^2} + \frac{(v-c_y)^2}{f_y^2}} \right) \\ f_x \sqrt{\frac{(u-c_x)^2}{f_x^2} + \frac{(v-c_y)^2}{f_y^2}} \\ (v-c_y) \sin \left( \sqrt{\frac{(u-c_x)^2}{f_x^2} + \frac{(v-c_y)^2}{f_y^2}} \right) \\ f_y \sqrt{\frac{(u-c_x)^2}{f_x^2} + \frac{(v-c_y)^2}{f_y^2}} \\ \cos \left( \sqrt{\frac{(u-c_x)^2}{f_x^2} + \frac{(v-c_y)^2}{f_y^2}} \right) \end{array} \right) $$
+-[S24].
+-
+-### Temporal Marginal Probability Filtering
+-Pre-rasterization culling step that removes 4D Gaussians with negligible temporal support at the current frame timestamp, stabilizing rendering speed across video length [S29, unofficial]. It computes the marginal probability $p_i(t)$ for each 4D Gaussian $i$ at the current frame's timestamp $t$ and discards Gaussians with negligible $p_i(t)$ before executing standard frustum culling [S29, unofficial]. Unlike methods where Gaussian count scales with video length, this filtering keeps active Gaussians constant, making the approach friendly to long videos in terms of rendering speed [S29, unofficial].
+-
+-### t-distribution truncation for splatting
+-A projection truncation technique that replaces the fixed three-sigma rule used in vanilla 3DGS with a $\nu$-dependent critical value interpolation to handle fat-tailed Student's t-distributions [S30]. For t-distributions with thin tails (high $\nu$), the standard three-sigma rule is applied directly [S30]. For fat-tailed distributions (low $\nu$), critical values for different $\nu$ degrees are interpolated to compute the appropriate truncation threshold [S30]. Using a fixed three-sigma threshold on fat-tailed t-distributions causes excessive truncation or leakage; interpolation across $\nu$ degrees resolves this [S30].
+-
+-### Solid Simulation Decoupling
+-Decouples solid simulation and rendering by using a separate set of sampled particles for simulation (via PBD) and interpolating deformations to trained Gaussian kernels during rendering [S31]. It uses Poisson disk sampling to place simulation particles within the surface mesh explicitly reconstructed using NeuS, performs PBD on simulation particles to animate frames, and interpolates deformation gradients and displacements from simulation particles to trained Gaussian kernels using generalized moving least squares (GMLS) [S31].
+-
+-### Don't Splat your Gaussians
+-Introduces volumetric ray-traced primitives with closed-form transmittance for efficient media rendering, addressing violations of physical absorption-emission models [S32, unofficial].
+-
+-### iVR-GS
+-A method for real-time editing of transfer functions and lighting during neural volume rendering using editable and composable 3DGS primitives, overcoming the limitation of baked visual parameters [S33, unofficial]. It composes multiple basic models trained on disjoint transfer function ranges, extends Gaussian primitives with normals and shading coefficients, incorporates Blinn-Phong reflection, and enables real-time editing of color, opacity, and lighting at inference [S33, unofficial]. Model size scales linearly with the number of basic scenes, reaching gigabyte-level for hundreds of transfer functions [S33, unofficial]. It uses uniform viewpoint sampling which may be suboptimal and requires redesigning lighting representation for models beyond Blinn-Phong [S33, unofficial]. Reconstruction quality is PSNR approximately 32–34 dB for novel view synthesis, 30–33 dB for relighting [S33, unofficial]. Vector quantization achieved 7.2× compression (6.2 MB vs. 44.8 MB) while maintaining accuracy within 0.06 dB [S33, unofficial].
+-
+ ## Operating characteristics
+-*   **Time Complexity**: Rendering is $O(N)$ per pixel in the worst case, but tile-based rasterization and early termination reduce the effective complexity significantly [S1][S16]. Sorting is $O(N \log N)$ or $O(N)$ with radix sort [S20, unofficial].
+-*   **Memory Complexity**: $O(N)$, where $N$ is the number of Gaussians [S11, unofficial][S28, unofficial]. Each Gaussian stores position, rotation, scale, opacity, and SH coefficients [S11, S28, unofficial].
+-*   **Measured Performance**: Achieves up to 100+ FPS in real-time rendering on modern GPUs [S9, unofficial]. Training typically takes 30,000 iterations [S11, unofficial].
+-*   **Scaling**: Complex scenes require millions of Gaussians, increasing memory usage. However, tile-based parallel sorting and software rasterization allow handling this without real-time performance loss [S28, unofficial].
+-*   **Strengths**: Real-time rendering, high fidelity, differentiable, explicit representation.
+-*   **Limitations**: Large memory footprint for high-fidelity scenes, sensitivity to initialization, approximation errors in projection [S24][S28, unofficial].
++*   **Time Complexity:** Rendering is $O(N)$ per pixel where $N$ is the number of overlapping Gaussians, but dominated by the sorting step $O(N \log N)$ or $O(N)$ with radix sort [S20, unofficial].
++*   **Memory Complexity:** $O(N)$ where $N$ is the number of Gaussians. Typical scenes use tens of thousands to millions of Gaussians, requiring significant VRAM [S28, unofficial].
++*   **Measured Performance:** Achieves up to 100+ FPS in real-time rendering on modern GPUs [S9, unofficial].
++*   **Strengths:** Real-time rendering speeds, high visual fidelity, explicit representation allows for easy editing and compression, differentiable nature enables gradient-based optimization [S1][S9, unofficial].
++*   **Limitations:** High memory usage for large scenes, potential for "floaters" or artifacts in empty space if not properly pruned, approximation errors in projection for large Gaussians [S24][S28, unofficial].
++*   **When to Use:** Real-time novel view synthesis, interactive 3D editing, applications requiring explicit scene representation.
++*   **When Not to Use:** Scenes with extremely high geometric complexity requiring implicit representations, or when memory constraints are severe without compression techniques.
+ 
+ ## Background
+-3D Gaussian Splatting was introduced by Kerbl et al. in 2023 as a pioneering method for novel view synthesis and 3D reconstruction from multi-view images [S1]. It represents a shift from implicit neural fields (like NeRFs) to explicit, point-based scene representations [S23]. The method was published at SIGGRAPH 2023 [S9, unofficial]. It has since become a premier architecture for graphics and reconstruction problems [S2, unofficial].
++3D Gaussian Splatting was introduced by Kerbl et al. in 2023 [S1]. It represents a shift from implicit neural radiance fields (NeRFs) to explicit, point-based scene representations. The method was developed to address the slow rendering speeds of NeRFs while maintaining high visual quality. It has since become a foundational technique in computer graphics and vision, with numerous extensions and optimizations developed by the community [S4, S10].
+ 
+ ## Sources

@@ -1,0 +1,165 @@
+--- v003.md
++++ v004.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-SVRecon is a surface reconstruction method that generalizes SVRaster by parametrizing each voxel with Signed Distance Function (SDF) values at its corners, enabling implicit geometry regularization and the extraction of watertight meshes [S1, unofficial]. It addresses the limitation of SVRaster’s density-based representation, which lacks explicit geometric priors and suffers from depth bias, by introducing SDF-based continuity enforcement [S1, unofficial]. Unlike 3D Gaussian Splatting (3DGS) approaches that rely heavily on initial Structure-from-Motion (SfM) points, SVRecon leverages PI³ point-map priors aligned to ground-truth poses for initialization, producing sharper boundaries and smoother, hole-free surfaces [S1, unofficial].
++SVRecon is a surface reconstruction method that generalizes SVRaster by parametrizing each voxel with Signed Distance Function (SDF) values at its corners, enabling implicit geometry regularization and the extraction of watertight meshes [S1, unofficial]. It addresses the limitation of SVRaster’s density-based representation, which lacks explicit geometric priors and suffers from depth bias, by introducing SDF-based continuity enforcement [S1, unofficial]. Unlike 3D Gaussians, which have overlapping kernels providing natural spatial continuity, sparse voxels are spatially disjoint with sharp boundaries, making SDF smoothness nontrivial [S1, unofficial].
+ 
+ ## How it works
+@@ -11,14 +11,13 @@
+ 
+ **Data Structures:**
+-*   **Voxel:** Identified by index $v = \{i, j, k\}$ at Octree level $l$. Voxel size is $v_s = w_s \times 2^{-l}$ [S2, unofficial].
+-*   **SDF Values:** Each voxel stores SDF values at its eight corners. Let $d_{ijk}$ denote the SDF value at corner $(i,j,k)$ where $i,j,k \in \{0,1\}$ [S1, unofficial].
+-*   **Hierarchical Indices:** Parent–child and sibling relations are tracked via Morton codes and auxiliary fine-grid indices. Bitmask-based occupancy and neighbor search schemes are used for cross-voxel Laplacian smoothness [S2, unofficial].
++*   **Voxel:** Identified by index $v = \{i, j, k\}$ at Octree level $l$. Each voxel stores SDF values at its eight corners [S1, unofficial].
++*   **Hierarchical Indices:** Parent–child and sibling relations are tracked via auxiliary fine-grid indices. Bitmask-based occupancy and neighbor search schemes are used for cross-voxel smoothness [S2, unofficial].
+ 
+ **Steps:**
+ 
+-1.  **Initialization:** Initialize the sparse voxel grid using PI³ point-map priors aligned to ground-truth poses. Flip SDF signs to account for visual occlusion [S1, unofficial].
++1.  **Initialization:** Initialize the sparse voxel grid using PI³ point-map priors aligned to ground-truth poses to provide superior geometry priors and reduce ambiguity in early optimization [S1, unofficial].
+ 2.  **Trilinear Interpolation:** For a ray passing through a voxel, compute the SDF at the sample point using trilinear interpolation of the eight corner SDF values [S1, unofficial].
+-3.  **Alpha Blending:** SVRecon uses the NeuS Cumulative Distribution Function (CDF) to accumulate color and opacity along the ray [S1, unofficial].
+-4.  **Regularization:** Apply a combination of losses: parent–child continuity loss, Laplacian loss over fine grid cells, and local Eikonal terms enforcing $|\nabla \text{SDF}| = 1$ [S1, unofficial].
++3.  **Alpha Blending:** SVRecon uses the NeuS Cumulative Distribution Function (CDF) to accumulate color and opacity along the ray [S2, unofficial].
++4.  **Regularization:** Apply a combination of losses: parent–child continuity loss, sibling continuity loss, and local Eikonal terms enforcing $|\nabla \text{SDF}| = 1$ [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -27,9 +26,11 @@
+ import math
+ 
+-def svrecon_forward(voxel_segments, voxel_data, ray_origin, ray_direction, num_samples_per_voxel=16):
++def svrecon_forward(ray_origin, ray_direction, voxel_list, step_size):
+     """
+     Renders a ray using SVRecon's SDF-based trilinear interpolation and NeuS alpha blending.
+-    voxel_segments: list of objects with .t_min, .t_max, .voxel_idx
+-    voxel_data: dict mapping voxel_idx to {size, min_corner, sdf_corners (8 floats), color (3 floats)}
++    ray_origin: (x, y, z)
++    ray_direction: (dx, dy, dz)
++    voxel_list: list of dicts with keys 'min_corner', 'size', 'sdf_corners' (8 floats), 'color' (3 floats)
++    step_size: float, distance between samples
+     Returns: [R, G, B, A]
+     """
+@@ -38,59 +39,63 @@
+     transmittance = 1.0
+ 
+-    for seg in voxel_segments:
+-        t_start, t_end = seg.t_min, seg.t_max
+-        v_idx = seg.voxel_idx
+-        v_info = voxel_data[v_idx]
+-        v_size = v_info['size']
+-        v_min = v_info['min_corner']
+-        corners = v_info['sdf_corners']
+-        color = v_info['color']
++    t = 0.0
++    max_dist = 100.0  # Scene-dependent bound
+ 
+-        t_step = (t_end - t_start) / num_samples_per_voxel
+-        for i in range(num_samples_per_voxel):
+-            t_sample = t_start + (i + 0.5) * t_step
+-            point = ray_origin + ray_direction * t_sample
++    while t < max_dist:
++        point = ray_origin + ray_direction * t
++        hit_voxel = False
+ 
+-            u = max(0.0, min(1.0, (point[0] - v_min[0]) / v_size))
+-            v = max(0.0, min(1.0, (point[1] - v_min[1]) / v_size))
+-            w = max(0.0, min(1.0, (point[2] - v_min[2]) / v_size))
++        for vox in voxel_list:
++            min_c = vox['min_corner']
++            size = vox['size']
++            corners = vox['sdf_corners']
++            color = vox['color']
+ 
+-            sdf_val = trilinear_interpolate(corners, u, v, w)
++            # Check if point is inside voxel bounds
++            if (min_c[0] <= point[0] < min_c[0] + size and
++                min_c[1] <= point[1] < min_c[1] + size and
++                min_c[2] <= point[2] < min_c[2] + size):
++                
++                # Local coordinates
++                u = (point[0] - min_c[0]) / size
++                v_coord = (point[1] - min_c[1]) / size
++                w = (point[2] - min_c[2]) / size
+ 
+-            # Density approximation from NeuS volume rendering [G]
+-            scale = 10.0
+-            sigma = max(0.0, -sdf_val) * scale
++                # Trilinear interpolation of SDF
++                c000, c100, c010, c110, c001, c101, c011, c111 = corners
++                sdf_val = ((1-u)*(1-v_coord)*(1-w)*c000 + u*(1-v_coord)*(1-w)*c100 +
++                           (1-u)*v_coord*(1-w)*c010 + u*v_coord*(1-w)*c110 +
++                           (1-u)*(1-v_coord)*w*c001 + u*(1-v_coord)*w*c101 +
++                           (1-u)*v_coord*w*c011 + u*v_coord*w*c111)
+ 
+-            alpha = 1.0 - math.exp(-sigma * t_step)
++                # NeuS volume rendering density
++                scale = 10.0
++                sigma = max(0.0, -sdf_val) * scale
++                alpha = 1.0 - math.exp(-sigma * step_size)
+ 
+-            weight = transmittance * alpha
+-            accumulated_color[0] += weight * color[0]
+-            accumulated_color[1] += weight * color[1]
+-            accumulated_color[2] += weight * color[2]
+-            accumulated_alpha += weight
+-            transmittance *= (1.0 - alpha)
++                weight = transmittance * alpha
++                accumulated_color[0] += weight * color[0]
++                accumulated_color[1] += weight * color[1]
++                accumulated_color[2] += weight * color[2]
++                accumulated_alpha += weight
++                transmittance *= (1.0 - alpha)
+ 
+-            if transmittance < 1e-5:
++                hit_voxel = True
+                 break
+ 
++        if transmittance < 1e-5:
++            break
++        t += step_size
++
+     return accumulated_color + [accumulated_alpha]
+-
+-def trilinear_interpolate(corners, u, v, w):
+-    """Interpolates 8 corner SDF values at local coordinates (u,v,w)."""
+-    c000, c100, c010, c110, c001, c101, c011, c111 = corners
+-    return ((1-u)*(1-v)*(1-w)*c000 + u*(1-v)*(1-w)*c100 +
+-            (1-u)*v*(1-w)*c010 + u*v*(1-w)*c110 +
+-            (1-u)*(1-v)*w*c001 + u*(1-v)*w*c101 +
+-            (1-u)*v*w*c011 + u*v*w*c111)
+ ```
+ 
+ **Parameters:**
+-*   **Octree Level ($l$):** Determines voxel size $v_s = w_s \times 2^{-l}$ [S2, unofficial].
+-*   **Regularization Weights:** Not given in the sources [S1, unofficial].
++*   **Octree Level ($l$):** Determines voxel size and center [S3].
++*   **Regularization Weights:** Not given in the sources.
+ 
+ **Edge Cases and Pitfalls:**
+-*   **SDF Sign Flipping:** SDF signs must be flipped to account for visual occlusion during initialization [S1, unofficial].
+ *   **Continuity Enforcement:** Due to spatially-disjoint voxels, explicit cross-voxel continuity enforcement is required to avoid artifacts [S1, unofficial].
+-*   **Depth Quantile Pruning:** Depends on robust view coverage; pathological voids or highly non-uniform depth distributions may impact bin estimation [S1, unofficial].
++*   **Resolution-Memory Trade-off:** Disjoint voxel design necessitates explicit continuity losses; trade-offs become pronounced at deep LoDs [S2, unofficial].
+ 
+ ## Subtopics
+@@ -107,5 +112,5 @@
+ ## Operating characteristics
+ **Time and Memory Complexity:**
+-*   SVRaster achieves over 10× speedup compared to uniform-grid ray casting and neural-free voxel methods [S1, unofficial].
++*   SVRaster achieves over 10× speedup compared to uniform-grid ray casting and neural-free voxel methods [S2, unofficial].
+ *   On MipNeRF-360, SVRaster yields [redacted] FPS (versus [redacted] for instant-NGP-style) and PSNR ≈ 27 dB after 12 minutes of training [S2, unofficial].
+ *   LiteVoxel matches SVRaster’s perceptual quality at 40–60% of peak VRAM, with less than 1% loss in PSNR, SSIM, or LPIPS [S2, unofficial].
+@@ -127,8 +132,8 @@
+ **When Not to Use:**
+ *   When only density-based rendering is needed (SVRaster may be simpler) [G].
+-*   In scenes with pathological voids or highly non-uniform depth distributions, where depth-quantile pruning may fail [S1, unofficial].
++*   In scenes with pathological voids or highly non-uniform depth distributions, where depth-quantile pruning may fail [S2, unofficial].
+ 
+ ## Background
+-SVRecon was introduced as a generalization of SVRaster to surface reconstruction by parametrizing each voxel with SDF values at its corners [S1, unofficial]. It builds on the sparse voxel rasterization framework, which was proposed to efficiently refine scenes via level of details [S2, unofficial]. The method leverages hierarchical data structures (Morton codes, auxiliary fine-grid indices) to manage parent–child and sibling relations, enabling efficient neighbor searches for regularization [S1, unofficial]. It is compatible with grid-based algorithms such as Volume Fusion, Voxel Pooling, Marching Cubes, and classic sparse-convolution toolchains (fVDB, sparse-convnet) [S1, unofficial].
++SVRecon was introduced as a generalization of SVRaster to surface reconstruction by parametrizing each voxel with SDF values at its corners [S1, unofficial]. It builds on the sparse voxel rasterization framework, which was proposed to efficiently refine scenes via level of details [S2, unofficial]. The method leverages hierarchical data structures to manage parent–child and sibling relations, enabling efficient neighbor searches for regularization [S2, unofficial]. It is compatible with grid-based algorithms such as Volume Fusion, Voxel Pooling, Marching Cubes, and classic sparse-convolution toolchains (fVDB, sparse-convnet) [S2, unofficial].
+ 
+ ## Sources

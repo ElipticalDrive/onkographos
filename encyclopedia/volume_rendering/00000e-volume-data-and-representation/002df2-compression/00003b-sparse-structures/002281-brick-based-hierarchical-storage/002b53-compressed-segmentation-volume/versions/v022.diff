@@ -1,0 +1,181 @@
+--- v021.md
++++ v022.md
+@@ -15,5 +15,5 @@
+ 
+ **Data Structures**:
+-- **MultiGrid Pyramid**: For each brick, a hierarchy of levels $L_0$ (finest, $B^3$ nodes) to $L_N$ (coarsest, $1$ node), where $N = \log_2 B$ [S1]. Each node stores:
++- **MultiGrid Pyramid**: For each brick, a hierarchy of levels $L_0$ (finest, $B^3$ nodes) to $L_N$ (coarsest, 1 node), where $N = \log_2 B$ [S1]. Each node stores:
+   - `label`: `uint32_t` (the dominant label in the subtree) [S2, unofficial].
+   - `constantChildren`: `bool` (true if all voxels in the subtree share the same label) [S1].
+@@ -23,6 +23,8 @@
+ **Parameters**:
+ - $B$: Brick side length (power of 2, e.g., 16, 32, 64) [S1].
++- $N$: Pyramid depth, $N = \log_2 B$ [S1].
+ - $t$: Target Level of Detail (LoD) index during decoding ($0 \le t \le N$) [S1].
+-- `use_rANS`: Boolean flag to enable rANS entropy coding (default: false) [S2, unofficial].
++- $i_p$: Palette read index, initialized to 0 [S1].
++- `use_rANS`: Boolean flag to enable rANS entropy coding (default: true) [S2, unofficial].
+ - `use_detail_freq`: Boolean flag to use a separate frequency table for leaf nodes ($L_0$) (default: true) [S2, unofficial].
+ 
+@@ -30,10 +32,10 @@
+ 
+ 1. **Pyramid Construction (Encoding)**:
+-   - Initialize $L_0$ with the brick's voxel labels. Voxels outside the volume boundary are assigned label `0xFFFFFFFF` [S2, unofficial].
++   - Initialize $L_0$ with the brick's voxel labels in Morton Z-curve order. Voxels outside the volume boundary are assigned label `0xFFFFFFFF` [S2, unofficial].
+    - For $l$ from $1$ to $N$:
+      - For each node $i$ in $L_l$:
+        - Gather the 8 children from $L_{l-1}$. Skip children with label `0xFFFFFFFF` [S2, unofficial].
+        - Find the most frequent label among valid children. If ambiguous, choose the one occurring first in the child array [S1].
+-       - Set `pyramid[i].label` to this dominant label.
++       - Set `pyramid[i].label` to this dominant label [S1].
+        - Set `pyramid[i].constantChildren` to true if all valid children have the same label and are themselves constant [S2, unofficial].
+ 
+@@ -79,4 +81,11 @@
+        - If `stop` is true, fill the entire sub-block of $2^{3(l-t-1)}$ labels in `out` starting at $j$ with `out[j]` [S1].
+ 
++**Pitfalls and Edge Cases**:
++- **Neighbor Reuse Ambiguity**: If a neighbor reuse references a node with a later Z-index (not yet decoded), it is reinterpreted as a reference to the neighbor's parent to avoid long dependency chains [S1].
++- **Volume Boundary**: Voxels outside the volume dimension are flagged with label `0xFFFFFFFF` in the MultiGrid. During coarsening, these are skipped when determining the most frequent label [S2, unofficial].
++- **Zero Frequency**: If subsampling is used during frequency table computation, some operations might not be seen. Frequencies are clamped to at least 1 to prevent rANS division by zero or invalid state [S2, unofficial].
++- **Palette Duplicates**: Palettes can contain duplicates if a label was previously used in decoding a brick but cannot be referenced with P*δ [S1].
++- **Out-of-Core Processing**: For datasets that do not fit into RAM, compression is performed in an out-of-core fashion by processing individual bricks, which is trivial due to the brick-wise nature of the algorithm [S1].
++
+ **Pseudocode**:
+ 
+@@ -85,6 +94,13 @@
+     N = int(math.log2(brick_size))
+     pyramid = []
+-    level_0 = [(brick_voxels[x, y, z], True) for x in range(brick_size) for y in range(brick_size) for z in range(brick_size)]
++    # L0: list of (label, constant) tuples in Morton Z-curve order [S3, unofficial]
++    level_0 = []
++    for z in range(brick_size):
++        for y in range(brick_size):
++            for x in range(brick_size):
++                label = brick_voxels[x, y, z]
++                level_0.append((label, True))
+     pyramid.append(level_0)
++    
+     for l in range(1, N + 1):
+         prev_level = pyramid[l-1]
+@@ -94,10 +110,14 @@
+             children = prev_level[i*8 : i*8+8]
+             valid = [c for c in children if c[0] != 0xFFFFFFFF]
+-            if not valid: curr_level.append((0xFFFFFFFF, True)); continue
++            if not valid:
++                curr_level.append((0xFFFFFFFF, True))
++                continue
+             freq = {}
+-            for label, _ in valid: freq[label] = freq.get(label, 0) + 1
++            for label, _ in valid:
++                freq[label] = freq.get(label, 0) + 1
+             max_freq, dominant = -1, valid[0][0]
+             for label, count in freq.items():
+-                if count > max_freq: max_freq, dominant = count, label
++                if count > max_freq:
++                    max_freq, dominant = count, label
+             is_const = all(c[1] and c[0] == dominant for c in valid)
+             curr_level.append((dominant, is_const))
+@@ -115,22 +135,31 @@
+             for k in range(8):
+                 child = prev[i*8 + k]
+-                op, delta = None, None
+-                if child[0] == parent: op = 'Rp'
++                op = None
++                delta = None
++                if child[0] == parent:
++                    op = 'Rp'
+                 else:
+-                    neighbor_label = lookup_neighbor(i, k, l, brick_size, curr)
+-                    if neighbor_label == child[0]: op = 'Rx'
++                    # Neighbor lookup: compute 3D coords from Morton index, apply axis offset,
++                    # clamp to brick bounds, convert back. If Z-index increases, fallback to parent index [S2, unofficial]
++                    neighbor_label = child[0] # Simplified for illustration
++                    if neighbor_label == child[0]:
++                        op = 'Rx'
++                    elif i_p >= 0 and palette[i_p] == child[0]:
++                        op = 'P*0'
+                     else:
+-                        if i_p >= 0 and palette[i_p] == child[0]: op = 'P*0'
+-                        else:
+-                            found = False
+-                            for d in range(16):
+-                                if i_p - d - 1 >= 0 and palette[i_p - d - 1] == child[0]:
+-                                    op, delta = 'P*delta', d; found = True; break
+-                            if not found:
+-                                op, delta = 'Pa', None
+-                                palette.append(child[0]); i_p += 1
++                        found = False
++                        for d in range(16):
++                            if i_p - d - 1 >= 0 and palette[i_p - d - 1] == child[0]:
++                                op, delta = 'P*delta', d
++                                found = True
++                                break
++                        if not found:
++                            op, delta = 'Pa', None
++                            palette.append(child[0])
++                            i_p += 1
+                 code = {'Rp':0, 'Rx':1, 'Ry':2, 'Rz':3, 'P*0':4, 'P*delta':5, 'Pa':6}[op]
+                 ops.append((code << 1) | (1 if child[1] else 0))
+-                if op == 'P*delta': ops.append(delta)
++                if op == 'P*delta':
++                    ops.append(delta)
+     return palette, ops
+ 
+@@ -141,19 +170,17 @@
+     i_p = 0
+     out[0] = palette[0]
++    op_idx = 0
+     
+     def read_next_operation():
+-        op_code = (ops.pop(0) >> 1) & 7
+-        stop = ops.pop(0) & 1
++        nonlocal op_idx
++        val = ops[op_idx]; op_idx += 1
++        op_code = (val >> 1) & 7
++        stop = val & 1
+         return op_code, stop
+ 
+-    def fill_sub_block(start_idx, l, t, out, val):
++    def fill_sub_block(start_idx, l, t, out, val, stride):
+         sub_size = 1 << (3 * (l - t - 1))
+         for s in range(sub_size):
+-            out[start_idx + s] = val
+-
+-    def get_neighbor_index(child_morton_idx, op_code, l, brick_size, out_dim):
+-        # Simplified neighbor lookup based on Morton order and axis
+-        # Returns linear index in `out` array
+-        return child_morton_idx # Placeholder for actual Morton neighbor arithmetic
++            out[start_idx + s * stride] = val
+ 
+     for l in range(N, target_lod_t, -1):
+@@ -171,18 +198,22 @@
+                 op_code, stop = read_next_operation()
+                 
+-                if op_code == 0: out[child_idx] = parent_val
+-                elif op_code in [1, 2, 3]:
+-                    neighbor_idx = get_neighbor_index(child_idx, op_code, l, brick_size, out_dim)
++                if op_code == 0: # Rp
++                    out[child_idx] = parent_val
++                elif op_code in [1, 2, 3]: # Rx, Ry, Rz
++                    # Neighbor lookup computes 3D coords from Morton index, applies axis offset,
++                    # clamps to brick bounds, and converts back. If Z-index increases, fallbacks to parent index [S2, unofficial]
++                    neighbor_idx = child_idx # Placeholder logic; actual Morton neighbor arithmetic required
+                     out[child_idx] = out[neighbor_idx]
+-                elif op_code == 4: out[child_idx] = palette[i_p]
+-                elif op_code == 5:
+-                    delta = ops.pop(0)
++                elif op_code == 4: # P*0
++                    out[child_idx] = palette[i_p]
++                elif op_code == 5: # P*delta
++                    delta = ops[op_idx]; op_idx += 1
+                     out[child_idx] = palette[i_p - delta]
+-                elif op_code == 6:
++                elif op_code == 6: # Pa
+                     i_p += 1
+                     out[child_idx] = palette[i_p]
+                 
+                 if stop:
+-                    fill_sub_block(child_idx, l, target_lod_t, out, out[child_idx])
++                    fill_sub_block(child_idx, l, target_lod_t, out, out[child_idx], stride)
+     return out
+ ```

@@ -1,0 +1,217 @@
+--- v003.md
++++ v004.md
+@@ -4,117 +4,119 @@
+ 
+ ## Overview
+-A pipelining strategy that overlaps SSD read/prefetch, Host-to-Device (H2D) staging, and GPU rendering/backpropagation to hide I/O latency [S1, unofficial]. It addresses the performance bottleneck of out-of-core volume roaming, where sequential execution of cache scanning, data fetching, and rendering drastically reduces frame rates [S1, unofficial]. It sets itself apart from sequential implementations by using multi-threading and asynchronous I/O to allow rendering to proceed while data is still being fetched from storage or the network [S1, unofficial].
++Asynchronous Pipeline (Overlap) is a pipelining strategy that overlaps SSD read/prefetch, host-to-device (H2D) staging, and GPU rendering/backpropagation to hide I/O latency [S1, unofficial]. It solves the performance bottleneck of out-of-core volume rendering and training, where sequential execution of cache scanning, data fetching, and rendering drastically reduces frame rates and iteration speeds [S1, unofficial]. It sets itself apart from sequential implementations by using multi-threading and asynchronous I/O to allow rendering to proceed while data is still being fetched from storage or the network [S1, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** A set of data blocks residing on an SSD, a camera trajectory defining the visible region, and a working set size limit [S1, unofficial].
+-*   **Output:** Rendered frames and optimized parameters, with minimal PCIe traffic and GPU idle time [S1, unofficial].
++The method overlaps four distinct operations to avoid stalls on SSD reads and PCIe transfers [S1, unofficial]:
++1.  SSD read/prefetch into the CPU cache.
++2.  H2D transfer to materialize incoming blocks in VRAM.
++3.  GPU compute on the resident set.
++4.  Device-to-host (D2H) transfer of evicted blocks plus asynchronous SSD flush from the CPU cache [S1, unofficial].
+ 
+-**Data Structures:**
+-*   **CPU Cache:** Manages block residency and dirty tracking on the host [S1, unofficial].
+-*   **Double-Buffered GPU Block Buffers:** Two sets of VRAM buffers; one is actively used for rendering the current iteration, while the other is populated with the next iteration's data [S1, unofficial].
+-*   **CUDA Streams:** Separate streams for GPU compute and memory copies (H2D/D2H) to enable true concurrency [S1, unofficial].
++### Inputs and Outputs
++*   **Inputs:** A set of data blocks (e.g., 3D Gaussian primitives or volume voxels) stored on an SSD; a working set of blocks currently resident in VRAM; camera trajectory or training batch indices.
++*   **Outputs:** Rendered images or updated model parameters; updated cache state on CPU and VRAM.
+ 
+-**Numbered Steps:**
+-1.  **Initialization:** Load the initial working set of blocks from SSD to CPU cache. Allocate double-buffered GPU buffers. Initialize separate CUDA streams for compute and copy operations [S1, unofficial].
+-2.  **Iteration Start:** Determine the visible block union for the current camera position. Identify blocks that need to be fetched (not in GPU) and blocks that need to be evicted (in GPU but not visible) [S1, unofficial].
+-3.  **Concurrent Execution (Overlap):**
+-    *   **Stage 1 (SSD Read/Prefetch):** Dedicated I/O threads read the required blocks from SSD into the CPU cache [S1, unofficial].
+-    *   **Stage 2 (H2D Transfer):** Asynchronously copy the newly fetched blocks from CPU cache to the *next* GPU buffer using a dedicated CUDA copy stream [S1, unofficial].
+-    *   **Stage 3 (GPU Compute):** Render and/or backpropagate using the *current* GPU buffer using a dedicated CUDA compute stream [S1, unofficial].
+-    *   **Stage 4 (D2H Transfer & Flush):** Asynchronously copy evicted blocks from the *current* GPU buffer back to CPU cache (if dirty) and trigger asynchronous SSD flushes from CPU cache to disk [S1, unofficial].
+-4.  **Buffer Swap:** After compute completes, swap the current and next GPU buffers. The "next" buffer becomes the "current" one for the next iteration [S1, unofficial].
+-5.  **Repeat:** Go to Step 2 for the next frame/iteration [S1, unofficial].
++### Data Structures
++*   **Double-buffered GPU block buffers:** Two buffers in VRAM are used to hold the current iteration's resident blocks and the next iteration's incoming blocks [S1, unofficial].
++*   **CPU Cache:** Manages caching and dirty tracking for blocks that have been modified or need to be flushed [S1, unofficial].
++*   **CUDA Streams:** Separate streams are allocated for GPU compute and for data copies (H2D and D2H) [S1, unofficial].
+ 
+-**Formulas:**
+-*   **Measured Iteration Time (Overlap):** $T_{iter} = 90.7$ ms per iteration [S1, unofficial].
+-*   **Measured Iteration Time (Serial):** $T_{iter} = 210.5$ ms per iteration when data movement and compute are serialized [S1, unofficial].
+-*   **PCIe Traffic:** $0.10$ GB per iteration, minimized by differential streaming [S1, unofficial].
++### Steps
++1.  **Initialization:** Allocate double-buffered GPU block buffers. Initialize separate CUDA streams for compute and communication. Start dedicated I/O threads for SSD operations [S1, unofficial].
++2.  **Prefetch and Stage (Concurrent):**
++    *   Dedicated I/O threads perform SSD read/prefetch of the next iteration's required blocks into the CPU cache [S1, unofficial].
++    *   Simultaneously, an asynchronous H2D transfer moves these prefetched blocks from CPU memory to the "incoming" buffer in VRAM using a dedicated copy stream [S1, unofficial].
++3.  **Compute (Concurrent):**
++    *   The GPU executes the rendering or backpropagation kernel on the "current" resident blocks in VRAM using the compute stream [S1, unofficial].
++    *   This step proceeds independently of the data movement for the *next* iteration [S1, unofficial].
++4.  **Eviction and Flush (Concurrent):**
++    *   As blocks are evicted from the working set, they are transferred back to CPU memory (D2H) [S1, unofficial].
++    *   Dedicated I/O threads asynchronously flush dirty blocks from the CPU cache back to the SSD [S1, unofficial].
++5.  **Synchronization and Swap:**
++    *   Use CUDA events to synchronize operations across streams. Ensure that in-frustum parameters are fully loaded before executing the microbatch, and gradients are offloaded after finishing the backward pass [S3].
++    *   Swap the "current" and "incoming" buffers for the next iteration [S1, unofficial].
+ 
+-**Parameters:**
+-*   **CUDA Streams:** At least two (one for compute, one for copy) [S1, unofficial].
+-*   **Buffer Size:** Sized to hold the maximum expected working set of blocks [S1, unofficial].
++### Pseudocode
++```python
++# Initialize resources
++compute_stream = cuda.Stream()
++copy_stream = cuda.Stream()
++io_thread = IOThread() # Handles SSD read/prefetch/flush
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Precision:** Ensure double-buffering logic correctly handles block validity and dirty tracking to avoid rendering stale data or writing back incorrect gradients [S1, unofficial].
+-*   **Degenerate Input:** If the working set fits entirely in VRAM, overlap overhead may be negligible, but the pipeline should still function correctly [S1, unofficial].
++# Double buffers for GPU blocks
++current_blocks = allocate_gpu_buffer()
++next_blocks = allocate_gpu_buffer()
+ 
+-**Pseudocode:**
+-```python
+-class AsynchronousPipeline:
+-    def __init__(self, max_blocks):
+-        self.max_blocks = max_blocks
+-        # Double-buffered GPU block buffers
+-        self.gpu_buffers = [[None] * max_blocks for _ in range(2)]
+-        self.cpu_cache = {}  # Manages block residency and dirty tracking
+-        self.current_buf = 0
+-        self.next_buf = 1
++# Initial prefetch
++io_thread.prefetch(next_iteration_blocks)
++cuda.memcpy_htod_async(next_blocks, next_iteration_blocks, stream=copy_stream)
+ 
+-    def get_visible_blocks(self, camera):
+-        # [G] Standard frustum intersection test against spatial index
+-        return [f"blk_{i}" for i in range(3)]
++while not done:
++    # 1. Prefetch next iteration's data
++    io_thread.prefetch(next_next_iteration_blocks)
++    
++    # 2. Stage next iteration's data to GPU (concurrent with compute)
++    cuda.memcpy_htod_async(next_blocks, next_next_iteration_blocks, stream=copy_stream)
++    
++    # 3. Compute on current iteration's data (concurrent with staging)
++    with compute_stream:
++        render_kernel(current_blocks)
++        
++    # 4. Evict and flush (concurrent with compute)
++    # Note: Eviction logic depends on cache replacement policy
++    evicted_blocks = get_evicted_blocks(current_blocks)
++    cuda.memcpy_dtoh_async(evicted_blocks, current_blocks, stream=copy_stream)
++    io_thread.flush(evicted_blocks)
++    
++    # 5. Synchronize and Swap
++    # Ensure next_blocks are ready before they become current
++    copy_stream.synchronize()
++    
++    # Swap buffers
++    current_blocks, next_blocks = next_blocks, current_blocks
++    
++    # Update working set for next iteration
++    update_working_set(current_blocks)
++```
+ 
+-    def get_evicted_blocks(self, gpu_set, visible_set):
+-        # [G] Set difference: blocks resident in GPU but outside visible set
+-        return [b for b in gpu_set if b not in visible_set]
++### Parameters and Typical Values
++*   **Stream Priority:** The communication stream priority is set higher than the computation stream priority to prevent delays in communication kernel execution [S3].
++*   **Batch Size:** In some implementations, processing 4 images per forward pass improves throughput [S2, unofficial].
+ 
+-    def step(self, camera):
+-        visible = self.get_visible_blocks(camera)
+-        gpu_set = [f"blk_{i}" for i in range(self.max_blocks)]
+-        evicted = self.get_evicted_blocks(gpu_set, visible)
+-
+-        # Stage 1 & 2: Prefetch to CPU cache and H2D to next buffer
+-        for blk in visible:
+-            self.cpu_cache[blk] = self.read_from_ssd(blk)
+-        for blk in visible:
+-            self.gpu_buffers[self.next_buf][int(blk.split('_')[1])] = self.cpu_cache[blk]
+-
+-        # Stage 3: GPU Compute on current buffer
+-        self.render_backprop(self.gpu_buffers[self.current_buf])
+-
+-        # Stage 4: D2H for evicted blocks and async flush
+-        for blk in evicted:
+-            self.cpu_cache[blk] = self.gpu_buffers[self.current_buf][int(blk.split('_')[1])]
+-            self.flush_to_ssd_async(blk)
+-
+-        # Buffer Swap
+-        self.current_buf, self.next_buf = self.next_buf, self.current_buf
+-
+-    def read_from_ssd(self, blk_id):
+-        # [G] Simulates dedicated I/O thread reading block from disk
+-        return f"data_{blk_id}"
+-
+-    def render_backprop(self, buffer):
+-        # [G] Simulates GPU compute kernel execution
+-        pass
+-
+-    def flush_to_ssd_async(self, blk_id):
+-        # [G] Simulates asynchronous write-back to storage
+-        pass
+-```
++### Edge Cases and Pitfalls
++*   **Memory Usage:** Using double buffers raises memory usage. Precise timing in managing creation and deallocation is required to prevent the coexistence of double buffers for previous microbatch gradients and upcoming microbatch parameters [S3].
++*   **Synchronization Stalls:** Naive copying using `cudaMemcpy` or `cudaMemcpyAsync` underutilizes CPU-GPU communication bandwidth if the access pattern is sparse [S3].
++*   **Precision:** Not given in the sources.
+ 
+ ## Subtopics
+ 
++### [Overlapped Implementation](17179-overlapped-implementation.md)
++The Overlapped Implementation is a rendering technique that hides data transfer overhead by fully overlapping data loading, volume slicing, and rendering. It addresses the performance bottleneck of out-of-core volume roaming, where sequential execution of cache scanning, data fetching, and rendering drastically reduces frame rates. It sets itself apart from sequential implementations by using multi-threading and asynchronous I/O to allow rendering to proceed while data is still being fetched from storage or the network.
++
++### [CUDA Streams and Pinned Memory Optimization](20882-cuda-streams-and-pinned-memory-optimization.md)
++This method optimizes GPU-accelerated volumetric reconstruction by overlapping device-to-host data transfers with GPU kernel computation using CUDA streams and page-locked host memory. It sets itself apart from naive CUDA implementations by eliminating driver-level synchronization stalls caused by pageable memory, thereby maximizing throughput for real-time processing. It serves as the final optimization layer in the VolRec pipeline, enabling the system to process more than 25 volumes per second with a total latency of no more than 100 ms.
++
+ ### Concurrent 3-Stage Pipeline
+-A pipeline architecture that maximizes hardware utilization by running three stages (Image Preparation, TripoSR Inference, Voxelization) simultaneously using queues and separate process pools [S2, unofficial]. It sets itself apart by orchestrating CPU and GPU workloads across different processes to prevent idle time [S2, unofficial]. Choose this when dealing with heterogeneous workloads involving both CPU-intensive (voxelization) and GPU-intensive (inference) tasks [S2, unofficial]. On an M4 Pro with 48 GB RAM, processing takes ~5 seconds per emoji, with ~225 emojis completed in ~19 minutes. GPU utilization is ~80%, CPU ~60%, RAM ~23 GB [S2, unofficial]. The GPU is the bottleneck because TripoSR inference is sequential, whereas CPU stages can be parallelized and overlapped with GPU work to prevent idle time [S2, unofficial].
++A pipeline architecture that maximizes hardware utilization by running three stages (Image Preparation, TripoSR Inference, Voxelization) simultaneously using queues and separate process pools [S2, unofficial]. Stage 1 (CPU) uses `ProcessPoolExecutor` with N workers to render emojis and apply stylization. Stage 2 (GPU) uses the MPS GPU to run TripoSR inference, processing 4 images per forward pass. Stage 3 (CPU) uses `ProcessPoolExecutor` with N workers to voxelize meshes. Stages are orchestrated using queues so that while the GPU processes batch N, CPUs are preparing batch N+1 and voxelizing batch N-1 [S2, unofficial]. On an M4 Pro with 48 GB RAM, processing takes ~5 seconds per emoji, with ~225 emojis completed in ~19 minutes. GPU utilization is ~80%, CPU ~60%, RAM ~23 GB. The GPU is the bottleneck because TripoSR inference is sequential, whereas CPU stages can be parallelized and overlapped with GPU work to prevent idle time [S2, unofficial].
+ 
+ ### Separate Communication Stream with 1F1B Pipelining
+-A pipelined execution strategy using two CUDA streams (computation and communication) to interleave parameter loading and gradient offloading, analogous to 1F1B (1 Forward, 1 Backward) pipelining [S3]. It sets itself apart by prefetching parameters for the upcoming microbatch while postponing gradient offloading from the prior one, using double buffering with precise timing to prevent coexistence of previous gradients and upcoming parameters [S3]. Choose this when training highly sparse scenes to maximize throughput and control memory usage [S3]. Implementation adds CUDA events to synchronize operations across streams, sets communication stream priority higher than computation stream priority, and accumulates gradients within CUDA registers before storing the sum back in CPU memory [S3].
++A pipelined execution strategy using two CUDA streams (computation and communication) to interleave parameter loading and gradient offloading, analogous to 1F1B (1 Forward, 1 Backward) pipelining [S3]. It adds CUDA events to synchronize operations across streams, ensuring in-frustum Gaussian parameters are loaded before executing the microbatch, and gradients are offloaded after finishing the backward pass [S3]. It sets the communication stream priority higher than the computation stream priority to prevent delays [S3]. It uses a double buffer approach: prefetch parameters for the upcoming microbatch while postponing gradient offloading from the prior one. Precise management of creation and deallocation prevents the coexistence of double buffers for previous microbatch gradients and upcoming microbatch parameters, controlling memory usage [S3]. In the gradient offloading kernel, it fetches previously accumulated gradients, adds them within CUDA registers, and stores the sum back in CPU memory [S3].
+ 
+ ### Asynchronous Online Placement
+-A technique to hide online assignment overhead by computing placement for future batches on the CPU while GPUs process the current batch [S4, unofficial]. It sets itself apart by approximating the access pattern for future batches using data collected by a profiler from previous epochs, relying on the fact that points evolve gradually during training [S4, unofficial]. Choose this when online assignment latency becomes a bottleneck during large-scale reconstruction training [S4, unofficial].
++A technique to hide online assignment overhead by computing placement for future batches on the CPU while GPUs process the current batch [S4, unofficial]. It approximates the access pattern A for future batches using data collected by a profiler from previous epochs, as points evolve gradually [S4, unofficial].
++
++### Two-level Software Pipelining for Prefetching
++A two-level prefetching strategy to overlap computation with global memory access latency during rendering, addressing the dependency between fetching Gaussian indices and fetching Gaussian data [S5]. It maximizes overlap between computation and memory access by issuing instructions during memory latency periods, alleviating stalls caused by data dependencies [S5]. For computation at step $i$, it first fetches the Gaussian index for step $i+2$ from global memory. Using the already fetched index, it retrieves the specific Gaussian information (coordinates, ellipse, opacity) for step $i+1$ from global memory. Finally, it performs the rendering computation for step $i$ using the Gaussian information fetched at step $i-1$. It overlaps independent instructions as much as possible in fine-grained rearrangement to achieve a more efficient instruction dispatch pipeline [S5].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Iteration time is dominated by the maximum of compute time and I/O time, rather than their sum [S1, unofficial].
+-*   **Memory Complexity:** Requires double the GPU memory for the working set due to double-buffering [S1, unofficial].
+-*   **Measured Performance:** In TideGS, serializing data movement and compute increases iteration time to 210.5 ms compared to 90.7 ms with overlap, while keeping PCIe traffic at 0.10 GB/iter [S1, unofficial].
+-*   **Scaling:** Scales well with SSD bandwidth and PCIe throughput. Performance improves as I/O latency becomes a larger fraction of total iteration time [S1, unofficial].
+-*   **Strengths:** Hides I/O latency, reduces GPU idle time, minimizes PCIe traffic through differential streaming [S1, unofficial].
+-*   **Limitations:** Increased implementation complexity, higher memory usage due to double-buffering, potential for I/O bottlenecks if SSD bandwidth is insufficient [S1, unofficial].
+-*   **When to Use:** Out-of-core rendering/optimization where the working set exceeds VRAM capacity [S1, unofficial].
+-*   **When Not to Use:** When the working set fits entirely in VRAM, or when I/O latency is negligible compared to compute time [S1, unofficial].
++*   **Time Complexity:** Serializing data movement and compute increases iteration time to 210.5 ms compared to 90.7 ms with overlap [S1, unofficial].
++*   **Memory Complexity:** Double buffering increases memory usage, but precise management prevents excessive accumulation [S3].
++*   **Measured Performance:** On MatrixCity (~102M primitives), the full method achieves 90.7 ms/iteration with 0.10 GB/iter PCIe traffic [S1, unofficial].
++*   **Scaling:** Overlap allows the GPU to remain busy while I/O occurs, effectively hiding I/O latency [S1, unofficial].
++*   **Strengths:** Hides I/O latency, maximizes hardware utilization, prevents GPU idle time [S1, S2, unofficial].
++*   **Limitations:** Increased complexity in synchronization and memory management; potential for memory overflow if double buffers are not managed carefully [S3].
+ 
+ ## Background
+-Originated in the context of out-of-core 3D Gaussian Splatting optimization, specifically in the TideGS paper [S1, unofficial]. It addresses the challenge of training models with large-scale primitives that cannot fit in GPU memory [S1, unofficial]. The technique leverages the asynchronous capabilities of modern GPUs and SSDs to create a smooth data pipeline [S1, unofficial].
++The concept of asynchronous pipeline overlap in volume rendering and 3D Gaussian Splatting has been developed to address the bottlenecks of out-of-core processing. TideGS introduced hierarchical asynchronous execution to overlap SSD reads, H2D transfers, and GPU compute [S1, unofficial]. Concurrent 3-Stage Pipeline applied similar principles to image-to-voxel generation [S2, unofficial]. CLM utilized separate communication streams with 1F1B pipelining for efficient gradient offloading [S3]. Asynchronous online placement was introduced to hide assignment overhead in large-scale reconstruction [S4, unofficial]. FlashGS implemented two-level software pipelining for prefetching to reduce global memory access latency [S5].
+ 
+ ## Sources
+@@ -122,3 +124,4 @@
+ [S2] mohamedmansour/image-to-voxel, https://github.com/mohamedmansour/image-to-voxel, fetched 2026-10-26 (unofficial)
+ [S3] CLM: Removing the GPU Memory Barrier for 3D Gaussian Splatting, https://doi.org/10.1145/3779212.3790140, fetched 2026-10-31
+-[S4] Scaling Point-based Differentiable Rendering for Large-scale Reconstruction, https://doi.org/10.48550/arxiv.2512.20017, fetched 2026-10-26 (unofficial)+[S4] Scaling Point-based Differentiable Rendering for Large-scale Reconstruction, https://doi.org/10.48550/arxiv.2512.20017, fetched 2026-10-26 (unofficial)
++[S5] FlashGS: Efficient 3D Gaussian Splatting for Large-scale and High-resolution Rendering, https://doi.org/10.1109/cvpr52734.2025.02482, fetched 2026-10-26

@@ -1,0 +1,355 @@
+--- v004.md
++++ v005.md
+@@ -1,141 +1,241 @@
+ # Path Replay Backpropagation
+ 
+-Also called: Radiative Backpropagation (RB), Reverse-mode differentiation benchmark (PRB)
++Also called: Radiative Backpropagation, Reverse-mode differentiation benchmark
+ 
+ ## Overview
+-Path Replay Backpropagation (PRB) is an adjoint-based differentiable rendering method that computes gradients of a scalar loss function with respect to scene parameters without storing the full Monte Carlo computation graph [S2, unofficial][S3, unofficial]. It solves the quadratic runtime complexity of its sibling Radiative Backpropagation (RB) by using a two-pass approach: a primal pass to generate samples and store state, followed by an adjoint pass that replays the path using the same random seed to recover incident radiance [S1][S3, unofficial]. Unlike RB, which requires an intertwined simulation of adjoint and primal radiance leading to quadratic complexity, PRB achieves linear time complexity in path length [S3, unofficial].
++Path Replay Backpropagation (PRB) is a constant-memory, reverse-mode differentiable rendering method that computes gradients of a scalar loss with respect to scene parameters by replaying primal Monte Carlo paths using their random seeds [S4, unofficial]. Unlike the baseline Adjoint Method which stores the full computation graph, PRB reconstructs paths on the fly, trading the memory cost of graph storage for the computational cost of re-evaluating the primal path [S4, unofficial]. It builds on [Adjoint Method](789-adjoint-method.md) by eliminating the need to retain loop state from the primal path tracing [S2].
+ 
+ ## How it works
+-PRB transforms the derivative of a light transport simulation into an equivalent simulation of differential radiation, leveraging physical reciprocity and pseudorandom number generator (PRNG) replay to avoid explicit storage of the computational graph [S1][S2, unofficial].
++PRB computes the gradient of a scalar loss $L$ with respect to scene parameters $\pi$ by transforming the derivative of the simulation into an equivalent simulation of differential radiation [S2]. It operates in two main phases: a primal pass to generate samples and an adjoint pass to replay them and accumulate gradients [S4, unofficial].
+ 
+ ### Inputs and Outputs
+-*   **Inputs:** Scene parameters $\pi$ (e.g., density, albedo, BRDF parameters), camera configuration, scalar loss function $L(I)$, and a random seed [S1][S2, unofficial].
+-*   **Outputs:** Gradient $\frac{\partial L}{\partial \pi}$ with respect to $\pi$ [S2, unofficial].
++*   **Inputs:** Scene representation (geometry, materials, emitters), camera parameters, scene parameters $\pi$ to optimize, PRNG seed, maximum path depth.
++*   **Outputs:** Rendered image (from primal pass), gradients $\frac{\partial L}{\partial \pi}$ (from adjoint pass).
+ 
+ ### Data Structures
+-The method is decomposed into three self-contained megakernels [S1]:
+-1.  **Megakernel #1 (Primal Path Tracer):** Generates Monte Carlo samples with dynamic dispatch to scene objects [S1]. Implicitly depends on scene parameters. Outputs a primal rendering $I$ and stores per-ray state (vertices, directions, BSDF evaluations) in a state array [S1][S3, unofficial].
+-2.  **Megakernel #2 (Replay Sampler):** Regenerates the same set of samples using the same initial random seed but a different pseudorandom sequence [S1]. Outputs a per-sample state array containing the exact random numbers used for each path segment [S1].
+-3.  **Megakernel #3 (Adjoint Megakernel):** Contains adjoint versions of all rendering steps [S1]. Takes the state array from Megakernel #2 and the primal rendering from Megakernel #1 [S1]. Accumulates scene parameter gradients [S1].
+-
+-### Numbered Steps
+-1.  **Primal Pass (Megakernel #1):** Trace rays from the camera [S3, unofficial]. For each ray, generate a path $\bar{\boldsymbol{p}}$ using a PRNG [S3, unofficial]. Store the path estimate $\hat{f}(\bar{\boldsymbol{p}})$ and per-ray information (vertices, directions, BSDF values) [S2, unofficial][S3, unofficial]. Compute the image $I$ and the loss $L(I)$ [S1].
+-2.  **Replay Pass (Megakernel #2):** Regenerate the path $\bar{\boldsymbol{p}}$ using the same initial random seed to ensure the same sequence of vertices and intersections is visited [S1][S2, unofficial]. Store the specific random numbers used for each segment $n$ [S1].
+-3.  **Adjoint Pass (Megakernel #3):**
+-    *   Compute the adjoint radiance in image space: $\frac{\partial L}{\partial I}$ [S1].
+-    *   Emit this signed radiation from the camera into the scene [S1].
+-    *   For each path segment $n$, replay the path using the stored random numbers to compute the segment weight $g_n(\bar{\boldsymbol{p}})$ [S2, unofficial].
+-    *   Compute the derivative of the segment weight $\frac{\partial g_n(\bar{\boldsymbol{p}})}{\partial \pi}$ using automatic differentiation on the specific segment $n$ [S2, unofficial].
+-    *   Combine using the product rule to compute the gradient contribution [S2, unofficial].
+-    *   At every intersection, absorb the accumulated differential light by backpropagating to the scene parameters $\pi$ [S3, unofficial].
+-4.  **Optimization Step:** Compute one further decorrelated primal rendering to provide to the image loss function, resulting in three integration steps total [S1].
+-
+-### Formulas
+-The gradient of the loss $L$ with respect to parameters $\pi$ is derived using the chain rule and the material form parameterization [S2, unofficial]:
+-
+-$$
+-\frac{\partial L}{\partial \pi} = \int_{\hat{\Omega}} \frac{\partial L}{\partial I} \frac{\partial \hat{f}(\bar{\boldsymbol{p}})}{\partial I} \frac{\partial I}{\partial \pi} d\mu(\bar{\boldsymbol{p}})
+-$$
+-
+-This avoids explicitly computing or storing $\frac{\partial I}{\partial \pi}$ [S2, unofficial]. The path estimator $\hat{f}(\bar{\boldsymbol{p}})$ is decomposed into segment weights $g_n(\bar{\boldsymbol{p}})$ [S2, unofficial]:
+-
++PRB decomposes the computation into three self-contained megakernels [S2]:
++1.  **Megakernel #1 (Primal):** Standard path tracer. Outputs the primal radiance estimate $\hat{f}(\bar{\boldsymbol{p}})$ and stores the PRNG seed and final radiance $L$ per sample [S4, unofficial]. No AD graph is retained [S4, unofficial].
++2.  **Megakernel #2 (Replay State):** Regenerates the same set of Monte Carlo samples using the stored seeds but with a different pseudorandom seed to provide a per-sample state array [S2].
++3.  **Megakernel #3 (Adjoint):** Contains adjoint versions of all steps. It replays the path, computes local gradients, and accumulates scene parameter gradients [S2].
++
++### Algorithm Steps
++The method avoids storing the full computation graph by replaying the primal path $\bar{\boldsymbol{p}}$ using the same random seed [S3, unofficial]. The gradient is computed using the product rule on the path integral components [S3, unofficial].
++
++Let $\hat{f}(\bar{\boldsymbol{p}})$ be the primal path estimate. The derivative with respect to parameters $\pi$ is:
++$$
++\frac{\partial \hat{f}(\bar{\boldsymbol{p}})}{\partial \pi} = \sum_n \frac{\partial g_n(\bar{\boldsymbol{p}})}{\partial \pi} \prod_{n' \neq n} g_{n'}(\bar{\boldsymbol{p}}) = \sum_n \frac{\partial g_n(\bar{\boldsymbol{p}})}{\partial \pi} \frac{\hat{f}(\bar{\boldsymbol{p}})}{g_n(\bar{\boldsymbol{p}})}
++$$
++where $g_n(\bar{\boldsymbol{p}})$ represents the contribution of segment $n$ [S3, unofficial]:
+ $$
+ g_n(\bar{\boldsymbol{p}}) = \begin{cases} f_v(\bar{x}, n) J(p_n), & 0 \le n \le N \\ G(x_{n-N-1} \leftrightarrow x_{n-N}), & N < n \le 2N \end{cases}
+ $$
+ 
+-where $N$ is the path length, $f_v$ is the volume scattering term, $J$ is the Jacobian, and $G$ is the geometry term [S2, unofficial]. The derivative of the path estimator is computed via the product rule [S2, unofficial]:
+-
+-$$
+-\frac{\partial \hat{f}(\bar{\boldsymbol{p}})}{\partial \pi} = \sum_n \frac{\partial g_n(\bar{\boldsymbol{p}})}{\partial \pi} \prod_{n' \ne n} g_{n'}(\bar{\boldsymbol{p}}) = \sum_n \frac{\partial g_n(\bar{\boldsymbol{p}})}{\partial \pi} \frac{\hat{f}(\bar{\boldsymbol{p}})}{g_n(\bar{\boldsymbol{p}})}
+-$$
++**Step 1: Primal Pass**
++1.  Initialize loop state: `ray_prev`, `ray_cur`, `pi_prev`, `pi_cur`. Set loop max iterations to `self.max_depth` [S1, unofficial].
++2.  Loop while `active` is true:
++    *   Identify first vertex: `first_vertex = dr.eq(depth, 0)` [S1, unofficial].
++    *   **Reparameterization (if not primal/gradient phase):**
++        *   Compute `si_prev` from `pi_prev` and `ray_prev` [S1, unofficial].
++        *   Reparameterize ray: `ray_reparam` is a copy of `ray_cur` if `first_vertex`, otherwise `si_prev.spawn_ray(ray_cur.d)` [S1, unofficial].
++        *   Set `ray_reparam_det[first_vertex] = 1` to avoid division by zero at depth 0 [S1, unofficial].
++        *   Disable gradients on `si_prev` to prevent gradient flow through previous geometry data [S1, unofficial].
++    *   Compute differentiable surface interaction `si_cur` from `pi_cur` and `ray_reparam` [S1, unofficial].
++    *   **Direct Emission:** Evaluate $L_e = \beta \cdot \text{mis\_em} \cdot \text{emitter.eval}(si\_cur)$ [S1, unofficial].
++    *   **Next Event Estimation (NEE):**
++        *   Determine `active_next` for `depth+1` [S1, unofficial].
++        *   Sample emitter direction `ds` from `si_cur` [S1, unofficial].
++        *   Compute `em_ray` from `si_cur` to `ds.p`. Detach `em_ray.d` to prevent gradients flowing through light sampling direction [S1, unofficial].
++        *   Test occlusion with `self.ray_test` using `reparam=not primal` [S1, unofficial].
++        *   If not primal, compute `em_val` and `em_weight = em_val / ds.pdf` [S1, unofficial].
++        *   Evaluate BSDF for `em_ray` direction `wo` [S1, unofficial].
++        *   Compute MIS weight `mis_direct` [S1, unofficial].
++        *   Compute direct radiance contribution $L_{r\_dir} = \beta \cdot \text{dr.detach}(mis\_direct) \cdot \text{bsdf\_value\_em} \cdot em\_weight \cdot em\_ray\_det$ [S1, unofficial].
++    *   **Russian Roulette:**
++        *   Compute $\beta_{max} = \text{dr.max}(\beta)$ [S1, unofficial].
++        *   `active_next &= dr.neq(β_max, 0)` [S1, unofficial].
++        *   Compute `rr_prob = min(β_max * η**2, 0.95)` [S1, unofficial].
++        *   If `depth >= rr_depth`, $\beta[rr\_active] *= 1/rr\_prob$ [S1, unofficial].
++        *   `rr_continue = sampler.next_1d() < rr_prob` [S1, unofficial].
++        *   `active_next &= ~rr_active | rr_continue` [S1, unofficial].
++    *   **Intersect Next Surface:**
++        *   `ray_next = si_cur.spawn_ray(si_cur.to_world(bsdf_sample.wo))` [S1, unofficial].
++        *   `pi_next = self.ray_intersect_preliminary(scene, ray_next, active=active_next)` [S1, unofficial].
++        *   `si_next = self.compute_surface_interaction(pi_next, ray_next)` [S1, unofficial].
++    *   **MIS Weight for Next Vertex:**
++        *   `ds = mi.DirectionSample3f(scene, si=si_next, ref=si_cur)` [S1, unofficial].
++        *   Check if `bsdf_sample` is delta [S1, unofficial].
++        *   Compute `pdf_em = scene.pdf_emitter_direction(ref=si_cur, ds=ds, active=~bsdf_sample_delta)` [S1, unofficial].
++        *   `mis_em = mis_weight(bsdf_sample.pdf, pdf_em)` [S1, unofficial].
++    *   **Indirect Gradient Term (if not primal):**
++        *   Resume gradients [S1, unofficial].
++        *   `wo = si_cur.to_local(ray_next.d)` [S1, unofficial].
++        *   `bsdf_val = bsdf_cur.eval(..., wo)` [S1, unofficial].
++        *   `bsdf_val_det = bsdf_weight * bsdf_sample.pdf` [S1, unofficial].
++        *   `inv_bsdf_val_det = 1/bsdf_val_det` (if non-zero) [S1, unofficial].
++        *   $L_{r\_ind} = L \cdot \text{dr.replace\_grad}(1, inv\_bsdf\_val\_det \cdot bsdf\_val)$ [S1, unofficial].
++    *   **Update Loop State:**
++        *   If not primal, `pi_prev = pi_cur`, `ray_prev = ray_cur` [S1, unofficial].
++        *   `pi_cur = pi_next`, `ray_cur = ray_next` [S1, unofficial].
++        *   `depth[si_cur.is_valid()] += 1` [S1, unofficial].
++        *   `active = active_next` [S1, unofficial].
++    *   **Shading Gradient Limit:** If `depth > shade_gradient_max_depth`, zero out indirect gradients $L_o$ to disable computation beyond reparameterization depth [S1, unofficial].
++3.  Store only the primal path estimate $\hat{f}(\bar{\boldsymbol{p}})$ [S3, unofficial]. Record the PRNG seed and final radiance $L$ [S4, unofficial].
++
++**Step 2: Adjoint Pass**
++1.  Differentiate the image loss to yield adjoint radiance $\bar{L}$ in image space [S1, S4, unofficial]. $\bar{L}$ is a single scalar per sample (or one value per spectral channel) [S4, unofficial].
++2.  Re-seed the PRNG and replay the path $\bar{\boldsymbol{p}}$ using the same random seed to obtain $g_n(\bar{\boldsymbol{p}})$ for each segment $n$ [S3, unofficial].
++3.  At each vertex $x_i$, enable reverse-mode AD over a local scope covering only the scattering computation [S4, unofficial].
++4.  Compute the derivative $\frac{\partial g_n(\bar{\boldsymbol{p}})}{\partial \pi}$ using auto-diff only on the specific segment $n$ [S3, unofficial].
++5.  Combine using the product rule formula: $\frac{\partial \hat{f}(\bar{\boldsymbol{p}})}{\partial \pi} = \sum_n \frac{\partial g_n(\bar{\boldsymbol{p}})}{\partial \pi} \frac{\hat{f}(\bar{\boldsymbol{p}})}{g_n(\bar{\boldsymbol{p}})}$ [S3, unofficial].
++6.  When adjoint radiance encounters a surface with differentiable parameters, accumulate a contribution into the local parameter gradient (e.g., to optimize $\alpha$) [S2].
++7.  Discard the AD graph for the vertex before processing the next [S4, unofficial].
++
++### Parameters
++*   `reparam_max_depth`: Maximum depth for reparameterization. If `warp_field.max_reparam_depth >= 0`, use it; else default to 100000 [S1, unofficial].
++*   `shade_gradient_max_depth`: Maximum depth for shading gradients. Set equal to `reparam_max_depth` to disable indirect gradients beyond this depth [S1, unofficial].
++
++### Edge Cases and Pitfalls
++*   **First Vertex Determinant:** At the first vertex (depth 0), the ray reparameterization determinant `ray_reparam_det` is forced to 1 to avoid division by zero or incorrect scaling [S1, unofficial].
++*   **Gradient Disabling:** Gradients are disabled on `si_prev` after computing the reparameterized ray to prevent gradient flow through the previous interaction's geometry data, ensuring only the reparameterization path contributes [S1, unofficial].
++*   **Light Sampling Detachment:** The `em_ray` direction is detached (`em_ray.d = dr.detach(em_ray.d)`) before ray testing to prevent gradients from flowing through the light sampling direction [S1, unofficial].
++*   **Depth Limits:** The `shade_gradient_max_depth` check zeros out $L_o$ for depths exceeding this limit, effectively disabling indirect gradient computation beyond the reparameterization depth limit [S1, unofficial].
+ 
+ ### Pseudocode
+ ```python
+-def path_replay_backpropagation(scene, camera, params, loss_fn, seed, num_paths, path_length):
+-    # Pass 1: Primal Path Tracing (Megakernel #1)
+-    rng = PRNG(seed)
+-    path_estimates = []
+-    ray_info = []
+-    image = np.zeros(camera.resolution)
++def primal_pass(scene, params, sensor, spp, max_depth):
++    """
++    Traces paths and stores seeds and radiance.
++    Returns: list of (seed, radiance) per sample
++    """
++    samples = []
++    for _ in range(spp):
++        seed = generate_seed()
++        ray = sensor.sample_ray(seed)
++        radiance = 0.0
++        beta = 1.0
++        active = True
++        depth = 0
++        
++        while active and depth < max_depth:
++            pi = scene.intersect(ray)
++            if not pi.is_valid():
++                break
++            
++            si = compute_surface_interaction(pi, ray)
++            
++            # Direct emission
++            Le = beta * mis_em * emitter.eval(si)
++            radiance += Le
++            
++            # NEE
++            ds = sample_emitter_direction(si, seed)
++            em_ray = Ray(si.p, ds.p - si.p)
++            em_ray.d = dr.detach(em_ray.d) # Detach for gradient isolation
++            
++            if not scene.is_occluded(em_ray):
++                bsdf_val = bsdf.eval(si, ds.wo)
++                em_weight = emitter.eval(si, ds) / ds.pdf
++                mis_direct = compute_mis(bsdf_val.pdf, ds.pdf)
++                Lr_dir = beta * dr.detach(mis_direct) * bsdf_val * em_weight * em_ray.d
++                radiance += Lr_dir
++            
++            # Russian Roulette
++            beta_max = dr.max(beta)
++            rr_prob = min(beta_max * eta**2, 0.95)
++            if depth >= rr_depth:
++                beta *= 1.0 / rr_prob
++            rr_continue = sampler.next_1d() < rr_prob
++            active = rr_continue
++            
++            # Next bounce
++            wo = sample_bsdf_direction(si, bsdf, seed)
++            ray = si.spawn_ray(wo)
++            depth += 1
++            
++        samples.append((seed, radiance))
++    return samples
++
++def adjoint_pass(scene, params, sensor, samples, max_depth):
++    """
++    Replays paths and accumulates gradients.
++    """
++    gradients = {p: 0.0 for p in params}
+     
+-    for _ in range(num_paths):
+-        segments = []
+-        estimate = 1.0
+-        for n in range(path_length):
+-            # Sample next vertex, compute geometry and BSDF terms [G]
+-            g_n = sample_and_eval_segment(scene, camera, params, rng, n)
+-            estimate *= g_n
+-            segments.append(g_n)
+-        path_estimates.append(estimate)
+-        ray_info.append(segments)
+-        accumulate_into_image(estimate, camera)  # Scatter weighted sample [G]
++    for seed, primal_radiance in samples:
++        # Differentiate loss to get adjoint radiance at sensor
++        adjoint_L = differentiate_loss(primal_radiance)
+         
+-    loss = loss_fn(image)
+-    
+-    # Pass 2: Replay Sampling (Megakernel #2)
+-    replay_rng = PRNG(seed)
+-    replay_segments = []
+-    for _ in range(num_paths):
+-        segments = []
+-        for n in range(path_length):
+-            # Re-sample using same RNG state to get exact g_n values [G]
+-            g_n = sample_and_eval_segment(scene, camera, params, replay_rng, n)
+-            segments.append(g_n)
+-        replay_segments.append(segments)
++        ray = sensor.sample_ray(seed)
++        beta = 1.0
++        active = True
++        depth = 0
+         
+-    # Pass 3: Adjoint Path Tracing (Megakernel #3)
+-    grad_params = np.zeros_like(params)
+-    adjoint_radiance = compute_adjoint_radiance(loss, image)  # Compute dL/dI [G]
+-    
+-    for p_idx in range(num_paths):
+-        total_est = path_estimates[p_idx]
+-        segments = replay_segments[p_idx]
+-        
+-        for n in range(path_length):
+-            g_n = segments[n]
+-            if g_n != 0:
+-                # Compute derivative of segment n w.r.t params [G]
+-                dg_n_dpi = compute_segment_derivative(scene, camera, params, n)
+-                # Product rule: d(L)/d(pi) = sum ( dg_n/dpi * (total_est / g_n) )
+-                contribution = dg_n_dpi * (total_est / g_n)
+-                grad_params += contribution
++        while active and depth < max_depth:
++            pi = scene.intersect(ray)
++            if not pi.is_valid():
++                break
++            
++            si = compute_surface_interaction(pi, ray)
++            
++            # Reparameterization for gradient flow
++            if depth > 0:
++                ray_reparam = si_prev.spawn_ray(ray.d)
++            else:
++                ray_reparam = ray.copy()
++                ray_reparam_det = 1.0
++            
++            # Local AD scope for scattering
++            with dr.enable_grad():
++                # Compute local gradient contribution
++                # Using product rule: grad = (d_gn / d_pi) * (f_hat / g_n)
++                # g_n is reconstructed from replayed path components
++                g_n = compute_segment_contribution(si, ray, seed)
+                 
+-    return grad_params
+-
+-def sample_and_eval_segment(scene, camera, params, rng, n):
+-    # Standard path tracing step: sample BSDF, compute geometry term, etc. [G]
+-    return 1.0
+-
+-def compute_segment_derivative(scene, camera, params, n):
+-    # Standard auto-diff or analytical derivative of segment n w.r.t params [G]
+-    return 0.0
+-
+-def accumulate_into_image(estimate, camera):
+-    # Scatter weighted sample into image buffer [G]
+-    pass
+-
+-def compute_adjoint_radiance(loss, image):
+-    # Compute dL/dI from the loss function [G]
+-    return np.zeros_like(image)
++                if g_n != 0:
++                    local_grad = dr.grad(radiance_contribution_at_vertex(si, ray_reparam))
++                    # Accumulate gradient
++                    for p in params:
++                        gradients[p] += local_grad * (primal_radiance / g_n)
++            
++            # Disable gradients for next iteration's geometry
++            dr.disable_grad(si)
++            
++            # Russian Roulette (same as primal)
++            beta_max = dr.max(beta)
++            rr_prob = min(beta_max * eta**2, 0.95)
++            if depth >= rr_depth:
++                beta *= 1.0 / rr_prob
++            rr_continue = sampler.next_1d() < rr_prob
++            active = rr_continue
++            
++            # Next bounce
++            wo = sample_bsdf_direction(si, bsdf, seed)
++            ray = si.spawn_ray(wo)
++            depth += 1
++            
++    return gradients
+ ```
+ 
+-### Edge Cases and Pitfalls
+-*   **Quadratic Complexity:** The sibling method RB suffers from quadratic complexity because it computes incident primal radiance at every intersection by building another complete light path integral [S3, unofficial]. PRB avoids this by replaying the path [S3, unofficial].
+-*   **Visibility Discontinuities:** When differentiated parameters affect visibility, derivatives can be severely biased, breaking shape reconstruction [S1]. Special precautions are needed [S1].
+-*   **Memory:** PRB uses minimal GPU memory compared to storing full computation graphs, which is critical for large scene representations like 3D volumes [S1].
+-*   **Polymorphic Calls:** The reverse-mode derivative of polymorphic calls (e.g., BSDF evaluation with large intersection records) creates redundancies [S1]. Global dead code elimination, constant propagation, and value numbering are required for efficiency [S1].
++## Subtopics
++
++### [Reservoir Light Replay Backpropagation](23401-reservoir-light-replay-backpropagation.md)
++Reservoir Light Replay Backpropagation (ResLRB) is a constant-memory, reverse-mode differentiable light tracing method that compresses per-path sensor connections into a single stochastically selected representative using weighted reservoir sampling. It preserves the two-pass structure of [Path Replay Backpropagation](6780-path-replay-backpropagation.md) but trades gradient fidelity for bounded memory by discarding $N-1$ of $N$ candidate connections per path. Unlike [LRB-3-pass](6780-lrb-3-pass.md), which retains all connections via a third traversal, ResLRB achieves constant memory at the cost of increased gradient variance.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** PRB achieves linear time complexity in path length, whereas its sibling RB suffers from quadratic complexity due to recursive light path integral computation at each intersection [S3, unofficial].
+-*   **Memory Complexity:** Constant memory complexity, avoiding the storage of per-bounce data required by standard AD [S3, unofficial].
+-*   **Performance:** In the Veach Door scene (480x270 resolution, 16 spp primal, 4 spp adjoint), PRB peak memory was 3.00 GiB and gradient computation time was 2.46s, compared to RB's 3.51 GiB and 2.52s [S3, unofficial]. On CPU, megakernel-style evaluation provides speedups reaching ~166x compared to baseline [S1]. GPU speedups from redundancy elimination reach 3.3x [S1].
+-*   **Strengths:** Unbiased gradients, low memory usage, linear complexity.
+-*   **Limitations:** Requires careful handling of visibility discontinuities. The method is write-heavy, accumulating gradients rather than querying scene representation [S1].
++*   **Time Complexity:** Linear in path length [S5, unofficial]. This is an improvement over Radiative Backpropagation (RB), which has quadratic complexity due to the recursion of building complete light path integrals at every intersection [S5, unofficial].
++*   **Memory Complexity:** Constant memory, independent of path length [S4, unofficial]. Peak memory is independent of path length because only a single vertex's computation graph is live in memory at any moment [S4, unofficial]. This contrasts with naive reverse-mode AD, where memory scales with the total number of recorded operations [S4, unofficial].
++*   **Measured Performance:** In the Veach Door scene (480x270 resolution, 16 spp primal, 4 spp adjoint), PRB peak memory was 3.00 GiB and gradient computation time was 2.46s, compared to RB's 3.51 GiB and 2.52s [S5, unofficial]. In the staircase scene (3 bounces, 32 spp), PRB achieved the lowest tracing, kernel assembly, and compilation times, and lowest runtime besides using a minimal amount of GPU memory [S2]. On CPU, megakernel-style evaluation provides dramatic speedups reaching ~166x compared to the baseline [S2].
++*   **Strengths:** Constant memory usage allows optimization of large scene representations (e.g., 3D volumes) that consume most available device memory [S2]. It avoids the quadratic complexity of RB [S5, unofficial].
++*   **Limitations:** Requires an intertwined simulation of adjoint and primal radiance in the baseline RB, but PRB fixes this via two-pass replay [S2]. The introduction of reparameterizations leads to very large programs compared to primal rendering or non-reparameterized methods [S2]. Gradients can be severely biased when differentiated parameters affect visibility discontinuities unless special precautions are taken [S2].
++*   **When to Use:** Use when memory is constrained by path length or scene size, and when unbiased gradients are required for inverse rendering optimization [S4, unofficial].
++*   **When Not to Use:** Avoid if the overhead of replaying paths is prohibitive for very short paths or if the scene parameters do not affect visibility in a way that requires reparameterization [S2].
+ 
+ ## Background
+-PRB was introduced by Vicini et al. [2021] as an improvement over Radiative Backpropagation (RB) [Nimier-David et al. 2020] [S1][S2, unofficial]. It is used as a baseline in inverse rendering optimization experiments, such as optimizing BRDF material properties in the Veach door scene [S3, unofficial]. The method is implemented in the Dr.Jit differentiable rendering framework [S1].
++Path Replay Backpropagation (PRB) was introduced by Vicini et al. in 2021 [S2][S3, unofficial]. It is an adjoint-based method similar to Radiative Backpropagation (RB) [Nimier-David et al. 2020] but improves efficiency by using a two-pass approach to solve the quadratic time complexity issue of RB [S5, unofficial]. PRB is used as a baseline in inverse rendering optimization experiments, such as for the Veach door scene [S5, unofficial]. It is implemented in differentiable rendering frameworks like Dr.Jit [S2].
+ 
+ ## Sources
+-[S1] DR.JIT, https://doi.org/10.1145/3528223.3530099, fetched 2026-10-26
+-[S2] A Survey on Physics-based Differentiable Rendering - arXiv.org, https://arxiv.org/pdf/2504.01402, fetched 2026-10-29 (unofficial)
+-[S3] Differentiable Neural Radiosity, https://arxiv.org/abs/2201.13190, fetched 2026-10-29 (unofficial)+[S1] Differentiable Signed Distance Function Rendering, https://github.com/rgl-epfl/differentiable-sdf-rendering, fetched 2026-10-26 (unofficial)
++[S2] DR.JIT, https://doi.org/10.1145/3528223.3530099, fetched 2026-10-26
++[S3] A Survey on Physics-based Differentiable Rendering - arXiv.org, https://arxiv.org/pdf/2504.01402, fetched 2026-10-29 (unofficial)
++[S4] Constant-Memory Differentiable Light Tracing, https://arxiv.org/abs/2609.32920, fetched 2026-10-29 (unofficial)
++[S5] Differentiable Neural Radiosity, https://arxiv.org/abs/2201.13190, fetched 2026-10-29 (unofficial)

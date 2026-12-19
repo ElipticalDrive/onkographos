@@ -1,0 +1,306 @@
+--- v012.md
++++ v013.md
+@@ -4,115 +4,166 @@
+ 
+ ## Overview
+-The Dual Contouring QEF Solver places a single dual vertex per grid cell intersecting an isosurface by minimizing a Quadratic Error Function (QEF) derived from Hermite data (intersection points and normals) [S1, unofficial]. It solves the problem of preserving sharp geometric features (creases, apexes, mechanical corners) that standard marching cubes methods tend to round [S1, unofficial]. It sets itself apart from siblings like Dual Marching Cubes by placing vertices directly on sharp creases via QEF SVD, whereas DMC rounds corners slightly toward the isosurface level-set [S1, unofficial].
++The Dual Contouring QEF Solver is a surface extraction method that places one dual vertex per voxel cell by solving a Quadratic Error Function (QEF) to minimize distance to intersecting plane constraints, ensuring watertight manifold topology [S1, unofficial]. It sets itself apart from siblings like [Dual Marching Cubes](23090-dual-marching-cubes.md) by placing vertices directly on sharp creases and apexes via QEF SVD, whereas DMC rounds corners slightly toward the isosurface level-set [S1, unofficial]. It builds on [QEF-based vertex placement](23090-qef-based-vertex-placement.md) by providing the specific numerical solution strategy (Regularized SVD) and topological mapping (Deterministic Cartesian Quadrant Slotting) required for robust implementation.
+ 
+ ## How it works
+ **Inputs:**
+-- A discretized domain (regular grid) where each cell contains scalar values or occupancy states [G].
+-- For each active cell (intersecting the isosurface):
+-  - `cell_min`, `cell_max`: The 3D bounds of the voxel [G].
+-  - `intersections`: A list of plane constraints, where each constraint is a tuple $(p_e, n_e)$ consisting of the intersection point $p_e$ and the unit normal vector $n_e$ at that point on the cell edges [G].
+-  - Optional: `grid_normals` for exact Hermite/triangle normals to avoid trilinear gradient smoothing [S1, unofficial].
++*   `grid_vertices`: Array of voxel grid vertex coordinates.
++*   `voxels`: Sparse voxel grid occupancy or SDF values.
++*   `sdf`: Implicit function values (or precomputed signs) at grid vertices.
++*   `grid_normals`: Optional array of exact Hermite/triangle normals. If omitted, normals are derived from trilinear gradients of the SDF [S1, unofficial].
++*   `iso`: Isosurface threshold (typically 0.0) [S1, unofficial].
++*   `quad_split`: Boolean flag. `True` outputs triangles via Delaunay splitting; `False` outputs pure quadrilaterals [S1, unofficial].
++*   `pad`: Boundary padding for sparse voxel grids. Set to 1 to ensure all 4 incident voxels surrounding every sign-crossing edge are present in GPU memory [S1, unofficial].
+ 
+ **Outputs:**
+-- A single vertex position $v_c$ for the cell, clamped to the cell boundaries [G].
+-- Topology information for connecting vertices into quads or triangles (handled by the parent Dual Contouring logic, but the solver provides the vertex position) [S1, unofficial].
++*   `verts`: Array of dual vertex positions.
++*   `faces`: Array of face indices (triangles or quads).
+ 
+ **Data Structures:**
+-- The QEF is represented by a $3 \times 3$ symmetric positive semi-definite matrix $M$ and a 3D vector $rhs$ [G].
+-- $M = A^T A$, where $A$ is a matrix with rows $n_e^T$ [G].
+-- $rhs = A^T b$, where $b$ is a vector with entries $n_e \cdot p_e$ [G].
+-
+-**Algorithm Steps:**
+-1. **Accumulate QEF Components:** Initialize $M$ as a $3 \times 3$ zero matrix and $rhs$ as a 3D zero vector [G]. For each intersection $(p_e, n_e)$ in the cell:
+-   - Compute the dot product $d = n_e \cdot p_e$ [G].
+-   - Update $M$ and $rhs$ by adding the outer product $n_e n_e^T$ to $M$ and the scaled normal $d \cdot n_e$ to $rhs$ [G].
+-   - Specifically, for $i, j \in \{0, 1, 2\}$:
+-     $$ M_{ij} \leftarrow M_{ij} + n_{e,i} n_{e,j} $$
+-     $$ rhs_i \leftarrow rhs_i + (n_e \cdot p_e) n_{e,i} $$
+-
+-2. **Solve Linear System:** Solve the system $M v_c = rhs$ for $v_c$ [G].
+-   - **Regularization:** If the matrix $M$ is singular or ill-conditioned (normals are nearly coplanar), apply Regularized SVD Truncation [S1, unofficial].
+-   - Compute the Singular Value Decomposition (SVD) of the system matrix using a Jacobi $3 \times 3$ symmetric eigensolver [S1, unofficial].
+-   - Identify singular values $\sigma_i$. If $\sigma_i < 0.01 \sigma_{\max}$, clamp or truncate these small singular values [S1, unofficial].
+-   - Apply mass-centroid regularization to prevent the dual vertex from drifting outside the voxel boundary [S1, unofficial].
+-   - If the system is deemed unsolvable (e.g., pivot too small in Gaussian elimination), fallback to the cell center [G].
+-
+-3. **Clamp Vertex:** Clamp the resulting vertex position $v_c$ to the voxel boundaries $[cell\_min, cell\_max]$ to ensure it remains within the voxel [G].
++*   **Plane Constraints:** For each active cell, a list of plane equations defined by intersection point $p_i$ and unit normal $n_i$.
++*   **QEF Matrix:** A $3 \times 3$ symmetric matrix $M = \sum_i n_i n_i^T$ and vector $b = \sum_i (n_i \cdot p_i) n_i$ [Parent].
++*   **Lookup Table:** `dc_edge_quadrant[12]`, a static compile-time lookup table mapping the 12 sign-crossing edges of a cube to their corresponding quadrilateral slots, replacing floating-point polar angle sorting [S1, unofficial].
++
++**Steps:**
++
++1.  **Identify Active Cells and Edges:** Iterate through the voxel grid. For each cell, identify edges where the sign of the SDF changes (sign-crossing edges). Collect the associated plane constraints (intersection points and normals) for these edges [S1, unofficial].
++    *   *Pitfall:* If using sparse grids, ensure `pad=1` is applied so that all incident voxels are resident in memory [S1, unofficial].
++    *   *Pitfall:* If `grid_normals` is not provided, normals are computed via trilinear gradient smoothing. This can blur razor-sharp knife edges on CAD models due to $C^0$ slope discontinuities [S1, unofficial].
++
++2.  **Assemble QEF:** For each active cell, assemble the symmetric matrix $M$ and vector $b$ from the collected plane constraints [Parent].
++
++3.  **Solve QEF:** Solve the linear system $Mv = b$ for the dual vertex position $v$ using a Jacobi $3 \times 3$ symmetric eigensolver SVD [S1, unofficial].
++    *   *Regularization:* Apply Regularized SVD Truncation. Singular values $\sigma_i < 0.01 \sigma_{\max}$ are clamped/truncated with mass-centroid regularization [S1, unofficial]. This prevents dual vertices from drifting outside the voxel boundary when normals are nearly coplanar [S1, unofficial].
++    *   *Clamping:* Clamp the resulting vertex position $v$ to the cell boundaries to ensure it remains within the voxel [Parent].
++
++4.  **Generate Topology:** Use Deterministic Cartesian Quadrant Slotting to map the sign-crossing edges to quadrilateral slots using the static lookup table `dc_edge_quadrant[12]` [S1, unofficial]. This eliminates self-intersecting bowtie quads caused by coincident dual vertices on sharp features [S1, unofficial].
++
++5.  **Output Mesh:**
++    *   If `quad_split=False`, output pure quadrilateral meshes [S1, unofficial].
++    *   If `quad_split=True`, apply Delaunay max-min angle splitting to convert quadrilaterals into triangles [S1, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-def solve_qef_vertex(cell_min, cell_max, intersections):
+-    """
+-    Solves the QEF for a single voxel cell.
++import numpy as np
++
++def solve_qef_svd(plane_constraints, cell_bounds):
++    """
++    Solves the QEF for a single cell using Regularized SVD.
+     
+     Args:
+-        cell_min: List[float] of length 3, lower bound of the voxel.
+-        cell_max: List[float] of length 3, upper bound of the voxel.
+-        intersections: List of tuples (p, n), where p is intersection point (List[float] len 3)
+-                       and n is unit normal (List[float] len 3).
+-    
++        plane_constraints: List of tuples (p, n) where p is intersection point, n is unit normal.
++        cell_bounds: Tuple (min_corner, max_corner) defining the voxel boundaries.
++        
+     Returns:
+-        List[float] of length 3, the clamped vertex position.
+-    """
+-    # Initialize M (3x3 symmetric) and rhs (3x1)
+-    M = [[0.0, 0.0, 0.0],
+-         [0.0, 0.0, 0.0],
+-         [0.0, 0.0, 0.0]]
+-    rhs = [0.0, 0.0, 0.0]
+-    
+-    # Accumulate QEF components: M += n*n^T, rhs += (n.p)*n
+-    for p, n in intersections:
+-        dot_np = n[0]*p[0] + n[1]*p[1] + n[2]*p[2]
+-        for i in range(3):
+-            for j in range(3):
+-                M[i][j] += n[i] * n[j]
+-            rhs[i] += dot_np * n[i]
++        vertex: The computed dual vertex position.
++    """
++    if not plane_constraints:
++        # No intersection, return cell center or None depending on caller logic
++        return (cell_bounds[0] + cell_bounds[1]) / 2.0
++
++    # Assemble M and b
++    M = np.zeros((3, 3))
++    b = np.zeros(3)
++    
++    for p, n in plane_constraints:
++        # n is assumed to be a unit vector
++        n = n / np.linalg.norm(n)
++        M += np.outer(n, n)
++        b += (np.dot(n, p)) * n
++
++    # Jacobi SVD for 3x3 symmetric matrix
++    # M is symmetric positive semi-definite
++    # We solve Mv = b
++    # Using SVD: M = U S V^T. Since M is symmetric, U=V.
++    # v = V S^{-1} U^T b
++    
++    # Compute eigenvalues and eigenvectors of M
++    eigenvalues, eigenvectors = np.linalg.eigh(M)
++    
++    # Regularized SVD Truncation
++    # Singular values are the absolute eigenvalues for symmetric matrices
++    # But since M is PSD, eigenvalues >= 0.
++    max_sigma = np.max(eigenvalues)
++    
++    # Threshold for truncation
++    threshold = 0.01 * max_sigma
++    
++    # Invert singular values, clamping small ones to avoid instability
++    # Using mass-centroid regularization concept: if singular value is too small,
++    # we rely more on the centroid. Here we simply clamp the inverse.
++    inv_s = np.zeros_like(eigenvalues)
++    for i, sigma in enumerate(eigenvalues):
++        if sigma > threshold:
++            inv_s[i] = 1.0 / sigma
++        else:
++            # Fallback to centroid influence or zero? 
++            # Source says "clamped/truncated with mass-centroid regularization".
++            # A common implementation is to set inverse to 0 for tiny singular values,
++            # effectively projecting onto the subspace of significant normals.
++            # The "mass-centroid" part often implies adding a bias term or using the centroid
++            # as a fallback if the system is singular.
++            # For this solver, we clamp the inverse to 0.
++            inv_s[i] = 0.0
+             
+-    # Solve M v = rhs using Gaussian elimination with partial pivoting [G]
+-    # Augmented matrix [M | rhs]
+-    aug = [M[i][:] + [rhs[i]] for i in range(3)]
+-    
+-    for i in range(3):
+-        # Partial pivoting
+-        pivot_idx = i + max(range(i, 3), key=lambda k: abs(aug[k][i]))
+-        aug[i], aug[pivot_idx] = aug[pivot_idx], aug[i]
+-        
+-        pivot = aug[i][i]
+-        
+-        # Check for singularity/ill-conditioning
+-        if abs(pivot) < 1e-12:
+-            # Fallback to cell center if singular [G]
+-            # Note: In production, Regularized SVD Truncation [S1, unofficial] might be used here
+-            return [(cell_min[i] + cell_max[i]) / 2.0 for i in range(3)]
++    # Reconstruct solution v = V * diag(inv_s) * U^T * b
++    # Since M is symmetric, U = V
++    # v = eigenvectors @ diag(inv_s) @ eigenvectors.T @ b
++    v = eigenvectors @ (inv_s * (eigenvectors.T @ b))
++    
++    # Clamp to cell bounds
++    v = np.clip(v, cell_bounds[0], cell_bounds[1])
++    
++    return v
++
++def dual_contouring_qef_solver(grid_vertices, voxels, sdf, grid_normals=None, iso=0.0, quad_split=False, pad=1):
++    """
++    Main entry point for Dual Contouring QEF Solver.
++    """
++    verts = []
++    faces = []
++    
++    # Determine active cells based on sign crossings
++    # This requires checking neighbors, hence pad=1 for sparse grids
++    active_cells = find_active_cells(grid_vertices, voxels, sdf, iso, pad)
++    
++    # Lookup table for edge-to-quadrant mapping
++    dc_edge_quadrant = get_dc_edge_quadrant_table() # Static 12-entry table
++    
++    for cell in active_cells:
++        # 1. Identify sign-crossing edges and collect constraints
++        constraints = []
++        crossing_edges = []
++        
++        for edge_idx in range(12):
++            # Check if this edge of the cell crosses the isosurface
++            if is_edge_crossing(cell, edge_idx, sdf, iso):
++                p = get_intersection_point(cell, edge_idx, sdf, iso)
++                n = get_normal(cell, edge_idx, sdf, grid_normals)
++                constraints.append((p, n))
++                crossing_edges.append(edge_idx)
++        
++        if not constraints:
++            continue
+             
+-        # Normalize pivot row
+-        for j in range(i, 4):
+-            aug[i][j] /= pivot
++        # 2. Solve QEF
++        vertex = solve_qef_svd(constraints, cell.bounds)
++        verts.append(vertex)
++        
++        # 3. Generate Topology
++        # Map edges to quadrilateral slots using lookup table
++        # The lookup table determines how the 12 crossing edges form quads
++        quad_slots = map_edges_to_quads(crossing_edges, dc_edge_quadrant)
++        
++        # 4. Output Mesh
++        if quad_split:
++            # Apply Delaunay max-min angle splitting
++            triangles = split_quads_to_tris(quad_slots, vertex_indices_for_cell(cell))
++            faces.extend(triangles)
++        else:
++            faces.extend(quad_slots)
+             
+-        # Eliminate other rows
+-        for k in range(3):
+-            if k != i:
+-                factor = aug[k][i]
+-                for j in range(i, 4):
+-                    aug[k][j] -= factor * aug[i][j]
+-                    
+-    # Extract solution
+-    v = [aug[i][3] for i in range(3)]
+-    
+-    # Clamp to cell bounds [G]
+-    clamped_v = [max(cell_min[i], min(cell_max[i], v[i])) for i in range(3)]
+-    
+-    return clamped_v
++    return np.array(verts), np.array(faces)
+ ```
+-
+-**Parameters:**
+-- `quad_split`: Boolean flag. If `True`, applies Delaunay max-min angle splitting to convert output quads into triangles. If `False`, outputs pure quadrilateral meshes [S1, unofficial].
+-- `pad`: Boundary padding for sparse voxel grids. Set to 1 to ensure all 4 incident voxels surrounding sign-crossing edges are present in GPU memory [S1, unofficial].
+-
+-**Edge Cases and Pitfalls:**
+-- **Singularity:** If normals are collinear or coplanar, $M$ becomes singular. Regularized SVD Truncation is required [S1, unofficial].
+-- **Multiple Sheets:** The method places only one dual vertex per cell. Complex sub-voxel topology with multiple disconnected sheets inside a single voxel can lead to non-manifold geometry (pinch points) [S1, unofficial].
+-- **Normal Dependence:** Trilinear gradient smoothing across $C^0$ slope discontinuities can blur razor-sharp knife edges. Exact Hermite/triangle normals must be passed via `grid_normals` to avoid this [S1, unofficial].
+-- **Boundary Padding:** On sparse voxel grids, `pad=1` is required to ensure all incident voxels are present [S1, unofficial].
+ 
+ ## Subtopics
+@@ -143,18 +194,34 @@
+ 
+ ### Liang and Zhang Adaptive DC
+-An extension of the DC algorithm for adaptive triangular or tetrahedral mesh generation that guarantees a better angle range and generates interior and exterior meshes with conformal boundaries [S3]. It uses a quadtree or octree structure [S3].
++An extension of the DC algorithm for adaptive triangular or tetrahedral mesh generation that guarantees a better angle range and generates interior and exterior meshes with conformal boundaries [S3]. It generates interior and exterior meshes with conformal boundaries [S3]. It uses a Quadtree or octree structure as its data structure [S3].
+ 
+ ### Watertight Dual Contouring
+-An improvement of the original DC method to produce watertight and two-manifold surface meshes by addressing the limitation that the original DC produces only one vertex per grid cube [S3]. It decomposes an ambiguous grid cube into a maximum of 12 tetrahedral cells and introduces polygon generation rules [S3].
++An improvement of the original DC method to produce watertight and two-manifold surface meshes by addressing the limitation that the original DC produces only one vertex per grid cube [S3]. It decomposes an ambiguous grid cube into a maximum of 12 tetrahedral cells [S3]. It introduces polygon generation rules [S3].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** The QEF assembly is $O(N)$ where $N$ is the number of intersecting edges per cell (typically 3-6) [G]. The SVD or Gaussian elimination solution is $O(1)$ for a fixed $3 \times 3$ system [G].
+-- **Memory Complexity:** $O(1)$ per cell for the QEF matrix and vector [G].
+-- **Performance:** On NVIDIA GeForce RTX 4090, Dual Contouring achieves >230 M faces/s on sparse Fandisk CAD at $1024^3$ resolution (14.36 ms latency for 3,432,768 triangles) [S1, unofficial].
+-- **Strengths:** Preserves sharp features better than Dual Marching Cubes [S1, unofficial]. Produces 100% watertight manifold topology with Deterministic Cartesian Quadrant Slotting [S1, unofficial]. Fully differentiable [S1, unofficial].
+-- **Limitations:** Single dual vertex per cell limitation can cause non-manifold geometry in complex sub-voxel topology [S1, unofficial]. Requires exact normals for sharp features [S1, unofficial]. Brute-force QEF solvers are inefficient and often disabled in 3D implementations [S2, unofficial].
++**Time and Memory Complexity:**
++*   The solver operates per voxel cell. The QEF assembly is $O(k)$ where $k$ is the number of intersecting edges (max 12). The SVD solve is $O(1)$ for a fixed $3 \times 3$ matrix.
++*   Memory usage is proportional to the number of active cells and the size of the sparse voxel grid. The `pad=1` requirement increases memory usage for sparse grids to ensure boundary consistency [S1, unofficial].
++
++**Measured Performance:**
++*   On NVIDIA GeForce RTX 4090, Dual Contouring achieves >230 M faces/s on sparse Fandisk CAD at $1024^3$ resolution (14.36 ms latency for 3,432,768 triangles) [S1, unofficial].
++*   For pure quad output on the same hardware and resolution, throughput is 134 M quads/s (12.81 ms latency) [S1, unofficial].
++*   Smaller resolutions show lower throughput due to overhead: e.g., 3.9 M faces/s for a $32^3$ Sphere SDF [S1, unofficial].
++
++**Scaling:**
++*   The method is highly parallelizable, as each cell's vertex placement is independent. It is implemented using high-throughput CUDA kernels [S1, unofficial].
++*   It supports fully differentiable backpropagation, allowing gradients to be computed directly into SDF values and color features [S1, unofficial].
++
++**Strengths and Limitations:**
++*   **Strengths:** Preserves sharp features (creases, apexes) better than Dual Marching Cubes [S1, unofficial]. Produces 100% watertight manifold topology ($\chi=2$) using Deterministic Cartesian Quadrant Slotting [S1, unofficial]. Supports both pure quad and triangle outputs [S1, unofficial].
++*   **Limitations:** Single dual vertex per cell limitation means complex sub-voxel topology with multiple disconnected sheets inside a single voxel cell can share vertices (pinch points), leading to non-manifold geometry [S1, unofficial]. Normal dependence: trilinear gradient smoothing can blur razor-sharp edges if exact Hermite/triangle normals are not provided [S1, unofficial].
++
++**When to use it and when not:**
++*   Use it when sharp feature preservation is critical and watertight manifold topology is required [S1, unofficial].
++*   Do not use it if the input geometry has complex sub-voxel topology that requires multiple vertices per cell, as the single-vertex constraint will fail [S1, unofficial].
++*   Avoid using it with sparse grids without `pad=1` [S1, unofficial].
+ 
+ ## Background
+-Dual Contouring was introduced by Ju et al. in 2002 [S1, implied by comparison, unofficial]. It is used for isosurface extraction from volumetric data, particularly in CAD and medical imaging, where sharp feature preservation is critical [S1, unofficial]. The method has been extended to adaptive mesh generation (Liang and Zhang) and watertight manifold generation (Rashid et al.) [S3].
++The Dual Contouring QEF Solver is based on the Dual Contouring algorithm introduced by Ju et al. in 2002 [S1, unofficial]. It improves upon the original method by using a QEF SVD solver to place vertices directly on sharp creases, addressing the rounding issues of earlier methods like Dual Marching Cubes [S1, unofficial]. The specific implementation details, such as Deterministic Cartesian Quadrant Slotting and Regularized SVD Truncation, are derived from recent implementations (e.g., conquer3d) that aim for high-performance, differentiable GPU execution [S1, unofficial].
+ 
+ ## Sources

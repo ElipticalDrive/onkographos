@@ -1,0 +1,288 @@
+--- v005.md
++++ v006.md
+@@ -4,156 +4,173 @@
+ 
+ ## Overview
+-Gaussian Rasterization Key Generation is the preprocessing step in tile-based 3D Gaussian Splatting rasterization that maps each 3D Gaussian splat to the 2D image tiles it overlaps, producing a list of (key, value) pairs [S1, unofficial][S2, unofficial][S3, unofficial]. The problem it solves is organizing variable-length lists of Gaussian-tile intersections into a format suitable for global radix sorting, which simultaneously bins splats by tile ID and sorts them by depth within each tile [Tile-based Rasterization with Radix Sort](7921-tile-based-rasterization-with-radix-sort.md). It sets itself apart from its siblings by generating the raw unsorted key-value streams that feed directly into the global radix sort, whereas [Opacity-Thresholded Tile Intersection Filtering](2109-opacity-thresholded-tile-intersection-filtering.md) and [Tile-Based Culling](2819-tile-based-culling.md) operate as pre-filters, and [Tile Range Identification](5135-tile-range-identification.md) operates as a post-sort step.
++Gaussian Rasterization Key Generation is the preprocessing step that maps 3D Gaussians to the 2D tiles they intersect, creating a list of (Gaussian, Tile) pairs. It solves the problem of organizing variable-length lists of Gaussian-tile overlaps for efficient tile-based rasterization. It sets itself apart from its siblings by generating the raw key-value pairs required by the global radix sort, which simultaneously bins splats by tile ID and sorts them by depth within each tile [S1, S2, S3, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** A list of $N$ projected 2D Gaussian splats. Each splat $i$ is defined by its screen-space center $(x_i, y_i)$, 2D radius (derived from the covariance matrix $\Sigma'_i$), and camera-space depth $Z_{c,i}$ [Tile-based Rasteriser](2846-tile-based-rasteriser.md).
+-*   **Output:** Two arrays of equal length $M$ (where $M$ is the total number of Gaussian-tile overlaps):
+-    1.  `gaussian_keys_unsorted`: An array of 64-bit integers (uint64_t).
+-    2.  `gaussian_values_unsorted`: An array of 32-bit integers (uint32_t) storing the original Gaussian index $i$.
++**Inputs:**
++*   $P$: Total number of Gaussians.
++*   `points_xyz_vol`: 3D positions of Gaussians in volume/camera space (shape: $P \times 3$).
++*   `radii`: 2D radii of Gaussians in screen/tile space (shape: $P \times 2$ or $P \times 3$ depending on variant).
++*   `depths`: Camera-space depth of each Gaussian (shape: $P$).
++*   `grid`: Tile grid dimensions $(grid.x, grid.y, grid.z)$, where $grid.z=1$ for standard 2D rasterization.
++*   `offsets`: Precomputed prefix sums of the number of tiles each Gaussian overlaps, used to determine write offsets in the output buffers [S1, unofficial].
++
++**Outputs:**
++*   `gaussian_keys_unsorted`: Array of 64-bit integers (uint64_t), size equal to total number of Gaussian-tile overlaps.
++*   `gaussian_values_unsorted`: Array of 32-bit integers (uint32_t), size equal to total number of Gaussian-tile overlaps. Stores the original Gaussian index `idx`.
+ 
+ **Data Structures:**
+-*   **Key Layout:** A 64-bit unsigned integer.
+-    *   **Upper 32 bits:** The 1D tile ID ($T_{id}$). Calculated as $T_{id} = y_{tile} \times W_{grid} + x_{tile}$, where $W_{grid}$ is the number of tiles along the image width [S2, unofficial][S3, unofficial].
+-    *   **Lower 32 bits:** The Gaussian's depth $Z_{c,i}$, cast to a 32-bit unsigned integer. The cast preserves the monotonicity of depth for sorting purposes [S2, unofficial][S3, unofficial].
+-*   **Value Layout:** A 32-bit unsigned integer representing the index $i$ of the Gaussian in the original input list [S2, unofficial][S3, unofficial].
++*   **Key**: 64-bit integer.
++    *   Upper 32 bits: 1D Tile ID.
++    *   Lower 32 bits: Depth (cast to uint32).
++*   **Value**: 32-bit integer. The original Gaussian index `idx`.
+ 
+-**Parameters:**
+-*   **Tile Size:** Typically $16 \times 16$ pixels [Tile-based Rasteriser](2846-tile-based-rasteriser.md).
+-*   **Grid Dimensions:** $W_{grid} = \lceil \text{ImageWidth} / \text{TileSize} \rceil$, $H_{grid} = \lceil \text{ImageHeight} / \text{TileSize} \rceil$.
+-
+-**Algorithm Steps:**
+-1.  **Initialization:** Allocate `gaussian_keys_unsorted` and `gaussian_values_unsorted` with capacity sufficient for the maximum possible overlaps (worst case $N \times H_{grid} \times W_{grid}$, though typically much smaller). Compute a prefix sum (offsets) array to determine write positions for each Gaussian, or use atomic operations if parallelizing per-Gaussian without pre-computation [S1, unofficial].
+-2.  **Iterate Gaussians:** For each Gaussian $i$ from $0$ to $N-1$:
+-    a.  **Visibility Check:** If the Gaussian's radius in any dimension is $\le 0$ (or effectively zero), skip it [S1, unofficial][S3, unofficial].
+-    b.  **Bounding Box Calculation:** Compute the 2D bounding rectangle of the Gaussian's projected splat in tile coordinates.
+-        *   Let $(cx, cy)$ be the screen center and $r$ be the radius in pixels.
+-        *   $x_{min} = \max(0, \lfloor (cx - r) / \text{TileSize} \rfloor)$
+-        *   $x_{max} = \min(W_{grid}, \lceil (cx + r) / \text{TileSize} \rceil)$
+-        *   $y_{min} = \max(0, \lfloor (cy - r) / \text{TileSize} \rfloor)$
+-        *   $y_{max} = \min(H_{grid}, \lceil (cy + r) / \text{TileSize} \rceil)$
+-        *   *Note:* Some implementations use `getRect` or similar helpers to compute these bounds [S3, unofficial][S4, unofficial].
+-    c.  **Tile Iteration:** For each tile $(y, x)$ in the range $[y_{min}, y_{max}) \times [x_{min}, x_{max})$:
+-        i.  **Calculate Tile ID:** $T_{id} = y \times W_{grid} + x$.
+-        ii. **Construct Key:** $Key = (T_{id} \ll 32) \mid (\text{uint32\_t})Z_{c,i}$ [S2, unofficial][S3, unofficial][S4, unofficial].
+-        iii. **Store Key-Value:** Write $Key$ to `gaussian_keys_unsorted` and $i$ to `gaussian_values_unsorted` at the current write offset for Gaussian $i$ [S1, unofficial][S3, unofficial]. Increment the offset.
++**Steps:**
++1.  **Thread Assignment**: Each GPU thread processes one Gaussian index `idx` from $0$ to $P-1$ [S1, unofficial].
++2.  **Validity Check**: Skip the Gaussian if any radius dimension is zero or non-positive. Condition: `radii_x[idx] > 0 && radii_y[idx] > 0` (and `radii_z` if in volume space) [S1, S3, unofficial].
++3.  **Bounding Box/Rect Calculation**:
++    *   Compute the bounding box of the Gaussian in tile coordinates.
++    *   For 2D rasterization: Calculate `rect_min` and `rect_max` in tile coordinates based on the screen-space center `points_xy[idx]` and radius `radii[idx]` [S3, S4, unofficial].
++    *   For 3D/Voxel variants: Compute the bounding cube `[cube_min, cube_max]` using `points_xyz_vol[idx]`, radii, and grid dimensions via a helper function `getCube` [S1, S2, unofficial].
++4.  **Tile Iteration**:
++    *   Iterate over all tiles $(y, x)$ (and $z$ for 3D variants) within the calculated bounding box/rect.
++    *   Range for $y$: $[rect\_min.y, rect\_max.y)$ (or $[cube\_min.y, cube\_max.y)$).
++    *   Range for $x$: $[rect\_min.x, rect\_max.x)$ (or $[cube\_min.x, cube\_max.x)$).
++    *   Range for $z$: $[cube\_min.z, cube\_max.z)$ if applicable [S1, S2, S3, S4, unofficial].
++5.  **Key Construction**: For each overlapping tile $(y, x)$ (and $z$):
++    *   Calculate the 1D Tile ID:
++        $$ TileID = y \times grid.x + x $$
++        (For 3D: $TileID = z \times grid.y \times grid.x + y \times grid.x + x$) [S1, S2, S3, unofficial].
++    *   Cast the Gaussian's depth to a 32-bit unsigned integer. This cast preserves the monotonicity of depth for sorting purposes [S1, S4, unofficial].
++    *   Construct the 64-bit key:
++        $$ Key = (TileID \ll 32) \mid (uint32\_t)Depth $$
++        Or equivalently:
++        $$ Key = (TileID \times 2^{32}) + Depth $$
++        [S1, S2, S3, S4, unofficial].
++6.  **Write to Output Buffers**:
++    *   Determine the write offset `off` in the output arrays. This is typically derived from precomputed prefix sums (`offsets`) to ensure contiguous writes without atomic operations.
++        $$ off = (idx == 0) ? 0 : offsets[idx - 1] $$
++        (Note: `offsets` usually stores the cumulative count of overlaps for previous Gaussians) [S1, unofficial].
++    *   Store the `Key` at `gaussian_keys_unsorted[off]`.
++    *   Store the Gaussian index `idx` at `gaussian_values_unsorted[off]`.
++    *   Increment `off` for the next overlap of this Gaussian [S1, S2, S3, S4, unofficial].
+ 
+ **Pseudocode:**
++
+ ```python
+-def generate_gaussian_rasterization_keys(splats, image_width, image_height, tile_size=16):
++import math
++
++def generate_gaussian_keys(
++    points_xyz_vol, # P x 3, float
++    radii,          # P x 2 or P x 3, float
++    depths,         # P, float
++    grid,           # (grid_x, grid_y, grid_z)
++    offsets         # P, int, prefix sum of tile overlaps
++):
+     """
+     Generates key-value pairs for Gaussian-tile overlaps.
+     
+     Args:
+-        splats: List of dicts/objects with keys:
+-                - 'center': (x, y) screen coordinates
+-                - 'radius': float radius in pixels (derived from cov2d)
+-                - 'depth': float Z_c (camera space depth)
+-        image_width: int
+-        image_height: int
+-        tile_size: int (default 16)
++        points_xyz_vol: 3D positions in volume/camera space.
++        radii: 2D/3D radii in tile/screen space.
++        depths: Camera-space depth.
++        grid: Tuple (x, y, z) defining tile grid dimensions.
++        offsets: Precomputed offsets for each Gaussian's start position in output buffers.
+         
+     Returns:
+-        keys: List of uint64 keys
+-        values: List of uint32 Gaussian indices
++        keys: List of 64-bit integers (uint64).
++        values: List of 32-bit integers (uint32).
+     """
+-    grid_width = (image_width + tile_size - 1) // tile_size
+-    grid_height = (image_height + tile_size - 1) // tile_size
+-    
++    P = len(depths)
+     keys = []
+     values = []
+     
+-    # Pre-calculate offsets to avoid atomic contention in a CPU simulation
+-    # In GPU implementation, this is often done via a prefix sum of overlap counts
+-    overlap_counts = [0] * len(splats)
++    grid_x, grid_y, grid_z = grid
+     
+-    # Pass 1: Count overlaps per Gaussian to determine offsets
+-    for idx, splat in enumerate(splats):
+-        cx, cy = splat['center']
+-        r = splat['radius']
+-        depth = splat['depth']
++    for idx in range(P):
++        # Step 2: Validity Check
++        # Check if radii are valid. Assuming 2D radii for standard rasterization.
++        # If 3D radii are provided, check all three.
++        r_x = radii[idx][0]
++        r_y = radii[idx][1]
+         
+-        # Skip invalid radii
+-        if r <= 0:
++        if r_x <= 0 or r_y <= 0:
+             continue
+             
+-        # Calculate tile bounding box
+-        x_min = max(0, int((cx - r) / tile_size))
+-        x_max = min(grid_width, int((cx + r) / tile_size) + 1)
+-        y_min = max(0, int((cy - r) / tile_size))
+-        y_max = min(grid_height, int((cy + r) / tile_size) + 1)
++        # Step 3: Bounding Rect Calculation
++        # Calculate bounding rect in tile coordinates.
++        # Assuming points_xy is derived from points_xyz_vol or passed separately.
++        # For this implementation, we assume points_xyz_vol contains the relevant 2D coords
++        # or we extract x, y from it. Let's assume points_xyz_vol[:, 0:2] are screen/tile centers.
++        center_x = points_xyz_vol[idx][0]
++        center_y = points_xyz_vol[idx][1]
+         
+-        count = (x_max - x_min) * (y_max - y_min)
+-        overlap_counts[idx] = count
+-
+-    # Calculate prefix sums to get starting offsets
+-    offsets = [0] * (len(splats) + 1)
+-    current_offset = 0
+-    for i in range(len(splats)):
+-        offsets[i] = current_offset
+-        current_offset += overlap_counts[i]
+-    offsets[len(splats)] = current_offset
+-    
+-    # Initialize output arrays
+-    total_keys = offsets[len(splats)]
+-    keys = [0] * total_keys
+-    values = [0] * total_keys
+-    
+-    # Pass 2: Generate keys and values
+-    for idx, splat in enumerate(splats):
+-        cx, cy = splat['center']
+-        r = splat['radius']
+-        depth = splat['depth']
++        # Calculate min/max tile indices.
++        # Note: Exact rounding logic (floor/ceil) depends on specific implementation details
++        # not fully specified in sources, but typically involves floor/ceil of center +/- radius.
++        rect_min_x = int(math.floor(center_x - r_x))
++        rect_max_x = int(math.ceil(center_x + r_x))
++        rect_min_y = int(math.floor(center_y - r_y))
++        rect_max_y = int(math.ceil(center_y + r_y))
+         
+-        if r <= 0:
+-            continue
++        # Clamp to grid bounds
++        rect_min_x = max(0, rect_min_x)
++        rect_max_x = min(grid_x, rect_max_x)
++        rect_min_y = max(0, rect_min_y)
++        rect_max_y = min(grid_y, rect_max_y)
++        
++        # Step 5 & 6: Iterate and Write
++        # Determine start offset for this Gaussian
++        if idx == 0:
++            current_off = 0
++        else:
++            current_off = offsets[idx - 1]
+             
+-        x_min = max(0, int((cx - r) / tile_size))
+-        x_max = min(grid_width, int((cx + r) / tile_size) + 1)
+-        y_min = max(0, int((cy - r) / tile_size))
+-        y_max = min(grid_height, int((cy + r) / tile_size) + 1)
++        # If offsets array stores the *end* of the previous, or start of current, logic varies.
++        # Based on [S1, unofficial]: off = (idx == 0) ? 0 : offsets[idx - 1].
++        # We assume offsets[idx-1] gives the starting index for Gaussian idx.
+         
+-        # Cast depth to uint32 for packing
+-        depth_uint = int(depth) & 0xFFFFFFFF
++        depth_val = depths[idx]
++        depth_uint32 = int(depth_val) # Cast to uint32, preserving monotonicity
+         
+-        off = offsets[idx]
+-        
+-        for y in range(y_min, y_max):
+-            for x in range(x_min, x_max):
+-                tile_id = y * grid_width + x
+-                # Key construction: Upper 32 bits = Tile ID, Lower 32 bits = Depth
+-                key = (tile_id << 32) | depth_uint
+-                keys[off] = key
+-                values[off] = idx
+-                off += 1
++        # Step 4: Tile Iteration
++        for y in range(rect_min_y, rect_max_y):
++            for x in range(rect_min_x, rect_max_x):
++                # Step 5: Key Construction
++                tile_id = y * grid_x + x
++                key = (tile_id << 32) | depth_uint32
++                
++                # Step 6: Store
++                keys.append(key)
++                values.append(idx)
+                 
+     return keys, values
+ ```
+ 
++**Parameters:**
++*   `grid`: Determined by the image resolution and tile size (e.g., 16x16 or 32x32 pixels per tile).
++*   `offsets`: Precomputed array of size $P$. `offsets[i]` is the starting index in the output arrays for Gaussian `i`. This is typically computed by counting the number of tiles each Gaussian overlaps and performing a prefix sum.
++
+ **Edge Cases and Pitfalls:**
+-*   **Zero Radius:** Gaussians with zero or negative radius in any dimension must be skipped to prevent infinite loops or invalid bounding boxes [S1, unofficial][S3, unofficial].
+-*   **Depth Casting:** The depth $Z_c$ must be cast to `uint32_t` carefully. Since depth is positive in standard camera coordinates, a simple truncation or bitwise cast works. If depth can be negative or very large, the monotonicity required for sorting may be broken [S2, unofficial][S3, unofficial].
+-*   **Boundary Conditions:** Tile indices must be clamped to $[0, W_{grid})$ and $[0, H_{grid})$ to avoid out-of-bounds access [S3, unofficial].
++*   **Zero Radius**: Gaussians with zero or negative radii in any dimension must be skipped to avoid invalid bounding boxes or infinite loops [S1, S3, unofficial].
++*   **Depth Cast**: The depth must be cast to `uint32` carefully to preserve monotonicity. Floating-point depth values should be converted such that larger depth values map to larger integers [S1, S4, unofficial].
++*   **Boundary Conditions**: Tile coordinates must be clamped to the grid boundaries to prevent out-of-bounds access [S1, S3, unofficial].
++*   **Offset Calculation**: The `offsets` array must be correctly computed to ensure that writes from different threads (processing different Gaussians) do not collide. This is usually done via a parallel prefix sum (scan) operation on the counts of overlaps per Gaussian [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Cluster-based Gaussian-Tile Sorting
+-A variant used in view-coherent rendering pipelines (e.g., CoherentRaster) where a single 64-bit sorting key is assigned to each Gaussian-tile pair within a cluster of viewpoints, rather than per individual view [S5].
+-*   **What it is:** Instead of generating keys for every view independently, it groups $|V_k|$ views (default cluster size 8) and generates keys for Gaussian-tile intersections relative to the cluster [S5].
+-*   **Key Construction:** The key packs the tile ID $t$, cluster ID $k$, and depth $d_{i,k}$ (projected from the cluster center view) [S5].
+-*   **When to choose:** When rendering light fields or dense view sets where inter-view coherence is high, reducing the total number of key-value pairs and sorting workload [S5].
+-*   **Pitfall:** A Gaussian may be assigned to a tile where it is not visible for some views in the cluster. This is handled during alpha blending as the opacity evaluation will yield negligible values for non-overlapping splats, preserving quality while gaining performance [S5].
++A sorting strategy that assigns a single 64-bit sorting key to each Gaussian-tile pair within a cluster, reducing the total number of pairs processed compared to per-view key generation [S5]. It sets itself apart by grouping multiple views into a cluster and generating keys for unique tile-cluster pairs rather than per-view pairs. Choose this when rendering light fields or multi-view scenes where significant overlap exists between views, reducing sorting overhead [S5]. The key packs the tile ID, cluster ID, and depth. A pitfall is that a Gaussian may be assigned to a tile where it is not actually visible for some views in the cluster; this is handled during alpha blending as unnecessary Gaussians yield negligible opacity [S5]. Default cluster size is 8 [S5].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(M)$, where $M$ is the total number of Gaussian-tile overlaps. This is linear in the output size. The subsequent radix sort is $O(M \log M)$ or $O(M)$ depending on the radix sort implementation, but the key generation itself is linear [Tile-based Rasterization with Radix Sort](7921-tile-based-rasterization-with-radix-sort.md).
+-*   **Memory Complexity:** $O(M)$ for storing the keys and values arrays. $M$ can be significantly larger than $N$ (number of Gaussians) if Gaussians are large and overlap many tiles.
+-*   **Measured Performance:** In standard 3DGS, this step is highly parallelizable on GPU, with one thread block or warp handling multiple Gaussians. The use of prefix sums or atomics ensures efficient memory writes [S1, unofficial].
+-*   **Strengths:** Simple, robust, and directly compatible with global radix sort. It handles arbitrary Gaussian sizes and positions without complex culling logic.
+-*   **Limitations:** Generates redundant pairs if Gaussians are very large or tiles are small. The "Cluster-based" variant mitigates this for specific use cases [S5].
+-*   **When to use:** Standard tile-based rasterization for 3DGS.
+-*   **When not:** When memory bandwidth is the bottleneck and $M \gg N$, consider [Opacity-Thresholded Tile Intersection Filtering](2109-opacity-thresholded-tile-intersection-filtering.md) or cluster-based approaches [S5].
++*   **Time Complexity**: Linear with respect to the total number of Gaussian-tile overlaps. The dominant cost is the iteration over overlapping tiles for each Gaussian. The subsequent radix sort is $O(N \log N)$ or $O(N)$ depending on the radix sort implementation, where $N$ is the number of overlaps.
++*   **Memory Complexity**: Linear with respect to the number of overlaps. Requires storage for `gaussian_keys_unsorted` and `gaussian_values_unsorted`, each of size $N$.
++*   **Performance**: Efficient on GPU due to parallel thread-per-Gaussian execution. The use of precomputed offsets avoids atomic operations, improving throughput [S1, unofficial].
++*   **Strengths**: Simple, parallelizable, and directly compatible with global radix sort.
++*   **Limitations**: Generates duplicate entries for Gaussians overlapping multiple tiles. The number of duplicates depends on Gaussian size and tile granularity.
++*   **When to Use**: Standard tile-based rasterization for 3D Gaussian Splatting.
++*   **When Not to Use**: When memory bandwidth is extremely constrained and tile overlap is very high, alternative culling methods might be preferred.
+ 
+ ## Background
+-The method originates from the original 3D Gaussian Splatting paper by Kerbl et al. (2023), which introduced the tile-based rasterization pipeline using global radix sort [S1, unofficial][S3, unofficial]. It has been implemented in various open-source projects such as `r2_gaussian` [S1, unofficial], `Perturbed-Gaussian-Ensemble` [S2, unofficial], and `GAI-GS` [S3, unofficial]. Recent variants like CoherentRaster have adapted the key generation for clustered view rendering [S5].
++Originated from the implementation of 3D Gaussian Splatting [Kerbl et al. 2023], specifically the tile-based rasterization variant. It is a critical component of the rendering pipeline, enabling the efficient sorting of Gaussians by tile and depth. The method is widely used in modern differentiable rendering frameworks for Gaussian Splatting.
+ 
+ ## Sources
