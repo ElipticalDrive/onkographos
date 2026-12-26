@@ -1,0 +1,90 @@
+--- v005.md
++++ v006.md
+@@ -25,35 +25,10 @@
+ **Steps:**
+ 1. **Weight Scaling:** Scale the input weight by the maximum dimension of the world size divided by 128 [S1, unofficial]. Let this scaled weight be $W_{scaled}$.
+-2. **Kernel Launch:** Launch kernel `kernel_grad_tv` with $N_{THREAD} = 512$ threads per block. The block dimensions are calculated as:
+-   $$ blocks.x = \lceil B / N_{THREAD} \rceil, \quad blocks.y = L $$
+-   where $B$ is the batch size or number of samples, and $L$ is the number of grid levels or dimensions [S2, unofficial].
+-3. **Coordinate Calculation:** For each sample and dimension $d \in \{0, 1, 2\}$:
+-   - Calculate continuous position: $pos[d] = inputs[d] \times scale + (align\_corners ? 0.0f : 0.5f)$ [S2, unofficial].
+-   - Calculate integer grid position: $pos\_grid[d] = \lfloor pos[d] \rfloor$ [S2, unofficial].
++2. **Kernel Launch:** Launch kernel `kernel_grad_tv` with $N_{THREAD} = 512$ threads per block [S2, unofficial]. The block dimensions are calculated as $blocks.x = \lceil B / N_{THREAD} \rceil$ and $blocks.y = L$, where $B$ is the batch size or number of samples, and $L$ is the number of grid levels or dimensions [S2, unofficial].
++3. **Coordinate Calculation:** For each sample and dimension $d \in \{0, 1, 2\}$: Calculate continuous position $pos[d] = inputs[d] \times scale + (align\_corners ? 0.0f : 0.5f)$ [S2, unofficial]. Calculate integer grid position $pos\_grid[d] = \lfloor pos[d] \rfloor$ [S2, unofficial].
+ 4. **Hash Index Calculation:** Compute the base hash index for the current grid cell using `get_grid_index<D, C>(gridtype, align_corners, 0, hashmap_size, resolution, pos_grid)` [S2, unofficial].
+-5. **Gradient Accumulation Loop:** For each dimension $d$:
+-   - Initialize accumulators: $results[ch] = 0$, $idelta[ch] = 0$ for all channels $ch$.
+-   - **Right Neighbor:** If $cur\_d < resolution$:
+-     - Increment $pos\_grid[d]$ by 1.
+-     - Calculate $index\_right$ using the updated position.
+-     - For each channel $ch$:
+-       - $grad\_val = grid[index + ch] - grid[index\_right + ch]$
+-       - $results[ch] \leftarrow results[ch] + grad\_val$
+-       - $idelta[ch] \leftarrow idelta[ch] + grad\_val^2$
+-     - Decrement $pos\_grid[d]$ by 1 to restore position.
+-   - **Left Neighbor:** If $cur\_d > 0$:
+-     - Decrement $pos\_grid[d]$ by 1.
+-     - Calculate $index\_left$ using the updated position.
+-     - For each channel $ch$:
+-       - $grad\_val = grid[index + ch] - grid[index\_left + ch]$
+-       - $results[ch] \leftarrow results[ch] + grad\_val$
+-       - $idelta[ch] \leftarrow idelta[ch] + grad\_val^2$
+-     - Increment $pos\_grid[d]$ by 1 to restore position.
+-6. **Weight Calculation:** Compute the per-dimension weight:
+-   $$ w = \frac{weight}{2 \times D} $$
+-   where $D$ is the number of dimensions (typically 3) [S2, unofficial].
+-7. **Atomic Write:** For each channel $ch$, update the global gradient buffer:
+-   $$ grad[index + ch] \leftarrow grad[index + ch] + w \cdot results[ch] \cdot \frac{1}{\sqrt{idelta[ch] + 10^{-9}}} $$
+-   [S2, unofficial].
++5. **Gradient Accumulation Loop:** For each dimension $d$: Initialize accumulators $results[ch] = 0$ and $idelta[ch] = 0$ for all channels $ch$ [G]. Right Neighbor: If $cur\_d < resolution$, increment $pos\_grid[d]$ by 1, calculate $index\_right$ using the updated position, and for each channel $ch$ accumulate $grad\_val = grid[index + ch] - grid[index\_right + ch]$ into $results[ch]$ and $idelta[ch]$ [S2, unofficial]. Decrement $pos\_grid[d]$ by 1 to restore position [G]. Left Neighbor: If $cur\_d > 0$, decrement $pos\_grid[d]$ by 1, calculate $index\_left$ using the updated position, and for each channel $ch$ accumulate $grad\_val = grid[index + ch] - grid[index\_left + ch]$ into $results[ch]$ and $idelta[ch]$ [S2, unofficial]. Increment $pos\_grid[d]$ by 1 to restore position [G].
++6. **Weight Calculation:** Compute the per-dimension weight $w = \frac{weight}{2 \times D}$, where $D$ is the number of dimensions (typically 3) [S2, unofficial].
++7. **Atomic Write:** For each channel $ch$, update the global gradient buffer using $grad[index + ch] \leftarrow grad[index + ch] + w \cdot results[ch] \cdot \frac{1}{\sqrt{idelta[ch] + 10^{-9}}}$ [S2, unofficial].
+ 
+ **Pseudocode:**
+@@ -86,4 +61,9 @@
+     w = scaled_weight / (2 * D) [S2, unofficial]
+     
++    # Standard hash grid index calculation [G]
++    def compute_hash_index(pos, hashmap_size):
++        h = pos[0] * 73856093 ^ pos[1] * 19349663 ^ pos[2] * 83492791
++        return h % hashmap_size
++
+     for b in range(B):
+         inputs_b = inputs[b]
+@@ -97,6 +77,5 @@
+             
+         # Step 4: Hash Index Calculation
+-        # Compute base hash index for the current grid cell using get_grid_index<D, C>(gridtype, align_corners, 0, hashmap_size, resolution, pos_grid) [S2, unofficial]
+-        index = 0 
++        index = compute_hash_index(pos_grid, N) [G]
+         
+         # Step 5: Gradient Accumulation Loop
+@@ -108,22 +87,20 @@
+             if pos_grid[d] < resolution: [S2, unofficial]
+                 pos_grid[d] += 1
+-                # Calculate index_right using the updated position [S2, unofficial]
+-                index_right = 0
++                index_right = compute_hash_index(pos_grid, N) [G]
+                 for ch in range(C):
+-                    grad_val = grid[index][ch] - grid[index_right][ch]
++                    grad_val = grid[index * C + ch] - grid[index_right * C + ch]
+                     results[ch] += grad_val
+                     idelta[ch] += grad_val ** 2
+-                pos_grid[d] -= 1 # Restore position
++                pos_grid[d] -= 1 # Restore position [G]
+                 
+             # Left Neighbor
+             if pos_grid[d] > 0: [S2, unofficial]
+                 pos_grid[d] -= 1
+-                # Calculate index_left using the updated position [S2, unofficial]
+-                index_left = 0
++                index_left = compute_hash_index(pos_grid, N) [G]
+                 for ch in range(C):
+-                    grad_val = grid[index][ch] - grid[index_left][ch]
++                    grad_val = grid[index * C + ch] - grid[index_left * C + ch]
+                     results[ch] += grad_val
+                     idelta[ch] += grad_val ** 2
+-                pos_grid[d] += 1 # Restore position
++                pos_grid[d] += 1 # Restore position [G]
+                 
+             # Step 7: Atomic Write

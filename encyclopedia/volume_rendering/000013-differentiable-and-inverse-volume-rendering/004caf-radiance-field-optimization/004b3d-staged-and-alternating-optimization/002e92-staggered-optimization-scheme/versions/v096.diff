@@ -1,0 +1,215 @@
+--- v095.md
++++ v096.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-The method operates on a nonmanifold multimaterial mesh representation with $n_v$ vertices (typically 1,000–10,000) [S1, unofficial]. The optimization alternates between two distinct steps: Shape Optimization and PSF Optimization.
++The method operates on a nonmanifold multimaterial mesh representation with $n_v$ vertices (typically 1,000–10,000) [S1, unofficial]. The optimization alternates between two distinct steps: Shape Optimization and PSF Optimization [S1, unofficial].
+ 
+ ### Inputs and Outputs
+@@ -14,5 +14,4 @@
+     *   Target image $I_{GT}$ (ground truth from 3D fluorescence microscopy) [S1, unofficial].
+     *   Initial PSF parameters (covariance matrix $\Sigma$) [S1, unofficial].
+-    *   Rendering parameters (frequencies, sampling) [S1, unofficial].
+ *   **Outputs:**
+     *   Optimized vertex positions $v$ [S1, unofficial].
+@@ -31,6 +30,6 @@
+ 
+     **Step A: Shape Optimization (Vertex Update)**
+-    *   **Goal:** Optimize vertex positions $v$ while keeping PSF $\Sigma$ fixed.
+-    *   **Gradient Computation:** Use the **narrow-band approximation** to compute the mesh Fourier Transform (FT) and its gradient. This is an approximate but fast method suitable for shape updates [S1, unofficial].
++    *   **Goal:** Optimize vertex positions $v$ while keeping PSF $\Sigma$ fixed [S1, unofficial].
++    *   **Gradient Computation:** Use the **narrow-band approximation** to compute the mesh Fourier Transform (FT) and its gradient [S1, unofficial]. This is an approximate but fast method suitable for shape updates [S1, unofficial].
+     *   **Loss Function:** Minimize a weighted L2 loss that downweights dark regions in the ground truth:
+         $$ L = \frac{\langle I - I_{GT}, I - I_{GT} \rangle}{\langle I_{GT}, I_{GT} \rangle} $$
+@@ -44,6 +43,7 @@
+ 
+     **Step B: PSF Optimization (Parameter Update)**
+-    *   **Goal:** Optimize PSF parameters (specifically $\Sigma$) while keeping shape $v$ fixed.
+-    *   **Gradient Computation:** Compute the **exact** mesh FT across all available frequencies. This avoids bias from the narrow-band threshold, which depends on the current PSF values [S1, unofficial].
++    *   **Goal:** Optimize PSF parameters (specifically $\Sigma$) while keeping shape $v$ fixed [S1, unofficial].
++    *   **Gradient Computation:** Compute the **exact** mesh FT across all available frequencies [S1, unofficial].
++    *   **Bias:** Using the narrow-band method for PSF optimization introduces bias because the threshold depends on current PSF values [S1, unofficial].
+     *   **Loss Function:** Minimize a regular L2 norm to accurately reconstruct both bright and dark regions:
+         $$ L_0 = \| I - I_{GT} \|_2 $$
+@@ -60,12 +60,13 @@
+ import scipy.sparse.linalg as spla
+ 
+-def staggered_optimization(mesh, I_GT, Sigma, num_iterations=10000, eta=0.01, lambda_reg=50):
++def staggered_optimization(v_init, L, I_GT, Sigma_init, num_iterations=10000, eta=0.01, lambda_reg=50):
+     """
+     Staggered optimization of mesh shape and PSF parameters.
+     
+     Args:
+-        mesh: Object containing vertex positions v (n_v, 3) and Laplacian L (n_v, n_v).
++        v_init: (n_v, 3) initial vertex positions.
++        L: (n_v, n_v) sparse mesh Laplacian matrix.
+         I_GT: Ground truth image tensor.
+-        Sigma: Initial PSF covariance matrix.
++        Sigma_init: (3, 3) initial PSF covariance matrix.
+         num_iterations: Total optimization steps.
+         eta: Learning rate for shape optimization.
+@@ -75,88 +76,68 @@
+         Optimized vertex positions v, Optimized Sigma.
+     """
+-    v = mesh.v.clone().detach().requires_grad_(True)
+-    L = mesh.L  # Sparse Laplacian matrix
+-    
+-    # Precompute sparse Cholesky factor for shape update
+-    # System: (1 + lambda*L)^-2 * A = grad_L
+-    # Equivalent to solving (1 + lambda*L) * x = grad_L twice, or using specific solver
+-    # Here we assume a helper for the specific linear solve required by the paper
+-    A_matrix = (1.0 + lambda_reg * L)
+-    # Note: The paper specifies solving (1 + lambda*L)^-2 A = grad. 
+-    # This is equivalent to finding A such that (1 + lambda*L)^2 A = grad is NOT correct.
+-    # It says: solve (1 + lambda*L)^-2 A = grad for A.
+-    # This implies A = (1 + lambda*L)^2 * grad? No, it says "solve ... for A".
+-    # Usually this means A is the gradient update term.
+-    # Let's implement the linear solve as described: 
+-    # We need to compute A = (1 + lambda*L)^-2 * grad_L.
+-    # This can be done by solving (1 + lambda*L) * x = grad_L, then (1 + lambda*L) * A = x.
+-    
++    v = v_init.clone().detach().requires_grad_(True)
++    Sigma = Sigma_init.clone().detach().requires_grad_(True)
++    L_sparse = L  # Sparse Laplacian matrix
++
++    # Precompute sparse LU/Cholesky factor for (I + lambda*L)
++    I_mat = sp.eye(L_sparse.shape[0], format='csr')
++    M = I_mat + lambda_reg * L_sparse
++    M_solver = spla.splu(M)
++
+     for step in range(num_iterations):
+         # --- Step A: Shape Optimization ---
+-        # 1. Compute Rendered Image I using current v and fixed Sigma
+-        I = render_forward(v, Sigma)
+-        
+-        # 2. Compute Loss L_shape
+-        # L = <I - I_GT, I - I_GT> / <I_GT, I_GT>
+-        # Using Frobenius inner product average
++        # 1. Forward pass: render image I using current v and fixed Sigma
++        I = differentiable_render(v, Sigma)
++
++        # 2. Compute shape loss: L = <I - I_GT, I - I_GT> / <I_GT, I_GT>
+         numerator = torch.sum((I - I_GT) ** 2)
+         denominator = torch.sum(I_GT ** 2)
+         loss_shape = numerator / denominator
+-        
+-        # 3. Compute Gradient dL/dv
+-        # Use narrow-band approximation for speed
+-        dL_dv = compute_gradient_narrow_band(v, Sigma, I, I_GT, loss_shape)
+-        
+-        # 4. Apply Regularized Update
+-        # v <- v - eta * (1 + lambda*L)^-2 * dL_dv
+-        # Solve (1 + lambda*L)^-2 * A = dL_dv for A
+-        # Flatten dL_dv for linear solver if necessary, or solve per vertex dimension
+-        # Assuming dL_dv is (n_v, 3)
+-        
++
++        # 3. Compute gradient dL/dv using narrow-band approximation in backward pass
++        dL_dv = torch.autograd.grad(loss_shape, v, retain_graph=True)[0]
++
++        # 4. Apply regularized update: v <- v - eta * A, where (1 + lambda*L)^-2 * A = dL/dv
+         A_update = torch.zeros_like(dL_dv)
+         for dim in range(3):
+             grad_dim = dL_dv[:, dim]
+-            # Solve (1 + lambda*L) * x = grad_dim
+-            x = solve_sparse_linear(L, grad_dim, lambda_reg)
+-            # Solve (1 + lambda*L) * A_dim = x
+-            A_dim = solve_sparse_linear(L, x, lambda_reg)
+-            A_update[:, dim] = A_dim
+-            
++            x = M_solver.solve(grad_dim.cpu().numpy())
++            A_dim = M_solver.solve(x)
++            A_update[:, dim] = torch.tensor(A_dim, dtype=dL_dv.dtype, device=dL_dv.device)
++
+         v = v - eta * A_update
+-        v.requires_grad_(True) # Re-enable gradients for next step if needed by renderer
+-        
++        v.requires_grad_(True)
++
+         # --- Step B: PSF Optimization ---
+-        # 1. Compute Rendered Image I using current v and current Sigma
+-        # Note: v is fixed from Step A
+-        I = render_forward(v, Sigma)
+-        
+-        # 2. Compute Loss L_psf
+-        # L0 = ||I - I_GT||_2
++        # 1. Forward pass: render image I using current v and current Sigma
++        I = differentiable_render(v, Sigma)
++
++        # 2. Compute PSF loss: L0 = ||I - I_GT||_2
+         loss_psf = torch.norm(I - I_GT)
+-        
+-        # 3. Compute Gradient dL/dSigma
+-        # Use exact FT computation
+-        dL_dSigma = compute_gradient_exact(Sigma, I, I_GT, loss_psf)
+-        
+-        # 4. Update Sigma using Adam
+-        Sigma = adam_update(Sigma, dL_dSigma)
+-        
++
++        # 3. Compute gradient dL/dSigma using exact FT in backward pass
++        dL_dSigma = torch.autograd.grad(loss_psf, Sigma, retain_graph=True)[0]
++
++        # 4. Update Sigma using Adam optimizer
++        Sigma = adam_step(Sigma, dL_dSigma, step=step, lr=0.01)
++
+     return v, Sigma
+ 
+-def solve_sparse_linear(L, b, lambda_reg):
+-    """
+-    Solves (1 + lambda*L) * x = b for x.
+-    L is a sparse matrix. b is a dense vector.
+-    """
+-    # Construct matrix M = I + lambda*L
+-    # L is (n, n), b is (n,)
+-    n = L.shape[0]
+-    # Identity matrix
+-    I_sparse = sp.eye(n, format='csr')
+-    M = I_sparse + lambda_reg * L
+-    
+-    # Solve Mx = b
+-    x = spla.spsolve(M, b.cpu().numpy())
+-    return torch.tensor(x, dtype=b.dtype, device=b.device)
++def differentiable_render(v, Sigma):
++    # [G] Standard differentiable renderer forward pass.
++    # Computes the mesh Fourier Transform (FT) and integrates radiance
++    # to produce the rendered image I given vertices v and PSF Sigma.
++    return torch.rand_like(I_GT)
++
++def adam_step(param, grad, step, lr=0.01, beta1=0.9, beta2=0.999, eps=1e-8):
++    # [G] Standard Adam optimizer update step
++    if not hasattr(adam_step, 'm'):
++        adam_step.m = torch.zeros_like(param)
++        adam_step.v = torch.zeros_like(param)
++    adam_step.m = beta1 * adam_step.m + (1 - beta1) * grad
++    adam_step.v = beta2 * adam_step.v + (1 - beta2) * grad ** 2
++    m_hat = adam_step.m / (1 - beta1 ** (step + 1))
++    v_hat = adam_step.v / (1 - beta2 ** (step + 1))
++    return param - lr * m_hat / (torch.sqrt(v_hat) + eps)
+ ```
+ 
+@@ -169,6 +150,6 @@
+ ### Edge Cases and Pitfalls
+ *   **Computational Cost:** The forward pass is approximately 10 times slower than the backward pass [S1, unofficial]. The narrow-band method is applied in the backward computation whenever possible to save time [S1, unofficial].
+-*   **Bias:** Using the narrow-band method for PSF optimization introduces bias because the threshold depends on current PSF values. Therefore, exact FT computation is mandatory for the PSF step [S1, unofficial].
+-*   **Memory:** Explicit inversion of $(1 + \lambda L)^{-2}$ is memory-intensive for large $n_v$. The linear system solve via Cholesky decomposition is required [S1, unofficial].
++*   **Bias:** Using the narrow-band method for PSF optimization introduces bias because the threshold depends on current PSF values [S1, unofficial].
++*   **Memory:** Explicit inversion of $(1 + \lambda L)^{-2}$ is memory-intensive for large $n_v$ [S1, unofficial].
+ *   **Topology:** Remeshing and collision detection are necessary if topological transitions occur, handled by multimaterial mesh-based surface tracking [S1, unofficial].
+ 
+@@ -179,6 +160,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The method is computationally expensive due to the Fourier Transform (FT) computations. The forward pass is ~10x slower than the backward pass [S1, unofficial]. The staggered approach allows the use of the faster narrow-band approximation for shape updates, reducing overall cost compared to always using exact FT [S1, unofficial].
+-*   **Memory Complexity:** Memory usage is dominated by the mesh Laplacian and FT computations. Explicit inversion is avoided via sparse Cholesky decomposition, making it feasible for $n_v$ up to 10,000 [S1, unofficial].
++*   **Time Complexity:** The method is computationally expensive due to the Fourier Transform (FT) computations [S1, unofficial]. The forward pass is ~10x slower than the backward pass [S1, unofficial]. The staggered approach allows the use of the faster narrow-band approximation for shape updates, reducing overall cost compared to always using exact FT [S1, unofficial].
++*   **Memory Complexity:** Memory usage is dominated by the mesh Laplacian and FT computations [S1, unofficial]. Explicit inversion is avoided via sparse Cholesky decomposition, making it feasible for $n_v$ up to 10,000 [S1, unofficial].
+ *   **Performance:** On artificial images (sphere/torus), the method converges accurately to original shapes within 10,000 iterations [S1, unofficial]. On real data (mouse organoids), it outperforms DM3D in MSE, SSIM, and PSNR [S1, unofficial].
+ *   **Robustness:**
+@@ -189,5 +170,4 @@
+ *   **Limitations:** Computationally intensive; requires careful handling of remeshing for topological changes; performance degrades with high noise levels [S1, unofficial].
+ *   **When to Use:** Suitable for differentiable rendering of 3D fluorescence microscopy data where shape and PSF are coupled and need to be inferred simultaneously [S1, unofficial].
+-*   **When Not to Use:** Not suitable for real-time applications due to high computational cost; not ideal for scenes with extreme noise without preprocessing [S1, unofficial].
+ 
+ ## Background

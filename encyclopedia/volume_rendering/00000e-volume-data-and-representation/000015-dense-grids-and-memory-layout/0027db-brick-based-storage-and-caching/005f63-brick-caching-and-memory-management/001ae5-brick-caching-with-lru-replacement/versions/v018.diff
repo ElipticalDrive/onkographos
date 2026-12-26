@@ -1,0 +1,191 @@
+--- v017.md
++++ v018.md
+@@ -4,83 +4,90 @@
+ 
+ ## Overview
+-Brick Caching with LRU Replacement manages a fixed-size pool of volume data blocks in fast memory (VRAM or RAM), mapping global brick coordinates to pool indices and evicting least-recently-used blocks when the pool is full [S2, unofficial]. It solves the problem of limited GPU memory capacity for high-resolution volumes by decoupling the logical volume size from physical memory constraints, allowing ray-casting on arbitrarily large datasets [S1]. It differs from its siblings by relying on a simple, explicit LRU eviction policy on a flat brick pool, whereas [Multi-Level Cache and Prefetching](4631-multi-level-cache-and-prefetching.md) uses hierarchical prefetching and [Raymarching with LOD-based Brick Caching](5776-raymarching-with-lod-based-brick-caching.md) adapts cache resolution based on view distance [G].
++Brick Caching with LRU Replacement manages a fixed-size pool of volume data blocks, mapping brick coordinates to pool indices and evicting least-recently-used blocks when the pool is full [S2, unofficial]. It solves the problem of limited GPU memory and high-resolution volume data by decoupling the logical volume size from physical memory constraints, allowing ray-casting on re-arranged brick structures [S1]. It differs from its siblings by using a precomputed count buffer to skip empty bricks and a specific MMU-like structure for coordinate-to-index mapping, whereas [Multi-Level Cache and Prefetching](4631-multi-level-cache-and-prefetching.md) focuses on hierarchical prefetching and [Raymarching with LOD-based Brick Caching](5776-raymarching-with-lod-based-brick-caching.md) adapts brick resolution based on view distance.
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** Global volume dimensions, brick dimensions ($B_x, B_y, B_z$), a source of brick data (file or network), and optionally a transfer function for active brick detection [S2, unofficial].
+-*   **Output:** A pointer to a valid brick data block given a global coordinate $(x, y, z)$, or `None` if the brick is not resident or empty [S2, unofficial].
++**Inputs:**
++- Volume dimensions (`dims`), brick dimensions (`brick_size`), and a ratio of bricks to keep in memory (`_brick_num_ratio`) [S2, unofficial].
++- A file handle or stream to the volume data [S2, unofficial].
++- An optional 1D transfer function (`tf1d`) for isovalue-based active brick determination [S1][S2, unofficial].
++
++**Outputs:**
++- A pointer to the voxel data of a requested brick, or `nullptr` if the brick is not resident or empty [S2, unofficial].
+ 
+ **Data Structures:**
+-The cache is implemented as a Block Memory Management Unit (MMU) containing the following fields [S2, unofficial]:
+-1.  **Geometry:**
+-    *   `dims`: Global volume dimensions (Vector3i).
+-    *   `brick_dims`: Number of bricks in each dimension, calculated as $\lceil \text{dims} / \text{brick\_size} \rceil$ (Vector3i) [S2, unofficial].
+-    *   `brick_size`: Dimensions of a single brick in voxels (Vector3i) [S2, unofficial].
+-2.  **Mapping Table (`entries`):**
+-    *   An array of size `brick_dims.x * brick_dims.y * brick_dims.z` [S2, unofficial].
+-    *   Each element is an `Entry` struct: `{ bool valid; int blk_idx; }` [S2, unofficial].
+-    *   `valid` indicates if the brick at this coordinate is currently in the pool [S2, unofficial].
+-    *   `blk_idx` is the index into the `blocks` array [S2, unofficial].
+-3.  **Pool (`blocks` and `data`):**
+-    *   `blk_nums`: Total number of brick slots in the pool, calculated as `brick_dims.x * brick_dims.y * brick_dims.z * _brick_num_ratio` [S2, unofficial].
+-    *   `blocks`: An array of `Block` structs (implementation-specific, typically storing metadata or pointers) [S2, unofficial].
+-    *   `data`: A contiguous `uchar*` buffer of size `blk_nums * (brick_size.x+1) * (brick_size.y+1) * (brick_size.z+1)` [S2, unofficial]. The size includes $(n+1)^3$ for an $n^3$ brick to store neighbor samples for filtering [S1].
+-4.  **State:**
+-    *   `blk_used`: Current number of used slots in the pool [S2, unofficial].
+-    *   `clock_pos`: Index for the LRU clock algorithm [S2, unofficial].
+-    *   `cnt_buf`: A count buffer of size `brick_dims.x * brick_dims.y * brick_dims.z * 256` (int*), used to quickly determine if a brick contains non-zero data [S2, unofficial].
+-5.  **Synchronization:**
+-    *   `fin`: File stream handle for loading bricks [S2, unofficial].
+-
+-**Parameters:**
+-*   `_brick_num_ratio`: Fraction of total bricks to keep in memory (e.g., 0.5 for 50%) [S2, unofficial].
+-*   `brick_size`: Dimensions of each brick in voxels [S2, unofficial]. Typical overhead is inversely proportional to brick size; small blocks fit isosurfaces tightly, large bricks reduce overhead [S1].
+-*   **GPU Limits:** Volumes are often limited by GPU resolution (e.g., $512^3$ on older hardware) and memory (e.g., 256MB) [S1].
++The method uses a Block Memory Management Unit (MMU) structure containing the following fields [S2, unofficial]:
++1.  `dims`: Vector3i, total volume dimensions.
++2.  `brick_dims`: Vector3i, calculated as `ceil(dims / brick_size)`.
++3.  `brick_size`: Vector3i, dimensions of a single brick in voxels.
++4.  `entries`: Array of `Entry` structures, size `brick_dims.x * brick_dims.y * brick_dims.z`.
++    -   `Entry` layout: `{ bool valid; int blk_idx; }`.
++    -   `valid`: Indicates if the entry maps to a valid block in the pool.
++    -   `blk_idx`: Index into the `blocks` array.
++5.  `blocks`: Array of `Block` structures, size `blk_nums`.
++    -   `blk_nums`: Total number of blocks in the pool, calculated as `brick_dims.x * brick_dims.y * brick_dims.z * _brick_num_ratio`.
++6.  `data`: `uchar*`, a contiguous memory pool of size `blk_nums * (brick_size.x+1) * (brick_size.y+1) * (brick_size.z+1)`. Bricks are stored with size $(n+1)^3$ to include neighbor samples for filtering [S1].
++7.  `cnt_buf`: `int*`, a count buffer of size `brick_dims.x * brick_dims.y * brick_dims.z * 256`. Used to quickly determine if a brick contains non-zero data [S2, unofficial].
++8.  `blk_used`: `int`, current number of used blocks in the pool.
++9.  `clock_pos`: `int`, current position in the LRU clock algorithm [S2, unofficial].
++10. `mutex`: `pthread_mutex_t`, for thread-safe access [S2, unofficial].
++11. `fin`: `ifstream`, file input stream [S2, unofficial].
+ 
+ **Algorithm Steps:**
+ 
+ 1.  **Initialization:**
+-    *   Calculate `brick_dims` from global `dims` and `brick_size` [S2, unofficial].
+-    *   Allocate `entries` array of size `brick_dims.x * brick_dims.y * brick_dims.z` [S2, unofficial]. Initialize all `valid` to false.
+-    *   Calculate `blk_nums` using `_brick_num_ratio` [S2, unofficial].
+-    *   Allocate `data` buffer of size `blk_nums * (brick_size.x+1) * (brick_size.y+1) * (brick_size.z+1)` [S2, unofficial].
+-    *   Load `cnt_buf` from disk/memory [S2, unofficial]. This buffer stores the count of non-zero voxels for each intensity level (0-255) for every brick [S2, unofficial].
++    -   Calculate `brick_dims` from `dims` and `brick_size`.
++    -   Allocate `entries` array of size `brick_dims.x * brick_dims.y * brick_dims.z`. Initialize all `valid` flags to false.
++    -   Calculate `blk_nums` using `_brick_num_ratio`.
++    -   Allocate `data` buffer of size `blk_nums * (brick_size.x+1) * (brick_size.y+1) * (brick_size.z+1)`.
++    -   Load `cnt_buf` from disk. The buffer size is `brick_dims.x * brick_dims.y * brick_dims.z * 256` [S2, unofficial].
+ 
+-2.  **Lookup (`getBlock(x, y, z)`):**
+-    *   **Boundary Check:** If $x, y, z$ are outside volume dimensions, return `None` [S2, unofficial].
+-    *   **Brick Index:** Compute brick coordinates $(i, j, k)$:
+-        $$ i = \lfloor x / B_x \rfloor, \quad j = \lfloor y / B_y \rfloor, \quad k = \lfloor z / B_z \rfloor $$
+-    *   **Empty Check (Optimization):** If a transfer function `tf1d` is provided, check `cnt_buf` for brick $(i, j, k)$ [S2, unofficial]. Let `cnt_base` be the offset for this brick [S2, unofficial]. Iterate intensity $idx$ from 0 to 255:
+-        ```python
+-        for idx in range(256):
+-            if cnt_buf[cnt_base + idx] != 0 and tf1d.sampleSimple(idx).w != 0:
+-                break
+-        else:
+-            return None  # Brick is effectively empty for this transfer function
+-        ```
+-    *   **Cache Hit:** Access `entries[i * brick_dims.y * brick_dims.z + j * brick_dims.z + k]` [S2, unofficial].
+-        *   If `entry.valid` is true, mark the block as used (update LRU state) and return the data pointer from `data` at offset `entry.blk_idx * brick_volume` [S2, unofficial].
+-    *   **Cache Miss:**
+-        *   Lock `mutex` (if thread-safe) [G].
+-        *   If `blk_used < blk_nums`:
+-            *   Find the next free slot (e.g., increment `blk_used`) [S2, unofficial].
+-        *   Else (Pool Full):
+-            *   Perform LRU eviction using `clock_pos` [S2, unofficial]. Find the first unused block in the circular buffer starting at `clock_pos` [S2, unofficial].
+-            *   Mark the evicted entry in `entries` as invalid [S2, unofficial].
+-            *   Update `clock_pos` to the evicted slot [S2, unofficial].
+-        *   Load the brick data from `fin` into the selected slot in `data` [S2, unofficial].
+-        *   Update `entries` for $(i, j, k)$: set `valid = true`, `blk_idx = slot_index` [S2, unofficial].
+-        *   Unlock `mutex` (if thread-safe) [G].
+-        *   Return the data pointer [S2, unofficial].
++2.  **Request Block (`getBlock(x, y, z)`):**
++    -   **Boundary Check:** If `x`, `y`, or `z` exceed `brick_dims`, return `nullptr` [S2, unofficial].
++    -   **Empty Brick Check (Optimization):** If `tf1d` is provided:
++        -   Calculate `cnt_base = (x * brick_dims.y + y) * brick_dims.z + z * 256`.
++        -   Iterate `idx` from 0 to 255:
++            -   If `cnt_buf[cnt_base + idx] != 0` AND `tf1d->sampleSimple(idx).w != 0` (transfer function alpha is non-zero), break loop.
++        -   If loop completes without break (`idx == 256`), the brick is effectively empty for the current isovalue; return `nullptr` [S2, unofficial].
++    -   **Cache Hit Check:**
++        -   Access `entries[x * brick_dims.y * brick_dims.z + y * brick_dims.z + z]`.
++        -   If `entry.valid` is true:
++            -   Mark the block as used (update LRU state, see Step 3).
++            -   Return pointer to `data + entry.blk_idx * brick_volume`.
++    -   **Cache Miss / Eviction:**
++        -   Lock `mutex` [S2, unofficial].
++        -   If `blk_used < blk_nums`:
++            -   Assign the next free slot in `blocks` to `entry.blk_idx`.
++            -   Increment `blk_used`.
++        -   Else (Pool Full):
++            -   Perform LRU eviction using `clock_pos`:
++                -   While `blocks[clock_pos].valid` is true:
++                    -   Mark `blocks[clock_pos].valid` as false.
++                    -   Invalidate the corresponding `Entry` in the `entries` array (set `valid = false`).
++                    -   Increment `clock_pos` (modulo `blk_nums`).
++                -   Assign `clock_pos` to `entry.blk_idx`.
++                -   Increment `clock_pos` (modulo `blk_nums`).
++        -   Load the brick data from the file into `data + entry.blk_idx * brick_volume`.
++        -   Set `entry.valid = true`.
++        -   Unlock `mutex` [S2, unofficial].
++        -   Return pointer to the loaded data.
++
++3.  **LRU State Update:**
++    -   When a block is accessed (hit or new allocation), update its recency. In the clock algorithm implementation described, this is implicitly handled by the eviction scan which preserves order of remaining elements, or explicitly by moving the accessed block to the front of an LRU buffer if a buffer-based approach is used [S3, unofficial]. The specific MMU implementation uses a clock pointer `clock_pos` to find the first unused block [S2, unofficial].
++
++**Parameters:**
++-   `brick_size`: Dimensions of each brick in voxels. Typical values allow for neighbor samples (e.g., $32^3$ bricks stored as $33^3$) [S1][S2, unofficial].
++-   `_brick_num_ratio`: Fraction of total bricks to keep in memory. Example: 0.5 for 50% [S2, unofficial].
++-   GPU Resolution Limit: Example $512^3$ on NVIDIA GeForce 6 [S1].
++-   Memory Limit: Example 256MB [S1].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Precision:** Integer division for brick indexing must use floor division to correctly handle negative coordinates or non-zero volume origins [G].
+-*   **Concurrency:** The mutex protects the pool but may cause contention [G]. Amortized eviction cost is O(1) [S2, unofficial].
+-*   **Empty Bricks:** The `cnt_buf` optimization avoids loading empty bricks, saving I/O and memory [S2, unofficial].
++-   **Precision:** The count buffer uses 256 entries per brick, corresponding to the 256 possible intensity values of an 8-bit volume. If the volume has higher bit-depth, the mapping or sampling of `cnt_buf` must be adjusted [S2, unofficial].
++-   **Boundaries:** The method explicitly checks if brick coordinates exceed `brick_dims` to prevent out-of-bounds access [S2, unofficial].
++-   **Concurrency:** The use of a mutex indicates this implementation is not lock-free. For high-performance GPU-steered variants, this CPU-side locking is replaced by GPU-managed LRU buffers [S3, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Block-based Ray Cache](2260-block-based-ray-cache.md)
+-The Block-based Ray Cache reduces reconstruction overhead by caching reconstructed voxel blocks in memory for reuse by adjacent rays. It solves redundant computation in high-resolution rendering by maintaining a sequence of blocks along completed rays and retrieving them for subsequent traces. It uses a sorted auxiliary list structure to ensure cache hits for spatially coherent rays.
++The Block-based Ray Cache is a memory management technique for volume rendering that reduces reconstruction overhead by caching reconstructed voxel blocks in memory for reuse by adjacent rays. It solves the problem of redundant computation in high-resolution volume rendering where data exceeds physical memory, by maintaining a sequence of blocks along completed rays and retrieving them for subsequent ray traces. It uses a sorted auxiliary list structure to ensure cache hits for spatially coherent rays.
+ 
+ ### [LRU Cache Eviction with Residency Update](3115-lru-cache-eviction-with-residency-update.md)
+@@ -91,23 +98,22 @@
+ 
+ ### [GPU-Steered LRU Cache Management](3654-gpu-steered-lru-cache-management.md)
+-This method unifies rendering and visibility update phases by having the GPU steer data loading for both the brick pool and the node pool using an LRU scheme. It solves CPU overhead and latency associated with separate visibility passes by exploiting spatial and temporal coherence. Unlike sibling methods that rely on CPU-driven tree traversal, this approach allows the GPU to output supplementary usage information during ray termination, treating volume data as a rendering primitive.
++This method unifies the rendering and visibility update phases by having the GPU steer data loading for both the brick pool and the node pool using an LRU (Least Recently Used) scheme. It solves the problem of CPU overhead and latency associated with separate visibility passes and occlusion queries by exploiting spatial and temporal coherence to determine which nodes and bricks are needed. Unlike sibling methods that may rely on CPU-driven tree traversal or separate occlusion queries, this approach allows the GPU to output supplementary usage information during ray termination, effectively treating volume data as a rendering primitive.
+ 
+ ### [LRU Cache Management for Voxel Bricks](4571-lru-cache-management-for-voxel-bricks.md)
+-LRU Cache Management for Voxel Bricks is a memory management strategy that prioritizes the reuse of voxel brick data that has not been accessed for the longest time, optimizing memory reuse while retaining useful data in the cache. It manages a finite cache of voxel bricks using an LRU replacement policy. The core challenge is tracking access recency efficiently, often requiring a separation between data storage (GPU) and metadata management (CPU or synchronized GPU buffers). Unlike sibling methods that may use residency updates or GPU-steered logic, this specific implementation relies on explicit timestamping and buffer rearrangement rather than implicit hardware caching.
++LRU Cache Management for Voxel Bricks is a memory management strategy that prioritizes the reuse of voxel brick data that has not been accessed for the longest time, optimizing memory reuse while retaining useful data in the cache. It manages a finite cache of voxel bricks using a Least Recently Used (LRU) replacement policy. The core challenge is tracking access recency efficiently, often requiring a separation between the data storage (GPU) and the metadata management (CPU or synchronized GPU buffers). Unlike sibling methods that may use residency updates or GPU-steered logic, this specific implementation relies on explicit timestamping and buffer rearrangement rather than implicit hardware caching.
+ 
+ ### [CPU Cache with Write-Back](10163-cpu-cache-with-write-back.md)
+-CPU DRAM serves as a warm cache between SSD storage and GPU VRAM, maintaining an LRU cache over volume blocks with per-block dirty bits. It decouples GPU residency from SSD write latency by staging evicted blocks in CPU memory before persisting them, turning frequent small updates into batched sequential appends. This method builds on Brick Caching with LRU Replacement by adding a write-back policy that distinguishes between clean and dirty blocks, preventing unnecessary SSD writes for blocks that are still being actively reused.
++CPU DRAM serves as a warm cache between SSD storage and GPU VRAM, maintaining an LRU cache over volume blocks with per-block dirty bits. It decouples GPU residency from SSD write latency by staging evicted blocks in CPU memory before persisting them, turning frequent small updates into batched sequential appends. This method builds on [Brick Caching with LRU Replacement](879-brick-caching-with-lru-replacement.md) by adding a write-back policy that distinguishes between clean and dirty blocks, preventing unnecessary SSD writes for blocks that are still being actively reused.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** O(1) average for cache hits [S2, unofficial]. O(1) amortized for eviction search using the clock algorithm [S2, unofficial]. O(256) worst-case for empty brick checks if the transfer function requires scanning the count buffer [S2, unofficial].
+-*   **Memory Complexity:** O($\text{blk\_nums} \times \text{brick\_volume} + \text{brick\_count} \times 256 \times \text{sizeof(int)}$) [S2, unofficial]. The memory footprint is dominated by the brick pool and the count buffer [S2, unofficial].
+-*   **Performance:** Allows rendering of volumes exceeding GPU memory limits (e.g., $512^3$ on 256MB VRAM) by streaming bricks on demand [S1].
+-*   **Strengths:** Decouples logical volume size from physical memory constraints [S1]. Count buffer optimization reduces I/O for empty regions [S2, unofficial].
+-*   **Limitations:** LRU eviction may thrash if access patterns are random or oscillating [G]. Mutex contention on CPU-side caches [G]. Does not handle temporal coherence across frames as effectively as GPU-steered methods [S2, S3, unofficial].
+-*   **When to Use:** Single-frame or static volume rendering where spatial coherence is high and memory is constrained [S1].
+-*   **When Not to Use:** Dynamic volumes requiring frequent updates (consider Write-Back variants) or interactive applications with complex camera motion requiring temporal coherence (consider GPU-Steered or Multi-Level caches) [S2, S3, S4, unofficial].
++-   **Time Complexity:** $O(1)$ average for cache hit. $O(1)$ for eviction search (amortized using the clock algorithm). $O(256)$ worst-case for empty brick check if the transfer function requires scanning the count buffer [S2, unofficial].
++-   **Memory Complexity:** $O(\text{blk\_nums} \times \text{brick\_volume} + \text{brick\_count} \times 256 \times \text{sizeof(int)})$. The memory footprint includes the data pool, the entries array, and the count buffer [S2, unofficial].
++-   **Strengths:** Efficiently handles large volumes that exceed GPU memory by using a fixed-size pool. The precomputed count buffer allows for fast rejection of empty bricks, reducing unnecessary memory transfers and rendering work [S1][S2, unofficial]. The $(n+1)^3$ storage format simplifies filtering at brick boundaries [S1].
++-   **Limitations:** The CPU-based mutex locking in the basic implementation can become a bottleneck in highly concurrent scenarios. The fixed pool size requires careful tuning of `_brick_num_ratio` to balance between cache hit rate and memory usage [S2, unofficial].
++-   **When to use:** Suitable for real-time ray-casting of large static volumes where memory is constrained and spatial coherence is high.
++-   **When not to use:** Not suitable for highly dynamic volumes requiring frequent full-cache updates without careful invalidation, or for scenarios requiring lock-free GPU-only execution without additional GPU-steered mechanisms .
+ 
+ ## Background
+-The method originates from real-time ray-casting techniques for discrete isosurfaces, where decoupling volume size from GPU memory restrictions was necessary [S1]. The concept of using a low-resolution reference texture to map volume coordinates to a brick cache was introduced in adaptive texture map literature [KE02], cited in [S1]. The specific implementation details of the MMU with LRU eviction and count buffers are documented in open-source volume rendering projects [S2, unofficial]. Variations involving multi-channel page-table hierarchies and residency octrees have been applied to web-based biomedical volume rendering [S3, unofficial]. More recent adaptations include two-step eviction paths for out-of-core training of large 3D Gaussian Splatting primitives [S4, unofficial].
++The method originates from real-time ray-casting techniques for discrete isosurfaces, specifically addressing the limitations of GPU memory resolution and capacity [S1]. It builds on the concept of adaptive texture maps and brick-based subdivision to manage memory efficiently [S1]. The specific MMU implementation with LRU eviction and count buffers is detailed in parallel volume rendering implementations [S2, unofficial]. Variants have been extended to web-based rendering with multi-channel page-table hierarchies [S3, unofficial] and out-of-core optimization for large-scale 3D Gaussian Splatting [S4, unofficial].
+ 
+ ## Sources

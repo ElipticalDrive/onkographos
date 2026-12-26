@@ -1,0 +1,273 @@
+--- v006.md
++++ v007.md
+@@ -1,122 +1,181 @@
+ # Image-Space Sheet-Buffered Splatting Pipeline
+ 
+-Also called: GPU ISBS, GPU-based ISSB Splatting, GPU-based Image-Space Sheet-Buffered Splatting, ISSB Splatting on the GPU, Image-Space Sheet-Buffered Splatting on the GPU
++Also called: GPU ISBS, GPU-based ISSB Splatting, GPU-based Image-Space Sheet-Buffered Splatting, ISSB Splatting on the GPU, Image-Space Sheet-Buffered Splatting, Image-Space Sheet-Buffered Splatting on the GPU
+ 
+ ## Overview
+-Image-Space Sheet-Buffered Splatting on the GPU (GPU ISBS) is a volume rendering technique that processes voxels in slabs parallel to the image plane, performing all bucket construction, voxel transformation, and depth sorting entirely on the GPU to avoid CPU-GPU memory transfer bottlenecks [S1, unofficial][S2, unofficial]. Unlike the CPU-based approach where buckets contain all voxels intersecting a slab, the GPU method defines a bucket as the subset of depth-sorted voxels whose center falls inside a specific slab, allowing each voxel to belong to exactly one bucket while still being splatted for all intersecting slabs [S1, unofficial]. This method accelerates rendering by a factor of 2 to 2.5 compared to implementations that compute buckets on the CPU [S1, unofficial].
++Image-Space Sheet-Buffered Splatting Pipeline (GPU ISBS) is a volume rendering technique that processes voxels in slabs parallel to the image plane, performing bucket construction, depth sorting, and voxel transformation entirely on the GPU to avoid CPU-GPU memory transfer bottlenecks [S1, S2, S3, unofficial]. It differs from CPU-based ISSB implementations by using GPGPU sorting to implicitly define buckets and OpenGL depth testing to manage bucket boundaries, rather than scattering voxels into pre-allocated CPU-side structures [S1, S3, unofficial]. It builds on [Voxel Splat Rendering](3730-voxel-splat-rendering.md) and differs from [Orthographic Voxel Sprite Rendering](16665-orthographic-voxel-sprite-rendering.md) by supporting perspective projection and explicit depth sorting for correct compositing order [S1, S3, unofficial].
+ 
+ ## How it works
+-The pipeline processes voxels through texture-based stages: loading, viewing transform, GPGPU sorting, bucket size computation, and rendering [S1, unofficial].
++The pipeline processes selected non-empty voxels through a sequence of GPU-based stages using 2D textures as the primary data structure.
+ 
+-**Inputs and Outputs**
+-*   **Input:** A set of selected non-empty voxels, each defined by 3D coordinates $(x, y, z)$ and a property value $v$ (e.g., density or opacity) [S2, unofficial].
+-*   **Output:** A composited 2D image buffer [S2, unofficial].
++### Inputs and Outputs
++- **Input**: A set of selected non-empty voxels, each defined by 3D coordinates $(x, y, z)$ and a property value $v$ (e.g., density or opacity).
++- **Output**: A composited 2D image buffer.
+ 
+-**Data Structures**
+-1.  **Voxels Texture:** A 2D texture storing the input voxels. Each voxel is encoded in a texel using `FP32RGBA` format (32-bit floating point per channel). The RGB channels store the voxel coordinates $(x, y, z)$, and the Alpha channel stores the property value $v$ [S2, unofficial].
+-2.  **View Transformed Voxels Texture:** A 2D texture storing the result of the viewing transform. Each texel stores the 2D raster projection coordinates in the R and G channels, the depth value in the viewing coordinate system in the B channel, and the voxel property value in the Alpha channel, denoted as $(i, j, b, v)$ [S2, unofficial].
+-3.  **Depth-Sorted Voxels Texture (Z-Sorted Voxels Texture):** A 2D texture containing the voxels from the View Transformed Voxels Texture sorted by depth $b$ [S2, unofficial].
+-4.  **Buckets Texture:** A 2D texture storing the position (index) of the last voxel of each bucket (bucket boundary voxel) [S1, unofficial].
+-5.  **Auxiliary Texture:** Used during bucket size computation to mark boundary voxels. It stores bucket coordinates in R and G, an arbitrary z-value inside the viewing frustum for boundary voxels (outside otherwise) in B, and the bucket index in Alpha [S2, unofficial].
++### Data Structures
++All intermediate data is stored in 2D textures attached to Frame Buffer Objects (FBOs). The format `FP32RGBA` is used, providing 32-bit floating-point precision for each channel.
+ 
+-**Parameters**
+-*   **Voxel Kernel Radius:** Determines the number of previous and following buckets that affect a single slab in addition to its own bucket [S1, unofficial].
+-*   **Texture Memory Limit:** The method assumes a maximum texture size of $4096 \times 4096$, allowing up to 16 million selected voxels [S1, unofficial].
++1.  **Voxels Texture**: Stores the initial voxel data.
++    -   Layout: `<x, y, z, v>`
++    -   Channels: RGB store 3D coordinates $(x, y, z)$; Alpha stores the voxel property value $v$.
++2.  **View Transformed Voxels Texture**: Stores voxels transformed into the viewing coordinate system.
++    -   Layout: `<i, j, b, v>`
++    -   Channels: R and G store 2D raster projection coordinates $(i, j)$; B stores the depth value $b$ in viewing coordinates; Alpha stores the voxel property value $v$.
++3.  **Depth-Sorted Voxels Texture**: Stores the voxels from the View Transformed texture sorted by depth $b$.
++    -   Layout: Same as View Transformed Voxels Texture `<i, j, b, v>`.
++    -   This texture provides an implicit representation of buckets, where slabs correspond to overlapping sorted subsequences of voxels.
++4.  **Auxiliary Texture**: Used during bucket boundary detection.
++    -   Layout: `<bucket\_idx\_x, bucket\_idx\_y, z\_test, voxel\_idx>`
++    -   Channels: R and G store the bucket coordinates (for indexing the Buckets Texture); B stores a false $z$ value inside the viewing frustum if the voxel is a bucket boundary, outside otherwise; Alpha stores the index of the voxel in the Depth-Sorted Voxels Texture.
++5.  **Buckets Texture**: Stores the position (index) of the last voxel of each bucket.
++    -   Layout: Implicitly indexed by bucket ID.
++    -   Content: The index of the boundary voxel for each bucket.
++6.  **Kernel Footprints Texture**: Stores pre-computed kernel footprints for splatting.
+ 
+-**Steps**
++### Parameters
++-   **Voxel Kernel Radius ($r$)**: Determines the number of previous and following buckets that affect a single slab. A slab $i$ is affected by buckets $i-r$ to $i+r$ [S1, S3, unofficial].
++-   **Texture Memory Limit**: The maximum texture size is $4096 \times 4096$, allowing up to 16 million selected voxels [S3, unofficial].
++-   **Sorting Algorithm**: Bitonic Sort (specifically Govindaraju et al.'s implementation) is used for depth sorting [S3, unofficial].
+ 
+-1.  **Load Voxels:** Load the selected non-empty voxels into the `Voxels Texture` on the GPU. Each voxel is encoded as `<x, y, z, v>` in `FP32RGBA` format [S2, unofficial].
+-2.  **Viewing Transform:** Compute the `View Transformed Voxels Texture` using a fragment shader. For each texel in the `Voxels Texture`, transform the voxel coordinates (RGB) using the viewing matrix. Store the 2D raster projection coordinates in R and G, the depth value in B, and the voxel property value in Alpha [S2, unofficial].
+-3.  **GPGPU Sorting:** Sort the `View Transformed Voxels Texture` by depth using a GPU Bitonic Sort. The sorting key is the depth value (B channel). The sort uses Multiple Render Targets (MRT) to store keys and values in separate textures, allowing four `<key, value>` instances per RGBA texel. The key is the depth value, and the value is the voxel index in the texture. After sorting, a fragment shader fills the `Depth-Sorted Voxels Texture` from the sorted render targets [S2, unofficial]. This sorting creates an implicit representation of buckets, where slabs correspond to overlapping sorted subsequences of voxels in the texture [S1, unofficial].
+-4.  **Bucket Size Computation:** Compute the `Buckets Texture` in two steps [S2, unofficial]:
+-    *   **Step 4a:** Use a fragment shader to identify bucket boundary voxels. Render the `Depth-Sorted Voxels Texture` into an `Auxiliary Texture`. For each voxel, determine if it is a boundary voxel (i.e., its center falls inside a slab but the next voxel in the sorted texture does not). If it is a boundary voxel, store its bucket coordinates in R and G, an arbitrary z-value inside the viewing frustum in B, and the bucket index in Alpha [S2, unofficial].
+-    *   **Step 4b:** Use a vertex shader to construct the `Buckets Texture` from the `Auxiliary Texture`. The vertex shader renders the boundary voxels (identified by the z-value in B) to write the position of the last voxel of each bucket into the `Buckets Texture` [S2, unofficial].
+-5.  **Transfer Bucket Data:** Transfer the small `Buckets Texture` to the CPU to determine bucket distribution. This is a low-cost operation because the texture size is small (number of buckets/slabs) [S1, unofficial].
+-6.  **Rendering:** Process slabs sequentially. For each slab $i$, retrieve its bucket from the `Buckets Texture`. The radius of the voxel kernel determines that a slab is affected by its own bucket plus previous and following buckets (from $bucket_{i-radius}$ to $bucket_{i+radius}$) [S2, unofficial].
+-    *   Use the Render to Vertex Buffer (R2VB) technique to create a Vertex Buffer Object (VBO) containing all voxels from the relevant buckets [S2, unofficial].
+-    *   Render slabs by splatting voxels from the relevant buckets using `DrawArrays` [S1, unofficial].
+-    *   Project voxels from the current bucket onto a sheet buffer according to a preintegrated kernel slice. Composite the sheet buffer with the image buffer. No sorting is required inside the buckets as splats are simply added [S2, unofficial].
+-    *   Use the `glPoint` primitive with the Point Sprites extension to create automatic quads for splats [S1, unofficial].
++### Steps
+ 
+-**Pseudocode**
++1.  **Load Voxels**: Load selected non-empty voxels into the **Voxels Texture** on the GPU. Each voxel is encoded as `<x, y, z, v>` in `FP32RGBA` format [S2, S3, unofficial].
++
++2.  **Viewing Transform**: Compute the **View Transformed Voxels Texture** using a fragment shader.
++    -   For each texel in the Voxels Texture, transform the voxel coordinates $(x, y, z)$ using the viewing matrix.
++    -   Store the 2D raster projection coordinates $(i, j)$ in R and G.
++    -   Store the depth value $b$ in viewing coordinates in B.
++    -   Store the voxel property value $v$ in Alpha.
++    -   Resulting layout: `<i, j, b, v>` [S2, S3, unofficial].
++
++3.  **GPGPU Sorting**: Sort the **View Transformed Voxels Texture** by depth to produce the **Depth-Sorted Voxels Texture**.
++    -   Use a GPU Bitonic Sort [S2, S3, unofficial].
++    -   The sorting key is the depth value $b$ (B channel).
++    -   Use Multiple Render Targets (MRT) to store keys and values in separate textures. One texture stores keys ($b$), the other stores values (voxel index). Four `<key, value>` instances are stored per RGBA texel [S3, unofficial].
++    -   A fragment shader fills the render targets with $b$ as the key and the voxel index as the value.
++    -   Another fragment shader fills the **Depth-Sorted Voxels Texture** from the sorted render targets [S3, unofficial].
++
++4.  **Bucket Size Computation**: Compute the **Buckets Texture** on the GPU in two steps to avoid inefficient scattering [S1, S3, unofficial].
++    -   **Step 4a (Boundary Detection)**: Render the **Depth-Sorted Voxels Texture** into the **Auxiliary Texture** using a fragment shader.
++        -   A voxel $i$ is a bucket boundary if the center of the next voxel ($i+1$) falls inside the next slab.
++        -   If voxel $i$ is a boundary, write its bucket coordinates to R/G, a valid $z$ (e.g., 0.5) to B, and its index to Alpha.
++        -   If not a boundary, write an invalid $z$ (outside frustum) to B.
++    -   **Step 4b (Bucket Construction)**: Render the **Auxiliary Texture** as `glPoint` primitives of size 1 using a vertex shader.
++        -   Use OpenGL Depth Test to reject non-boundary voxels (those with invalid $z$).
++        -   The vertex shader writes the voxel index (from Alpha) to the **Buckets Texture** at the position indicated by the bucket coordinates (R/G).
++        -   This constructs the texture storing the position of the last voxel of each bucket [S3, unofficial].
++
++5.  **Transfer Buckets**: Transfer the small **Buckets Texture** to the CPU to determine bucket distribution [S1, S3, unofficial].
++
++6.  **Render to Vertex Buffer (R2VB)**: Create a Vertex Buffer Object (VBO) containing all depth-sorted voxels using the R2VB technique.
++    -   Use Pixel Buffer Objects (PBO) to load the **Depth-Sorted Voxels Texture** values into the VBO, keeping data flow inside the GPU [S2, S3, unofficial].
++
++7.  **Rendering (Splatting)**: Process slabs sequentially.
++    -   For each slab $i$, determine the range of voxels in the VBO using the **Buckets Texture**.
++    -   Render voxels from buckets $i-r$ to $i+r$, where $r$ is the voxel kernel radius [S1, S3, unofficial].
++    -   Use `DrawArrays` with the first voxel's position and the bucket size.
++    -   Splat voxels using `glPoint` primitives with the Point Sprites extension [S1, S3, unofficial].
++    -   Compute correct texture coordinates in a vertex shader to access pre-computed kernel footprints stored in the **Kernel Footprints Texture** [S3, unofficial].
++    -   Composite the sheet buffer with the image buffer [S2, unofficial].
++
++### Pseudocode
++
+ ```python
+-# Pipeline Execution
+-# Step 1: Load Voxels
+-Voxels_Texture = create_2d_texture(num_voxels, 1, format="FP32RGBA")
+-for i, v in enumerate(voxels):
+-    Voxels_Texture[i] = (v.x, v.y, v.z, v.value)
++# Stage 1: Load Voxels
++Voxels_Texture = load_voxels_to_gpu(voxels, format="FP32RGBA")
++# Layout: <x, y, z, v>
+ 
+-# Step 2: Viewing Transform
+-View_Transformed_Texture = create_2d_texture(num_voxels, 1, format="FP32RGBA")
+-for i in range(num_voxels):
+-    pos = Voxels_Texture[i].rgb
+-    val = Voxels_Texture[i].a
+-    # Transform 3D coordinates using viewing matrix
+-    proj = transform_3d_to_2d_depth(pos, viewing_matrix)
+-    View_Transformed_Texture[i] = (proj.xy, proj.z, val)
++# Stage 2: Viewing Transform
++View_Transformed_Texture = fragment_shader(Voxels_Texture, viewing_matrix)
++# Fragment Shader Logic:
++#   input: texel <x, y, z, v>
++#   output: texel <i, j, b, v>
++#   i, j = project_2d(x, y, z, viewing_matrix)
++#   b = depth_viewing(x, y, z, viewing_matrix)
+ 
+-# Step 3: GPGPU Sorting
+-# Sort by depth (B channel) using Bitonic Sort with MRT [G]
+-Depth_Sorted_Texture = bitonic_sort_by_depth(View_Transformed_Texture)
++# Stage 3: GPGPU Sorting (Bitonic Sort)
++# Use MRT: Keys_Texture (stores b), Values_Texture (stores index)
++Keys_Texture, Values_Texture = bitonic_sort_mrt(View_Transformed_Texture)
++# Fragment Shader for Keys: output b
++# Fragment Shader for Values: output index
++Depth_Sorted_Texture = fragment_shader_fill(Keys_Texture, Values_Texture)
++# Layout: <i, j, b, v> sorted by b
+ 
+-# Step 4: Bucket Size Computation
+-# Step 4a: Identify boundary voxels
+-Auxiliary_Texture = create_2d_texture(num_voxels, 1, format="FP32RGBA")
+-for i in range(num_voxels - 1):
+-    curr_slab = get_slab_index(Depth_Sorted_Texture[i].b)
+-    next_slab = get_slab_index(Depth_Sorted_Texture[i+1].b)
+-    if curr_slab != next_slab:
+-        # Boundary voxel: store slab index in A, arbitrary z inside frustum in B
+-        Auxiliary_Texture[i] = (0.0, Z_INSIDE_FRUSTUM, curr_slab)
+-    else:
+-        Auxiliary_Texture[i] = (0.0, Z_OUTSIDE_FRUSTUM, 0.0)
+-# Last voxel is always a boundary
+-Auxiliary_Texture[num_voxels-1] = (0.0, Z_INSIDE_FRUSTUM, get_slab_index(Depth_Sorted_Texture[-1].b))
++# Stage 4: Bucket Size Computation
++# Step 4a: Boundary Detection
++Auxiliary_Texture = fragment_shader_boundary(Depth_Sorted_Texture)
++# Fragment Shader Logic:
++#   input: voxel i, voxel i+1
++#   output: texel <bucket_x, bucket_y, z_test, index>
++#   if center(i+1) in next_slab:
++#       z_test = 0.5 (inside frustum)
++#   else:
++#       z_test = -1.0 (outside frustum)
+ 
+-# Step 4b: Construct Buckets Texture
+-Buckets_Texture = create_2d_texture(num_slabs, 1, format="FP32RGBA")
+-for i in range(num_voxels):
+-    if Auxiliary_Texture[i].b == Z_INSIDE_FRUSTUM:
+-        slab_idx = Auxiliary_Texture[i].a
+-        Buckets_Texture[slab_idx] = i
++# Step 4b: Bucket Construction
++Buckets_Texture = vertex_shader_bucket_build(Auxiliary_Texture)
++# Vertex Shader Logic:
++#   input: texel from Auxiliary_Texture
++#   depth_test(z_test) rejects non-boundaries
++#   write index to Buckets_Texture[bucket_x, bucket_y]
+ 
+-# Step 5: Transfer Bucket Data
+-bucket_distribution = read_back(Buckets_Texture)
++# Stage 5: Transfer Buckets
++Buckets_CPU = transfer_to_cpu(Buckets_Texture)
+ 
+-# Step 6: Rendering
++# Stage 6: R2VB
++VBO = render_to_vertex_buffer(Depth_Sorted_Texture)
++
++# Stage 7: Rendering
+ for slab_i in range(num_slabs):
+-    start_b = max(0, slab_i - kernel_radius)
+-    end_b = min(num_slabs - 1, slab_i + kernel_radius)
+-    indices = []
+-    for b in range(start_b, end_b + 1):
+-        end_idx = Buckets_Texture[b].a
+-        start_idx = Buckets_Texture[b-1].a if b > 0 else 0
+-        indices.extend(range(start_idx, end_idx + 1))
+-    # Create VBO from indices using R2VB [G]
+-    vbo = create_vbo_from_indices(indices, Depth_Sorted_Texture)
+-    # Render using DrawArrays with Point Sprites [G]
+-    draw_arrays(vbo, primitive="POINTS")
+-    # Composite sheet buffer with image buffer [G]
+-    composite_sheet_buffer()
++    # Determine bucket range based on kernel radius r
++    start_bucket = max(0, slab_i - r)
++    end_bucket = min(num_buckets, slab_i + r)
++    
++    for bucket in range(start_bucket, end_bucket + 1):
++        bucket_start_idx = Buckets_Texture[bucket - 1] if bucket > 0 else 0
++        bucket_end_idx = Buckets_Texture[bucket]
++        count = bucket_end_idx - bucket_start_idx
++        
++        if count > 0:
++            draw_arrays(VBO, first=bucket_start_idx, count=count)
++            # Point Sprites Extension:
++            # Vertex Shader computes texture coordinates for kernel footprint
++            # Fragment Shader composites onto sheet buffer
+ ```
++
++### Edge Cases and Pitfalls
++-   **Scattering Inefficiency**: Random writes (scattering) to specified addresses are inefficient on GPUs because fragment shaders cannot change the writing texture position. This makes sequential voxel insertion into texture buckets infeasible [S1, S2, unofficial]. The method avoids this by using sorting and depth testing.
++-   **Texture Memory Limit**: If the number of non-empty voxels is large, texture memory may be insufficient (limit 4096x4096). Solution: Use a bricking strategy based on multiple textures [S3, unofficial].
++-   **Bricking Artifacts**: Bricking causes incorrect composition order for overlapping kernels at brick boundaries. Mitigation: Artifacts are not perceivable when the ratio of pixels per voxel is low (kernels do not overlap much) [S3, unofficial].
++-   **Vertex Shader Texture Fetches**: Determining bucket boundaries in a vertex shader is expensive because it requires a texture fetch for each voxel to compare the current voxel's bucket with the next voxel's bucket, and vertex shaders do not implement texture fetches efficiently. This is why boundary detection is done in a fragment shader [S2, S3, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [ISSB Rendering with Point Sprites and Dynamic Footprints](9055-issb-rendering-with-point-sprites-and-dynamic-footprints.md)
+-This method defines the final rendering stage of the Image-Space Sheet-Buffered (ISSB) splatting pipeline, where depth-sorted voxels are rasterized using `glPoint` primitives and the Point Sprites extension. It distinguishes itself from prior ISSB implementations by computing and storing distinct kernel footprints for each voxel across all intersecting slabs, rather than storing a single footprint modulated by a slab coefficient. This approach provides finer tuning of the splat appearance at the cost of increased texture memory for footprint storage.
++This method defines the final rendering stage of the Image-Space Sheet-Buffered (ISSB) splatting pipeline, where depth-sorted voxels are rasterized using `glPoint` primitives and the Point Sprites extension. It distinguishes itself from prior ISSB implementations by computing and storing distinct kernel footprints for each voxel across all intersecting slabs, rather than storing a single footprint modulated by a slab coefficient. This approach provides finer tuning of the splat appearance.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The most expensive stage of the pipeline is sorting, which uses data-independent network sorting strategies like Bitonic Sort [S2, unofficial].
+-*   **Memory Complexity:** The method is limited by texture memory size. A $4096 \times 4096$ texture allows up to 16 million selected voxels [S1, unofficial]. For larger models, the volume is subdivided into bricks, each stored as a 2D texture [S1, unofficial].
+-*   **Measured Performance:** On a Pentium Dual Core 3.2 GHz with 3.2 GB memory and an NVIDIA GeForce 7900 GTX with 512 MB memory, the method accelerates rendering by a factor of 2 to 2.5 compared to an implementation that computes buckets on the CPU [S1, unofficial]. For the "Lobster" dataset (324x301x56, 233K effective voxels), CPU FPS was 13.2 and GPU FPS was 35.4. For the "Engine" dataset (256x128, 1.3M effective voxels), CPU FPS was 2.4 and GPU FPS was 5.6 [S1, unofficial].
+-*   **Strengths:** Avoids CPU-GPU memory transfer bottlenecks by performing all data management on the GPU. Simplifies bucket structure by assigning each voxel to exactly one bucket [S1, unofficial].
+-*   **Limitations:** Scattering (random writes) is inefficient on GPUs, necessitating the use of sorting and implicit bucket representation [S1, unofficial]. Determining bucket boundaries in a vertex shader is expensive due to inefficient texture fetches, requiring a two-step computation [S2, unofficial]. The bottleneck is the computation of the buckets [S2, unofficial].
+-*   **When to use:** When GPU computational resources are available and CPU-GPU memory transfer is a bottleneck. Suitable for static cameras where only the transfer function changes (only the render stage needs to be redone) or moving cameras where the full pipeline is executed [S2, unofficial].
+-*   **When not to use:** When the number of voxels exceeds the texture memory limit and bricking is not feasible or desirable [S1, unofficial].
++-   **Time Complexity**: The sorting stage uses Bitonic Sort with complexity $O((n \log n) / p)$, where $p$ is the number of stream processor units and $n$ is the number of values to be sorted [S3, unofficial].
++-   **Memory Complexity**: Requires 2D textures for each stage. The maximum number of voxels is limited by texture memory (e.g., 16M for 4096x4096 texture) [S3, unofficial].
++-   **Measured Performance**: Tested on Pentium Dual Core 3.2 GHz, 3.2 Gb RAM, NVidia GeForce 7900 GTX 512 Mb [S3, unofficial].
++    -   Lobster Dataset (324x301x56, 233K voxels): CPU 13.2 FPS, GPU 35.4 FPS [S3, unofficial].
++    -   Engine Dataset (256x128, 1.3M voxels): CPU 2.4 FPS, GPU 5.6 FPS [S3, unofficial].
++    -   BostonTeapot Dataset (256x178, 4.9M voxels): CPU 0.8 FPS, GPU 1.8 FPS [S3, unofficial].
++    -   Aneurism Dataset (256x3, 169K voxels): CPU 18.4 FPS, GPU 43.4 FPS [S3, unofficial].
++    -   Bonsai Dataset (256x3, 1.3M voxels): CPU 2.4 FPS, GPU 5.6 FPS [S3, unofficial].
++    -   StagBeetle Dataset (832x494, 13.8M voxels): CPU 0.4 FPS, GPU 0.8 FPS [S3, unofficial].
++-   **Scaling**: The method accelerates rendering by a factor between 2 and 2.5 compared to a CPU bucket computation implementation [S1, S3, unofficial]. Govindaraju's Bitonic Sort is about twice as fast as the best quick sort CPU implementation on an NVidia GeForce 7800 [S3, unofficial].
++-   **Strengths**: Avoids CPU-GPU memory transfer bottlenecks; efficient use of GPU parallelism for sorting and bucket management; supports perspective projection.
++-   **Limitations**: Texture memory limits the number of voxels; bricking introduces artifacts at boundaries; sorting is the most expensive stage [S3, unofficial].
++-   **When to use**: When high performance is required for large volume datasets and CPU-GPU transfer is a bottleneck.
++-   **When not to use**: When texture memory is insufficient and bricking artifacts are unacceptable; when the scene requires dynamic bucket structures that cannot be efficiently sorted.
+ 
+ ## Background
+-Image-Space Sheet-Buffered Splatting was originally proposed as a feed-forward algorithm for voxel-based volume datasets [S2, unofficial]. It processes the volume by slabs parallel to the image plane [S1, unofficial]. The GPU-based implementation was proposed to address the memory transfer bottleneck between CPU buckets and GPU slices present in earlier implementations by Neophitou and Mueller [S2, unofficial]. The method uses GPGPU sorting and OpenGL Depth Test to manage buckets on the GPU [S1, unofficial].
++-   **Origin**: The method was proposed by Neophitou and Mueller in 2007 [S1, S2, S3, unofficial]. It builds on the Image-Space Sheet-Buffered Splatting technique by Mueller et al. [MSHC99].
++-   **History**: Govindaraju et al. [GRHM05] improved Bitonic Sort with cache-efficient memory accesses. Gress and Zachmann [GZ06] designed Adaptive Bitonic Sort (ABisort). The method uses Govindaraju's implementation instead of ABisort because the former's library is fully accessible and easy to adapt, despite ABisort being faster [S3, unofficial].
++-   **Usage**: Used in GPU-based volume visualization pipelines for scientific visualization and medical imaging [S3, unofficial].
+ 
+ ## Sources
+ [S1] Image-space sheet-buffered splatting on the GPU, https://openalex.org/W2419486389, fetched 2026-10-27 (unofficial)
+-[S2] PDF Image-space Sheet-buffered Splatting on The Gpu, https://iadisportal.org/ijcsis/papers/2007110210.pdf, fetched 2026-10-29 (unofficial)+[S2] PDF Image-space Sheet-buffered Splatting on The Gpu, https://iadisportal.org/ijcsis/papers/2007110210.pdf, fetched 2026-10-29 (unofficial)
++[S3] Image-space Sheet-Buffered Splatting on the GPU, https://upcommons.upc.edu/bitstreams/09476251-5730-4a78-8f3e-55bbd8dc635b/download, fetched 2026-10-29 (unofficial)

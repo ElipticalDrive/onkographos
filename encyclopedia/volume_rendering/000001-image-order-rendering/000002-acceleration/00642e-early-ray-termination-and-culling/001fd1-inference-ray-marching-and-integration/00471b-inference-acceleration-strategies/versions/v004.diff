@@ -1,0 +1,156 @@
+--- v003.md
++++ v004.md
+@@ -14,7 +14,13 @@
+ 
+ ### Data Structures
+-1.  **Ray Batch**: A collection of rays processed in parallel [S1, S2].
+-2.  **Tile Classification**: Tiles of pixels (e.g., $8 \times 4$) classified as non-neural, neural with a single MLP, or neural with mixed MLPs [S2].
+-3.  **MLP Parameters**: Multi-Layer Perceptron weights, where hidden dimensions $D$ are tested at 16, 32, and 64 [S2].
++1.  **Tile Classification**: Tiles of pixels (e.g., $8 \times 4$) classified as non-neural, neural with a single MLP, or neural with mixed MLPs [S2].
++2.  **MLP Parameters**: Multi-Layer Perceptron weights, where hidden dimensions $D$ are tested at 16, 32, and 64 [S2].
++
++### Formulas
++Volumetric rendering accumulates color and transmittance along a ray parameterized by distance $t$:
++$$P(t) = O + tD$$
++$$T(t+\Delta t) = T(t)(1 - \alpha(P(t)))$$
++$$C = \sum_{i} T_i c_i \alpha_i$$
++where $O$ is the ray origin, $D$ is the normalized direction, $\alpha$ is the sampled opacity, $c$ is the sampled color, and $T$ is the accumulated transmittance [S1, G].
+ 
+ ### Algorithmic Steps
+@@ -35,16 +41,13 @@
+ 
+ ```python
++class Ray:
++    def __init__(self, origin, direction, t_min, t_max, material_id):
++        self.origin = origin
++        self.direction = direction
++        self.t_min = t_min
++        self.t_max = t_max
++        self.material_id = material_id
++
+ def render_inference_accelerated(rays, scene, config):
+-    """
+-    Render a batch of rays using inference acceleration strategies.
+-    
+-    Args:
+-        rays: List of Ray objects (origin, direction, max_t).
+-        scene: Scene data containing voxel grid, codebooks, and MLP layers.
+-        config: Configuration dictionary with parameters.
+-        
+-    Returns:
+-        List of color tuples for each ray.
+-    """
+     # Step 1: Combine Thread (Group rays into workgroups)
+     group_size = config.thread_group_size
+@@ -53,14 +56,13 @@
+ 
+     for workgroup in workgroups:
+-        # Step 2: Tile Classification (8x4 pixels)
++        # Tile-based classification for hardware acceleration [S2]
+         tiles = classify_tiles(workgroup)
+         for tile in tiles:
+             if tile.is_mixed:
+                 repack_tile_to_uniform(tile)
+-            
+             if tile.is_neural:
+-                # Fetch block-compressed latent features with hardware-accelerated anisotropic filtering
++                # Fetch block-compressed latent features with hardware-accelerated anisotropic filtering [S2]
+                 latent_features = fetch_block_compressed_features(tile.pixels, scene.codebooks)
+-                # Execute MLP using cooperative vectors (column-major layout)
++                # Execute MLP using cooperative vectors (column-major layout) [S2]
+                 for layer in scene.mlp_layers:
+                     latent_features = hw_matmul(latent_features, layer.weights, layout='column_major')
+@@ -70,39 +72,38 @@
+                 tile.color = compute_simple_shading(tile.pixels, scene)
+ 
+-        # Algorithmic Ray Marching Optimizations
++        # Algorithmic Ray Marching Optimizations [S1]
+         step_size = config.base_step_size * config.step_multiplier
+-        opacity_threshold = 0.99
++        opacity_threshold = config.early_termination_threshold
+ 
+         for ray in tile.rays:
+             color = [0.0, 0.0, 0.0]
+             transmittance = 1.0
+-            t = 0.0  # Scalar parameter along ray direction
+-            
+-            while t < ray.max_t and transmittance > 1e-4:
++            t = ray.t_min  # Initialize to volume entry bound
++
++            while t < ray.t_max and transmittance > 1e-4:
+                 pos = ray.origin + ray.direction * t
+                 voxel = sample_voxel(scene, pos)
+-                
++
+                 if tile.is_neural:
+                     c, o = evaluate_neural_material(voxel, tile.color)
+                 else:
+                     c, o = evaluate_simple_material(voxel)
+-                
+-                # Composite
++
++                # Volumetric compositing
+                 contribution = [c[i] * o * transmittance for i in range(3)]
+                 color = [color[i] + contribution[i] for i in range(3)]
+                 transmittance *= (1.0 - o)
+-                
++
+                 # Step 4: Early Termination
+                 if 1.0 - transmittance > opacity_threshold:
+                     break
+-                
++
+                 # Step 3: Larger Step
+                 t += step_size
+-                
++
+                 # Step 2: Prefetch Neighbor
+-                prefetch_voxel(scene, pos)
+-            
++                prefetch_voxel(scene, pos + ray.direction * step_size)
++
+             results.append(color)
+-    
+     return results
+ 
+@@ -113,6 +114,6 @@
+     for i in range(0, len(workgroup), 32):
+         tile_pixels = workgroup[i:i+32]
+-        mlp_indices = [p.mlp_index for p in tile_pixels]
+-        unique_mlps = set(mlp_indices)
++        mlp_ids = [p.material_id for p in tile_pixels]
++        unique_mlps = set(mlp_ids)
+         is_neural = any(idx != -1 for idx in unique_mlps)
+         is_mixed = len(unique_mlps) > 1
+@@ -124,10 +125,10 @@
+     by_mlp = {}
+     for p in tile.pixels:
+-        by_mlp.setdefault(p.mlp_index, []).append(p)
++        by_mlp.setdefault(p.material_id, []).append(p)
+     tile.pixels = list(by_mlp.values())[0]  # Simplified for uniform processing
+ 
+ def fetch_block_compressed_features(pixels, codebooks):
+     """Fetch block-compressed latent features using texture unit with hardware-accelerated anisotropic filtering [S2]."""
+-    return [codebooks[p.mlp_index].fetch(p.coords) for p in pixels]
++    return [codebooks[p.material_id].fetch(p.coords) for p in pixels]
+ 
+ def hw_matmul(features, weights, layout='column_major'):
+@@ -148,9 +149,9 @@
+     return [0.5, 0.5, 0.5]
+ 
+-def sample_voxel(scene, t):
+-    """Sample voxel at position t [G]."""
++def sample_voxel(scene, pos):
++    """Sample voxel at position pos [G]."""
+     return {'color': [0.1, 0.1, 0.1], 'opacity': 0.2}
+ 
+-def prefetch_voxel(scene, t):
++def prefetch_voxel(scene, pos):
+     """Issue prefetch hint for adjacent voxel [G]."""
+     pass
+@@ -168,5 +169,4 @@
+ *   **MLP Hidden Dimensions ($D$)**: Tested values are 16, 32, and 64 [S2]. Wider MLPs ($D \ge 32$) show significant speedup with cooperative vectors [S2].
+ *   **Step Multiplier**: Controls the "Larger Step" strategy [S1].
+-*   **Opacity Threshold**: Controls "Early Termination" [S1].
+ 
+ ### Edge Cases and Pitfalls

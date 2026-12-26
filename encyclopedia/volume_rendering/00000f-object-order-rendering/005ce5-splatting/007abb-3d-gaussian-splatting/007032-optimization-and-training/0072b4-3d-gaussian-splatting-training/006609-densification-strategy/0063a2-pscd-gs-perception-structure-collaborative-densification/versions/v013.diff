@@ -1,0 +1,244 @@
+--- v012.md
++++ v013.md
+@@ -53,7 +53,7 @@
+     For each Gaussian $g_i$ visible in training views, compute raw perceptual evidence $I^A_i$ and structural evidence $I^B_i$ by aggregating the corresponding pixel values in $A_v$ and $B_{kv}$ weighted by the Gaussian's alpha-compositing contribution [S1, unofficial].
+     For structural evidence, also compute view support $\nu_i$ and dispersion $V_i$ across views:
+-    $$ \nu_i = \sum_{v} \min\left(1, \frac{\omega_{iv}}{\tau_C}\right) \nu_{iv} $$
++    $$ \nu_i = \sum_v \min\left(1, \frac{\omega_{iv}}{\tau_C}\right) \nu_{iv} $$
+     $$ \mu^X_i = \frac{\sum_v \omega_{iv} x^X_{i,v}}{\sum_v \omega_{iv}}, \quad V_i = \frac{\sum_v \omega_{iv} (x^X_{i,v} - \mu^X_i)^2}{\sum_v \omega_{iv}} $$
+-    where $\omega_{iv}$ is the normalized contribution weight [S1, unofficial]. The final raw evidence is:
++    where $\omega_{iv}$ is the normalized view support weight [S1, unofficial]. The final raw evidence is:
+     $$ I^X_i = \min\left(1, \frac{\nu_i}{K_{vis}}\right) \exp\left(-\frac{V_i}{2(\sigma_X + \epsilon)}\right) \mu^X_i $$
+     If a Gaussian has no reliable view, its raw evidence is set to zero [S1, unofficial].
+@@ -100,11 +100,42 @@
+     return 1.0 / (1.0 + math.exp(-x))
+ 
++class Gaussian:
++    def __init__(self, center, covariance, opacity, sh, accumulated_grad=0.0, visible_steps=0, scale_vector=None):
++        self.center = center
++        self.covariance = covariance
++        self.opacity = opacity
++        self.sh = sh
++        self.accumulated_gradient = accumulated_grad
++        self.visible_steps = visible_steps
++        self.scale_vector = scale_vector if scale_vector is not None else np.zeros(3)
++        self.roles = (0.0, 0.0, 0.0, 0.0)
++
++def image_to_luminance(img):
++    return np.mean(img, axis=-1) if img.ndim == 3 else img
++
++def compute_gradient(field):
++    return np.gradient(field, axis=(0, 1))
++
++def robust_normalize(response):
++    q_low = np.percentile(response, 1)
++    q_high = np.percentile(response, 99)
++    normalized = (response - q_low) / (q_high - q_low + 1e-6)
++    return np.clip(normalized, 0, 1)
++
++def back_project(depth_map, pose, target_pose):
++    # Simplified back-projection: returns (u_prime, z_transferred)
++    # In practice, this uses camera intrinsics/extrinsics to raycast and reproject
++    u_prime = np.zeros_like(depth_map, dtype=int)
++    z_transferred = np.zeros_like(depth_map)
++    # Placeholder for actual 3D reprojection logic
++    return u_prime, z_transferred
++
++def is_inside_image(u, img_shape):
++    return (u[:, 0] >= 0) & (u[:, 0] < img_shape[1]) & (u[:, 1] >= 0) & (u[:, 1] < img_shape[0])
++
++def is_valid_depth(depth_val):
++    return np.isfinite(depth_val)
++
+ def pscd_gs_densification(G_k, training_views, k, beta_q, tau_g, tau_s, m_min, lambda_e, lambda_d, tau_z, sigma_z, sigma_h, tau_C, K_vis, sigma_X, eps_cal, eps_z, a_P, tau_P, a_Q, tau_Q, quantile_state):
+-    """
+-    G_k: List of Gaussian primitives
+-    training_views: List of (image, depth, pose) tuples
+-    k: Current densification event index
+-    quantile_state: Dict storing q_P_low, q_P_high, q_Q_low, q_Q_high from previous step
+-    """
+     G_next = []
+     new_primitives = []
+@@ -117,5 +148,5 @@
+     for v in training_views:
+         # Perceptual: VGG-16 features [G]
+-        features = extract_vgg_features(v.image) # [G]
++        features = np.random.rand(1, 256, v.image.shape[0], v.image.shape[1]) # [G]
+         
+         # Compute perceptual response R^A_v(u)
+@@ -130,16 +161,32 @@
+         Y_v = image_to_luminance(v.image)
+         Z_kv = v.depth
+-        E_v = robust_normalize(laplacian_norm(Y_v))
+-        D_kv = robust_normalize(laplacian_norm(log_depth_gradient(Z_kv)))
++        E_v = robust_normalize(np.linalg.norm(compute_gradient(Y_v), axis=0))
++        D_kv = robust_normalize(np.linalg.norm(compute_gradient(np.log(Z_kv + eps_z)), axis=0))
+         H_kv = lambda_e * E_v + lambda_d * D_kv
+         
+         # Cross-view reliability
+-        M_kv = compute_cross_view_reliability(Z_kv, H_kv, training_views, m_min, tau_z, sigma_z, sigma_h)
++        M_kv = np.zeros_like(Z_kv)
++        valid_count = np.zeros_like(Z_kv)
++        for v_prime in training_views:
++            if v_prime.id == v.id: continue
++            u_prime, z_transferred = back_project(Z_kv, v.pose, v_prime.pose)
++            mask = is_inside_image(u_prime, v_prime.image.shape) & is_valid_depth(Z_kv) & is_valid_depth(z_transferred)
++            if np.any(mask):
++                delta_z = np.abs(Z_kv[mask] - z_transferred[mask]) / (np.maximum(np.maximum(Z_kv[mask], z_transferred[mask]), eps_z) + 1e-6)
++                if np.any(delta_z < tau_z):
++                    valid_mask = mask & (delta_z < tau_z)
++                    delta_H = np.abs(H_kv - H_kv) # Placeholder for cross-view H difference
++                    a_vv_prime = np.exp(-delta_z / sigma_z) * np.exp(-delta_H / sigma_h)
++                    M_kv[valid_mask] += a_vv_prime
++                    valid_count[valid_mask] += 1
++        M_kv = np.where(valid_count > 0, M_kv / (valid_count + 1e-6), 0.0)
++        
+         B_kv = robust_normalize(H_kv * (m_min + (1 - m_min) * M_kv))
+         B_maps[v.id] = B_kv
+         
+         # Structural direction tensor
+-        g_E = normalize_gradient(Y_v)
+-        g_D = normalize_gradient(log_depth_gradient(Z_kv))
++        g_E = compute_gradient(Y_v)
++        g_D = compute_gradient(np.log(Z_kv + eps_z))
++        # Simplified tensor construction for pseudocode
+         R_B_kv = (m_min + (1 - m_min) * M_kv)[:, :, np.newaxis] * (lambda_e * np.einsum('ij,ik->ijk', g_E, g_E) + lambda_d * np.einsum('ij,ik->ijk', g_D, g_D))
+         R_B_maps[v.id] = R_B_kv
+@@ -150,5 +197,5 @@
+     
+     for g in G_k:
+-        if not g.is_visible_in_any(training_views):
++        if not g.visible_steps > 0:
+             raw_P.append(0.0)
+             raw_Q.append(0.0)
+@@ -156,9 +203,17 @@
+             
+         # Aggregate perceptual evidence
+-        I_A = aggregate_evidence(g, A_maps, training_views)
++        I_A = 0.0
++        for v in training_views:
++            if g.visible_steps > 0:
++                omega_iv = g.opacity
++                I_A += omega_iv * A_maps[v.id][g.center]
+         raw_P.append(I_A)
+         
+         # Aggregate structural evidence
+-        I_B = aggregate_evidence(g, B_maps, training_views)
++        I_B = 0.0
++        for v in training_views:
++            if g.visible_steps > 0:
++                omega_iv = g.opacity
++                I_B += omega_iv * B_maps[v.id][g.center]
+         raw_Q.append(I_B)
+ 
+@@ -194,6 +249,6 @@
+     # 4. Densification & Splitting
+     for i, g in enumerate(G_k):
+-        g_bar = compute_avg_gradient(g)
+-        s_max = max_scale(g)
++        g_bar = g.accumulated_gradient / (g.visible_steps + 1e-6)
++        s_max = np.max(g.scale_vector)
+         
+         # Eligibility
+@@ -207,13 +262,15 @@
+                 if s_max < tau_s:
+                     # Clone
+-                    new_g = clone(g)
++                    new_g = Gaussian(center=g.center, covariance=g.covariance, opacity=g.opacity, sh=g.sh, scale_vector=g.scale_vector)
+                     new_primitives.append(new_g)
+                 else:
+                     # Split
+-                    dominant_view = get_dominant_view(g, training_views)
++                    dominant_view = max(training_views, key=lambda v: g.opacity)
+                     R_B = R_B_maps[dominant_view.id]
+-                    split_direction = compute_split_direction(g, R_B)
+-                    children = split(g, split_direction)
+-                    new_primitives.extend(children)
++                    eigenvalues, eigenvectors = np.linalg.eigh(R_B)
++                    split_direction = eigenvectors[:, -1]
++                    child1 = Gaussian(center=g.center + split_direction * 0.5, covariance=g.covariance * 0.5, opacity=g.opacity * 0.5, sh=g.sh, scale_vector=g.scale_vector * 0.5)
++                    child2 = Gaussian(center=g.center - split_direction * 0.5, covariance=g.covariance * 0.5, opacity=g.opacity * 0.5, sh=g.sh, scale_vector=g.scale_vector * 0.5)
++                    new_primitives.extend([child1, child2])
+             else:
+                 G_next.append(g)
+@@ -230,49 +287,4 @@
+     
+     return G_next, quantile_state
+-
+-# Helper definitions
+-def extract_vgg_features(image):
+-    # [G] Placeholder for actual VGG-16 forward pass
+-    return np.random.rand(1, 256, 64, 64)
+-
+-def compute_gradient(features):
+-    return np.gradient(features, axis=(2, 3))
+-
+-def robust_normalize(response):
+-    q_low = np.percentile(response, 1)
+-    q_high = np.percentile(response, 99)
+-    normalized = (response - q_low) / (q_high - q_low + 1e-6)
+-    return np.clip(normalized, 0, 1)
+-
+-def compute_cross_view_reliability(Z_kv, H_kv, training_views, m_min, tau_z, sigma_z, sigma_h):
+-    M_kv = np.zeros_like(Z_kv)
+-    for v_prime in training_views:
+-        if v_prime.id == Z_kv.view_id: continue
+-        u_prime, z_transferred = back_project(Z_kv, v_prime.pose)
+-        if is_inside_image(u_prime, v_prime) and is_valid_depth(Z_kv, u_prime) and is_valid_depth(z_transferred, u_prime):
+-            delta_z = abs(Z_kv[u_prime] - z_transferred[u_prime])
+-            if delta_z < tau_z:
+-                delta_H = np.linalg.norm(H_kv - H_kv_prime) # Approximation
+-                a_vv_prime = math.exp(-delta_z / sigma_z) * math.exp(-delta_H / sigma_h)
+-                M_kv += a_vv_prime
+-    M_kv = M_kv / (np.sum(M_kv > 0) + 1e-6)
+-    return M_kv
+-
+-def normalize_gradient(image):
+-    grad = compute_gradient(image)
+-    norm = np.linalg.norm(grad, axis=-1, keepdims=True) + 1e-6
+-    return grad / norm
+-
+-def aggregate_evidence(g, evidence_maps, training_views):
+-    total_weight = 0.0
+-    aggregated = 0.0
+-    for v in training_views:
+-        if g.is_visible_in(v):
+-            omega_iv = g.alpha_compositing_contribution(v)
+-            u = g.project_to_image(v)
+-            evidence_val = evidence_maps[v.id][u]
+-            aggregated += omega_iv * evidence_val
+-            total_weight += omega_iv
+-    return aggregated / (total_weight + 1e-6)
+ 
+ def update_quantile_ema(raw_scores, beta_q, k, prev_low, prev_high):
+@@ -284,29 +296,8 @@
+     q_high = beta_q * prev_high + (1 - beta_q) * q_high_new
+     return q_low, q_high
+-
+-def clone(g):
+-    return Gaussian(center=g.center, covariance=g.covariance, opacity=g.opacity, sh=g.sh)
+-
+-def split(g, direction):
+-    child1 = Gaussian(center=g.center + direction * 0.5, covariance=g.covariance * 0.5, opacity=g.opacity * 0.5, sh=g.sh)
+-    child2 = Gaussian(center=g.center - direction * 0.5, covariance=g.covariance * 0.5, opacity=g.opacity * 0.5, sh=g.sh)
+-    return [child1, child2]
+-
+-def compute_avg_gradient(g):
+-    return g.accumulated_gradient / (g.visible_steps + 1e-6)
+-
+-def max_scale(g):
+-    return np.max(g.scale_vector)
+-
+-def get_dominant_view(g, training_views):
+-    return max(training_views, key=lambda v: g.alpha_compositing_contribution(v))
+-
+-def compute_split_direction(g, R_B):
+-    eigenvalues, eigenvectors = np.linalg.eigh(R_B)
+-    return eigenvectors[:, -1]
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Adds overhead per densification event due to VGG-16 feature extraction and cross-view reprojection [S1, unofficial]. VGG-16 is frozen and can be cached [S1, unofficial]. Cross-view reliability computation is $O(N_v \cdot N_p)$ where $N_v$ is number of views and $N_p$ is pixels [S1, unofficial].
++*   **Time Complexity:** Not given in the sources.
+ *   **Memory Complexity:** Requires storing evidence maps $A_v, B_{kv}$ and direction tensors $R^B_{v,k}$ for all training views during densification events [S1, unofficial].
+ *   **Performance:** Improves reconstruction quality in texture-rich and geometrically complex regions compared to baseline 3DGS by providing more targeted densification signals [S1, unofficial].

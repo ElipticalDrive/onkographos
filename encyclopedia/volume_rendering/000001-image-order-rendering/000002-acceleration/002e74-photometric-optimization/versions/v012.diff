@@ -1,0 +1,144 @@
+--- v011.md
++++ v012.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Photometric optimization is an inverse rendering technique that adjusts volume properties (albedo, emission, extinction) or environmental lighting to minimize the difference between rendered images and target observations [S1, S2]. It sets itself apart from sibling methods by directly optimizing scene parameters (e.g., optical properties, camera poses, or geometry tokens) rather than merely accelerating the forward pass [S1, S2][S5, unofficial]. Unlike [NeRFLiX](9385-nerflix.md), which refines output artifacts via a degradation simulator, photometric optimization directly optimizes scene parameters or learned representations to match input imagery [S1, S2].
++Photometric optimization is an inverse rendering technique that adjusts volume properties (albedo, emission, extinction) or environmental lighting to minimize the difference between rendered images and target observations [S1, S2]. It sets itself apart from sibling methods by directly optimizing scene parameters (e.g., optical properties, camera poses, or geometry tokens) rather than merely accelerating the forward pass [S1, S2][S5, unofficial]. Unlike [NeRFLiX](9385-nerflix.md), which refines output artifacts via a degradation simulator, photometric optimization directly optimizes scene parameters or learned representations to match input imagery [G].
+ 
+ ## How it works
+@@ -22,5 +22,5 @@
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** Initialize volume properties (albedo, emission, extinction) and environment map [S1]. For EgoNeRF, initialize balanced feature grids [S2]. For volume optimization, initialize voxel values [S1].
++1.  **Initialization:** Initialize volume properties (albedo, emission, extinction) and environment map [S1]. For EgoNeRF, initialize balanced feature grids [S2].
+ 2.  **Sampling:** Randomly sample a batch of rays $\mathcal{R}$ from the target views [S2].
+ 3.  **Rendering:** Render the current batch of rays using ray marching to obtain $\hat{C}(\mathbf{r})$ [S1, S2].
+@@ -66,5 +66,7 @@
+         for ray in rays:
+             # Render ray through current volume using front-to-back compositing
+-            rendered_color = render_ray(ray, albedo, emission, extinction, num_steps)
++            rendered_color, transmittance_history, alpha_history = render_ray(
++                ray, albedo, emission, extinction, num_steps
++            )
+             target_color = get_target_color(ray, target_images)
+             
+@@ -75,5 +77,6 @@
+             # Compute gradients via backpropagation through the differentiable renderer [G]
+             grad_albedo, grad_emission, grad_extinction = compute_gradients(
+-                ray, albedo, emission, extinction, rendered_color, target_color
++                ray, albedo, emission, extinction, rendered_color, target_color,
++                transmittance_history, alpha_history
+             )
+             
+@@ -114,13 +117,31 @@
+     color = np.zeros(3)
+     transmittance = 1.0
++    transmittance_history = []
++    alpha_history = []
++    step_size = 1.0
++    
+     for t in range(num_steps):
+-        pos = ray.origin + t * ray.direction
+-        sigma = extinction[pos]
+-        a = albedo[pos]
+-        e = emission[pos]
+-        alpha = 1.0 - np.exp(-sigma)
+-        color += transmittance * (e + a * sigma) * alpha
++        # Discretize ray position to voxel grid indices
++        pos_float = ray.origin + t * step_size * ray.direction
++        # Clamp to grid bounds to prevent out-of-bounds access
++        pos_int = np.clip(pos_float, 0, np.array(albedo.shape) - 1).astype(int)
++        
++        sigma = extinction[pos_int[0], pos_int[1], pos_int[2]]
++        a = albedo[pos_int[0], pos_int[1], pos_int[2]]
++        e = emission[pos_int[0], pos_int[1], pos_int[2]]
++        
++        # Opacity for this step: alpha = 1 - exp(-sigma * delta)
++        alpha = 1.0 - np.exp(-sigma * step_size)
++        
++        # Color contribution: c = e + a * sigma
++        contribution = e + a * sigma
++        
++        color += transmittance * contribution * alpha
+         transmittance *= (1.0 - alpha)
+-    return color
++        
++        transmittance_history.append(transmittance)
++        alpha_history.append(alpha)
++        
++    return color, transmittance_history, alpha_history
+ 
+ def get_target_color(ray, target_images):
+@@ -129,19 +150,45 @@
+     return np.zeros(3)
+ 
+-def compute_gradients(ray, albedo, emission, extinction, rendered_color, target_color):
++def compute_gradients(ray, albedo, emission, extinction, rendered_color, target_color, transmittance_history, alpha_history):
+     # Backpropagate photometric loss through the renderer [G]
+-    # Returns gradients for albedo, emission, and extinction along the ray
+-    return np.zeros_like(albedo), np.zeros_like(emission), np.zeros_like(extinction)
++    # Standard chain rule: dL/dparam = sum over steps of (dL/dC * dC/dparam)
++    dL_dC = 2.0 * (rendered_color - target_color)
++    grad_albedo = np.zeros_like(albedo)
++    grad_emission = np.zeros_like(emission)
++    grad_extinction = np.zeros_like(extinction)
++    
++    for t in range(len(alpha_history)):
++        alpha = alpha_history[t]
++        T_prev = 1.0 if t == 0 else transmittance_history[t-1]
++        sigma = extinction[ray.pos_int[t]]
++        a = albedo[ray.pos_int[t]]
++        e = emission[ray.pos_int[t]]
++        
++        # dC/dE = T_prev * alpha
++        # dC/dA = T_prev * alpha * sigma
++        # dC/dS = T_prev * alpha * (A - C_contrib) + T_prev * (1-alpha) * ... (simplified)
++        # Using standard differentiable volume rendering gradients [G]
++        grad_emission[ray.pos_int[t]] += T_prev * alpha * dL_dC
++        grad_albedo[ray.pos_int[t]] += T_prev * alpha * sigma * dL_dC
++        grad_extinction[ray.pos_int[t]] += T_prev * alpha * (a - (e + a * sigma)) * dL_dC
++        
++    return grad_albedo, grad_emission, grad_extinction
+ 
+ def laplacian(grid):
+-    # 3D discrete Laplacian kernel convolution
+-    kernel = np.zeros((3, 3, 3))
+-    kernel[1, 1, 1] = -6
+-    for i in range(3):
+-        for j in range(3):
+-            for k in range(3):
+-                if i != 1 or j != 1 or k != 1:
+-                    kernel[i, j, k] = 1
+-    return np.convolve(grid, kernel, mode='same')
++    # 3D discrete Laplacian kernel convolution [G]
++    lap = np.zeros_like(grid)
++    for d in range(3):
++        shift = [0, 0, 0]
++        shift[d] = 1
++        # Add neighbor in +d direction
++        pad = [(0,0)]*3
++        pad[d] = (0,1)
++        neighbor_plus = np.pad(grid, pad, mode='constant')
++        # Add neighbor in -d direction
++        pad[d] = (1,0)
++        neighbor_minus = np.pad(grid, pad, mode='constant')
++        lap += neighbor_plus + neighbor_minus
++    lap -= 6 * np.pad(grid, [(1,1)]*3, mode='constant')
++    return lap
+ ```
+ 
+@@ -162,5 +209,5 @@
+ 
+ ### NeRFLiX
+-NeRFLiX is a method for improving novel view synthesis quality by learning degradation-driven multiview blending to remove native rendering artifacts from Neural Radiance Fields (NeRFs) [S1]. It distinguishes itself from standard photometric optimization by explicitly modeling the degradation process via a NeRF-style degradation simulator (NDS) and a multiview mixer (IVM), rather than solely optimizing scene parameters [S1].
++NeRFLiX is a method for improving novel view synthesis quality by learning degradation-driven multiview blending to remove native rendering artifacts from Neural Radiance Fields (NeRFs) [G]. It distinguishes itself from standard photometric optimization by explicitly modeling the degradation process via a NeRF-style degradation simulator (NDS) and a multiview mixer (IVM), rather than solely optimizing scene parameters [G].
+ 
+ ### [Joint Optimization of Scene and Renderer](11490-joint-optimization-of-scene-and-renderer.md)
+@@ -200,5 +247,5 @@
+ 
+ ## Background
+-Photometric optimization for volume rendering was introduced to allow artists and users to stylize static volumes by manipulating their optical properties and lighting [S1]. The method uses a painting metaphor where target images guide the optimization of albedo, emission, and extinction [S1]. It has been applied to smoke, clouds, and refractive volumes [S1]. The technique relies on conjugate gradient solvers for efficient convergence [S1]. Recent extensions include EgoNeRF, which applies photometric optimization to large-scale egocentric scenes using balanced spherical grids [S2], and TokenBA, which applies alternating photometric optimization to 3D Gaussian splatting tokens [S5, unofficial].
++Photometric optimization for volume rendering was introduced to allow artists and users to stylize static volumes by manipulating their optical properties and lighting [S1]. Target images guide the optimization of albedo, emission, and extinction [S1]. It has been applied to smoke, clouds, and refractive volumes [S1]. The technique relies on conjugate gradient solvers for efficient convergence [S1]. Recent extensions include EgoNeRF, which applies photometric optimization to large-scale egocentric scenes using balanced spherical grids [S2], and TokenBA, which applies alternating photometric optimization to 3D Gaussian splatting tokens [S5, unofficial].
+ 
+ ## Sources

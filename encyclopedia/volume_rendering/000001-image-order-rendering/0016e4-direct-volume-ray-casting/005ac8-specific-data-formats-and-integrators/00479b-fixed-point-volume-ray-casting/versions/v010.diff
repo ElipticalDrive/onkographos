@@ -1,0 +1,124 @@
+--- v009.md
++++ v010.md
+@@ -37,5 +37,5 @@
+ ### Algorithm Steps
+ 1.  **Preprocessing (Outside Inner Loop):** Load volume data into `vtkImageData` [S4, unofficial]. Compute `MinMaxVolume` to identify empty regions and value ranges for optimization [S1]. Precompute floating-point ray vectors, view directions, and step sizes into fixed-point integers scaled by 1024 [S5, unofficial]. Example precomputation: `thisViewX1024 = round(thisView.x * 1024)` [S5, unofficial].
+-2.  **Ray Initialization (Per Ray):** Determine ray origin and direction based on camera parameters [G]. Calculate the number of samples based on the ray length and sample distance [G].
++2.  **Ray Initialization (Per Ray):** Determine ray origin and direction based on camera parameters [G]. Compute ray-volume intersection to find entry and exit distances [G]. Calculate the number of samples based on the ray length and sample distance [G].
+ 3.  **Inner Loop (Per Sample, Per Pixel):** Update the current world position using fixed-point arithmetic. The depth component is scaled to prevent overflow during multiplication with the view vector [S5, unofficial]. Formula: $P_{x,1024} = P_{start,x,1024} + ((t \times V_{x,1024}) \gg 6)$ [S5, unofficial]. Map the fixed-point world coordinates to voxel indices [G]. Perform trilinear interpolation of the scalar value at the sampled position. Linear interpolation is used to smooth edges [S1][S4, unofficial]. Map the interpolated scalar value to color $(C)$ and opacity $(\alpha)$ using piecewise functions [S1][S4, unofficial]. Perform front-to-back alpha blending to accumulate color and opacity [G]. If $\alpha$ approaches 1 (e.g., $> 0.99$), terminate the ray casting for this pixel as subsequent voxels will not contribute significantly [S1]. If the current voxel is empty, skip ahead to the next non-empty voxel or boundary using `MinMaxVolume` precomputation [S1].
+ 4.  **Postprocessing:** Convert the final accumulated color and opacity to the framebuffer format [G]. Shift fixed-point results back to floating-point or integer pixel coordinates only when necessary for output [S5, unofficial].
+@@ -63,4 +63,12 @@
+     framebuffer = [[0.0, 0.0, 0.0, 0.0] for _ in range(height * width)]
+ 
++    # Volume bounds in world coordinates [G]
++    min_x = volume_origin[0]
++    max_x = volume_origin[0] + volume_dims[2] * volume_spacing[0]
++    min_y = volume_origin[1]
++    max_y = volume_origin[1] + volume_dims[1] * volume_spacing[1]
++    min_z = volume_origin[2]
++    max_z = volume_origin[2] + volume_dims[0] * volume_spacing[2]
++
+     for y in range(height):
+         for x in range(width):
+@@ -69,34 +77,41 @@
+             ox, oy, oz = camera_ray_origins[idx]
+ 
+-            # Fixed-point origin [S5, unofficial]
+-            origin_x_fp = int(round(ox * scale_factor))
+-            origin_y_fp = int(round(oy * scale_factor))
+-            origin_z_fp = int(round(oz * scale_factor))
+-
++            # Ray-box intersection to find entry and exit distances [G]
++            t_min, t_max = ray_box_intersect(ox, oy, oz, dx_fp, dy_fp, dz_fp,
++                                             min_x, max_x, min_y, max_y, min_z, max_z)
++            if t_min > t_max:
++                framebuffer[idx] = [0.0, 0.0, 0.0, 0.0]
++                continue
++
++            # Convert entry distance to fixed-point [S5, unofficial]
++            t_fp = int(round(t_min * scale_factor))
++            step_t_fp = int(round(sample_distance * scale_factor))
+             alpha_accum = 0.0
+             color_accum = [0.0, 0.0, 0.0]
+-            t_fp = 0  # Fixed-point distance parameter along ray
+-
+-            # Precompute step in fixed-point [G]
+-            step_t_fp = int(round(sample_distance * scale_factor))
+-
+-            # Early termination threshold [S1]
+-            while alpha_accum < 0.99:
+-                # Update position using fixed-point arithmetic per evidence [S5, unofficial]
+-                curr_x_fp = origin_x_fp + ((t_fp * dx_fp) >> shift_bits)
+-                curr_y_fp = origin_y_fp + ((t_fp * dy_fp) >> shift_bits)
+-                curr_z_fp = origin_z_fp + ((t_fp * dz_fp) >> shift_bits)
+-
+-                # Convert to floating point for voxel lookup [G]
++
++            while t_fp <= int(round(t_max * scale_factor)) and alpha_accum < 0.99:
++                # Update position using fixed-point arithmetic [S5, unofficial]
++                curr_x_fp = int(round(ox * scale_factor)) + ((t_fp * dx_fp) >> shift_bits)
++                curr_y_fp = int(round(oy * scale_factor)) + ((t_fp * dy_fp) >> shift_bits)
++                curr_z_fp = int(round(oz * scale_factor)) + ((t_fp * dz_fp) >> shift_bits)
++
++                # Convert to floating point world coordinates [G]
+                 curr_x = curr_x_fp / scale_factor
+                 curr_y = curr_y_fp / scale_factor
+                 curr_z = curr_z_fp / scale_factor
+ 
++                # Convert to voxel indices [G]
++                gx = (curr_x - volume_origin[0]) / volume_spacing[0]
++                gy = (curr_y - volume_origin[1]) / volume_spacing[1]
++                gz = (curr_z - volume_origin[2]) / volume_spacing[2]
++
+                 # Check bounds [G]
+-                if not (0 <= curr_x < volume_dims[0] and 0 <= curr_y < volume_dims[1] and 0 <= curr_z < volume_dims[2]):
+-                    break
++                if not (0 <= gx < volume_dims[2] and 0 <= gy < volume_dims[1] and 0 <= gz < volume_dims[0]):
++                    t_fp += step_t_fp
++                    continue
+ 
+                 # Check empty space (MinMaxVolume optimization) [S1]
+-                if volume_data[int(curr_z)][int(curr_y)][int(curr_x)] == 0:
++                ix, iy, iz = int(gx), int(gy), int(gz)
++                if volume_data[iz][iy][ix] == 0:
+                     t_fp += step_t_fp
+                     continue
+@@ -119,4 +134,21 @@
+             framebuffer[idx] = color_accum + [alpha_accum, 0.0]
+     return framebuffer
++
++def ray_box_intersect(ox, oy, oz, dx, dy, dz, min_x, max_x, min_y, max_y, min_z, max_z):
++    """Standard ray-box intersection handling zero direction components [G]"""
++    inv_dx = 1.0 / (dx / 1024.0) if dx != 0 else 0.0
++    inv_dy = 1.0 / (dy / 1024.0) if dy != 0 else 0.0
++    inv_dz = 1.0 / (dz / 1024.0) if dz != 0 else 0.0
++    
++    t1 = (min_x - ox) * inv_dx
++    t2 = (max_x - ox) * inv_dx
++    t3 = (min_y - oy) * inv_dy
++    t4 = (max_y - oy) * inv_dy
++    t5 = (min_z - oz) * inv_dz
++    t6 = (max_z - oz) * inv_dz
++    
++    t_min = max(min(t1, t2), min(t3, t4), min(t5, t6))
++    t_max = min(max(t1, t2), max(t3, t4), max(t5, t6))
++    return t_min, t_max
+ 
+ def trilinear_interpolate(data, dims, spacing, origin, fx, fy, fz):
+@@ -127,7 +159,7 @@
+     x0, y0, z0 = int(gx), int(gy), int(gz)
+     x1, y1, z1 = x0 + 1, y0 + 1, z0 + 1
+-    x0, x1 = max(0, min(x0, dims[0]-1)), max(0, min(x1, dims[0]-1))
++    x0, x1 = max(0, min(x0, dims[2]-1)), max(0, min(x1, dims[2]-1))
+     y0, y1 = max(0, min(y0, dims[1]-1)), max(0, min(y1, dims[1]-1))
+-    z0, z1 = max(0, min(z0, dims[2]-1)), max(0, min(z1, dims[2]-1))
++    z0, z1 = max(0, min(z0, dims[0]-1)), max(0, min(z1, dims[0]-1))
+     wx, wy, wz = gx - x0, gy - y0, gz - z0
+     v000 = data[z0][y0][x0]; v100 = data[z0][y0][x1]
+@@ -159,5 +191,5 @@
+ *   **Performance:** Significantly faster on hardware with poor floating-point performance (e.g., older ARM CPUs, embedded systems) because integer arithmetic is cheaper [S5, unofficial]. On modern GPUs with strong FPUs, the advantage may be negligible due to conversion overhead and the prevalence of hardware-accelerated floating-point raymarching [G].
+ *   **Strengths:** High performance on integer-centric hardware; efficient memory usage via early termination; good image quality with linear interpolation [S1][S5, unofficial].
+-*   **Limitations:** Precision limitations compared to floating-point; complex implementation due to fixed-point math; less flexible than GPU-based raymarching which leverages texture units [S1][S5, unofficial].
++*   **Limitations:** Precision limitations compared to floating-point [S5, unofficial].
+ *   **When to Use:** Used in 3D seismic data visualization and medical imaging pipelines where hardware floating-point performance is limited [S1][S5, unofficial]. Not recommended for modern GPU-based real-time rendering where floating-point raymarching is standard [G].
+ 

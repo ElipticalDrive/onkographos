@@ -1,0 +1,150 @@
+--- v004.md
++++ v005.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Sparse Grid Volume Rendering (Foreground) is a CUDA-based volume rendering method that traces rays through a sparse voxel grid to compute final color and log-transmittance using volume rendering with spherical harmonics (SH) coefficients [S1, unofficial]. It differs from its siblings by explicitly managing warp-level parallelism for SH basis evaluation and accumulation, utilizing shared memory for warp-local data to minimize global memory traffic, and employing early termination based on transmission thresholds [S3, unofficial]. Unlike [CUDA Ray Marching (IDDR-NGP Backend)](5788-cuda-ray-marching-iddr-ngp-backend.md) which uses hash encoding, or [Sparse Packed Radiance Field Tracer](13126-sparse-packed-radiance-field-tracer.md) which may use different interpolation schemes, this method relies on trilinear interpolation over a sparse connectivity structure [S1, unofficial].
++Sparse Grid Volume Rendering (Foreground) is a CUDA-based volume rendering method that traces rays through a sparse voxel grid to compute final color and log-transmittance using volume rendering with spherical harmonics (SH) coefficients [S1, unofficial]. It differs from its siblings by explicitly managing warp-level parallelism for SH basis evaluation and accumulation, utilizing shared memory for warp-local data to minimize global memory traffic, and employing early termination based on transmission thresholds [S3, unofficial].
+ 
+ ## How it works
+@@ -106,5 +106,5 @@
+ 
+      f. **Accumulation:**
+-        - Reduce `lane_color` across the warp using `WarpReducef::HeadSegmentedSum` with mask `lane_colorgrp_id == 0` (where `lane_colorgrp_id` groups lanes by SH basis index) [S3, unofficial]. Let result be `lane_color_total` [S3, unofficial].
++        - Reduce `lane_color` across the warp using `WarpReducef::HeadSegmentedSum` with mask `lane_colorgrp_id == 0` (where `lane_colorgrp_id` groups lanes by SH basis index) [S3, unofficial]. The result is stored in `lane_color_total`.
+         - Add to output:
+           $$ outv += weight \times \max(lane\_color\_total + 0.5f, 0.f) $$
+@@ -157,5 +157,5 @@
+     tmin, tmax = -float('inf'), float('inf')
+     for j in range(3):
+-        inv_dir = 1.0 / ray.dir[j] if ray.dir[j] != 0 else float('inf')
++        inv_dir = 1.0 / ray.dir[j] if ray.dir[j] != 0.0 else float('inf')
+         t0 = (0.0 - ray.origin[j]) * inv_dir
+         t1 = (grid.size[j] - 1.0 - ray.origin[j]) * inv_dir
+@@ -165,21 +165,53 @@
+ 
+ def trilerp_cuvol_one(links, data, stride_x, size_z, dim, l, pos, idx):
+-    # Standard trilinear interpolation over sparse grid [G]
++    # Standard trilinear interpolation over 8 neighboring voxels [G]
++    # `links` handles sparse coordinate-to-offset mapping in the actual CUDA kernel
+     x, y, z = l[0], l[1], l[2]
+     fx, fy, fz = pos[0], pos[1], pos[2]
+-    # Interpolation logic omitted for brevity; assumes standard 8-tap trilinear blend
+-    return 0.0
++    
++    def get_val(dx, dy, dz):
++        # Simplified dense lookup for demonstration; actual implementation uses `links`
++        return data[(x + dx) + (y + dy) * stride_x + (z + dz) * stride_x * size_z] if dim == 1 else data[(x + dx) + (y + dy) * stride_x + (z + dz) * stride_x * size_z] * dim + idx
++        
++    v000 = get_val(0, 0, 0)
++    v100 = get_val(1, 0, 0)
++    v010 = get_val(0, 1, 0)
++    v110 = get_val(1, 1, 0)
++    v001 = get_val(0, 0, 1)
++    v101 = get_val(1, 0, 1)
++    v011 = get_val(0, 1, 1)
++    v111 = get_val(1, 1, 1)
++    
++    c00 = v000 * (1-fx) + v100 * fx
++    c01 = v010 * (1-fx) + v110 * fx
++    c10 = v001 * (1-fx) + v101 * fx
++    c11 = v011 * (1-fx) + v111 * fx
++    b0 = c00 * (1-fy) + c01 * fy
++    b1 = c10 * (1-fy) + c11 * fy
++    return b0 * (1-fz) + b1 * fz
++
++def evaluate_sh_basis(dir):
++    # Standard 3rd order SH basis evaluation for direction [G]
++    x, y, z = dir[0], dir[1], dir[2]
++    xx, yy, zz = x*x, y*y, z*z
++    xy, yz, zx = x*y, y*z, z*x
++    x23 = xx - yy
++    return [
++        0.282095 * 1.0,
++        -0.325735 * y,
++        0.325735 * z,
++        -0.325735 * x,
++        0.250677 * yz,
++        -0.315392 * zz,
++        0.250677 * xz,
++        -0.109254 * x23,
++        0.547684 * xy
++    ]
+ 
+ def render_ray_kernel(rays, grid, opt, outv, out_log_transmit):
+-    # Simulates CUDA kernel execution for a batch of rays
+-    # In practice, launched with TRACE_RAY_CUDA_THREADS=128 per block
+-    # Each block processes TRACE_RAY_CUDA_RAYS_PER_BLOCK=4 rays
+     for ray_id in range(len(rays)):
+         ray = rays[ray_id]
+-        
+-        # Compute ray bounds
+         tmin, tmax = compute_ray_bounds(ray, grid)
+         
+-        # Handle rays outside grid
+         if tmin > tmax:
+             outv[ray_id] = opt.background_brightness if grid.background_nlayers == 0 else 0.0
+@@ -188,9 +220,6 @@
+             continue
+             
+-        # Initialize SH basis values for this ray
+-        sphfunc_val = [0.0] * 9
+-        calc_sphfunc(grid, ray.dir, sphfunc_val)
+-        
+-        # Initialize ray marching state
++        sphfunc_val = evaluate_sh_basis(ray.dir)
++        
+         t = tmin
+         log_transmit = 0.0
+@@ -199,5 +228,4 @@
+         
+         while t <= tmax:
+-            # Position computation
+             pos = [0.0, 0.0, 0.0]
+             for j in range(3):
+@@ -210,42 +238,32 @@
+                 pos[j] -= l[j]
+                 
+-            # Density sampling
+             sigma = trilerp_cuvol_one(grid.links, grid.density_data, grid.stride_x, grid.size[2], 1, l, pos, 0)
+             
+-            # Threshold check
+             if sigma <= opt.sigma_thresh:
+                 t += opt.step_size
+                 continue
+                 
+-            # Color sampling
+-            lane_id = 0 # Simplified for sequential Python; in CUDA, lane_id varies per thread
++            lane_id = 0
+             lane_color = trilerp_cuvol_one(grid.links, grid.sh_data, grid.stride_x, grid.size[2], grid.sh_data_dim, l, pos, lane_id)
+-            lane_color *= sphfunc_val[lane_id % grid.basis_dim]
+-            
+-            # Weight computation
++            lane_color *= sphfunc_val[lane_id]
++            
+             pcnt = world_step * sigma
+             weight = math.exp(log_transmit) * (1.0 - math.exp(-pcnt))
+             log_transmit -= pcnt
+             
+-            # Accumulation
+             out_color += weight * max(lane_color + 0.5, 0.0)
+             
+-            # Last sample handling
+             if opt.last_sample_opaque and t + opt.step_size > tmax:
+                 world_step = 1e9
+                 
+-            # Step advancement
+             t += opt.step_size
+             
+-            # Early termination
+             if math.exp(log_transmit) < opt.stop_thresh:
+                 log_transmit = -1000.0
+                 break
+                 
+-        # Background addition
+         if grid.background_nlayers == 0:
+             out_color += math.exp(log_transmit) * opt.background_brightness
+             
+-        # Output
+         outv[ray_id] = out_color
+         if out_log_transmit is not None:

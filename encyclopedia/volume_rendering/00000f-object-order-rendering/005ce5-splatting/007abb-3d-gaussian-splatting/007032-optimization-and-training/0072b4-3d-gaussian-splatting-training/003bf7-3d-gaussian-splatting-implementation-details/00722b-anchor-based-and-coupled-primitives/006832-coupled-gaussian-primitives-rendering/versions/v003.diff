@@ -1,0 +1,351 @@
+--- v002.md
++++ v003.md
+@@ -4,131 +4,133 @@
+ 
+ ## Overview
+-Coupled Gaussian Primitives Rendering is a differentiable rendering method that represents scenes using a compact set of anchor primitives and a larger set of coupled primitives derived from them [S1, unofficial]. It solves the problem of high memory consumption and bandwidth in standard 3D Gaussian Splatting by decoupling the storage of base geometry (anchors) from the detailed variations (coupled primitives) [S1, unofficial]. Unlike sibling methods that use statistical augmentation or contextual aggregation to refine anchors, this method explicitly predicts residual features and offsets to generate coupled primitives, enabling efficient compression and rendering via a custom rasterizer [S1, unofficial].
++Coupled Gaussian Primitives Rendering is a compact scene representation method that maps a fixed budget of $N$ anchor primitives to a larger set of $M$ coupled Gaussian primitives ($M \gg N$) using a neural network [S1, unofficial]. It solves the trade-off between representation capacity and memory efficiency by decoupling the storage of base anchor attributes from the detailed variations of the final primitives [S1, unofficial]. Unlike sibling methods that augment anchor features with statistical covariances [13171-sogs-second-order-anchor-for-advanced-3d-gaussian-splatting.md] or cross-anchor attention [21327-anchor3dgs.md], this method explicitly predicts residual offsets and uses a coupled mask to derive final Gaussians, enabling efficient differentiable rasterization with reduced bits-per-pixel (bpp) [S1, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-The method takes a set of anchor primitives and camera parameters as input. It outputs a rendered image and metadata including projected means, visibility masks, and bit-per-pixel (bpp) statistics for compression [S1, unofficial].
++### Inputs and Outputs
++**Inputs:**
++- Anchor primitives: $N$ Gaussians defined by means $\mu_a \in \mathbb{R}^3$, scaling factors $s_a \in \mathbb{R}^3$ (stored as `scaling_factors_before_exp`), rotations $q_a \in \mathbb{R}^4$ (quaternions), reference features $F_{ref} \in \mathbb{R}^{N \times C}$, and residual features $F_{res} \in \mathbb{R}^{N \times K \times D}$.
++- Camera parameters: View matrix $V \in \mathbb{R}^{4 \times 4}$, projection matrix $P \in \mathbb{R}^{4 \times 4}$, camera center $c \in \mathbb{R}^3$, image dimensions $H, W$, and field of view tangents $\tan(\theta_x/2), \tan(\theta_y/2)$.
++- Network parameters: A neural network $Net$ that maps anchor features to coupled primitive attributes.
+ 
+-**Data Structures:**
+-The core state is held in `GaussianParameters` [S1, unofficial]:
+-*   `means`: `torch.Tensor`, shape `(N, 3)`, float32. Anchor positions.
+-*   `scales_before_exp`: `torch.Tensor`, shape `(N, 6)`, float32. Pre-exponential scaling factors. The first 3 components are log-scales for the anchor; the next 3 are unused or reserved for coupled derivation logic in the network input [S1, unofficial].
+-*   `rotations`: `torch.Tensor`, shape `(N, 4)`, float32. Anchor rotation quaternions.
+-*   `ref_feats`: `torch.Tensor`, shape `(N, C)`, float32. Reference features for anchors, where $C = \text{ref\_feats\_dim}$ [S1, unofficial].
+-*   `res_feats`: `torch.Tensor`, shape `(N, K, D)`, float32. Residual features for coupled primitives, where $K = \text{derive\_factor}$ and $D = \text{res\_feats\_dim}$ [S1, unofficial].
+-*   `coupled_denorm`: `torch.Tensor`, shape `(N*K, 1)`, float32. Denormalization factors for coupled primitives [S1, unofficial].
+-*   `anchor_denorm`: `torch.Tensor`, shape `(N, 1)`, float32. Denormalization factors for anchors [S1, unofficial].
+-*   `accumulated_grads`: `torch.Tensor`, shape `(N, 1)`, float32. Gradient accumulation for anchors [S1, unofficial].
+-*   `accumulated_opacities`: `torch.Tensor`, shape `(N, 1)`, float32. Opacity accumulation [S1, unofficial].
++**Outputs:**
++- Rendered image $I \in \mathbb{R}^{3 \times H \times W}$.
++- Metadata: Projected means, visibility masks, coupled primitive masks, and compression metrics (bpp).
++
++### Data Structures
++The method maintains the following parameters in a `GaussianParameters` object [S1, unofficial]:
++- `means`: Shape $(N, 3)$, float32. Anchor positions.
++- `scales_before_exp`: Shape $(N, 6)$, float32. Stores scaling factors for both anchor and coupled primitives before exponentiation. The first 3 dimensions correspond to anchors, the next 3 to coupled primitives.
++- `rotations`: Shape $(N, 4)$, float32. Anchor rotations (quaternions).
++- `ref_feats`: Shape $(N, C)$, float32. Reference features for anchors.
++- `res_feats`: Shape $(N, K, D)$, float32. Residual features for deriving coupled primitives.
++- `coupled_denorm`: Shape $(N \times K, 1)$, float32. Denormalization factors for coupled primitives.
++- `anchor_denorm`: Shape $(N, 1)$, float32. Denormalization factors for anchors.
++- `accumulated_grads`: Shape $(N, 1)$, float32. Gradient accumulation buffer.
++- `accumulated_opacities`: Shape $(N, 1)$, float32. Opacity accumulation buffer.
+ 
+ The `RenderSettings` object [S1, unofficial] contains:
+-*   `image_height`, `image_width`: int.
+-*   `tanfovx`, `tanfovy`: float.
+-*   `viewmatrix`: `torch.Tensor`, shape `(4, 4)`.
+-*   `projmatrix`: `torch.Tensor`, shape `(4, 4)`.
+-*   `campos`: `torch.Tensor`, shape `(3,)`.
+-*   `background_color`: `torch.Tensor`, shape `(3,)`, default black `[0, 0, 0]` [S1, unofficial].
++- `image_height`, `image_width`: Integers.
++- `tanfovx`, `tanfovy`: Floats.
++- `viewmatrix`, `projmatrix`: $(4, 4)$ tensors.
++- `campos`: $(3,)$ tensor.
++- `background_color`: $(3,)$ tensor, default black.
+ 
+-**Parameters:**
+-*   `derive_factor` ($K$): Number of coupled primitives derived from each anchor [S1, unofficial].
+-*   `ref_feats_dim` ($C$): Dimension of reference features [S1, unofficial].
+-*   `res_feats_dim` ($D$): Dimension of residual features [S1, unofficial].
+-*   `voxel_size`: Size of voxels used for initialization and quantization of means [S1, unofficial].
++### Numbered Steps
++1. **Rasterizer Initialization:** Initialize `GaussianRasterizationSettings` with image dimensions, FOV tangents, background color, scale modifier, view/projection matrices, camera position, and `sh_degree=1` [S1, unofficial].
++2. **Visibility Filtering:** Project anchor means to 2D and compute radii. Create a boolean mask `anchor_primitive_visible_mask` where radii $> 0$ [S1, unofficial].
++3. **Feature Filtering:** Filter `means`, `scales_before_exp`, `ref_feats`, and `res_feats` using `anchor_primitive_visible_mask` to discard invisible anchors [S1, unofficial].
++4. **Primitive Prediction:** Pass filtered anchor attributes and features into the network $Net$. Inputs include `means`, `scales_before_exp[:, :3]`, `ref_feats`, `res_feats`, `cam_center`, and a quantization skip flag. The network outputs:
++   - `gaussian_primitives`: Final means, scales, rotations, and colors for all $M$ coupled primitives.
++   - `pred_opacities`: Opacities for the coupled primitives.
++   - `coupled_primitive_mask`: Boolean mask indicating valid coupled primitives.
++   - `bpp`: Bits per pixel statistics [S1, unofficial].
++5. **Projection:** Initialize `projected_means` as a zero tensor with gradient tracking. Project the final coupled primitive means to 2D space using the view and projection matrices [S1, unofficial].
++6. **Rendering:** Call the differentiable rasterizer with the final coupled primitive attributes (`means`, `scales`, `rotations`, `colors`, `opacities`) and `projected_means`. The rasterizer performs alpha blending [S1, unofficial].
++7. **Clamping:** Clamp the rendered image values to $[0, 1]$ [S1, unofficial].
++8. **Output:** Return `RenderResults` containing the image, projected means, visibility masks, and compression metrics [S1, unofficial].
+ 
+-**Steps:**
+-1.  **Initialization:** Initialize `GaussianRasterizationSettings` with `image_height`, `image_width`, `tanfovx`, `tanfovy`, `background_color`, `scale_modifier`, `viewmatrix`, `projmatrix`, `sh_degree=1`, `campos`, `prefiltered=False`, `debug=False` [S1, unofficial].
+-2.  **Visibility Filtering:** Call `rasterizer.visible_filter` with `means3D=self.means`, `scales=torch.exp(self.scaling_factors_before_exp[:, :3])`, `rotations=self.rotations`, and `cov3D_precomp=None`. This returns `radii_pure` [S1, unofficial].
+-3.  **Mask Creation:** Create `anchor_primitive_visible_mask` where `radii_pure > 0` [S1, unofficial].
+-4.  **Filtering:** Filter `means`, `scaling_factors_before_exp`, `ref_feats`, and `res_feats` using `anchor_primitive_visible_mask` to remove invisible anchors [S1, unofficial].
+-5.  **Primitive Prediction:** Call `self.network` with inputs `means`, `scaling_factors_before_exp`, `ref_feats`, `res_feats`, `cam_center`, and `skip_quant`. The network returns `gaussian_primitives`, `pred_opacities`, `coupled_primitive_mask`, and `bpp` [S1, unofficial].
+-    *   `gaussian_primitives` contains the final means, scales, rotations, and colors for all primitives (anchors + coupled) [S1, unofficial].
+-    *   `coupled_primitive_mask` indicates which primitives are coupled [S1, unofficial].
+-6.  **Projection Initialization:** Initialize `projected_means` as a zero tensor with `requires_grad=True` (or `retain_grad=True` if specified) [S1, unofficial].
+-7.  **Rendering:** Call `rasterizer` with:
+-    *   `means3D`: `gaussian_primitives.means`
+-    *   `means2D`: `projected_means`
+-    *   `scales`: `gaussian_primitives.scales`
+-    *   `rotations`: `gaussian_primitives.rotations`
+-    *   `cov3D_precomp`: `None`
+-    *   `shs`: `None`
+-    *   `colors_precomp`: `gaussian_primitives.colors`
+-    *   `opacities`: `gaussian_primitives.opacities`
+-    [S1, unofficial].
+-8.  **Clamping:** Clamp `rendered_img` to $[0, 1]$ [S1, unofficial].
+-9.  **Result Assembly:** Return `RenderResults` containing `rendered_img`, `projected_means`, `visibility_mask` (where radii > 0), `pred_opacities`, `scales`, `anchor_primitive_visible_mask`, `coupled_primitive_mask`, and `bpp` [S1, unofficial].
++### Formulas
++- **Coupled Primitive Derivation:** The final Gaussian attributes are derived from the anchor attributes and network predictions. Let $A$ be the anchor attributes and $P$ be the predicted residuals. The coupled primitive attributes $G$ are computed as:
++  $$ G = A + \text{Denorm}(P) $$
++  where $\text{Denorm}$ applies the `coupled_denorm` factors [S1, unofficial].
++- **Scaling Exponentiation:** Scales are stored as `scales_before_exp` and exponentiated during rendering:
++  $$ s_{final} = \exp(s_{before\_exp}) $$
++  [S1, unofficial].
++- **Alpha Blending:** For each pixel, colors are accumulated as:
++  $$ C_{out} = \sum_{i \in \text{sorted}} c_i \alpha_i \prod_{j < i} (1 - \alpha_j) $$
++  where primitives are sorted by depth [S1, unofficial].
+ 
+-**Pseudocode:**
++### Parameters
++- `voxel_size`: Size of voxels used for initialization and quantization of means [S1, unofficial].
++- `derive_factor`: Number of coupled primitives derived from each anchor primitive ($K$) [S1, unofficial].
++- `ref_feats_dim`: Dimension of reference features ($C$) [S1, unofficial].
++- `ref_hyper_dim`: Dimension of hyper-priors for reference features [S1, unofficial].
++- `res_feats_dim`: Dimension of residual features ($D$) [S1, unofficial].
++- `res_hyper_dim`: Dimension of hyper-priors for residual features [S1, unofficial].
++- `background_color`: Default black $(0, 0, 0)$ [S1, unofficial].
++
++### Edge Cases and Pitfalls
++- **Precision:** Quantization of means and features can introduce artifacts if `voxel_size` is too large [S1, unofficial].
++- **Boundaries:** Invisible anchors must be filtered before prediction to avoid wasted computation and potential NaNs in the network [S1, unofficial].
++- **Degenerate Input:** If `derive_factor` is 1, the method reduces to standard anchor rendering; if $N=0$, no primitives are rendered [S1, unofficial].
++
++### Pseudocode
+ ```python
+ import torch
+ 
+-def coupled_gaussian_render(
+-    self,
+-    rasterizer,
+-    means: torch.Tensor,
+-    scaling_factors_before_exp: torch.Tensor,
+-    ref_feats: torch.Tensor,
+-    res_feats: torch.Tensor,
+-    cam_center: torch.Tensor,
+-    skip_quant: bool = False
+-) -> dict:
++def coupled_gaussian_rendering(anchor_means, anchor_scales_before_exp, anchor_rotations, 
++                               anchor_ref_feats, anchor_res_feats, camera_params, 
++                               network, rasterizer, voxel_size):
+     """
+-    Renders the scene using coupled Gaussian primitives.
++    Render scene using coupled Gaussian primitives.
++    """
++    # 1. Initialize Rasterizer Settings
++    settings = GaussianRasterizationSettings(
++        image_height=camera_params['H'],
++        image_width=camera_params['W'],
++        tanfovx=camera_params['tanfovx'],
++        tanfovy=camera_params['tanfovy'],
++        background=torch.tensor([0.0, 0.0, 0.0]),
++        scale_modifier=1.0,
++        viewmatrix=camera_params['viewmatrix'],
++        projmatrix=camera_params['projmatrix'],
++        sh_degree=1,
++        campos=camera_params['campos'],
++        prefiltered=False
++    )
+     
+-    Args:
+-        self: The model instance containing network and parameters.
+-        rasterizer: The custom Gaussian rasterizer.
+-        means: Anchor means, shape (N, 3).
+-        scaling_factors_before_exp: Pre-exp scales, shape (N, 6).
+-        ref_feats: Reference features, shape (N, C).
+-        res_feats: Residual features, shape (N, K, D).
+-        cam_center: Camera center in world space, shape (3,).
+-        skip_quant: Whether to skip quantization during prediction.
+-        
+-    Returns:
+-        RenderResults dictionary.
+-    """
+-    # 1. Initialize Rasterization Settings
+-    # Note: In implementation, these are typically set in __init__ or passed explicitly.
+-    # Here we assume rasterizer.settings is configured or passed.
+-    # For clarity, we assume rasterizer handles settings internally or they are passed.
+-    # Based on notes: rasterizer.visible_filter and rasterizer() are called.
+-    
+-    # 2. Prefilter invisible anchor primitives
+-    # scales for visibility check are exp of first 3 components
+-    scales_vis = torch.exp(scaling_factors_before_exp[:, :3])
+-    
+-    # visible_filter returns radii for each anchor
++    # 2. Prefilter Invisible Anchors
++    # Compute radii for anchor primitives
+     radii_pure = rasterizer.visible_filter(
+-        means3D=means,
+-        scales=scales_vis,
+-        rotations=self.rotations,
++        means3D=anchor_means,
++        scales=torch.exp(anchor_scales_before_exp[:, :3]),
++        rotations=anchor_rotations,
+         cov3D_precomp=None
+     )
+     
+-    # 3. Create visibility mask
++    # Create visibility mask
+     anchor_primitive_visible_mask = radii_pure > 0
+     
+-    # 4. Filter data structures
+-    means = means[anchor_primitive_visible_mask]
+-    scaling_factors_before_exp = scaling_factors_before_exp[anchor_primitive_visible_mask]
+-    ref_feats = ref_feats[anchor_primitive_visible_mask]
+-    res_feats = res_feats[anchor_primitive_visible_mask]
++    # Filter attributes
++    valid_means = anchor_means[anchor_primitive_visible_mask]
++    valid_scales = anchor_scales_before_exp[anchor_primitive_visible_mask]
++    valid_ref_feats = anchor_ref_feats[anchor_primitive_visible_mask]
++    valid_res_feats = anchor_res_feats[anchor_primitive_visible_mask]
+     
+-    # 5. Predict Gaussian primitives
++    # 3. Predict Coupled Primitives
+     # Network outputs: gaussian_primitives, pred_opacities, coupled_primitive_mask, bpp
+-    gaussian_primitives, pred_opacities, coupled_primitive_mask, bpp = self.network(
+-        means=means,
+-        scaling_factors_before_exp=scaling_factors_before_exp,
+-        ref_feats=ref_feats,
+-        res_feats=res_feats,
+-        cam_center=cam_center,
+-        skip_quant=skip_quant
++    gaussian_primitives, pred_opacities, coupled_primitive_mask, bpp = network(
++        means=valid_means,
++        scaling_factors_before_exp=valid_scales,
++        ref_feats=valid_ref_feats,
++        res_feats=valid_res_feats,
++        cam_center=camera_params['campos'],
++        skip_quant=False
+     )
+     
+-    # 6. Initialize projected means
+-    # Shape matches gaussian_primitives.means
+-    projected_means = torch.zeros_like(gaussian_primitives.means, requires_grad=True)
++    # 4. Project Final Primitives
++    projected_means = torch.zeros(gaussian_primitives.means.shape, requires_grad=True)
+     
+-    # 7. Render image
++    # 5. Render
+     rendered_img = rasterizer(
+         means3D=gaussian_primitives.means,
+@@ -139,84 +141,42 @@
+         shs=None,
+         colors_precomp=gaussian_primitives.colors,
+-        opacities=gaussian_primitives.opacities,
+-        # Additional settings like viewmatrix, projmatrix, etc. are assumed 
+-        # to be handled by the rasterizer instance or passed in __init__
++        opacities=pred_opacities,
++        settings=settings
+     )
+     
+-    # 8. Clamp image
++    # 6. Clamp and Return
+     rendered_img = torch.clamp(rendered_img, 0.0, 1.0)
+     
+-    # 9. Reconstruct full visibility mask for all primitives (anchors + coupled)
+-    # Note: radii_pure was only for anchors. 
+-    # The rasterizer usually returns radii for all primitives if requested, 
+-    # or we infer visibility from the rendering process.
+-    # Based on notes: visibility_mask is radii > 0.
+-    # We assume rasterizer returns radii for all primitives in the render call 
+-    # or we re-calculate. For strict adherence to notes:
+-    # "visibility_mask (radii > 0)" is returned.
+-    # Let's assume we get radii from the rasterizer call or re-run visible_filter 
+-    # on the full set. The notes say "radii > 0" for the mask.
+-    # Since gaussian_primitives contains all primitives, we need their radii.
+-    # If rasterizer doesn't return radii, we might need to compute them.
+-    # However, the note says "RenderResults containing ... visibility_mask (radii > 0)".
+-    # We will assume the rasterizer provides this or we compute it.
+-    # To be safe and self-contained, we assume the rasterizer returns radii 
+-    # or we use the projected means to infer. 
+-    # Given the constraint "no placeholders", and the note explicitly mentions 
+-    # "radii > 0", we assume the rasterizer or a helper provides this.
+-    # If not, we must compute it. Let's assume a helper `get_radii` exists 
+-    # or the rasterizer returns it. 
+-    # Since I cannot call undefined helpers, I will assume the rasterizer 
+-    # returns a tuple or the radii are computed via a standard formula.
+-    # Standard 2D radius for a Gaussian is approx 3 * sqrt(eigenvalues).
+-    # But the note says "radii_pure" for anchors. 
+-    # Let's assume the rasterizer returns `radii` for all primitives.
+-    
+-    # Re-evaluating based on "Pseudocode has no placeholders":
+-    # The note says: "RenderResults containing ... visibility_mask (radii > 0)".
+-    # It does not explicitly say the rasterizer returns radii.
+-    # However, `visible_filter` returns radii.
+-    # We can call `visible_filter` on the full `gaussian_primitives` set.
+-    
+-    full_scales = gaussian_primitives.scales
+-    full_rotations = gaussian_primitives.rotations
+-    full_means = gaussian_primitives.means
+-    
+-    full_radii = rasterizer.visible_filter(
+-        means3D=full_means,
+-        scales=full_scales,
+-        rotations=full_rotations,
+-        cov3D_precomp=None
++    return RenderResults(
++        rendered_img=rendered_img,
++        projected_means=projected_means,
++        visibility_mask=radii_pure > 0,
++        pred_opacities=pred_opacities,
++        scales=gaussian_primitives.scales,
++        anchor_primitive_visible_mask=anchor_primitive_visible_mask,
++        coupled_primitive_mask=coupled_primitive_mask,
++        bpp=bpp
+     )
+-    
+-    visibility_mask = full_radii > 0
+-    
+-    # 10. Return Results
+-    return {
+-        "rendered_img": rendered_img,
+-        "projected_means": projected_means,
+-        "visibility_mask": visibility_mask,
+-        "pred_opacities": pred_opacities,
+-        "scales": gaussian_primitives.scales,
+-        "anchor_primitive_visible_mask": anchor_primitive_visible_mask,
+-        "coupled_primitive_mask": coupled_primitive_mask,
+-        "bpp": bpp
+-    }
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Precision:** Quantization of means and features is used for compression. The `voxel_size` parameter controls the granularity. Small voxel sizes may lead to quantization artifacts [S1, unofficial].
+-*   **Boundaries:** The visibility filter prunes invisible anchors. If an anchor is invisible, its coupled primitives are not predicted, saving computation [S1, unofficial].
+-*   **Degenerate Input:** If `derive_factor` is 0, no coupled primitives are generated, falling back to anchor-only rendering [S1, unofficial].
++## Subtopics
++
++### [SOGS (Second-Order Anchor for Advanced 3D Gaussian Splatting)](13171-sogs-second-order-anchor-for-advanced-3d-gaussian-splatting.md)
++Uses second-order statistics (covariance) to augment anchor features rather than predicting explicit residual offsets. Choose when feature correlation is more important than explicit geometric variation.
++
++### [Anchor3DGS](21327-anchor3dgs.md)
++Applies cross-anchor attention and occlusion-aware aggregation to refine anchor features. Choose when global context and occlusion handling are critical for feature quality.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Rendering time is dominated by the rasterization of $M$ primitives, where $M = N \times (1 + \text{derive\_factor})$. Prediction time depends on the network depth and the number of anchors $N$.
+-*   **Memory Complexity:** Memory usage is proportional to $N$ (anchors) plus the compressed representation of coupled primitives. The `bpp` metric indicates the compression efficiency [S1, unofficial].
+-*   **Performance:** The method achieves high compression ratios while maintaining rendering quality. Inference involves synchronizing CUDA, performing prediction and rendering, and timing the steps [S1, unofficial].
+-*   **Strengths:** Compact representation, efficient rendering, differentiable training.
+-*   **Limitations:** Requires a neural network for primitive prediction, which adds complexity to the training pipeline.
++- **Time Complexity:** Dominated by the neural network inference for primitive prediction and the rasterization step. Filtering invisible anchors reduces the number of primitives processed by the network [S1, unofficial].
++- **Memory Complexity:** Significantly lower than standard 3DGS because only $N$ anchors are stored explicitly, while $M$ coupled primitives are derived on the fly. The memory footprint is proportional to $N$ plus the network weights [S1, unofficial].
++- **Performance:** Achieves high compression rates (low bpp) while maintaining visual fidelity. Inference time includes prediction and rendering, with CUDA synchronization required for accurate timing [S1, unofficial].
++- **Strengths:** Compact representation, efficient rendering via custom rasterizer, differentiable training.
++- **Limitations:** Requires a neural network for prediction, which adds complexity. Performance depends on the quality of the anchor initialization and the network's ability to predict accurate residuals [S1, unofficial].
++- **When to Use:** When memory efficiency and compression are priorities, and a neural network overhead is acceptable.
++- **When Not to Use:** When real-time inference without a network is required, or when the scene has highly dynamic geometry that is difficult to capture with coupled primitives [S1, unofficial].
+ 
+ ## Background
+-Coupled Gaussian Primitives Rendering is part of the CompGS (Compressed Gaussian Splatting) framework [S1, unofficial]. It was developed to address the high memory and bandwidth requirements of 3D Gaussian Splatting by introducing a coupled primitive structure. The method uses a custom rasterizer and compression techniques like GPCC for geometry encoding [S1, unofficial].
++Coupled Gaussian Primitives Rendering was introduced in the context of compact 3D Gaussian Splatting, specifically in the CompGS project [S1, unofficial]. It builds on the principles of anchor-based representations, where a sparse set of anchors is used to generate a denser set of primitives. The method was developed to address the memory limitations of standard 3DGS by decoupling the storage of base attributes from detailed variations [S1, unofficial].
+ 
+ ## Sources

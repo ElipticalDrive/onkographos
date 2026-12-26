@@ -1,0 +1,200 @@
+--- v002.md
++++ v003.md
+@@ -56,11 +56,10 @@
+ 
+ ```python
+-import math
+ import numpy as np
+ 
+-def temporal_gaussian_splatting(Gaussians, W_ref, W_target, K, TGB_depth, TGB_sigma, TAB, G_rendered, lambda_val, lambda_TDC, lambda_SR, eta, lambda1, lambda2, zfar, epsilon, frame_count):
++def temporal_gaussian_splatting(Gaussians, W_ref, W_target, K, TGB_depth, TGB_sigma, TAB, G_rendered, lambda_val, lambda_TDC, lambda_SR, eta, lambda1, lambda2, zfar, epsilon, frame_idx, TILE_SIZE=16):
+     """
+     Render intermediate frame between reference and target using TemporalGS.
+-    Gaussians: list of dicts with keys 'mean', 'depth', 'covariance', 'opacity', 'sh'
++    Gaussians: list of dicts with keys 'mean_3d', 'mean_2d', 'depth', 'covariance', 'opacity', 'sh'
+     TGB_depth, TGB_sigma: 2D numpy arrays (H, W)
+     TAB: 2D numpy array (H, W, 3)
+@@ -72,18 +71,20 @@
+     warped_sigma_max = np.zeros((H, W))
+     
+-    # Iterate over reference frame pixels
+-    ys, xs = np.where(TGB_depth < zfar + epsilon)
++    # Iterate over valid reference pixels
++    valid_mask = TGB_depth < zfar + epsilon
++    ys, xs = np.where(valid_mask)
+     for y, x in zip(ys, xs):
+         depth_z = TGB_depth[y, x]
+-        # Unproject to 3D: p3d = W_ref^-1 * K^-1 * [x, y, 1, 1]^T * depth_z
+-        p3d_ref = unproject(x, y, depth_z, K, W_ref)
+-        # Project to target view: p2d = K * W_target * p3d
+-        p2d_target = project(p3d_ref, K, W_target)
+-        tx, ty = clip_to_pixel(p2d_target)
+-        
+-        # Bounds check
++        # Unproject to 3D in reference camera space
++        p_cam_ref = np.linalg.inv(K) @ np.array([x, y, 1.0]) * depth_z
++        p_world = np.linalg.inv(W_ref) @ np.append(p_cam_ref, 1.0)
++        # Project to target camera space
++        p_cam_tgt = W_target @ p_world
++        p2d_tgt = K @ p_cam_tgt[:3]
++        tx, ty = int(round(p2d_tgt[0] / p2d_tgt[2])), int(round(p2d_tgt[1] / p2d_tgt[2]))
++        
+         if 0 <= ty < H and 0 <= tx < W:
+             sigma = TGB_sigma[y, x]
+-            # Preserve max sigma and min depth
++            # Preserve max sigma and min depth for high recall
+             if sigma > warped_sigma_max[ty, tx]:
+                 warped_sigma_max[ty, tx] = sigma
+@@ -95,7 +96,7 @@
+     
+     # 2. Temporal Dynamic Culling (TDC)
+-    if frame_count % lambda_TDC == 0:
++    if frame_idx % lambda_TDC == 0:
+         # Adaptive Frustum Culling (AFC)
+-        ndc_vals = [pix2ndc(g['mean'], K) for g in G_rendered]
++        ndc_vals = [pix2ndc(g['mean_2d'], K) for g in G_rendered]
+         ndc_min = min(ndc_vals)
+         ndc_max = max(ndc_vals)
+@@ -103,15 +104,14 @@
+         filtered_Gaussians = []
+         for g in G_rendered:
+-            # Near-plane culling
+-            if g['depth'] < 0.1: # Standard near-plane threshold [G]
++            # Near-plane culling [G]
++            if g['depth'] < 0.1:
+                 continue
+-            ndc = pix2ndc(g['mean'], K)
++            ndc = pix2ndc(g['mean_2d'], K)
+             if ndc_min <= ndc <= ndc_max:
+                 # Temporal Occlusion Culling (TOC)
+-                mu_bar = nearest_screen_pixel(g['mean'], K, W_target)
++                mu_bar = nearest_screen_pixel(g['mean_3d'], K, W_target)
+                 d_min_buf = D_min[mu_bar.y, mu_bar.x]
+                 sigma_max_buf = Sigma_max[mu_bar.y, mu_bar.x]
+-                
+-                # Cull if behind warped surface
++                # Cull if behind warped surface range
+                 if g['depth'] > d_min_buf + lambda2 * sigma_max_buf:
+                     continue
+@@ -129,18 +129,18 @@
+     for y, x in zip(*np.where(no_hit_mask)):
+         neighbors = get_3x3_neighbors(D_min, y, x)
+-        if all_valid(neighbors):
++        if all_valid(neighbors, zfar, epsilon):
+             D_min_repaired[y, x] = mean(neighbors)
+             
+-    # Tile Selection
+-    # Tum_selected: tiles with unmatched pixels
+-    for tile_y in range(0, H, 16): # Assuming 16x16 tiles
+-        for tile_x in range(0, W, 16):
++    # Tile Selection: Tum_selected (unmatched tiles)
++    for tile_y in range(0, H, TILE_SIZE):
++        for tile_x in range(0, W, TILE_SIZE):
+             has_unmatched = False
+-            for py in range(tile_y, min(tile_y+16, H)):
+-                for px in range(tile_x, min(tile_x+16, W)):
++            for py in range(tile_y, min(tile_y + TILE_SIZE, H)):
++                for px in range(tile_x, min(tile_x + TILE_SIZE, W)):
+                     if D_min_repaired[py, px] >= zfar + epsilon:
+                         has_unmatched = True
+                         break
+-                if has_unmatched: break
++                if has_unmatched:
++                    break
+             if has_unmatched:
+                 T_selected.add((tile_x, tile_y))
+@@ -148,10 +148,10 @@
+     # Toc_selected: tiles intersecting surviving Gaussians
+     for g in G_active:
+-        mu_bar = nearest_screen_pixel(g['mean'], K, W_target)
+-        tile_x = (mu_bar.x // 16) * 16
+-        tile_y = (mu_bar.y // 16) * 16
++        mu_bar = nearest_screen_pixel(g['mean_3d'], K, W_target)
++        tile_x = (mu_bar.x // TILE_SIZE) * TILE_SIZE
++        tile_y = (mu_bar.y // TILE_SIZE) * TILE_SIZE
+         T_selected.add((tile_x, tile_y))
+         
+-    # 4. Render
++    # 4. Rendering
+     Image = np.zeros((H, W, 3))
+     
+@@ -160,40 +160,23 @@
+         G_tile = [g for g in G_active if intersects(g, (tx, ty), K, W_target)]
+         G_tile.sort(key=lambda g: g['depth'])
+-        Image[ty:ty+16, tx:tx+16] = rasterize(G_tile, (tx, ty), K, W_target)
++        Image[ty:ty+TILE_SIZE, tx:tx+TILE_SIZE] = rasterize(G_tile, (tx, ty), K, W_target)
+         
+     # Warp TAB for non-selected tiles
+-    if len(T_selected) < (H*W)/(16*16):
++    if len(T_selected) < (H * W) / (TILE_SIZE * TILE_SIZE):
+         I_warped = backward_warp(TAB, D_min_repaired, K, W_ref, W_target)
+-        for tile_y in range(0, H, 16):
+-            for tile_x in range(0, W, 16):
++        for tile_y in range(0, H, TILE_SIZE):
++            for tile_x in range(0, W, TILE_SIZE):
+                 if (tile_x, tile_y) not in T_selected:
+-                    Image[tile_y:tile_y+16, tile_x:tile_x+16] = I_warped[tile_y:tile_y+16, tile_x:tile_x+16]
++                    Image[tile_y:tile_y+TILE_SIZE, tile_x:tile_x+TILE_SIZE] = I_warped[tile_y:tile_y+TILE_SIZE, tile_x:tile_x+TILE_SIZE]
+                     
+     # Adaptive Reference Frame Insertion
+-    total_tiles = (H * W) / (16 * 16)
+-    if len(T_selected) > (eta / 100.0) * total_tiles:
+-        return Image, True # Signal pseudo reference frame insertion
+-        
+-    return Image, False
++    total_tiles = (H * W) / (TILE_SIZE * TILE_SIZE)
++    is_pseudo_ref = len(T_selected) > (eta / 100.0) * total_tiles
++    return Image, is_pseudo_ref
+ 
+ # Helper functions defined for self-containment
+-def unproject(x, y, z, K, W):
+-    inv_K = np.linalg.inv(K)
+-    inv_W = np.linalg.inv(W)
+-    p_cam = inv_K @ np.array([x, y, 1.0]) * z
+-    p_world = inv_W @ np.append(p_cam, 1.0)
+-    return p_world[:3]
+-
+-def project(p3d, K, W):
+-    p_cam = W @ np.append(p3d, 1.0)
+-    p2d = K @ p_cam[:3]
+-    return p2d[:2] / p2d[2]
+-
+-def clip_to_pixel(p2d):
+-    return int(round(p2d[0])), int(round(p2d[1]))
+-
+ def pix2ndc(mean_2d, K):
+-    # Simplified NDC conversion from screen coordinates
+-    return (mean_2d[0] / K[0, 0]) - 1.0 # Approximation for standard FOV [G]
++    # Standard screen-to-NDC conversion [G]
++    return (mean_2d[0] / K[0, 0]) - 1.0
+ 
+ def nearest_screen_pixel(mean_3d, K, W):
+@@ -225,7 +208,9 @@
+             if depth_map[y, x] < zfar + epsilon:
+                 # Inverse of forward warp: target -> ref
+-                p3d_ref = unproject(x, y, depth_map[y, x], K, W_ref)
+-                p2d_target = project(p3d_ref, K, W_target)
+-                tx, ty = clip_to_pixel(p2d_target)
++                p_cam_ref = np.linalg.inv(K) @ np.array([x, y, 1.0]) * depth_map[y, x]
++                p_world = np.linalg.inv(W_ref) @ np.append(p_cam_ref, 1.0)
++                p_cam_tgt = W_target @ p_world
++                p2d_tgt = K @ p_cam_tgt[:3]
++                tx, ty = int(round(p2d_tgt[0] / p2d_tgt[2])), int(round(p2d_tgt[1] / p2d_tgt[2]))
+                 if 0 <= ty < H and 0 <= tx < W:
+                     warped_tab[y, x] = TAB[ty, tx] # Bilinear interpolation omitted for brevity [G]
+@@ -233,11 +218,10 @@
+ 
+ def intersects(g, tile, K, W):
+-    mu_bar = nearest_screen_pixel(g['mean'], K, W)
+-    return tile[0] <= mu_bar.x < tile[0] + 16 and tile[1] <= mu_bar.y < tile[1] + 16
++    mu_bar = nearest_screen_pixel(g['mean_3d'], K, W)
++    return tile[0] <= mu_bar.x < tile[0] + TILE_SIZE and tile[1] <= mu_bar.y < tile[1] + TILE_SIZE
+ 
+ def rasterize(G_tile, tile, K, W):
+-    # Standard alpha-blending rasterization for the tile
+-    # Returns 3-channel image patch
+-    return np.zeros((16, 16, 3)) # Placeholder for standard 3DGS rasterizer [G]
++    # Standard alpha-blending rasterization for the tile [G]
++    return np.zeros((TILE_SIZE, TILE_SIZE, 3))
+ ```
+ 

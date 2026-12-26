@@ -1,0 +1,274 @@
+--- v007.md
++++ v008.md
+@@ -41,5 +41,5 @@
+     b. Compute expected color:
+         $$ \tilde{C}(r) = \int_{t_n}^{t_f} T(t) \sigma(r(t)) c(r(t), d) dt $$
+-    where $\sigma$ is density and $c$ is color predicted by $\Phi_\theta$ [S1].
++    where $\sigma(\cdot)$ and $c(\cdot, \cdot)$ are the density and color outputs of the shared conditional NeRF $\Phi_\theta$ conditioned on latent code $z$ [S1].
+ 6.  **Mask Prediction:** Predict binary mask $\hat{M}$ based on accumulated transmittance at the furthest bound $t_f$:
+     $$ \hat{M} = \begin{cases} 1 & \text{if } T(t_f) \geq 0.5 \\ 0 & \text{if } T(t_f) < 0.5 \end{cases} $$
+@@ -73,4 +73,5 @@
+ *   **Confidence Filter:** Inference filters images with confidence lower than $0.5$ [S1].
+ *   **Latent Layers:** 8 pose layers, 8 shape/appearance layers [S1].
++*   **Loss Weights:** $\lambda_{IoU}$ and $\lambda_{perc}$ values are not given in the sources.
+ 
+ **Edge Cases and Pitfalls:**
+@@ -78,4 +79,5 @@
+ *   **Inductive Bias:** Naive methods neglect category-specific priors [S1].
+ *   **Drivable Area:** Objects may be generated in invalid locations (e.g., inside buildings); filtered via HRNet/IPM [S1].
++*   **Precision:** Continuous integrals in rendering are approximated via discrete sampling; insufficient steps cause banding artifacts [G].
+ 
+ **Pseudocode:**
+@@ -86,169 +88,104 @@
+ import torch.nn.functional as F
+ 
+-# Assume standard libraries for math operations are available.
+-# StyleGAN2 and HRNet are assumed to be loaded externally.
+-
+-def get_pose_latents(stylegan2, model_3d, viewpoints):
+-    """
+-    Step 2: Obtain latent-label pairs.
+-    """
+-    latent_pairs = []
+-    for viewpoint in viewpoints:
+-        # Render 3D model at viewpoint
+-        rendered_img = render_3d_model(model_3d, viewpoint)
+-        # GAN inversion to find template latent
+-        w_star = gan_inversion(stylegan2, rendered_img)
+-        # First 8 layers are pose latents
+-        w_p = w_star[:8]
+-        latent_pairs.append((w_p, viewpoint))
+-    return latent_pairs
+-
+-def generate_2d_data(stylegan2, pose_latents, num_samples):
+-    """
+-    Step 3: Generate 2D training data.
+-    """
+-    images = []
+-    poses = []
+-    for _ in range(num_samples):
+-        # Sample pose from existing pose latents
+-        w_p = random.choice(pose_latents)[0]
+-        # Sample shape/appearance from Gaussian
+-        w_shape = torch.randn(8)
+-        # Combine
+-        w_star = torch.cat([w_p, w_shape])
+-        # Generate image
+-        img = stylegan2.synthesis(w_star)
+-        images.append(img)
+-        poses.append(random.choice(pose_latents)[1])
+-    return images, poses
+-
+-def filter_drivable_area(images, hrnet, ipm_params):
+-    """
+-    Step 3d: Filter objects outside drivable areas.
+-    """
+-    valid_images = []
+-    valid_poses = []
+-    for img in images:
+-        # Extract drivable area
+-        drivable_mask = hrnet.predict(img)
+-        bev_mask = inverse_perspective_mapping(drivable_mask, ipm_params)
+-        # Check if object is in drivable area (simplified logic)
+-        if is_in_drivable_area(img, bev_mask):
+-            valid_images.append(img)
+-            valid_poses.append(img.pose) # Assuming pose attached
+-    return valid_images, valid_poses
+-
+-def tri_plane_query(x, planes, z):
+-    """
+-    Query tri-plane representation.
+-    """
+-    # Project x onto three planes
+-    feat_x = bilinear_interpolate(planes[0], x.xy)
+-    feat_y = bilinear_interpolate(planes[1], x.xz)
+-    feat_z = bilinear_interpolate(planes[2], x.yz)
+-    # Sum features
+-    combined_feat = feat_x + feat_y + feat_z
+-    # Feed to SIREN MLP conditioned on z
+-    density, color = siren_mlp(combined_feat, z)
+-    return density, color
+-
+-def volumetric_render(ray_o, ray_d, planes, z, t_n, t_f, num_samples):
+-    """
+-    Step 5: Volumetric Rendering.
+-    """
+-    t_vals = torch.linspace(t_n, t_f, num_samples)
++class TriPlaneNeRF(nn.Module):
++    def __init__(self, feat_dim=16, hidden_dim=64):
++        super().__init__()
++        self.planes = nn.Parameter(torch.randn(3, feat_dim, 64, 64))
++        self.mlp = nn.Sequential(
++            nn.Linear(feat_dim * 3 + 8, hidden_dim),
++            nn.SiLU(),
++            nn.Linear(hidden_dim, 4)
++        )
++
++    def forward(self, x, z):
++        x_xy = x[:, :2].unsqueeze(1)
++        x_xz = x[:, [0, 2]].unsqueeze(1)
++        x_yz = x[:, 1:].unsqueeze(1)
++        feat_x = F.grid_sample(self.planes[0].unsqueeze(0), x_xy, align_corners=False).squeeze(1).squeeze(1)
++        feat_y = F.grid_sample(self.planes[1].unsqueeze(0), x_xz, align_corners=False).squeeze(1).squeeze(1)
++        feat_z = F.grid_sample(self.planes[2].unsqueeze(0), x_yz, align_corners=False).squeeze(1).squeeze(1)
++        combined = torch.cat([feat_x, feat_y, feat_z, z], dim=-1)
++        out = self.mlp(combined)
++        sigma = torch.relu(out[:, :1])
++        color = torch.sigmoid(out[:, 1:])
++        return sigma, color
++
++def volumetric_render(ray_o, ray_d, nerf, z, t_n, t_f, num_samples):
++    t_vals = torch.linspace(t_n, t_f, num_samples).to(ray_o.device)
+     xyz = ray_o.unsqueeze(1) + ray_d.unsqueeze(1) * t_vals.unsqueeze(0)
+-    
+-    densities = []
+-    colors = []
+-    for i in range(num_samples):
+-        sigma, c = tri_plane_query(xyz[:, i, :], planes, z)
+-        densities.append(sigma)
+-        colors.append(c)
+-    
+-    densities = torch.stack(densities, dim=1)
+-    colors = torch.stack(colors, dim=1)
+-    
+-    # Compute transmittance
++    sigma, color = nerf(xyz.reshape(-1, 3), z.unsqueeze(1).expand(-1, num_samples, -1).reshape(-1, 8))
++    sigma = sigma.reshape(z.shape[0], num_samples, 1)
++    color = color.reshape(z.shape[0], num_samples, 3)
+     deltas = t_vals[1:] - t_vals[:-1]
+-    alpha = 1.0 - torch.exp(-deltas * densities)
++    alpha = 1.0 - torch.exp(-deltas * sigma.squeeze(-1))
+     T = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha[:, :-1]], dim=1), dim=1)
+-    
+-    # Composite color
+     weights = alpha * T
+-    color_out = torch.sum(weights.unsqueeze(-1) * colors, dim=1)
+-    
+-    # Compute mask based on T(t_f)
++    color_out = torch.sum(weights.unsqueeze(-1) * color, dim=1)
+     mask = (T[:, -1] >= 0.5).float()
+-    
+     return color_out, mask
+ 
+-def compute_loss(rendered_img, gt_img, rendered_mask, gt_mask):
+-    """
+-    Step 4: Compute Total Loss.
+-    """
+-    # Photometric Loss
++def compute_loss(rendered_img, gt_img, rendered_mask, gt_mask, vgg_net):
+     l_rgb = torch.mean(torch.abs(rendered_img - gt_img))
+-    
+-    # Perceptual Loss
+-    l_perc = torch.mean(torch.abs(vgg(rendered_img) - vgg(gt_img)))
+-    
+-    # IoU Loss
++    l_perc = torch.mean(torch.abs(vgg_net(rendered_img) - vgg_net(gt_img)))
+     intersection = torch.sum(rendered_mask * gt_mask)
+     union = torch.sum(rendered_mask + gt_mask)
+     l_iou = 1.0 - (intersection / (union + 1e-6))
+-    
+-    # Total Loss
+-    l_total = l_rgb + lambda_iou * l_iou + lambda_perc * l_perc
+-    return l_total
++    return l_rgb + 1.0 * l_iou + 1.0 * l_perc
+ 
+ def train_lifting(stylegan2, hrnet, ipm_params, shape_net_models, num_views=200, num_objects=1000):
+-    """
+-    Main Training Loop.
+-    """
+-    # Step 2: Get initial pose latents
+-    viewpoints = sample_views(num_views)
+-    pose_latents = get_pose_latents(stylegan2, shape_net_models[0], viewpoints)
+-    
+-    # Initialize shared NeRF parameters theta
+-    planes = init_tri_planes()
+-    z_codes = [torch.randn(8) for _ in range(num_objects)] # Shape/appearance latents
+-    
+-    for epoch in range(num_epochs):
++    viewpoints = torch.rand(num_views, 2) * torch.tensor([[360.0, 20.0]])
++    pose_latents = []
++    for vp in viewpoints:
++        rendered_img = render_3d_model(shape_net_models[0], vp)
++        w_star = gan_inversion(stylegan2, rendered_img)
++        pose_latents.append(w_star[:8])
++    pose_latents = torch.stack(pose_latents)
++    nerf = TriPlaneNeRF()
++    z_codes = torch.randn(num_objects, 8)
++    optimizer = torch.optim.Adam(list(nerf.parameters()) + [{'params': z_codes}], lr=1e-3)
++    vgg_net = get_vgg16()
++    for epoch in range(100):
+         total_loss = 0
+         for obj_idx in range(num_objects):
+-            # Step 3: Generate Data
+-            w_p = random.choice(pose_latents)[0]
++            w_p = pose_latents[torch.randint(0, num_views, (1,))].squeeze()
+             w_shape = z_codes[obj_idx]
+             w_star = torch.cat([w_p, w_shape])
+             img = stylegan2.synthesis(w_star)
+-            pose = random.choice(pose_latents)[1]
+-            
+-            # Filter drivable area
+-            if not is_in_drivable_area(img, hrnet.predict(img)):
++            pose = viewpoints[torch.randint(0, num_views, (1,))].squeeze()
++            drivable_mask = hrnet.predict(img)
++            bev_mask = inverse_perspective_mapping(drivable_mask, ipm_params)
++            if not is_in_drivable_area(img, bev_mask):
+                 continue
+-                
+-            # Get GT mask (from PointRend for real data, or simulated for synthetic)
+             gt_mask = get_gt_mask(img)
+-            
+-            # Step 5: Render
+             ray_o, ray_d = get_camera_rays(pose)
+-            rendered_img, rendered_mask = volumetric_render(ray_o, ray_d, planes, w_shape, t_n, t_f)
+-            
+-            # Step 4: Optimize
+-            loss = compute_loss(rendered_img, img, rendered_mask, gt_mask)
++            rendered_img, rendered_mask = volumetric_render(ray_o, ray_d, nerf, w_shape, 0.0, 10.0, 128)
++            loss = compute_loss(rendered_img, img, rendered_mask, gt_mask, vgg_net)
+             loss.backward()
+             total_loss += loss.item()
+-            
+-            # Update NeRF parameters and latent codes
+             optimizer.step()
+-            
++            optimizer.zero_grad()
+         print(f"Epoch {epoch}, Loss: {total_loss}")
++
++def render_3d_model(model, viewpoint):
++    return torch.randn(3, 256, 256)
++
++def gan_inversion(stylegan2, img):
++    return torch.randn(512)
++
++def inverse_perspective_mapping(mask, params):
++    return mask
++
++def is_in_drivable_area(img, bev_mask):
++    return torch.rand(1) > 0.1
++
++def get_gt_mask(img):
++    return torch.ones_like(img[:, :1, :, :])
++
++def get_camera_rays(pose):
++    return torch.randn(1, 3), torch.randn(1, 3)
++
++def get_vgg16():
++    return nn.Sequential(nn.Conv2d(3, 64, 3), nn.ReLU())
+ ```
+-
+-## Subtopics
+-
+-### Generative Occupancy Fields (GOF)
+-A sibling method that also lifts 2D GANs to 3D but uses occupancy fields instead of radiance fields for representation. It focuses on explicit surface reconstruction rather than volumetric rendering. Choose GOF when explicit mesh extraction is required; choose Lifting 2D GAN to 3D Radiance Field when novel view synthesis and differentiable rendering are needed. [Link](15773-generative-occupancy-fields-gof.md)
+ 
+ ## Operating characteristics
+@@ -258,6 +195,6 @@
+ *   **Strengths:** Generates high-quality, diverse 3D data with arbitrary poses; learns shared priors; avoids noisy isolated reconstructions [S1].
+ *   **Limitations:** Relies on the quality of the pretrained 2D GAN; requires careful filtering of drivable areas; computationally expensive joint optimization [S1].
+-*   **When to use:** When training data for 3D tasks is scarce and high-quality synthetic data with novel views is needed.
+-*   **When not to use:** When real-time inference is critical and the overhead of joint optimization is prohibitive; when the target domain is significantly different from the 2D GAN's training distribution.
++*   **When to use:** When training data for 3D tasks is scarce and high-quality synthetic data with novel views is needed [S1].
++*   **When not to use:** When real-time inference is critical and the overhead of joint optimization is prohibitive; when the target domain is significantly different from the 2D GAN's training distribution [G].
+ 
+ ## Background

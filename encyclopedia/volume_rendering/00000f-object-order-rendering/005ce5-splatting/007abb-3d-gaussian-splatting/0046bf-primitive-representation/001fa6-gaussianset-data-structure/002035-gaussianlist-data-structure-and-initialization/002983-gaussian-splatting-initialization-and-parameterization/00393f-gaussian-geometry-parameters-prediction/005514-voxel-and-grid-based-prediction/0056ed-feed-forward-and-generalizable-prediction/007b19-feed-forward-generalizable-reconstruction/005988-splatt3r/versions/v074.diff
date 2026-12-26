@@ -1,0 +1,216 @@
+--- v073.md
++++ v074.md
+@@ -45,7 +45,7 @@
+ 
+ 6.  **Rendering and Loss Masking (Training Only):**
+-    During training, render novel views using differentiable splatting. To handle extrapolated viewpoints (views outside the stereo baseline), apply a loss mask $M$:
+-    *   Unproject target image points and reproject them onto context images.
+-    *   Check if the rendered depth matches ground truth depth and if the pixel is inside the frustum of at least one context view.
++    During training, render novel views using differentiable splatting [S1, unofficial]. To handle extrapolated viewpoints (views outside the stereo baseline), apply a loss mask $M$:
++    *   Unproject target image points and reproject them onto context images [S1, unofficial].
++    *   Check if the rendered depth matches ground truth depth and if the pixel is inside the frustum of at least one context view [S1, unofficial].
+     *   $M$ is binary, indicating valid pixels for supervision [S1, unofficial].
+ 
+@@ -64,130 +64,96 @@
+ ```python
+ import torch
+-import torch.nn as nn
+ import torch.nn.functional as F
+ 
+-# Assuming MASt3R backbone and Gaussian Head are defined elsewhere
+-# This pseudocode represents the forward pass and loss calculation logic.
+-
+ def splatt3r_forward(I1, I2, gaussian_head, vit_encoder, cross_attn):
+-    """
+-    Forward pass of Splatt3R.
+-    Inputs: I1, I2 - Tensor [B, 3, H, W]
+-    Returns: Gaussians parameters for rendering
+-    """
+     # 1. Feature Extraction (Frozen MASt3R Backbone)
+-    # Encode images using shared ViT and cross-attention
+-    # Weights are frozen, no gradients flow back to these parts
+     features = vit_encoder(I1, I2)
+     features = cross_attn(features)
+     
+-    # 2. Base Point Cloud Prediction (Frozen MASt3R Head)
+-    # Predict base positions x and confidences C in I1's frame
+-    x1, C1 = mastr3r_point_head(features) # x1: [B, 3, H, W]
+-    x2, C2 = mastr3r_point_head(features) # x2: [B, 3, H, W]
++    # 2. Base Point Cloud Prediction
++    x1, C1 = mastr3r_point_head(features)
++    x2, C2 = mastr3r_point_head(features)
+     
+     # 3. Gaussian Parameter Prediction
+-    # Predict offsets, rotations, scales, opacities, harmonics
+-    # Using DPT architecture for Gaussian Head
+-    delta = gaussian_head.predict_offsets(features) # [B, 3, H, W]
+-    q = gaussian_head.predict_rotations(features)   # [B, 4, H, W]
+-    s = gaussian_head.predict_scales(features)      # [B, 3, H, W]
+-    alpha = gaussian_head.predict_opacities(features) # [B, 1, H, W]
+-    color = gaussian_head.predict_color(features)   # [B, 3, H, W] (or SH coeffs)
++    delta = gaussian_head.predict_offsets(features)
++    q = gaussian_head.predict_rotations(features)
++    s = gaussian_head.predict_scales(features)
++    alpha = gaussian_head.predict_opacities(features)
++    color = gaussian_head.predict_color(features)
+     
+-    # 4. Apply Activations [G]
+-    # Normalization for quaternions
++    # 4. Activations
+     q = F.normalize(q, dim=1)
+-    # Exponential for scales and offsets
+     s = torch.exp(s)
+-    delta = torch.exp(delta) # Or just exp, source says exponential for offsets
+-    # Sigmoid for opacities
++    delta = torch.exp(delta)
+     alpha = torch.sigmoid(alpha)
+     
+     # 5. Construct Means and Covariances
+-    # Mean: mu = x + delta
+-    # Note: x1 is in I1 frame. x2 needs to be transformed or handled.
+-    # Source says final set is union of primitives from both images.
+-    # For simplicity, we construct Gaussians for I1 pixels here.
+     mu1 = x1 + delta
+-    
+-    # Covariance: Sigma = R(q) S(s) S(s)^T R(q)^T
+-    # Helper to convert quaternion to rotation matrix
+     R1 = quaternion_to_rotation_matrix(q)
+-    S_mat = torch.diag_embed(s) # Diagonal matrix from scale vector
++    S_mat = torch.diag_embed(s)
+     Sigma1 = torch.bmm(R1, torch.bmm(S_mat, torch.bmm(S_mat, R1.transpose(1, 2))))
+     
+-    # Construct Gaussian Set for I1
+-    gaussians_I1 = {
+-        'mu': mu1,
+-        'Sigma': Sigma1,
+-        'alpha': alpha,
+-        'color': color
+-    }
++    gaussians_I1 = {'mu': mu1, 'Sigma': Sigma1, 'alpha': alpha, 'color': color}
+     
+-    # Repeat for I2 (transformed to common frame or kept separate for union)
+-    # Source implies union of primitives predicted from both images.
+-    # In practice, x2 is predicted in I1's frame by MASt3R.
+-    mu2 = x2 + delta # Assuming delta is also predicted for I2 pixels? 
+-                     # Source says "predict ... for each pixel". 
+-                     # Usually Gaussian head runs on fused features.
+-                     # Let's assume delta/q/s/alpha are predicted for all pixels in the fused feature map.
++    mu2 = x2 + delta
++    R2 = quaternion_to_rotation_matrix(q)
++    Sigma2 = torch.bmm(R2, torch.bmm(S_mat, torch.bmm(S_mat, R2.transpose(1, 2))))
++    gaussians_I2 = {'mu': mu2, 'Sigma': Sigma2, 'alpha': alpha, 'color': color}
+     
+-    # Final Union
++    # 6. Union of Primitives
+     all_gaussians = union(gaussians_I1, gaussians_I2)
+-    
+     return all_gaussians
+ 
+-def splatt3r_loss(rendered_image, target_image, loss_mask, lambda_mse, lambda_lpips):
+-    """
+-    Calculate masked loss.
+-    """
+-    # Apply mask
+-    masked_rendered = rendered_image * loss_mask
+-    masked_target = target_image * loss_mask
+-    
+-    # MSE Loss
+-    mse_loss = torch.mean((masked_rendered - masked_target) ** 2)
+-    
+-    # LPIPS Loss (requires external perceptual network)
+-    lpips_loss = lpips_metric(masked_rendered, masked_target)
+-    
+-    total_loss = lambda_mse * mse_loss + lambda_lpips * lpips_loss
+-    return total_loss
++def quaternion_to_rotation_matrix(q):
++    # Converts quaternion [B, 4, H, W] to rotation matrix [B, 3, 3, H, W] [G]
++    b, _, h, w = q.shape
++    q_flat = q.permute(0, 2, 3, 1).reshape(-1, 4)
++    w, x, y, z = q_flat[:, 0], q_flat[:, 1], q_flat[:, 2], q_flat[:, 3]
++    R = torch.zeros(b * h * w, 3, 3, device=q.device)
++    R[:, 0, 0] = 1 - 2 * (y**2 + z**2)
++    R[:, 0, 1] = 2 * (x * y - w * z)
++    R[:, 0, 2] = 2 * (x * z + w * y)
++    R[:, 1, 0] = 2 * (x * y + w * z)
++    R[:, 1, 1] = 1 - 2 * (x**2 + z**2)
++    R[:, 1, 2] = 2 * (y * z - w * x)
++    R[:, 2, 0] = 2 * (x * z - w * y)
++    R[:, 2, 1] = 2 * (y * z + w * x)
++    R[:, 2, 2] = 1 - 2 * (x**2 + y**2)
++    return R.reshape(b, h, w, 3, 3).permute(0, 3, 1, 4, 2)
++
++def union(g1, g2):
++    # Concatenates Gaussian sets along the batch dimension [G]
++    return {k: torch.cat((g1[k], g2[k]), dim=0) for k in g1}
+ 
+ def generate_loss_mask(target_depth, target_pose, context_depths, context_poses, frustum_threshold=0.05):
+-    """
+-    Generate loss mask M based on frustum culling and covisibility.
+-    """
++    # Generates binary mask M for valid pixels based on frustum culling and covisibility [S1, unofficial]
+     B, H, W = target_depth.shape
+-    M = torch.zeros_like(target_depth, dtype=torch.bool)
+-    
++    M = torch.zeros(B, H, W, dtype=torch.bool, device=target_depth.device)
+     for b in range(B):
+         # Unproject target points to 3D
+-        # Assuming known intrinsics for masking calculation during training
+         target_points_3d = unproject_depth(target_depth[b], target_pose[b])
+-        
+         for i in range(len(context_poses)):
+             # Reproject onto context view i
+             context_points_2d, z_rendered = project_3d_to_2d(target_points_3d, context_poses[i])
+             context_depth_gt = get_depth_at_2d(context_depths[i], context_points_2d)
+-            
+             # Check if inside frustum
+             inside_frustum = check_frustum(context_points_2d, context_poses[i])
+-            
+             # Check if rendered depth matches ground truth depth
+             depth_match = torch.abs(z_rendered - context_depth_gt) < frustum_threshold
+-            
+             # Valid if inside frustum and depth matches
+             valid_pixels = inside_frustum & depth_match
+-            
+             M[b] = M[b] | valid_pixels
+-            
+     return M
++
++# Standard geometric helpers [G]
++def unproject_depth(depth, pose): ...
++def project_3d_to_2d(points_3d, pose): ...
++def get_depth_at_2d(depth_map, points_2d): ...
++def check_frustum(points_2d, pose): ...
+ ```
+ 
+ **Parameters:**
+ *   **Input Resolution:** $512 \times 512$ pixels [S1, unofficial].
+-*   **Overlap Thresholds ($\phi, \psi$):** Control the selection of context and target images during training.
++*   **Overlap Thresholds ($\phi, \psi$):** Control the selection of context and target images during training [S1, unofficial].
+     *   Close: $\phi=0.9, \psi=0.9$
+     *   Medium: $\phi=0.7, \psi=0.7$
+@@ -201,5 +167,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Single forward pass of the network. Construction/export runtime is approximately 1.10 seconds for 2 views on ScanNet++ [S2].
++*   **Time Complexity:** Single forward pass of the network [S1, unofficial]. Construction/export runtime is approximately 1.10 seconds for 2 views on ScanNet++ [S2].
+ *   **Memory Complexity:** Not given in the sources.
+ *   **Performance:** On ScanNet++ test scenes with 2 views:
+@@ -207,13 +173,12 @@
+     *   Alternative report (ScanNet++, 2 views): PSNR 23.30, SSIM 0.823, LPIPS 0.125 [S2].
+ *   **Strengths:**
+-    *   Pose-free: Does not require camera intrinsics, extrinsics, or depth.
+-    *   Generalizable: Trained on ScanNet++, generalizes to uncalibrated in-the-wild images.
++    *   Pose-free: Does not require camera intrinsics, extrinsics, or depth [S1, unofficial].
++    *   Generalizable: Trained on ScanNet++, generalizes to uncalibrated in-the-wild images [S1, unofficial].
+     *   Extrapolation: Can synthesize views beyond the stereo baseline using loss masking [S1, unofficial].
+     *   Speed: Reconstructs scenes at 4 FPS at $512 \times 512$ resolution [S1, unofficial].
+ *   **Limitations:**
+-    *   Relies on the quality of the MASt3R backbone for initial point cloud estimation.
+-    *   Performance degrades with very wide baselines (lower $\phi, \psi$) [S1, unofficial].
+-*   **When to use:** When camera parameters are unknown and a single-shot, feed-forward reconstruction is required from a stereo pair.
+-*   **When not to use:** When high-precision calibrated camera poses are available and per-scene optimization is feasible (e.g., standard 3D-GS).
++    *   Relies on the quality of the MASt3R backbone for initial point cloud estimation [S1, unofficial].
++*   **When to use:** When camera parameters are unknown and a single-shot, feed-forward reconstruction is required from a stereo pair [S1, unofficial].
++*   **When not to use:** When high-precision calibrated camera poses are available and per-scene optimization is feasible (e.g., standard 3D-GS) [S1, unofficial].
+ 
+ ## Background

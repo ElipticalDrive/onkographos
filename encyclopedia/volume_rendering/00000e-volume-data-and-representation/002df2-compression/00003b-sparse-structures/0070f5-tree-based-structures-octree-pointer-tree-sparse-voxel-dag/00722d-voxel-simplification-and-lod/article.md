@@ -1,0 +1,29 @@
+# Voxel simplification and LOD
+## Overview
+Voxel simplification and LOD methods reduce the memory footprint and rendering cost of volumetric data by constructing hierarchical representations where coarser levels approximate finer details [G]. This family solves the problem of managing large-scale or high-resolution volumetric datasets by enabling efficient traversal and rendering based on viewer distance or error constraints [G]. It is distinct from sibling methods like [Compact pointer tree](844-compact-pointer-tree.md) or [Implicit Octree Storage](939-implicit-octree-storage.md) by explicitly focusing on the simplification of voxel values or geometry to achieve Level-of-Detail (LOD) transitions, rather than solely optimizing storage layout or traversal speed [G].
+## Shared principles
+This family inherits the hierarchical subdivision, sparsity, adaptive resolution, and coordinate mapping mechanisms defined in [Tree-based structures (Octree, Pointer Tree, Sparse Voxel DAG)](4139-tree-based-structures-octree-pointer-tree-sparse-voxel-dag.md) [G].
+## Subtopics
+
+### [Tiny LOD](6968-tiny-lod.md)
+Tiny LOD is a sparse voxel simplification method that constructs a hierarchical level-of-detail tree from input volumetric data. It solves the problem of managing large volumetric datasets by aggregating voxels into a tree structure where coarser levels represent aggregated regions, enabling efficient traversal and rendering. It is distinct from its sibling [Voxel Simplification for LOD](9737-voxel-simplification-for-lod.md) by explicitly using the `tiny_lod` library for tree computation and encoding opacity values for the resulting structure. Choose it when explicit opacity encoding and integration with the `tiny_lod` library are required.
+
+### [Voxel Simplification for LOD](9737-voxel-simplification-for-lod.md)
+This method approximates a triangular mesh by converting it into a sparse voxel octree representing a $C^0$-continuous signed distance field (SDF), enabling level-of-detail (LOD) rendering based on viewer distance without pre-generating multiple model versions. It differs from sibling methods by explicitly minimizing a novel error metric during the hierarchical simplification of function values to ensure the surface representation remains watertight and geometrically accurate across LOD transitions. Choose it when converting a triangular mesh to a watertight, multi-resolution SDF octree for distance-based LOD rendering without pre-generating models.
+
+### [Implicit Voxel Simplification with Error Metric](9838-implicit-voxel-simplification-with-error-metric.md)
+This method simplifies implicit volumetric representations by coarsening a voxel grid hierarchy to minimize the geometric error of the zero-level set surface. It defines a continuous error metric based on the integral of the squared difference between interpolated fine and coarse functions, rather than discrete point-wise or bounding-box errors. Choose it when minimizing geometric error of a zero-level set surface via continuous integral error metrics is preferred over discrete approximations.
+
+### [Error-constrained k-d tree grid simplification](22882-error-constrained-k-d-tree-grid-simplification.md)
+Error-constrained k-d tree grid simplification reduces k-d tree complexity for isosurfaces by iteratively removing partitioning faces while keeping geometric deviation within user-defined limits. Unlike QEF-based simplification that minimizes vertex position error, this method measures error based on the positional distance of points relative to the simplified object, categorized into on-metric, in-metric, and out-metric. Choose it when simplifying k-d tree isosurfaces by iteratively removing partitioning faces while strictly bounding geometric deviation using on/in/out metrics.
+
+### [Voxel LOD Pyramid Streaming](24554-voxel-lod-pyramid-streaming.md)
+Voxel LOD Pyramid Streaming applies a resolution pyramid (mip-mapping) to sparse voxel data to handle very large scales (10+ km²) or high movement speeds where NVMe bandwidth becomes a bottleneck. It ensures that detail a user cannot see is never fetched, keeping the VRAM working set constant regardless of world size. Unlike sibling methods that focus on geometric simplification or error-constrained pruning, this method relies on pre-computed hierarchical resolutions where coarser levels are naturally smaller and always resident. Choose it when handling very large scales or high movement speeds where NVMe bandwidth is a bottleneck, requiring constant VRAM working sets.
+
+### SparseNeuS Cascaded Volumes Scheme
+SparseNeuS uses a cascaded volumes scheme to balance computational efficiency and reconstruction accuracy by performing geometry reasoning in a coarse-to-fine manner [S1]. It first constructs a coarse geometry encoding volume to infer the fundamental geometry and global structure of the scene, which is relatively less accurate due to limited volume resolution [S1]. Guided by this coarse geometry, it constructs a fine-level geometry encoding volume to refine surface details [S1]. To reduce computational memory burden, it discards vertices far from the coarse surfaces in the fine-level volume [S1].
+
+## Background
+The concept of Level-of-Detail (LOD) in volume rendering has evolved from simple mip-mapping of regular grids to complex sparse structures [G]. Early methods focused on pre-computing multiple resolutions [G]. Later, error-constrained simplification allowed for adaptive coarsening based on geometric fidelity [G]. Recent approaches integrate neural representations, such as SparseNeuS, which uses cascaded volumes for efficient reconstruction from sparse views [S1].
+## Sources
+[S1] SparseNeuS: Fast Generalizable Neural Surface Reconstruction from Sparse Views, https://doi.org/10.1007/978-3-031-19824-3_13, fetched 2026-10-26

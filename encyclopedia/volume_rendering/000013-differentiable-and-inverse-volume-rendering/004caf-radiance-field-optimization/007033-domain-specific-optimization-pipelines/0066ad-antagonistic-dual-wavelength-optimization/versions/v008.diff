@@ -1,0 +1,389 @@
+--- v007.md
++++ v008.md
+@@ -4,18 +4,180 @@
+ 
+ ## Overview
+-Antagonistic Dual-Wavelength Optimization is a domain-specific training procedure for volumetric additive manufacturing that synthesizes inhibition projector patterns against fixed activation projector patterns to achieve a target volumetric polymerization state [S1, unofficial]. It differs from standard differentiable volume rendering optimization by explicitly modeling the antagonistic interaction of two distinct wavelengths (activation and inhibition) and optimizing only the inhibition component while holding the activation component constant [S1, unofficial].
++Antagonistic Dual-Wavelength Optimization is a domain-specific training procedure for volumetric additive manufacturing (VAM) that computes inhibition projector patterns to sculpt a target 3D polymerization volume using a fixed set of activation patterns [S1, unofficial]. It solves the problem of achieving complex internal geometries in resin printing by treating polymerization as the positive difference between two competing optical doses: activation (e.g., 405 nm) and inhibition (e.g., 365 nm) [S1, unofficial]. Unlike general differentiable volume rendering which optimizes scene geometry or density, this method optimizes only the emission patterns of a specific projector while holding the activation projector constant, relying on the physical antagonism of two wavelengths to define the final shape [S1, unofficial].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Inputs:** Configuration dictionaries for activation and inhibition scenes (including `vial`, `projector`, `sensor`, and `target` definitions); optional pre-computed activation patterns; target volume geometry (mesh or discretized data); optimization hyperparameters [S1, unofficial].
+-*   **Outputs:** Optimized inhibition patterns; final polymerization volume; final inhibition volume; combined effective volume [S1, unofficial].
+-
+-**Data Structures:**
+-*   **Scene Configurations:** Dictionaries containing keys `vial`, `projector`, `sensor`, and `target` [S1, unofficial]. The `sensor.film` must have identical `resx`, `resy`, `resz` and `scalex`, `scaley`, `scalez` for both activation and inhibition to ensure domain alignment [S1, unofficial].
+-*   **Target Volume:** If surface-aware, computed from sensor data; otherwise, discretized and saved as `.exr` and `.npy` files [S1, unofficial].
+-*   **Active Pixels Mask:** A 1D array of `UInt32` indices identifying valid projector pixels, derived from a Radon transform or corner filter [S1, unofficial].
+-*   **Pattern Data:** Float arrays corresponding to the active pixels, initialized to zero for the inhibition patterns [S1, unofficial].
+-
+-**Parameters:**
++**Inputs and Outputs**
++*   **Inputs**: Configuration dictionaries for activation and inhibition scenes (including vial, projector, sensor, and target definitions); target mesh or volume data; fixed activation projector patterns (pre-computed or loaded); optimization hyperparameters.
++*   **Outputs**: Optimized inhibition projector patterns; final polymerization, inhibition, and effective combined volumes.
++
++**Data Structures**
++*   **Scene Config**: JSON-like dictionary containing keys `vial`, `projector`, `sensor`, `target`, `loss`, `optimizer`, `n_steps`, `max_depth_ref`, `spp`, `spp_ref`, `max_depth`, `rr_depth`, `progressive` [S1, unofficial].
++*   **Active Pixels Mask**: A 1D array of `UInt32` indices representing valid projector pixels, derived from a Radon transform or corner filter [S1, unofficial].
++*   **Pattern Data**: A 1D array of `Float` values corresponding to the active pixels, initialized to zero for inhibition [S1, unofficial].
++*   **Optimizer State**: Adam optimizer instance tracking gradients for the inhibition pattern parameters only [S1, unofficial].
++
++**Numbered Steps**
++
++1.  **Initialize Scene Components**: Load the activation and inhibition scene configurations. Validate that both define `vial`, `projector`, `sensor`, and `target` keys and that their reconstruction grids (resolution and scale) and target scales match [S1, unofficial].
++2.  **Compute Target Volume**:
++    *   If the sensor is surface-aware, compute the target volume directly from the sensor data [S1, unofficial].
++    *   Otherwise, discretize the scene and save the target as `.exr` and `.npy` files [S1, unofficial].
++    *   If not surface-aware, shift the target vertex positions by $10^5$ units to move the target away from the sensor during intermediate renders [S1, unofficial].
++3.  **Filter Active Pixels**:
++    *   Apply a Radon transform or corner filter integrator to the scene to identify active pixels [S1, unofficial].
++    *   Compress the result to get indices where the value is $> 0$ [S1, unofficial].
++    *   If no active pixels are found, raise a `ValueError` [S1, unofficial].
++    *   Initialize the inhibition pattern data to zeros for these active pixels [S1, unofficial].
++4.  **Setup Optimizer**:
++    *   Create an Adam optimizer with a learning rate (default 0.02) [S1, unofficial].
++    *   Bind the optimizer only to the inhibition pattern parameters. The activation patterns are held fixed [S1, unofficial].
++5.  **Optimization Loop**: Iterate for `n_steps` (default 40) [S1, unofficial]:
++    *   **Progressive Rendering**: If `progressive` is enabled, increase the integrator `max_depth` from its initial low value to the full `max_depth` at step 5 [S1, unofficial].
++    *   **Update Parameters**: Apply the optimizer step to the inhibition patterns [S1, unofficial].
++    *   **Render Volumes**:
++        *   Render the polymerization volume ($vol_{polymerize}$) using the activation scene with seed $i$ [S1, unofficial].
++        *   Render the inhibition volume ($vol_{inhibit}$) using the inhibition scene with seed $i + 1,000,000$ [S1, unofficial].
++        *   Use `spp` (default 4) and `spp_grad` for gradient computation, and `max_depth` (default 6) and `rr_depth` (default 6) for ray tracing [S1, unofficial].
++    *   **Compute Effective Volume**: Calculate the effective volume as the positive part of the difference:
++        $$ vol_{effective} = \max(0, vol_{polymerize} - vol_{inhibit}) $$
++        In implementation, this corresponds to the loss input formula:
++        $$ \max(\alpha D_{405} - D_{365}, 0) $$
++        where $D_{405}$ is the activation dose, $D_{365}$ is the inhibition dose, and $\alpha$ is the activation scale factor (default controlled by `--activation-scale`) [S1, unofficial].
++    *   **Compute Loss**: Compare $vol_{effective}$ against the target volume using the specified loss function (default: threshold loss) [S1, unofficial].
++    *   **Backward Pass**: Perform the backward pass to compute gradients with respect to the inhibition patterns [S1, unofficial].
++    *   **Check Convergence**: If the loss is zero, break the loop [S1, unofficial].
++    *   **Clamp Patterns**: Update the optimizer and clamp the inhibition pattern values to be non-negative:
++        $$ pattern = \max(\text{detach}(pattern), 0) $$
++        This ensures physical validity of the light intensity [S1, unofficial].
++6.  **Final Render**: After convergence, render the final activation and inhibition states using reference settings (`spp_ref` default 16, `max_depth_ref`) and save the resulting volumes and patterns [S1, unofficial].
++
++**Pseudocode**
++
++```python
++import drjit as dr
++import mitsuba as mi
++import numpy as np
++
++def optimize_antagonistic(config_activation, config_inhibition, output_dir):
++    # 1. Validate domains
++    validate_domains(config_activation, config_inhibition)
++    
++    # 2. Load scenes
++    scene_poly = mi.load_dict(load_scene(config_activation))
++    scene_inhib = mi.load_dict(load_scene(config_inhibition))
++    
++    params_poly = mi.traverse(scene_poly)
++    params_inhib = mi.traverse(scene_inhib)
++    
++    # 3. Setup components
++    components_poly = setup_scene_components(config_activation, scene_poly, params_poly, output_dir, None)
++    components_inhib = setup_scene_components(config_inhibition, scene_inhib, params_inhib, output_dir, None)
++    
++    # 4. Filter active pixels
++    active_pixels = filter_active_pixels(scene_poly, config_activation)
++    if len(active_pixels) == 0:
++        raise ValueError("No active pixels found in the Radon transform.")
++    
++    patterns_key_inhib = components_inhib['patterns_key']
++    params_inhib[patterns_key_inhib] = dr.zeros(mi.Float, dr.width(active_pixels))
++    params_inhib.update()
++    
++    # 5. Setup optimizer
++    optimizer_config = config_inhibition.get("optimizer", {"type": "adam", "lr": 0.02})
++    opt_inhib = mi.ad.Adam(**optimizer_config)
++    opt_inhib[patterns_key_inhib] = params_inhib[patterns_key_inhib]
++    
++    # 6. Setup loss
++    loss_config = config_activation.get('loss', {'type': 'threshold'})
++    loss_fn = losses[loss_config['type']](loss_config)
++    
++    target = components_poly['target']
++    poly_scale = config_activation.get('activation_scale', 1.0)
++    params_poly['projector.active_data'] = poly_scale * components_poly['patterns_fwd'].flatten()
++    params_poly.update()
++    
++    n_steps = config_inhibition.get('n_steps', 40)
++    
++    # 7. Optimization loop
++    for i in range(n_steps):
++        # Progressive rendering adjustment
++        if components_poly['progressive'] and i == 5:
++            components_poly['integrator'].max_depth = components_poly['max_depth']
++        if components_inhib['progressive'] and i == 5:
++            components_inhib['integrator'].max_depth = components_inhib['max_depth']
++            
++        with dr.scoped_set_flag(dr.JitFlag.KernelHistory, True):
++            params_inhib.update(opt_inhib)
++            
++            # Render volumes with different seeds
++            vol_polymerize = mi.render(
++                scene_poly, params_poly,
++                integrator=components_poly['integrator'],
++                sensor=components_poly['sensor'],
++                spp=components_poly['spp'],
++                spp_grad=components_poly['spp_grad'],
++                seed=i
++            )
++            dr.schedule(vol_polymerize)
++            
++            vol_inhibit = mi.render(
++                scene_inhib, params_inhib,
++                integrator=components_inhib['integrator'],
++                sensor=components_inhib['sensor'],
++                spp=components_inhib['spp'],
++                spp_grad=components_inhib['spp_grad'],
++                seed=i + 1000000
++            )
++            dr.eval(vol_polymerize)
++            dr.eval(vol_inhibit)
++            
++            # Compute effective volume and loss
++            # Formula: max(alpha * D_405 - D_365, 0)
++            effective_vol = dr.maximum(poly_scale * vol_polymerize - vol_inhibit, 0.0)
++            
++            loss = loss_fn(effective_vol, target)
++            
++            if loss == 0.0:
++                break
++                
++            loss.backward()
++            
++            # Clamp patterns to non-negative
++            patterns = params_inhib[patterns_key_inhib]
++            clamped_patterns = dr.maximum(dr.detach(patterns), 0.0)
++            params_inhib[patterns_key_inhib] = clamped_patterns
++            params_inhib.update(opt_inhib)
++            
++    # 8. Final render
++    integrator_final = mi.load_dict({
++        'type': 'volumeintegrator',
++        'max_depth': config_inhibition.get('max_depth_ref', 16),
++    })
++    
++    vol_final_poly = mi.render(scene_poly, params_poly, integrator_final, components_poly['sensor'], spp=16, seed=0)
++    vol_final_inhib = mi.render(scene_inhib, params_inhib, integrator_final, components_inhib['sensor'], spp=16, seed=0)
++    
++    vol_combined = dr.maximum(vol_final_poly - vol_final_inhib, 0.0)
++    
++    return vol_final_poly, vol_final_inhib, vol_combined
++
++def filter_active_pixels(scene, config):
++    # Radon transform filter
++    radon_integrator = mi.load_dict({
++        'type': 'radon',
++        'regular_sampling': True,
++    } | config.get('filter_radon', {}))
++    radon = mi.render(scene, integrator=radon_integrator, spp=1)
++    
++    active_pixels = dr.compress(radon.array > 0.) + dr.opaque(mi.UInt32, 0)
++    dr.eval(active_pixels)
++    
++    if len(active_pixels) == 0:
++        raise ValueError("No active pixels found in the Radon transform.")
++        
++    return active_pixels
++```
++
++**Parameters**
+ *   `activation_scale` ($\alpha$): Scaling factor for the activation dose. Set via command-line argument `--activation-scale` [S1, unofficial].
+ *   `spp`: Samples per pixel for gradient rendering. Default: 4 [S1, unofficial].
+@@ -25,178 +187,23 @@
+ *   `rr_depth`: Russian Roulette depth. Default: 6 [S1, unofficial].
+ *   `progressive`: Boolean flag for progressive rendering. Default: False [S1, unofficial].
+-*   `max_depth_ref`: Maximum ray depth for final reference rendering. Default: 16 [S1, unofficial].
+-
+-**Algorithm Steps:**
+-1.  **Initialization:** Load target mesh and vial geometry. Initialize scene components for both activation and inhibition projectors [S1, unofficial].
+-2.  **Target Volume Computation:** If the sensor is surface-aware, compute the target volume from the sensor. Otherwise, discretize the scene and save as `.exr` and `.npy` [S1, unofficial].
+-3.  **Active Pixel Filtering:** Optionally filter active pixels using a Radon transform or corner filter integrator. Initialize the projector active pixels mask and zero out the pattern data [S1, unofficial].
+-    *   *Pitfall:* If no active pixels are found, raise a `ValueError` [S1, unofficial].
+-4.  **Optimizer Setup:** Set up the Adam optimizer for the inhibition patterns only. The activation patterns are held fixed [S1, unofficial].
+-5.  **Optimization Loop:** Iterate for `n_steps`:
+-    a.  **Progressive Rendering Update:** If `progressive` is enabled, increase the integrator `max_depth` from the initial low value to the full `max_depth` at step 5 [S1, unofficial].
+-    b.  **Parameter Update:** Update inhibition parameters using the optimizer [S1, unofficial].
+-    c.  **Rendering:** Render the polymerization volume ($vol_{polymerize}$) and inhibition volume ($vol_{inhibit}$) using separate scenes and different random seeds ($i$ and $i + 1,000,000$) [S1, unofficial].
+-    d.  **Effective Volume Calculation:** Compute the effective volume as the positive part of the difference between polymerization and inhibition volumes:
+-        $$vol_{effective} = \max(0, vol_{polymerize} - vol_{inhibit})$$
+-        Equivalently, using dose formulation:
+-        $$vol_{effective} = \max(\alpha D_{405} - D_{365}, 0)$$
+-        where $D_{405}$ is the activation dose, $D_{365}$ is the inhibition dose, and $\alpha$ is the activation scale factor [S1, unofficial].
+-    e.  **Loss Calculation:** Calculate the loss by comparing $vol_{effective}$ against the target volume using the specified loss function (e.g., threshold loss) [S1, unofficial].
+-    f.  **Backward Pass:** Perform backward pass and check for convergence. If loss is zero, break the loop [S1, unofficial].
+-    g.  **Clamping:** Update optimizer step and clamp inhibition pattern values to be non-negative: $pattern = \max(\text{detach}(pattern), 0)$ [S1, unofficial].
+-6.  **Final Rendering:** After convergence, render final activation and inhibition states using reference settings (higher `spp`, `max_depth_ref`) and save the resulting volumes and patterns [S1, unofficial].
+-7.  **Validation:** Ensure the final sensor is not surface-aware; if it is, raise a `ValueError` [S1, unofficial].
+-
+-**Pseudocode:**
+-```python
+-import numpy as np
+-import os
+-
+-def antagonistic_dual_wavelength_optimization(config_activation, config_inhibition, output_dir):
+-    # 1. Validate domains
+-    validate_domains(config_activation, config_inhibition)
+-    
+-    # 2. Initialize scenes
+-    scene_poly = load_scene(config_activation)
+-    scene_inhib = load_scene(config_inhibition)
+-    params_poly = traverse_scene(scene_poly)
+-    params_inhib = traverse_scene(scene_inhib)
+-    
+-    # 3. Setup components
+-    components_poly = setup_scene_components(config_activation, scene_poly, params_poly, os.path.join(output_dir, "activation"), None)
+-    components_inhib = setup_scene_components(config_inhibition, scene_inhib, params_inhib, os.path.join(output_dir, "inhibition"), None)
+-    
+-    # 4. Filter active pixels (Radon transform example)
+-    radon_integrator = load_integrator({'type': 'radon'} | config_activation.get('filter_radon', {}))
+-    radon = render_volume(scene_poly, integrator=radon_integrator, spp=1)
+-    # Match dr.compress(...) + dr.opaque(mi.UInt32, 0)
+-    active_pixels = np.concatenate([np.where(radon > 0)[0], [0]])
+-    
+-    if len(active_pixels) == 0:
+-        raise ValueError("No active pixels found in the Radon transform.")
+-        
+-    params_poly['projector.active_pixels'] = active_pixels
+-    params_inhib['projector.active_pixels'] = active_pixels
+-    
+-    patterns_key_inhib = components_inhib['patterns_key']
+-    params_inhib[patterns_key_inhib] = np.zeros(len(active_pixels), dtype=np.float32)
+-    update_params(params_inhib)
+-    
+-    # 5. Setup optimizer (Adam only for inhibition)
+-    optimizer_config = config_inhibition.get("optimizer", {"type": "adam", "lr": 0.02})
+-    opt_inhib = Adam(**optimizer_config)
+-    opt_inhib.add_param(params_inhib[patterns_key_inhib])
+-    
+-    # 6. Setup loss
+-    loss_config = config_activation.get('loss', {})
+-    loss_type = loss_config.pop('type', 'threshold')
+-    loss_fn = get_loss_function(loss_type, loss_config)
+-    
+-    target = components_poly['target']
+-    n_steps = config_inhibition.get('n_steps', 40)
+-    
+-    # 7. Optimization loop
+-    for i in range(n_steps):
+-        # Handle progressive rendering
+-        if components_poly['progressive'] and i == 5:
+-            components_poly['integrator'].max_depth = components_poly['max_depth']
+-        if components_inhib['progressive'] and i == 5:
+-            components_inhib['integrator'].max_depth = components_inhib['max_depth']
+-            
+-        update_params(params_inhib, opt_inhib)
+-        
+-        # Render volumes with different seeds
+-        vol_polymerize = render_volume(
+-            scene_poly, params_poly,
+-            integrator=components_poly['integrator'],
+-            sensor=components_poly['sensor'],
+-            spp=components_poly['spp'],
+-            spp_grad=components_poly['spp_grad'],
+-            seed=i
+-        )
+-        
+-        vol_inhibit = render_volume(
+-            scene_inhib, params_inhib,
+-            integrator=components_inhib['integrator'],
+-            sensor=components_inhib['sensor'],
+-            spp=components_inhib['spp'],
+-            spp_grad=components_inhib['spp_grad'],
+-            seed=i + 1000000
+-        )
+-        
+-        # Compute effective volume
+-        vol_effective = np.maximum(vol_polymerize - vol_inhibit, 0)
+-        
+-        # Compute loss
+-        loss = loss_fn(vol_effective, target)
+-        
+-        # Backward pass
+-        loss.backward()
+-        
+-        # Check convergence
+-        if np.sum(loss) == 0:
+-            break
+-            
+-        # Optimizer step and clamping
+-        opt_inhib.step()
+-        params_inhib[patterns_key_inhib] = np.maximum(params_inhib[patterns_key_inhib], 0)
+-        update_params(params_inhib)
+-        
+-    # 8. Final rendering
+-    integrator_final = load_integrator({
+-        'type': 'volumeintegrator',
+-        'max_depth': config_inhibition.get('max_depth_ref', 16),
+-    })
+-    
+-    vol_final_poly = render_volume(scene_poly, params_poly, integrator=integrator_final, spp=16, seed=0)
+-    vol_final_inhib = render_volume(scene_inhib, params_inhib, integrator=integrator_final, spp=16, seed=0)
+-    
+-    vol_combined = np.maximum(vol_final_poly - vol_final_inhib, 0)
+-    
+-    # Save results
+-    np.save(os.path.join(output_dir, "vol_combined_clamped.npy"), vol_combined)
+-    np.savez_compressed(os.path.join(output_dir, "patterns.npz"), patterns=params_inhib[patterns_key_inhib])
+-    
+-    return vol_final_poly, vol_final_inhib, vol_combined
+-
+-# Helper functions to satisfy self-contained requirement
+-def validate_domains(activation, inhibition):
+-    for key in ("vial", "projector", "sensor", "target"):
+-        if key not in activation or key not in inhibition:
+-            raise ValueError(f"Both configurations must define '{key}'.")
+-    film_keys = ("resx", "resy", "resz")
+-    scale_keys = ("scalex", "scaley", "scalez")
+-    if any(activation["sensor"]["film"][k] != inhibition["sensor"]["film"][k] for k in film_keys):
+-        raise ValueError("Activation and inhibition reconstruction grids differ.")
+-    if any(activation["sensor"].get(k, 1.0) != inhibition["sensor"].get(k, 1.0) for k in scale_keys):
+-        raise ValueError("Activation and inhibition reconstruction domains differ.")
+-
+-def load_scene(config): return {} # Stub for scene graph construction
+-def traverse_scene(scene): return {} # Stub for parameter extraction
+-def setup_scene_components(config, scene, params, output, extra): return {} # Stub for component setup
+-def load_integrator(config): return {} # Stub for integrator initialization
+-def render_volume(scene, params, integrator, sensor, spp, spp_grad, seed): return np.zeros((10,10,10)) # Stub for differentiable rendering
+-def update_params(params, opt=None): pass # Stub for parameter synchronization
+-class Adam:
+-    def __init__(self, lr=0.02): self.lr = lr
+-    def add_param(self, p): self.param = p
+-    def step(self): self.param -= self.lr * np.random.randn(*self.param.shape)
+-def get_loss_function(loss_type, config):
+-    if loss_type == 'threshold':
+-        def fn(pred, target): return np.mean(np.abs(pred - target))
+-        return fn
+-    raise ValueError(f"Unknown loss type: {loss_type}")
+-```
++*   `max_depth_ref`: Maximum ray depth for final reference rendering. Default: Not given in the sources (code snippet suggests 16, but config key is `max_depth_ref`) [S1, unofficial].
++
++**Edge Cases and Pitfalls**
++*   **Progressive Rendering**: If enabled, the integrator `max_depth` must be manually increased from the initial low value to the full `max_depth` at step 5 [S1, unofficial].
++*   **Surface-Aware Sensor**: The final sensor must not be surface-aware; if it is, a `ValueError` is raised [S1, unofficial].
++*   **No Active Pixels**: If the Radon transform or corner filter finds no active pixels, a `ValueError` is raised [S1, unofficial].
++*   **Domain Mismatch**: Activation and inhibition configurations must have matching film resolutions, scales, and target sizes; otherwise, a `ValueError` is raised [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of optimization steps (`n_steps`) and the cost of volume rendering per step. Each step requires two full volume renders (activation and inhibition) [S1, unofficial].
+-*   **Memory Complexity:** Proportional to the scene complexity and the resolution of the sensor/volume grid. Requires storing two scene graphs and their associated parameters [S1, unofficial].
+-*   **Performance:** Default settings use 4 spp for gradient rendering and 16 spp for final rendering, with 40 optimization steps [S1, unofficial].
+-*   **Strengths:** Explicitly handles the antagonistic nature of dual-wavelength polymerization, allowing for precise control over the effective polymerization volume by tuning inhibition patterns [S1, unofficial].
+-*   **Limitations:** Requires careful alignment of activation and inhibition domains; sensitive to the choice of active pixel filtering; progressive rendering requires manual depth adjustment at a specific step [S1, unofficial].
+-*   **When to use:** When the manufacturing process involves two distinct wavelengths with antagonistic effects on polymerization, and one wavelength's pattern is fixed or pre-determined [S1, unofficial].
++*   **Time Complexity**: Linear with respect to the number of optimization steps ($O(n\_steps)$) and the cost of rendering two volumes per step. Rendering cost depends on scene complexity, ray depth, and samples per pixel.
++*   **Memory Complexity**: Proportional to the size of the two scenes and the pattern arrays. No significant additional memory overhead compared to standard differentiable rendering.
++*   **Measured Performance**: Not given in the sources.
++*   **Strengths**: Allows for complex internal structures in VAM by using inhibition to carve out material; decouples the problem into a fixed activation and optimized inhibition.
++*   **Limitations**: Requires pre-computed or fixed activation patterns; sensitive to the choice of activation scale factor; limited to scenarios where two antagonistic wavelengths are available.
++*   **When to Use**: Volumetric additive manufacturing where high-resolution internal features are required and two photochemical reactions (polymerization and inhibition) are available.
++*   **When Not to Use**: Single-wavelength systems; scenarios where the activation pattern needs to be optimized jointly with inhibition.
+ 
+ ## Background
+-Antagonistic Dual-Wavelength Optimization originates from research in volumetric additive manufacturing, specifically addressing the challenge of controlling polymerization using two wavelengths (e.g., 405 nm for activation and 365 nm for inhibition) [S1, unofficial]. The method was developed to enable precise volumetric fabrication by leveraging the antagonistic interaction between these wavelengths to shape the final polymerized volume [S1, unofficial]. It is implemented in the EPFL-LAPD repository for Tomographic Volumetric Additive Manufacturing [S1, unofficial].
++Antagonistic Dual-Wavelength Optimization was introduced by the EPFL Laboratory for Photonic and Integrated Systems (LAPD) in the context of tomographic volumetric additive manufacturing [S1, unofficial]. It leverages the physical principle that certain photopolymers can be inhibited by a second wavelength, allowing for the sculpting of complex 3D shapes by balancing two light fields [S1, unofficial]. The method is implemented using the Mitsuba 3 differentiable renderer [S1, unofficial].
+ 
+ ## Sources

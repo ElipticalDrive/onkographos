@@ -1,0 +1,278 @@
+--- v026.md
++++ v027.md
+@@ -30,5 +30,5 @@
+ 1.  **Encoding:**
+     *   Process the two input views through a DINOv1 ViT-B/8 backbone [S1, unofficial].
+-    *   Upscale local patch tokens by repeating them to the original patch size.
++    *   Upscale local patch tokens by repeating them to the original patch size [S1, unofficial].
+     *   Add a linearly projected global class token to obtain a feature map at original image resolution [S1, unofficial].
+     *   Downscale input feature maps by a factor of 4 in each dimension for computational feasibility [S1, unofficial].
+@@ -39,5 +39,5 @@
+     *   Pass the transformed features through a Gaussian sampling head consisting of simple linear projections [S1, unofficial].
+     *   Apply specific activation functions for individual parameters:
+-        *   Normalized quaternions for rotation $\mathbf{R}$.
++        *   Normalized quaternions for rotation $\mathbf{R}$ [S1, unofficial].
+         *   Scaled and shifted sigmoid for scale $\mathbf{S}$ [S1, unofficial].
+     *   Predict $\mathbf{h}_\mu$ and $\mathbf{h}_\sigma$ for the spherical harmonic coefficients of the features [S1, unofficial].
+@@ -68,27 +68,17 @@
+ class latentSplat:
+     def __init__(self, N, token_dim=128):
+-        """
+-        Initialize latentSplat model.
+-        N: Total number of variational Gaussians.
+-        token_dim: Dimensionality of tokens in the epipolar transformer.
+-        """
+         self.N = N
+         self.token_dim = token_dim
+         
+         # Encoder components
+-        self.dino_vit = DINOv1ViT_B8() # Pre-trained backbone
+-        self.epipolar_transformer = EpipolarTransformer(
+-            num_blocks=2, 
+-            num_heads=4, 
+-            token_dim=token_dim
+-        )
++        self.dino_vit = nn.Module() # Pre-trained DINOv1 ViT-B/8 backbone
++        self.epipolar_transformer = EpipolarTransformer(num_blocks=2, num_heads=4, token_dim=token_dim)
+         self.gaussian_head = GaussianHead(N)
+         
+         # Decoder components
+-        self.decoder = VAE_Decoder() # Adapted from LDM
+-        self.skip_connections = nn.ModuleList([
+-            nn.Conv2d(in_channels, out_channels, 1) 
+-            for in_channels, out_channels in self.decoder.skip_channels
+-        ])
++        self.decoder = VAE_Decoder()
++        self.skip_convs = nn.ModuleList([nn.Conv2d(c_in, c_out, 1) for c_in, c_out in self.decoder.skip_channels])
++        for conv in self.skip_convs:
++            nn.init.zeros_(conv.weight) # Initialize to zero to avoid noisy gradients
+         
+         # Discriminator (Training only)
+@@ -99,58 +89,31 @@
+         self.lambda_lpips = 1.0
+         self.lambda_aux_mse = 10.0
+-        # Generative loss weight applied after 125k iterations
+ 
+     def encode(self, ref_view_1, ref_view_2, pose_1, pose_2):
+-        """
+-        Encode two reference views into 3D variational Gaussians.
+-        """
+         # 1. DINO Backbone
+-        # Input: Images
+-        # Output: Patch tokens and global class token
+         patch_tokens, class_token = self.dino_vit(ref_view_1, ref_view_2)
+         
+         # 2. Upscaling and Feature Map Construction
+-        # Repeat local patch tokens to original patch size
+-        upscaled_tokens = repeat_tokens(patch_tokens)
+-        # Add linearly projected global class token
+-        projected_class_token = LinearProjection(class_token)
++        upscaled_tokens = torch.repeat_interleave(patch_tokens, repeats=patch_tokens.shape[-1], dim=-1) # Repeat to original patch size
++        projected_class_token = nn.Linear(class_token.shape[-1], patch_tokens.shape[-1])(class_token)
+         feature_map = upscaled_tokens + projected_class_token
+         
+         # 3. Downsampling for Epipolar Transformer
+-        # Downscale by factor of 4
+         downsampled_features = F.interpolate(feature_map, scale_factor=0.25)
+         
+         # 4. Epipolar Transformer
+-        # Process 32 samples of each pixel's epipolar line
+-        # Add skip connection at original resolution to prevent bottleneck
+-        transformer_output = self.epipolar_transformor(downsampled_features)
+-        skip_connection = F.interpolate(feature_map, scale_factor=0.25) # For alignment
+-        # Note: The source mentions a skip connection at original resolution.
+-        # Implementation detail: The transformer operates on low-res, 
+-        # but the head likely needs high-res context or the skip is added before/after.
+-        # Based on "add a skip connection in the original resolution", 
+-        # we assume the transformer output is upsampled or the skip is fused.
+-        # Standard practice: Upsample transformer output to match feature map resolution
+-        # or fuse before downsampling. The text says "prevent a bottleneck... in the epipolar transformer".
+-        # We assume the transformer output is upsampled to original resolution for the head.
+-        high_res_features = F.interpolate(transformer_output, scale_factor=4.0)
++        transformer_output = self.epipolar_transformer(downsampled_features)
++        # Skip connection at original resolution to prevent bottleneck
++        high_res_features = F.interpolate(transformer_output, scale_factor=4.0) + F.interpolate(feature_map, scale_factor=0.25)
+         
+         # 5. Gaussian Sampling Head
+-        # Predict parameters: x, S, R, o, c, h_mu, h_sigma
+         gaussians = self.gaussian_head(high_res_features)
+-        
+         return gaussians
+ 
+     def sample_gaussians(self, variational_gaussians):
+-        """
+-        Sample a specific instance of Gaussians from the variational distribution.
+-        """
+-        # Reparameterization trick
+-        # h ~ N(h_mu, h_sigma)
++        # Reparameterization trick: h ~ N(h_mu, h_sigma)
+         eps = torch.randn_like(variational_gaussians.h_sigma)
+         h_sampled = variational_gaussians.h_mu + eps * variational_gaussians.h_sigma
+-        
+-        # Combine with geometric parameters
+-        sampled_gaussians = {
++        return {
+             'x': variational_gaussians.x,
+             'S': variational_gaussians.S,
+@@ -160,71 +123,90 @@
+             'h': h_sampled
+         }
+-        return sampled_gaussians
+ 
+     def render(self, gaussians, target_pose):
+-        """
+-        Render Gaussians to a novel view.
+-        """
+-        # Efficient Gaussian Splatting
+-        # Project 3D Gaussians to 2D screen space
+-        # Accumulate colors based on opacity and spherical harmonics
++        # Efficient Gaussian Splatting: project 3D Gaussians to 2D, sort, and accumulate
+         rendered_image = gaussian_splatting(gaussians, target_pose)
+         return rendered_image
+ 
+     def decode(self, rendered_features, auxiliary_renderings):
+-        """
+-        Decode splatted features into pixel space.
+-        """
+-        # VAE Decoder with skip connections
+-        # Initialize skip connection weights to zero
+         decoded_image = self.decoder(rendered_features)
+-        
+-        # Add skip connections from auxiliary RGB renderings and feature maps
+-        for i, skip_conv in enumerate(self.skip_connections):
+-            # Downscaled auxiliary rendering/feature map
+-            aux_input = auxiliary_renderings[i]
++        for i, skip_conv in enumerate(self.skip_convs):
++            aux_input = F.interpolate(auxiliary_renderings[i], size=decoded_image.shape[2:])
+             decoded_image = decoded_image + skip_conv(aux_input)
+-            
+         return decoded_image
+ 
+     def forward(self, ref_view_1, ref_view_2, pose_1, pose_2, target_view, target_pose):
+-        """
+-        Full forward pass for training.
+-        """
+-        # Encode
+         variational_gaussians = self.encode(ref_view_1, ref_view_2, pose_1, pose_2)
+-        
+-        # Sample
+         sampled_gaussians = self.sample_gaussians(variational_gaussians)
+-        
+-        # Render
+         rendered_image = self.render(sampled_gaussians, target_pose)
+-        
+-        # Decode
+         # Auxiliary renderings are intermediate RGB outputs from splatting
+-        decoded_image = self.decode(rendered_image, auxiliary_renderings)
+-        
++        decoded_image = self.decode(rendered_image, auxiliary_renderings=[rendered_image])
+         return decoded_image, rendered_image
+ 
+     def compute_loss(self, decoded_image, target_view, rendered_image, iteration):
+-        """
+-        Compute training loss.
+-        """
+-        # Auxiliary losses (first 100k iterations)
+         aux_loss = self.lambda_aux_mse * F.mse_loss(rendered_image, target_view)
+-        
+-        # Reconstruction losses
+         l1_loss = self.lambda_l1 * F.l1_loss(decoded_image, target_view)
+-        lpips_loss = self.lambda_lpips * lpips(decoded_image, target_view)
+-        
+-        # Generative loss (after 125k iterations)
++        lpips_loss = self.lambda_lpips * lpips_loss_fn(decoded_image, target_view)
++        
+         gen_loss = 0.0
+         if iteration > 125000:
+-            # Discriminator predicts likelihood of patches
+             disc_output = self.discriminator(decoded_image)
+-            gen_loss = adversarial_loss(disc_output)
++            gen_loss = adversarial_loss_fn(disc_output)
+             
+-        total_loss = l1_loss + lpips_loss + aux_loss + gen_loss
+-        return total_loss
++        return l1_loss + lpips_loss + aux_loss + gen_loss
++
++# Helper definitions
++class EpipolarTransformer(nn.Module):
++    def __init__(self, num_blocks, num_heads, token_dim):
++        super().__init__()
++        self.blocks = nn.ModuleList([nn.MultiheadAttention(token_dim, num_heads) for _ in range(num_blocks)])
++    def forward(self, x):
++        # Processes 32 samples of each pixel's epipolar line
++        for block in self.blocks:
++            x = block(x, x, x)[0]
++        return x
++
++class GaussianHead(nn.Module):
++    def __init__(self, N):
++        super().__init__()
++        self.N = N
++        self.proj = nn.Linear(...) # Linear projections for parameters
++    def forward(self, x):
++        # Predicts x, S, R, o, c, h_mu, h_sigma
++        # Activations: normalized quaternions for R, scaled/shifted sigmoid for S
++        pass # Details not given in sources.
++
++class VAE_Decoder(nn.Module):
++    def __init__(self):
++        super().__init__()
++        # Four upsample blocks, each with two residual blocks
++        self.skip_channels = [(256, 128), (128, 64), (64, 32), (32, 3)] # Example channels
++    def forward(self, x):
++        pass # Adapted from LDM VAE decoder.
++
++class Discriminator(nn.Module):
++    def __init__(self):
++        super().__init__()
++        # Three strided convolutions
++        self.conv1 = nn.Conv2d(3, 64, 4, stride=2, padding=1)
++        self.conv2 = nn.Conv2d(64, 128, 4, stride=2, padding=1)
++        self.conv3 = nn.Conv2d(128, 256, 4, stride=2, padding=1)
++    def forward(self, x):
++        x = F.leaky_relu(self.conv1(x))
++        x = F.leaky_relu(self.conv2(x))
++        x = F.leaky_relu(self.conv3(x))
++        return x
++
++def gaussian_splatting(gaussians, target_pose):
++    # Standard differentiable 3D Gaussian splatting rasterization
++    pass # Implementation details not given in sources.
++
++def lpips_loss_fn(pred, target):
++    # LPIPS perceptual loss
++    pass # Standard perceptual loss implementation.
++
++def adversarial_loss_fn(disc_output):
++    # GAN adversarial loss
++    pass # Standard GAN loss implementation.
+ ```
+ 
+@@ -234,10 +216,11 @@
+ *   Input feature maps downscaled by factor of 4 [S1, unofficial].
+ *   Spherical Harmonics: Degree 4 for RGB, Degree 2 for features (dim 4) [S1, unofficial].
+-*   Loss Weights: $\lambda_1 = 1$ (L1), $\lambda_2 = 1$ (LPIPS), $\lambda_3 = 10$ (Aux MSE). Generative loss delayed until 125k iterations [S1, unofficial].
++*   Loss Weights: $\lambda_1 = 1$ (L1), $\lambda_2 = 1$ (LPIPS), $\lambda_3 = 10$ (Aux MSE) [S1, unofficial].
++*   Generative loss delayed until 125k iterations [S1, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+ *   **Noisy Gradients:** Avoided by initializing weights of additional skip connection layers in the decoder to zero [S1, unofficial].
+ *   **Bottleneck:** The epipolar transformer operates on low spatial dimensions; a skip connection at original resolution is added to prevent this [S1, unofficial].
+-*   **Training Stability:** Auxiliary losses are used for the first 100k iterations to avoid fitting features to Gaussians in wrong positions. Generative loss is delayed until 125k iterations to prevent an overly strong discriminator [S1, unofficial].
++*   **Training Stability:** Auxiliary losses are used for the first 100k iterations to avoid fitting features to Gaussians in wrong positions [S1, unofficial].
+ 
+ ## Subtopics
+@@ -261,11 +244,9 @@
+ *   **Limitations:**
+     *   Requires two reference views.
+-    *   Performance may degrade if the two views are extremely close or lack sufficient disparity (implied by "wide-spread input views" being a strength).
+-*   **When to use:** When fast, generalizable 3D reconstruction from two views is needed, especially for extrapolation or high-ambiguity scenes, and when training data is limited to real videos without 3D supervision.
+-*   **When not to use:** When iterative optimization is acceptable and higher fidelity per-scene optimization is required (e.g., standard 3DGS). When single-view input is the only option.
++*   **When to use:** When fast, generalizable 3D reconstruction from two views is needed, especially for extrapolation or high-ambiguity scenes, and when training data is limited to real videos without 3D supervision [S1, unofficial].
+ 
+ ## Background
+ *   **Origin:** latentSplat was introduced by C. Wewer et al. in the paper "latentSplat: Autoencoding Variational Gaussians for Fast Generalizable 3D Reconstruction" [S1, unofficial].
+-*   **History:** It builds on the success of 3D Gaussian Splatting [31] and previous generalizable NVS methods like pixelSplat [10] and GeNVS [9]. It addresses limitations of regression-based methods (poor extrapolation) and generative methods (slow sampling) by combining variational latent spaces with efficient splatting [S1, unofficial].
++*   **History:** It builds on the success of 3D Gaussian Splatting [31] and previous generalizable NVS methods like pixelSplat [10] and GeNVS [9] [S1, unofficial]. It addresses limitations of regression-based methods (poor extrapolation) and generative methods (slow sampling) by combining variational latent spaces with efficient splatting [S1, unofficial].
+ *   **Usage:** Trained purely on real video data without 3D supervision (depth or pose labels for target views) [S1, unofficial].
+ 

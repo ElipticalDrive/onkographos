@@ -1,0 +1,132 @@
+--- v003.md
++++ v004.md
+@@ -10,6 +10,6 @@
+ 
+ **Inputs and Outputs**
+-*   **Input:** Ray origin $o$, direction $d$, pre-computed feature grid $\psi$, density decoder $\pi_d$, appearance decoder $\pi_c$, number of samples $N$ per ray [S1, unofficial].
+-*   **Output:** Final pixel color $C(o, d)$ [S1, unofficial].
++*   **Input:** Ray origin $o$, direction $d$, pre-computed feature grid $\psi$, density decoder $\pi_d$, appearance decoder $\pi_c$, step size $s$, maximum ray distance $L$, and aggregation density target $\Sigma_{\text{target}}$ [S1, unofficial].
++*   **Output:** Final pixel color $C(o, d)$ and accumulated opacity $\alpha_{\text{total}}$ [S1, unofficial].
+ 
+ **Data Structures**
+@@ -22,6 +22,9 @@
+ The density $\sigma_i$ for a sample $i$ is computed from its features $f_i$:
+ $$ \sigma_i = \text{SoftPlus}(\pi_d(f_i)) $$
+-The blending weight $w_i$ is computed from $\sigma_i$ using standard volume rendering accumulation [G]. The final color is accumulated from evaluated samples:
+-$$ C(o, d) = \sum_{i=1}^{N} w_i c_i $$
++The opacity $\alpha_i$ and blending weight $w_i$ are computed sequentially along the ray:
++$$ \alpha_i = 1 - e^{-\sigma_i} $$
++$$ w_i = \alpha_i \prod_{j=1}^{i-1} (1 - \alpha_j) $$
++The final color and accumulated opacity are:
++$$ C(o, d) = \sum_{i=1}^{N} w_i c_i, \quad \alpha_{\text{total}} = \sum_{i=1}^{N} w_i $$
+ where $c_i$ is the color output by $\pi_c$ [S1, unofficial].
+ 
+@@ -29,14 +32,14 @@
+ *   $\pi_d$ architecture: $4 \times 4$ fully-connected layer [S1, unofficial].
+ *   Activation: SoftPlus [S1, unofficial].
+-*   Aggregation density target: Used to terminate density evaluation early if the accumulated density is sufficient [S1, unofficial].
++*   Aggregation density target $\Sigma_{\text{target}}$: Terminates density evaluation early if $\sum \sigma_i \ge \Sigma_{\text{target}}$ [S1, unofficial].
+ 
+ **Steps**
+-1.  Generate $N$ sample points along the ray $o, d$ [G].
+-2.  Fetch features from the grid $\psi$ for each sample [S1, unofficial].
+-3.  Evaluate $\pi_d$ densely for all samples (or until an aggregation density target is met), requiring one texture fetch and five SIMD dot products per sample [S1, unofficial].
+-4.  Compute blending weights $w_i$ for all evaluated samples based on $\sigma_i$ [G].
++1.  Initialize ray parameter $t = 0$, direction $\hat{d} = d/\|d\|$, and empty lists for features, densities, and weights [G].
++2.  Iterate $t$ from $0$ to $L$ with step $s$. At each step, fetch features $f_i$ from grid $\psi$ via trilinear interpolation [S1, unofficial].
++3.  Evaluate $\pi_d$ densely for all samples (or until $\sum \sigma_i \ge \Sigma_{\text{target}}$), requiring one texture fetch and five SIMD dot products per sample [S1, unofficial].
++4.  Compute blending weights $w_i$ sequentially along the ray based on $\sigma_i$ [G].
+ 5.  Build a priority queue of weight values $w_i$ along the ray [S1, unofficial].
+ 6.  Extract samples from the priority queue in descending order of weight. For each extracted sample, evaluate the appearance MLP $\pi_c$ to get color $c_i$ [S1, unofficial].
+-7.  Accumulate the colors $c_i$ using their pre-computed weights $w_i$ to produce the final pixel color [S1, unofficial].
++7.  Accumulate the colors $c_i$ using their pre-computed weights $w_i$ in front-to-back order to produce the final pixel color and opacity [S1, unofficial].
+ 
+ **Pseudocode**
+@@ -48,43 +51,46 @@
+     return math.log(1.0 + math.exp(x))
+ 
+-def dot_product(a, b):
+-    return sum(ai * bi for ai, bi in zip(a, b))
++def trilinear_interpolation(grid, p):
++    # Standard 3D trilinear interpolation of grid at point p [G]
++    # Returns a 4D feature vector
++    pass
+ 
+-def trilinear_sample(grid, point):
+-    # Standard 3D trilinear interpolation of grid at point [G]
+-    return grid.sample(point)
++def density_guided_filtering(ray_o, ray_d, feature_grid, pi_d_w, pi_d_b, pi_c, step, max_dist, density_target):
++    # Normalize direction
++    d = ray_d / math.linalg.norm(ray_d)
++    t = 0.0
++    densities = []
++    features = []
+ 
+-def density_guided_filtering(ray_o, ray_d, feature_grid, pi_d_weights, pi_d_bias, pi_c, num_samples, density_target):
+-    # Step 1 & 2: Sample and fetch features
+-    samples = [ray_o + ray_d * (i + 0.5) / num_samples for i in range(num_samples)]
+-    features = [trilinear_sample(feature_grid, s) for s in samples]
++    # Step 1 & 2: Sample along ray and fetch features
++    while t < max_dist:
++        p = ray_o + d * t
++        f = trilinear_interpolation(feature_grid, p)
++        features.append(f)
+ 
+-    # Step 3: Dense density evaluation (4x4 FC + SoftPlus)
+-    # Hardware implementation uses one texture fetch and five SIMD dot products [S1, unofficial]
+-    densities = []
+-    accumulated_density = 0.0
+-    for f in features:
+-        z = dot_product(f, pi_d_weights) + pi_d_bias
++        # Step 3: Evaluate density MLP (4x4 FC + SoftPlus)
++        z = sum(fi * wi for fi, wi in zip(f, pi_d_w)) + pi_d_b
+         sigma = softplus(z)
+         densities.append(sigma)
+-        accumulated_density += sigma
+-        if accumulated_density >= density_target:
++
++        # Early exit if density target met
++        if sum(densities) >= density_target:
+             break
++        t += step
+ 
+-    # Step 4: Compute weights (standard volume rendering accumulation) [G]
++    # Step 4: Compute blending weights sequentially
+     weights = []
+     transmittance = 1.0
+-    for d in densities:
+-        alpha = 1.0 - math.exp(-d)
++    for sigma in densities:
++        alpha = 1.0 - math.exp(-sigma)
+         w = alpha * transmittance
+         weights.append(w)
+         transmittance *= (1.0 - alpha)
+ 
+-    # Step 5: Build priority queue (max-heap using negative weights)
+-    pq = []
+-    for i, w in enumerate(weights):
+-        heapq.heappush(pq, (-w, i))
++    # Step 5: Build priority queue (max-heap by weight)
++    pq = [(-w, i) for i, w in enumerate(weights)]
++    heapq.heapify(pq)
+ 
+-    # Step 6: Filtered appearance evaluation
++    # Step 6: Evaluate appearance MLP only for valuable points
+     colors = [None] * len(weights)
+     while pq:
+@@ -93,10 +99,13 @@
+             colors[i] = pi_c(features[i])
+ 
+-    # Step 7: Compositing
+-    final_color = [0.0, 0.0, 0.0]
++    # Step 7: Composite front-to-back
++    final_color = [0.0, 0.0, 0.0, 0.0] # RGBA
++    alpha_acc = 0.0
+     for i in range(len(weights)):
+         if colors[i] is not None:
+             for c in range(3):
+                 final_color[c] += weights[i] * colors[i][c]
++            alpha_acc += weights[i]
++    final_color[3] = alpha_acc # Alpha
+     return final_color
+ ```

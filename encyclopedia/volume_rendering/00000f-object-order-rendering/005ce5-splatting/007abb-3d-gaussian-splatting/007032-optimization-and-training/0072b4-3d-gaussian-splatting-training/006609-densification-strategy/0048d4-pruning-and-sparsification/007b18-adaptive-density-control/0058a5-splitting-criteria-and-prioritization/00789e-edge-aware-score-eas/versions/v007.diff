@@ -1,0 +1,194 @@
+--- v006.md
++++ v007.md
+@@ -1,4 +1,3 @@
+ # Edge-Aware Score (EAS)
+-
+ 
+ ## Overview
+@@ -7,5 +6,5 @@
+ ## How it works
+ **Inputs:**
+-- Set of training images $\mathcal{I}$ with associated camera poses [S1].
++- Set of training images with associated camera poses [G].
+ - Current set of 3D Gaussians $\mathcal{G}$ [G].
+ - Rendering loss $L$ computed against a target image [G].
+@@ -24,10 +23,10 @@
+ 
+ 1. **Edge Detection:**
+-   Apply the Laplacian operator to each training image in $\mathcal{I}$ to generate per-pixel edge weights $\omega_{p,j}$ [S1].
++   Apply the Laplacian operator to each training image to generate per-pixel edge weights $\omega_{p,j}$ [S1].
+ 
+ 2. **Gradient Accumulation (Absolute Coordinate Gradient):**
+    Compute the absolute coordinate gradients for each Gaussian to approximate pixel-wise loss impact, replacing the standard signed gradient sum [S1]. For Gaussian $i$, the absolute gradients in x and y are:
+    $$
+-   \frac{\partial L_k}{\partial \mu_{k,x}^i} = \sum_{j=1}^m \left| \frac{\partial L_j}{\partial \mu_{i,x}} \right|, \quad \frac{\partial L_k}{\partial \mu_{k,y}^i} = \sum_{j=1}^m \left| \frac{\partial L_j}{\partial \mu_{i,y}} \right|
++   \frac{\partial L}{\partial \mu_{i,x}} = \sum_{j=1}^m \left| \frac{\partial L_j}{\partial \mu_{i,x}} \right|, \quad \frac{\partial L}{\partial \mu_{i,y}} = \sum_{j=1}^m \left| \frac{\partial L_j}{\partial \mu_{i,y}} \right|
+    $$
+    where $m$ is the number of views used for gradient computation (typically all active views or a subset) [S1].
+@@ -45,5 +44,5 @@
+    \bar{S}_i = \frac{1}{N_s} \sum_{j=1}^{N_s} S_{i,j}
+    $$
+-   Note: The source text uses $N$ in the summation limit but $N_s$ in the denominator and description; $N_s$ is the number of sampled views [S1].
++   The source text originally uses $N$ in the summation limit but $N_s$ in the denominator and description; $N_s$ is the number of sampled views [S1].
+ 
+ 5. **Candidate Selection:**
+@@ -56,4 +55,7 @@
+ 
+ ```python
++import math
++import random
++
+ def compute_edge_aware_score(gaussians, training_images, loss_gradients, N_s, threshold_grad):
+     """
+@@ -65,10 +67,9 @@
+                    - covariance: 3x3 matrix
+                    - opacity: scalar
+-                   - features: color/features
+-        training_images: List of image tensors and camera poses.
++        training_images: List of image tensors and camera objects.
+         loss_gradients: Dict mapping (view_index, gaussian_index) to gradient tensors
+                         for mean position (dx, dy).
+         N_s: Number of views to sample for scoring.
+-        threshold_grad: Scalar threshold for absolute gradient magnitude.
++        threshold_grad: Scalar threshold for average absolute gradient magnitude.
+         
+     Returns:
+@@ -78,17 +79,18 @@
+     num_views = len(training_images)
+     
+-    # Precompute edge weights for all training images using a standard Laplacian kernel [G]
++    # Precompute edge weights for all training images using a standard 3x3 Laplacian kernel [G]
+     edge_weights_map = []
+     for img in training_images:
+         gray = sum(img[:,:,c] for c in range(3)) / 3.0 if len(img.shape)==3 else img
+         kernel = [[0,1,0],[1,-4,1],[0,1,0]]
+-        edges = [[0.0]*len(img[0]) for _ in range(len(img))]
+-        for i in range(len(img)):
+-            for j in range(len(img[0])):
++        h, w = len(img), len(img[0])
++        edges = [[0.0]*w for _ in range(h)]
++        for i in range(h):
++            for j in range(w):
+                 acc = 0.0
+                 for di in range(-1, 2):
+                     for dj in range(-1, 2):
+                         ni, nj = i + di, j + dj
+-                        if 0 <= ni < len(img) and 0 <= nj < len(img[0]):
++                        if 0 <= ni < h and 0 <= nj < w:
+                             acc += img[ni][nj] * kernel[di+1][dj+1]
+                 edges[i][j] = abs(acc)
+@@ -97,5 +99,4 @@
+     avg_edge_scores = [0.0] * num_gaussians
+     abs_gradients = [[0.0, 0.0] for _ in range(num_gaussians)]
+-    split_probabilities = [0.0] * num_gaussians
+     
+     # Randomly sample N_s views from the training set [S1]
+@@ -104,21 +105,33 @@
+     for view_idx in sampled_view_indices:
+         edges = edge_weights_map[view_idx]
+-        # Compute screen-space rendering weights for all Gaussians [G]
+-        rendering_weights = compute_rendering_weights(gaussians, training_images[view_idx].camera)
++        camera = training_images[view_idx].camera
+         
+         for i in range(num_gaussians):
+-            pixels_covered = get_bounding_pixels(gaussians[i], training_images[view_idx].camera)
++            g = gaussians[i]
++            # Standard 2D projection to find center and 2D covariance [G]
++            proj_u, proj_v = project_2d(g.mean, g.covariance, camera)
++            sigma_u, sigma_v = compute_2d_covariance(g.covariance, camera)
++            
++            # Determine pixel bounds (3-sigma rule)
++            margin_u = int(math.ceil(3.0 * math.sqrt(sigma_u)))
++            margin_v = int(math.ceil(3.0 * math.sqrt(sigma_v)))
++            u_min, u_max = max(0, int(proj_u) - margin_u), min(edges[0].__len__(), int(proj_u) + margin_u + 1)
++            v_min, v_max = max(0, int(proj_v) - margin_v), min(len(edges), int(proj_v) + margin_v + 1)
++            
+             score_sum = 0.0
+-            for p in pixels_covered:
+-                alpha_p_i = rendering_weights[i][p]
+-                omega_p = edges[p]
+-                score_sum += omega_p * alpha_p_i
++            for u in range(u_min, u_max):
++                for v in range(v_min, v_max):
++                    dist_sq = (u - proj_u)**2 / sigma_u + (v - proj_v)**2 / sigma_v
++                    alpha = g.opacity * math.exp(-0.5 * dist_sq)
++                    omega = edges[v][u]
++                    score_sum += omega * alpha
++                    # Accumulate absolute gradients if available
++                    if (view_idx, i) in loss_gradients:
++                        grad = loss_gradients[(view_idx, i)]
++                        abs_gradients[i][0] += abs(grad['dx'])
++                        abs_gradients[i][1] += abs(grad['dy'])
+             avg_edge_scores[i] += score_sum
+             
+-            if (view_idx, i) in loss_gradients:
+-                grad = loss_gradients[(view_idx, i)]
+-                abs_gradients[i][0] += abs(grad['dx'])
+-                abs_gradients[i][1] += abs(grad['dy'])
+-    
++    split_probabilities = [0.0] * num_gaussians
+     for i in range(num_gaussians):
+         avg_edge_scores[i] /= N_s
+@@ -128,6 +141,4 @@
+         if avg_abs_grad_x > threshold_grad or avg_abs_grad_y > threshold_grad:
+             split_probabilities[i] = avg_edge_scores[i]
+-        else:
+-            split_probabilities[i] = 0.0
+             
+     total_prob = sum(split_probabilities)
+@@ -137,31 +148,23 @@
+     return split_probabilities
+ 
+-def compute_rendering_weights(gaussians, camera):
+-    """Compute screen-space rendering weights for all Gaussians [G]."""
+-    weights = []
+-    for g in gaussians:
+-        proj = project_gaussian_2d(g, camera)
+-        w = []
+-        for p in proj.pixels:
+-            dist_sq = (p.u - proj.cx)**2 + (p.v - proj.cy)**2
+-            alpha = g.opacity * exp(-0.5 * dist_sq / proj.sigma)
+-            w.append(alpha)
+-        weights.append(w)
+-    return weights
++def project_2d(mean, cov_3d, camera):
++    """Project 3D mean to 2D screen coordinates using standard pinhole camera model [G]."""
++    # Standard projection: u = f_x * (X/Z) + c_x, v = f_y * (Y/Z) + c_y
++    return camera.project(mean)
+ 
+-def get_bounding_pixels(gaussian, camera):
+-    """Return the set of screen pixels covered by the 2D projection of a Gaussian [G]."""
+-    proj = project_gaussian_2d(gaussian, camera)
+-    return proj.pixels
++def compute_2d_covariance(cov_3d, camera):
++    """Project 3D covariance to 2D screen space using Jacobian transformation [G]."""
++    # Standard 2D covariance: J * cov_3d * J^T
++    return camera.project_covariance(cov_3d)
+ ```
+ 
+ **Parameters:**
+ - $N_s$: Number of views sampled for edge-aware score computation. Not given in the sources.
+-- $\tau_{grad}$: Threshold for absolute coordinate gradient. Not given in the sources.
+-- Laplacian Kernel: Standard 3x3 Laplacian operator. Not given in the sources.
++- $\tau_{grad}$: Threshold for average absolute coordinate gradient. Not given in the sources.
++- Laplacian Kernel: Standard 3x3 Laplacian operator. [G]
+ 
+ **Edge Cases and Pitfalls:**
+-- **Boundary Conditions:** Edge detection near image borders may be inaccurate depending on the Laplacian implementation. Not given in the sources.
+-- **Precision:** Summation of edge weights and rendering weights should be done in sufficient precision to avoid underflow for small Gaussians. Not given in the sources.
++- **Boundary Conditions:** Edge detection near image borders may be inaccurate depending on the Laplacian implementation. [G]
++- **Precision:** Summation of edge weights and rendering weights should be done in sufficient precision to avoid underflow for small Gaussians. [G]
+ 
+ ## Subtopics
+@@ -180,8 +183,8 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Additional cost per densification step includes computing edge weights for $N_s$ views and summing edge-weighted contributions for all Gaussians. Edge detection is $O(H \cdot W)$ per view. Score computation is $O(N \cdot N_s \cdot A)$ where $A$ is the average number of pixels covered by a Gaussian [G].
+-- **Memory Complexity:** Requires storing edge weight maps for sampled views. Not given in the sources.
++- **Time Complexity:** Additional cost per densification step includes computing edge weights for $N_s$ views and summing edge-weighted contributions for all Gaussians [G]. Edge detection is $O(H \cdot W)$ per view [G]. Score computation is $O(N \cdot N_s \cdot A)$ where $A$ is the average number of pixels covered by a Gaussian [G].
++- **Memory Complexity:** Requires storing edge weight maps for sampled views [G].
+ - **Strengths:** Effectively identifies large Gaussians causing blur in edge regions, improving reconstruction quality in boundary areas [S1].
+-- **Limitations:** Computationally more expensive than gradient-only methods due to edge detection and weighted summation. Performance depends on the quality of edge detection [G].
++- **Limitations:** Computationally more expensive than gradient-only methods due to edge detection and weighted summation [G]. Performance depends on the quality of edge detection [G].
+ - **When to Use:** When high-fidelity edge reconstruction is critical and blur from large Gaussians is a known issue [S1].
+ - **When Not to Use:** When computational resources are limited and edge fidelity is less important than overall speed [G].

@@ -1,0 +1,158 @@
+--- v007.md
++++ v008.md
+@@ -7,13 +7,12 @@
+ ## How it works
+ **Inputs and Outputs:**
+-- Input: A 3D voxel grid (sparse occupancy and/or density/opacity data).
++- Input: A 3D voxel grid (sparse occupancy and/or density/opacity data) [S1, unofficial].
+ - Output: A hierarchical tree structure of branch and leaf nodes, stored in linear memory (typically depth-first or Z-order for locality) [S1, unofficial].
+ 
+ **Data Structures:**
+ Each node is 12 bytes (96 bits) with the following layout [S1, unofficial][S2]:
+-1. **Child Mask (64 bits):** A bitmask where the $i$-th bit is set if the $i$-th child (in Morton/Z-order) exists.
+-2. **Leaf Flag (1 bit):** Indicates if this node is a leaf.
+-3. **Child Pointer (31 bits):** A pointer to the first child node. Only used if the node is a branch.
+-
++1. **Child Mask (64 bits):** A bitmask where the $i$-th bit is set if the $i$-th child (in Morton/Z-order) exists [S2].
++2. **Leaf Flag (1 bit):** Indicates if this node is a leaf [S2].
++3. **Child Pointer (31 bits):** A pointer to the first child node [S2].
+ Only existing children are stored in memory; empty children are implicitly null [S2].
+ 
+@@ -23,25 +22,24 @@
+ 2. **Stack Management:** Ancestor node pointers are stored in group-shared memory on the GPU to reduce latency, providing a ~9% speedup over local arrays [S1, unofficial].
+ 3. **Step Calculation:**
+-   - Read the current node's child mask.
+-   - Determine which of the 64 sub-cubes the ray intersects.
+-   - If the mask is zero, the ray exits the volume (cull).
+-   - If the mask is non-zero, compute the next node pointer. The implementation uses "backwards" relative pointers to allow building without intermediate buffers, with far pointers signaled by a reserved upper range [S1, unofficial].
+-   - Advance the ray to the next node boundary.
+-4. **Leaf Processing:** If the leaf flag is set, sample the voxel data directly.
++   - Read the current node's child mask [S1, unofficial].
++   - Determine which of the 64 sub-cubes the ray intersects [S2].
++   - If the mask is zero, the ray exits the volume (cull) [S2].
++   - If the mask is non-zero, compute the next node pointer [S1, unofficial]. The implementation uses "backwards" relative pointers to allow building without intermediate buffers, with far pointers signaled by a reserved upper range [S1, unofficial].
++   - Advance the ray to the next node boundary [S2].
++4. **Leaf Processing:** If the leaf flag is set, sample the voxel data directly [S2].
+ 
+ **Pseudocode (GPU Kernel Concept):**
+ ```python
+-# Simplified traversal logic for a single ray
+-def traverse_tree64(ray_origin, ray_direction, root_node_ptr):
+-    # Mirror coordinates to negative octant for simplified math [S1, unofficial]
+-    origin = mirror_to_negative_octant(ray_origin)
+-    direction = ray_direction
++def traverse_tree64(origin, direction, root_ptr, bounds_min, bounds_max, max_t):
++    # Mirror to negative octant for simplified math [S1, unofficial]
++    origin = (-origin[0], -origin[1], -origin[2])
++    direction = (abs(direction[0]), abs(direction[1]), abs(direction[2]))
+     
+-    current_node = root_node_ptr
++    current_node = root_ptr
+     t_min = 0.0
+-    t_max = ray_length
++    t_max = max_t
+     
+-    while current_node is not null and t_min < t_max:
+-        # Load 12-byte node: mask (64b), leaf_flag (1b), ptr (31b)
++    while current_node is not None and t_min < t_max:
++        # Load 12-byte node: mask (64b), leaf_flag (1b), ptr (31b) [S2]
+         node_data = load_node(current_node)
+         mask = node_data.mask
+@@ -50,28 +48,70 @@
+         
+         if is_leaf:
+-            # Sample density/opacity at current position
+             return sample_voxel_data(origin + t_min * direction)
+         
+-        # Determine which of the 64 children the ray enters
+-        # This involves checking ray intersection with the 64 sub-cubes
+-        # defined by the current node's bounds and the 4x4x4 grid
+-        next_child_index = find_intersected_child(mask, origin, direction, t_min, t_max)
++        # Find first intersected child among 64 sub-cubes
++        next_child_index = find_intersected_child(mask, origin, direction, t_min, t_max, bounds_min, bounds_max)
+         
+         if next_child_index == -1:
+-            # Ray misses all children in this node
+-            return 0.0 # Empty
++            return 0.0
+         
+-        # Compute new t_min for the child node
+-        # The child bounds are derived from the parent bounds and the child index
+-        child_t_min, child_t_max = get_child_bounds(current_node, next_child_index)
++        # Compute child spatial bounds and update t_min
++        child_min, child_max = get_child_bounds(bounds_min, bounds_max, next_child_index)
++        t_min = max(t_min, ray_t_intersect(origin, direction, child_min, child_max))
+         
+-        # Update ray parameter
+-        t_min = max(t_min, child_t_min)
++        # Follow pointer (backwards relative pointers handled by resolve_pointer) [S1, unofficial]
++        current_node = resolve_pointer(child_ptr, next_child_index)
++        bounds_min, bounds_max = child_min, child_max
+         
+-        # Follow pointer to child
+-        # Note: Implementation uses relative/backwards pointers [S1, unofficial]
+-        current_node = resolve_pointer(child_ptr, next_child_index)
+-        
+-    return 0.0 # Ray exited volume
++    return 0.0
++
++def load_node(ptr):
++    # Returns object with .mask (int), .leaf_flag (bool), .child_ptr (int)
++    pass
++
++def sample_voxel_data(pos):
++    # Returns density/opacity at position
++    pass
++
++def find_intersected_child(mask, origin, direction, t_min, t_max, bounds_min, bounds_max):
++    best_t = float('inf')
++    best_idx = -1
++    for i in range(64):
++        if not (mask & (1 << i)):
++            continue
++        child_min, child_max = get_child_bounds(bounds_min, bounds_max, i)
++        t_hit = ray_t_intersect(origin, direction, child_min, child_max)
++        if t_min <= t_hit < best_t:
++            best_t = t_hit
++            best_idx = i
++    return best_idx
++
++def get_child_bounds(parent_min, parent_max, child_idx):
++    # child_idx 0-63 maps to 4x4x4 grid: x=(idx>>4)&3, y=(idx>>2)&3, z=idx&3
++    x, y, z = (child_idx >> 4) & 3, (child_idx >> 2) & 3, child_idx & 3
++    dx = (parent_max[0] - parent_min[0]) / 4.0
++    dy = (parent_max[1] - parent_min[1]) / 4.0
++    dz = (parent_max[2] - parent_min[2]) / 4.0
++    c_min = (parent_min[0] + x*dx, parent_min[1] + y*dy, parent_min[2] + z*dz)
++    c_max = (c_min[0] + dx, c_min[1] + dy, c_min[2] + dz)
++    return c_min, c_max
++
++def ray_t_intersect(origin, direction, bounds_min, bounds_max):
++    t_min = 0.0
++    t_max = float('inf')
++    for i in range(3):
++        if direction[i] == 0.0:
++            if origin[i] < bounds_min[i] or origin[i] > bounds_max[i]:
++                return float('inf')
++        else:
++            t1 = (bounds_min[i] - origin[i]) / direction[i]
++            t2 = (bounds_max[i] - origin[i]) / direction[i]
++            t_min = max(t_min, min(t1, t2))
++            t_max = min(t_max, max(t1, t2))
++    return t_min if t_min <= t_max else float('inf')
++
++def resolve_pointer(child_ptr, child_idx):
++    # Handles backwards relative pointers and far pointer range [S1, unofficial]
++    pass
+ ```
+ 
+@@ -97,8 +137,7 @@
+ - **Bistro 4k (975k * 8³ voxels):** 109.7 Mrays/s for primary rays, 92.6 Mrays/s for primary + 1 diffuse bounce [S1, unofficial].
+ - **Forest Lake 2k (807k * 8³ voxels):** 112.1 Mrays/s for primary rays, 99.5 Mrays/s for primary + 1 diffuse bounce [S1, unofficial].
+-- **Sponza 2k:** 182.6 Mrays/s for primary rays, 124.2 Mrays/s for primary + 1 diffuse bounce [S1, unofficial].
+ 
+ **Scaling and Limitations:**
+-- **Strengths:** Shallower trees (half the depth of octrees) and faster traversal due to skipping 4³ cells per level [S2]. High throughput on coherent rays [S1, unofficial].
++- **Strengths:** Shallower trees (half the depth of octrees) and faster traversal due to skipping 4³ cells per level [S2].
+ - **Limitations:** Performance on incoherent rays is comparable to other methods, potentially limited by memory bandwidth [S1, unofficial]. Dynamic editing is complex [S2]. Deduplication is inferior to DAGs [S2].
+ - **When to Use:** Static or semi-static large-scale voxel scenes where memory efficiency and primary ray throughput are critical [S2].

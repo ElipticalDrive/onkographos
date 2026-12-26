@@ -1,0 +1,248 @@
+--- v013.md
++++ v014.md
+@@ -4,38 +4,49 @@
+ 
+ ## Overview
+-SparseGrid is a sparse adaptive grid that allocates memory only for cells explicitly added to the structure, making it suitable for large domains containing small iso-surface regions [S1, unofficial]. It stores values and cell indices directly on the device, inheriting from a base `Grid` class [S1, unofficial]. It differs from pointer-based structures by avoiding explicit tree traversal overhead, and differs from Hash Grids by maintaining an implicit lattice structure defined by a shape and axis-aligned bounding box (AABB) rather than a flat hash map [S1, unofficial].
++SparseGrid is a sparse adaptive grid implementation that allocates memory only for cells explicitly added to the structure, making it suitable for large volumetric domains containing small iso-surface regions [S1, unofficial]. It differs from tree-based siblings like Octrees by storing values and cell indices directly on the device without explicit tree traversal overhead, relying instead on linear cell indices to manage sparsity [S1, unofficial]. It serves as a foundational data structure for GPU-based volume rendering and mesh extraction, particularly when combined with marching tetrahedra or dual mesh algorithms.
+ 
+ ## How it works
+-**Inputs and Outputs:** The method takes a set of active cell indices and scalar values defined on the corners of those cells [S1, unofficial]. It outputs a `GridView` for rendering or meshing, and supports operations to add/remove cells and query geometric properties [S1, unofficial].
++**Inputs and Outputs:**
++The structure manages a set of active cells within an implied 3D lattice defined by a global `shape` and axis-aligned bounding box (`aabb_min`, `aabb_max`) [S1, unofficial].
++*   **Input:** Linear cell indices (1D `int32` tensor) for adding/removing cells; cell indices and scalar values for filtering.
++*   **Output:** Corner coordinates (`float32`, shape $N \times 8 \times 3$), scalar values (`float32`, shape $N \times 8$), and filtered cell indices [S1, unofficial].
+ 
+-**Data Structures:** The core structure is a class inheriting from `Grid` with the following private members stored on the device [S1, unofficial]:
+-* `thrust::device_vector<float> values`: Stores scalar values at cell corners. Layout is $(N, 8)$, where $N$ is the number of active cells [S1, unofficial].
+-* `thrust::device_vector<uint> cell_indices`: Stores the linear indices of active cells in the implied lattice. Layout is 1D, size $N$ [S1, unofficial].
+-* `uint3 shape`: The number of sample points in each dimension $(x, y, z)$ of the implied lattice [S1, unofficial].
+-* `float3 aabb_min`: Minimum corner of the bounding box. Default is $[-1, -1, -1]$ [S1, unofficial].
+-* `float3 aabb_max`: Maximum corner of the bounding box. Default is $[1, 1, 1]$ [S1, unofficial].
+-* `float default_value`: Default scalar value for unset points. Default is `FMAX` (float max) [S1, unofficial].
++**Data Structures:**
++The core state resides on the GPU device using Thrust containers [S1, unofficial]:
++1.  `values`: `thrust::device_vector<float>` storing scalar values at cell corners. Size is $8 \times C$, where $C$ is the number of active cells.
++2.  `cell_indices`: `thrust::device_vector<uint>` storing the linear indices of active cells. Size is $C$.
++3.  `shape`: `uint3` defining the number of sample points in each dimension $(x, y, z)$ of the implied lattice.
++4.  `aabb_min`: `float3` minimum corner of the bounding box (default $[-1, -1, -1]$).
++5.  `aabb_max`: `float3` maximum corner of the bounding box (default $[1, 1, 1]$).
++6.  `default_value`: `float` value for unset points (default `FLT_MAX`) [S1, unofficial].
+ 
+-**Linear Indexing:** A cell is identified by a linear index $I$ [S1, unofficial]. The coordinates of the cell's 8 corners are computed from $I$, `shape`, and `aabb` [S1, unofficial]. The corner coordinates are returned as an $(N, 8, 3)$ `float32` tensor [S1, unofficial].
++**Numbered Steps:**
+ 
+-**Algorithm Steps:**
+-1. **Initialization:** Construct the grid with `shape`, `aabb_min`, `aabb_max`, and `default_value` [S1, unofficial].
+-2. **Add Cells:** Accept a 1D `int32` tensor of linear cell indices. Add these cells to the internal storage [S1, unofficial].
+-3. **Remove Cells:** Accept a 1D `int32` tensor of linear cell indices. Remove these cells from the internal storage [S1, unofficial].
+-4. **Query Values:** `get_values` returns an $(N, 8)$ `float32` tensor of scalar values at the corners of all active cells [S1, unofficial].
+-5. **Query Geometry:** `get_points_by_cell_indices` accepts a 1D `int32` tensor of cell indices and returns an $(N, 8, 3)$ `float32` tensor of corner coordinates [S1, unofficial].
+-6. **Filter for Iso-surface:** `filter_cell_indices` accepts `cell_indices`, `values` $(N, 8)$, and a `level` (default 0.0). It returns a 1D `int32` tensor of indices for cells where the iso-surface crosses [S1, unofficial].
+-7. **Get Grid View:** Returns a `GridView` struct containing `shape`, `aabb_min`, `aabb_max`, `values.data().get()`, `cell_indices.data().get()`, and a boolean flag `true` [S1, unofficial].
+-8. **Get Dual Quads:** Returns a tuple of `thrust::device_vector<int4>`, `thrust::device_vector<bool>`, and `thrust::device_vector<uint2>` [S1, unofficial]. Inputs are `NDArray<uint2> edges` and `NDArray<bool> is_out` [S1, unofficial].
++1.  **Initialization:** Construct the grid with `shape`, `aabb_min`, `aabb_max`, and `default_value`. Initialize `values` and `cell_indices` as empty device vectors [S1, unofficial].
++2.  **Add Cells:** Accept a 1D `int32` tensor of linear cell indices. For each index, ensure the corresponding cell is tracked in `cell_indices`. If new, expand `values` to accommodate 8 new float entries (one per corner) [S1, unofficial].
++3.  **Remove Cells:** Accept a 1D `int32` tensor of linear cell indices. Remove these from `cell_indices` and compact `values` to maintain the $N \times 8$ layout [S1, unofficial].
++4.  **Get Points:** To retrieve corner coordinates for $N$ active cells:
++    *   Let $C$ be the number of active cells.
++    *   Calculate the grid spacing: $\Delta x = \frac{aabb\_max.x - aabb\_min.x}{shape.x}$, $\Delta y = \frac{aabb\_max.y - aabb\_min.y}{shape.y}$, $\Delta z = \frac{aabb\_max.z - aabb\_min.z}{shape.z}$.
++    *   For each active cell with linear index $idx$, compute its 3D grid coordinates $(gx, gy, gz)$.
++    *   Compute the 8 corner positions in world space. For corner offset $(dx, dy, dz) \in \{0,1\}^3$:
++        $$ P_{corner} = \begin{bmatrix} aabb\_min.x + (gx + dx) \Delta x \\ aabb\_min.y + (gy + dy) \Delta y \\ aabb\_min.z + (gz + dz) \Delta z \end{bmatrix} $$
++    *   Return an $(N, 8, 3)$ tensor of these positions [S1, unofficial].
++5.  **Get Values:** Return the `values` vector reshaped to $(N, 8)$, where $N$ is the number of active cells [S1, unofficial].
++6.  **Filter Cell Indices (Iso-surface Detection):**
++    *   Input: `cell_indices`, `values` (shape $N \times 8$), and `level` (default $0.0$).
++    *   For each cell $i$, check if the scalar values at its 8 corners span the `level`.
++    *   A cell crosses the iso-surface if $\min(values_{i, \cdot}) < level$ and $\max(values_{i, \cdot}) > level$.
++    *   Return a 1D `int32` tensor of indices for all such cells [S1, unofficial].
++7.  **Get Dual Quads:** Used for dual mesh generation.
++    *   Input: `edges` (list of intersected edges per cell) and `is_out` (boolean flags).
++    *   Returns a tuple of `thrust::device_vector<int4>` (quad indices), `thrust::device_vector<bool>` (orientation), and `thrust::device_vector<uint2>` (deduplicated edges) [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-import math
+-from typing import List, Tuple
+-
+ class SparseGrid:
+-    def __init__(self, shape: Tuple[int, int, int], 
+-                 aabb_min: Tuple[float, float, float] = (-1.0, -1.0, -1.0),
+-                 aabb_max: Tuple[float, float, float] = (1.0, 1.0, 1.0),
++    def __init__(self, shape: tuple[int, int, int], 
++                 aabb_min: tuple[float, float, float] = (-1.0, -1.0, -1.0),
++                 aabb_max: tuple[float, float, float] = (1.0, 1.0, 1.0),
+                  default_value: float = float('inf')):
+         self.shape = shape
+@@ -43,89 +54,111 @@
+         self.aabb_max = aabb_max
+         self.default_value = default_value
+-        self.cell_indices: List[int] = []
+-        self.values: List[List[float]] = []
++        
++        # Device-side storage
++        self.cell_indices = []  # List of linear indices (uint)
++        self.values = []        # List of floats, size 8 * len(cell_indices)
++        
++        # Precompute grid spacing
++        self.dx = (aabb_max[0] - aabb_min[0]) / shape[0]
++        self.dy = (aabb_max[1] - aabb_min[1]) / shape[1]
++        self.dz = (aabb_max[2] - aabb_min[2]) / shape[2]
+ 
+-    def add_cells(self, linear_indices: List[int]) -> None:
++    def add_cells(self, linear_indices: list[int]):
++        """Add cells to the grid. Expands values array if new cells are added."""
+         for idx in linear_indices:
+             if idx not in self.cell_indices:
+                 self.cell_indices.append(idx)
+-                self.values.append([self.default_value] * 8)
++                # Add 8 default values for the new cell's corners
++                self.values.extend([self.default_value] * 8)
+ 
+-    def remove_cells(self, linear_indices: List[int]) -> None:
+-        to_remove = set(linear_indices)
+-        mask = [idx not in to_remove for idx in self.cell_indices]
+-        self.cell_indices = [i for i, m in zip(self.cell_indices, mask) if m]
+-        self.values = [v for v, m in zip(self.values, mask) if m]
++    def remove_cells(self, linear_indices: list[int]):
++        """Remove cells and compact the data structure."""
++        indices_to_remove = set(linear_indices)
++        new_cell_indices = []
++        new_values = []
++        
++        for i, c_idx in enumerate(self.cell_indices):
++            if c_idx not in indices_to_remove:
++                new_cell_indices.append(c_idx)
++                # Copy the 8 values associated with this cell
++                start = i * 8
++                new_values.extend(self.values[start:start+8])
++                
++        self.cell_indices = new_cell_indices
++        self.values = new_values
+ 
+-    def get_cell_indices(self) -> List[int]:
+-        return self.cell_indices
+-
+-    def get_values(self) -> List[List[float]]:
+-        return self.values
+-
+-    def get_points_by_cell_indices(self, indices: List[int]) -> List[List[Tuple[float, float, float]]]:
++    def get_points(self) -> list[list[list[float]]]:
++        """Return (N, 8, 3) tensor of corner coordinates for active cells."""
++        N = len(self.cell_indices)
+         points = []
+-        for idx in indices:
+-            points.append(compute_cell_corners(idx, self.shape, self.aabb_min, self.aabb_max))
++        for i in range(N):
++            c_idx = self.cell_indices[i]
++            # Convert linear index to 3D grid coordinates
++            gx = c_idx // (self.shape[1] * self.shape[2])
++            rem = c_idx % (self.shape[1] * self.shape[2])
++            gy = rem // self.shape[2]
++            gz = rem % self.shape[2]
++            
++            cell_corners = []
++            for dx in [0, 1]:
++                for dy in [0, 1]:
++                    for dz in [0, 1]:
++                        px = self.aabb_min[0] + (gx + dx) * self.dx
++                        py = self.aabb_min[1] + (gy + dy) * self.dy
++                        pz = self.aabb_min[2] + (gz + dz) * self.dz
++                        cell_corners.append([px, py, pz])
++            points.append(cell_corners)
+         return points
+ 
+-    def filter_cell_indices(self, cell_indices: List[int], 
+-                            values: List[List[float]], 
+-                            level: float = 0.0) -> List[int]:
++    def get_values(self) -> list[list[float]]:
++        """Return (N, 8) tensor of scalar values at active cell corners."""
++        N = len(self.cell_indices)
++        return [self.values[i*8 : (i+1)*8] for i in range(N)]
++
++    def filter_cell_indices(self, level: float = 0.0) -> list[int]:
++        """Return indices of cells crossing the iso-surface defined by level."""
+         crossing_indices = []
+-        for i, idx in enumerate(cell_indices):
+-            cell_vals = values[i]
+-            if min(cell_vals) <= level <= max(cell_vals):
+-                crossing_indices.append(idx)
++        N = len(self.cell_indices)
++        for i in range(N):
++            vals = self.values[i*8 : (i+1)*8]
++            min_val = min(vals)
++            max_val = max(vals)
++            if min_val < level and max_val > level:
++                crossing_indices.append(self.cell_indices[i])
+         return crossing_indices
+ 
+     def get_grid_view(self) -> dict:
++        """Return a struct-like view of the grid state."""
+         return {
+-            'shape': self.shape,
+-            'aabb_min': self.aabb_min,
+-            'aabb_max': self.aabb_max,
+-            'values': self.values,
+-            'cell_indices': self.cell_indices,
+-            'valid': True
++            "shape": self.shape,
++            "aabb_min": self.aabb_min,
++            "aabb_max": self.aabb_max,
++            "values": self.values,
++            "cell_indices": self.cell_indices,
++            "is_valid": True
+         }
+-
+-def compute_cell_corners(linear_idx: int, shape: Tuple[int, int, int], 
+-                         aabb_min: Tuple[float, float, float], 
+-                         aabb_max: Tuple[float, float, float]) -> List[Tuple[float, float, float]]:
+-    x = linear_idx % shape[0]
+-    y = (linear_idx // shape[0]) % shape[1]
+-    z = linear_idx // (shape[0] * shape[1])
+-    corners = []
+-    for dx in [0, 1]:
+-        for dy in [0, 1]:
+-            for dz in [0, 1]:
+-                fx = (x + dx) / (shape[0] - 1)
+-                fy = (y + dy) / (shape[1] - 1)
+-                fz = (z + dz) / (shape[2] - 1)
+-                px = aabb_min[0] + fx * (aabb_max[0] - aabb_min[0])
+-                py = aabb_min[1] + fy * (aabb_max[1] - aabb_min[1])
+-                pz = aabb_min[2] + fz * (aabb_max[2] - aabb_min[2])
+-                corners.append((px, py, pz))
+-    return corners
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-* **Degenerate Triangles:** When computing closest points or barycentric coordinates, check for degenerate triangles (sum of barycentric weights == 0) and handle by returning a vertex [S1, unofficial].
+-* **NaN Handling:** Implement predicates to filter out NaN values in point clouds [S1, unofficial].
+-* **Boundary Clipping:** Clip query points to the AABB before processing [S1, unofficial].
++*   **Precision:** Linear index calculation assumes integer grid coordinates. Ensure `shape` and `aabb` are consistent to avoid floating-point drift when converting between linear and 3D indices [S1, unofficial].
++*   **Boundaries:** The implied lattice is bounded by `shape`. Adding cells with linear indices exceeding the maximum possible index ($shape.x \times shape.y \times shape.z - 1$) is undefined behavior unless clamped [S1, unofficial].
++*   **Degenerate Input:** If `values` are all `default_value` (e.g., `FLT_MAX`), `filter_cell_indices` will return no cells, which is correct for empty regions but may hide initialization errors [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### SPGrid
+-A blocked/tiled sparse grid scheme using hardware-friendly layouts [S2, unofficial]. It uses a pyramid of sparsely populated uniform grids to support adaptive, multi-resolution stencil work without explicit tree traversal [S2, unofficial]. It addresses cache locality issues associated with deep tree traversals and pointer chasing by grouping voxels into contiguous memory blocks [S2, unofficial].
++A blocked/tiled sparse grid scheme using hardware-friendly layouts [S2, unofficial]. It uses a pyramid of sparsely populated uniform grids to support adaptive, multi-resolution stencil work without explicit tree traversal [S2, unofficial]. Choose SPGrid when cache locality is critical and stencil operations dominate over random access; it avoids the head associated with deep tree traversals and pointer chasing found in standard octrees [S2, unofficial]. It is distinct from the basic SparseGrid by its tiled memory organization and pyramid structure [S2, unofficial].
+ 
+ ## Operating characteristics
+-* **Memory:** Memory usage is proportional to the number of active cells, not the total volume [S1, unofficial].
+-* **Performance:** Avoids pointer chasing overhead, leading to better cache locality compared to pointer-based structures like Octrees [S2, unofficial].
+-* **Limitations:** Requires explicit management of cell indices and is not inherently hierarchical like Octrees [S2, unofficial].
+-* **Use Cases:** Large domains with small iso-surface regions, and GPU-based rendering where memory bandwidth and cache efficiency are critical [S1, unofficial].
++*   **Time Complexity:** Adding/removing cells is $O(1)$ amortized per cell if using hash-based lookup for `cell_indices`, or $O(C)$ if using linear search, where $C$ is the number of active cells. Filtering cells is $O(C)$. Getting points is $O(C)$.
++*   **Memory Complexity:** $O(C)$, where $C$ is the number of active cells. Each cell stores 8 floats and 1 integer index. This is significantly more compact than a dense grid of size $S_x S_y S_z$ when $C \ll S_x S_y S_z$.
++*   **Measured Performance:** Not given in the sources.
++*   **Strengths:** Efficient for large domains with sparse active regions; GPU-friendly data layout using Thrust vectors; no pointer chasing overhead.
++*   **Limitations:** Requires explicit management of cell addition/removal; not inherently hierarchical (unlike SPGrid or Octrees), so multi-resolution queries may require external logic.
++*   **When to use:** Ideal for dynamic volume rendering where cells are added/removed frequently and the active region is small relative to the domain.
++*   **When not to use:** When hierarchical traversal or multi-resolution LOD is required natively; consider SPGrid or Octree instead.
+ 
+ ## Background
+-The structure is defined in the `isoext` repository [S1, unofficial]. It supports operations for meshing via dual quads and grid views [S1, unofficial]. The concept of sparse adaptive grids is well-established, with SPGrid being a notable variant that uses blocked/tiled layouts for hardware friendliness [S2, unofficial].
++The SparseGrid data structure, as described in the source code, is part of the `isoext` project by Guangyan Cai [S1, unofficial]. It is designed for GPU-based iso-surface extraction and volume rendering. The implementation leverages NVIDIA's Thrust library for device-side memory management and parallel algorithms [S1, unofficial]. The concept of sparse adaptive grids for volume data has roots in earlier work on efficient rendering of large volumetric datasets, though the specific implementation here is a modern GPU-centric adaptation. SPGrid, a related but distinct blocked sparse grid scheme, was introduced by Setaluri et al. to address cache locality in stencil computations [S2, unofficial].
+ 
+ ## Sources

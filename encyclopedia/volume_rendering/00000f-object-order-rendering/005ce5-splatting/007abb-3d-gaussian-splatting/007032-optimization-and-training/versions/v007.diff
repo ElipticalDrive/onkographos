@@ -1,0 +1,148 @@
+--- v006.md
++++ v007.md
+@@ -4,9 +4,9 @@
+ 
+ ## Overview
+-Optimization and Training is the iterative process that adjusts the parameters of a set of anisotropic 3D Gaussian primitives to minimize the difference between rendered images and ground truth multi-view photographs [S4, unofficial]. It solves the problem of reconstructing high-fidelity, real-time renderable 3D scenes from sparse or dense image collections by replacing implicit neural fields with explicit, differentiable geometric primitives [S4, unofficial]. Unlike NeRF-based methods which require iterative volume rendering per pixel, 3DGS training relies on differentiable rasterization of 2D splats, offering significantly faster training and inference speeds while maintaining comparable image quality [S2][S3, unofficial]. The method is distinguished from its siblings by its specific combination of adaptive density control (cloning/splitting/pruning) driven by gradient magnitudes and opacity thresholds, and the use of spherical harmonics for view-dependent color representation [S3, S4, unofficial].
++Optimization and Training is the iterative process that adjusts the parameters of a set of anisotropic 3D Gaussian primitives to minimize the difference between rendered images and ground truth multi-view photographs [S4, unofficial]. It solves the problem of reconstructing high-fidelity, real-time renderable 3D scenes from sparse or dense image collections by replacing implicit neural fields with explicit, differentiable geometric primitives [S4, unofficial]. Unlike NeRF-based methods which require iterative volume rendering per pixel, 3DGS training relies on differentiable rasterization of 2D splats, offering significantly faster training and inference speeds while maintaining comparable image quality [S2][S3, unofficial]. The method is distinguished from its siblings by its specific combination of adaptive density control driven by gradient magnitudes and the use of spherical harmonics for view-dependent color representation [S1, S2].
+ 
+ ## How it works
+-**Inputs:** A set of input images with known camera poses and intrinsics, and an initial set of 3D Gaussian primitives (typically initialized from Structure-from-Motion points or random volume).
+-**Outputs:** Optimized Gaussian parameters: positions ($\mu_i$), covariances ($\Sigma_i$), spherical harmonic coefficients ($c_i$), and opacities ($\alpha_i$).
++**Inputs:** A set of input images with known camera poses and intrinsics, and an initial set of 3D Gaussian primitives (typically initialized from Structure-from-Motion points or a random volume) [S1, S2].
++**Outputs:** Optimized Gaussian parameters: positions ($\mu_i$), covariances ($\Sigma_i$), spherical harmonic coefficients ($c_i$), and opacities ($\alpha_i$) [S1, S2].
+ 
+ **Data Structures:**
+@@ -56,63 +56,72 @@
+ 
+ ```python
+-def optimize_gaussians(gaussians, images, cameras, iterations=30000):
+-    # Initialize optimizer with different base learning rates for different parameters
+-    optimizer = Adam([
+-        {'params': gaussians.positions, 'lr': 1.0e-4},
+-        {'params': gaussians.scales, 'lr': 5.0e-5},
+-        {'params': gaussians.rotations, 'lr': 1.0e-4},
+-        {'params': gaussians.opacities, 'lr': 5.0e-2},
+-        {'params': gaussians.sh_coeffs, 'lr': 2.5e-3}
+-    ])
+-    
++def optimize_gaussians(gaussians, images, cameras, target_resolution, iterations=30000):
++    # Initialize optimizer state for Adam
++    params = [gaussians.positions, gaussians.scales, gaussians.rotations, gaussians.opacities, gaussians.sh_coeffs]
++    m = {p: zeros_like(p) for p in params}
++    v = {p: zeros_like(p) for p in params}
++    lr = 1e-4
++    beta1, beta2, eps = 0.9, 0.999, 1e-8
++    t = 0
++
+     current_sh_bands = 0
+     target_sh_bands = 4
+-    
++    render_resolution = target_resolution // 4
++    SCALE_THRESHOLD = 0.1  # [G]
++
+     for i in range(iterations):
+         # Warm-up resolution schedule
+         if i == 250 or i == 500:
+             render_resolution *= 2
+-            
++
+         # Randomly select a camera and image
+-        cam_idx = random.choice(range(len(cameras)))
++        cam_idx = random.randint(0, len(cameras) - 1)
+         camera = cameras[cam_idx]
+         gt_image = images[cam_idx]
+-        
++
+         # Render current view
+-        rendered_image = render(gaussians, camera)
+-        
++        rendered_image = render(gaussians, camera, render_resolution)
++
+         # Compute loss (L1 + SSIM)
+         loss = compute_loss(rendered_image, gt_image)
+-        
++
+         # Backpropagate
+         loss.backward()
+-        
+-        # Update parameters
+-        optimizer.step()
+-        optimizer.zero_grad()
+-        
++
++        # Update parameters (Adam step)
++        t += 1
++        for p in params:
++            m[p] = beta1 * m[p] + (1 - beta1) * p.grad
++            v[p] = beta2 * v[p] + (1 - beta2) * p.grad ** 2
++            step_size = lr * sqrt(v[p]) / (1 - beta2 ** t) / (1 - beta1 ** t)
++            p = p - step_size * m[p]
++        for p in params: p.grad = 0
++
+         # SH Band Introduction
+         if i % 1000 == 0 and current_sh_bands < target_sh_bands:
+             current_sh_bands += 1
+-            enable_sh_band(gaussians, current_sh_bands)
+-            
++            gaussians.sh_coeffs[:, current_sh_bands] = 0  # [G]
++
+         # Adaptive Densification (every 100 iterations)
+         if i % 100 == 0:
+-            densify(gaussians, threshold=1e-4, min_opacity=0.005)
+-            
++            densify(gaussians, threshold=1e-4, min_opacity=0.005, scale_threshold=SCALE_THRESHOLD)
++
+     return gaussians
+ 
+-def densify(gaussians, threshold, min_opacity):
+-    # Compute view-space positional gradients
++def render(gaussians, camera, resolution):
++    # Project 3D Gaussians to 2D, sort by depth, alpha-blend
++    projected = project_3d_to_2d(gaussians, camera)
++    sorted_splats = sort_by_depth(projected)
++    return alpha_blend(sorted_splats)  # [G]
++
++def compute_loss(rendered, ground_truth):
++    # L1 loss + SSIM
++    return l1_loss(rendered, ground_truth) + ssim_loss(rendered, ground_truth)  # [G]
++
++def densify(gaussians, threshold, min_opacity, scale_threshold):
+     gradients = gaussians.get_position_gradients()
+-    
+-    # Prune low opacity
+     gaussians.prune(opacity_threshold=min_opacity)
+-    
+-    # Clone high gradient, small scale Gaussians
+     clone_mask = (gradients > threshold) & (gaussians.scales < scale_threshold)
+     gaussians.clone(clone_mask)
+-    
+-    # Split high gradient, large scale Gaussians
+     split_mask = (gradients > threshold) & (gaussians.scales > scale_threshold)
+     gaussians.split(split_mask)
+@@ -128,5 +137,5 @@
+ 
+ ### [3D Gaussian Splatting Training](3761-3d-gaussian-splatting-training.md)
+-3D Gaussian Splatting Training is the iterative optimization process that adjusts the parameters of a set of anisotropic 3D Gaussian primitives to minimize the difference between rendered images and ground truth multi-view photographs. It solves the problem of reconstructing high-fidelity, real-time renderable 3D scenes from sparse or dense image collections by replacing implicit neural fields with explicit, differentiable geometric primitives. Unlike NeRF-based methods which require iterative volume rendering per pixel, 3DGS training relies on differentiable rasterization of 2D splats, offering significantly faster training and inference speeds while maintaining comparable image quality. The method is distinguished from its siblings by its specific combination of adaptive density control (cloning/splitting/pruning) driven by gradient magnitudes and opacity thresholds, and the use of spherical harmonics for view-dependent color representation.
++3D Gaussian Splatting Training is the iterative optimization process that adjusts the parameters of a set of anisotropic 3D Gaussian primitives to minimize the difference between rendered images and ground truth multi-view photographs. It solves the problem of reconstructing high-fidelity, real-time renderable 3D scenes from sparse or dense image collections by replacing implicit neural fields with explicit, differentiable geometric primitives. Unlike NeRF-based methods which require iterative volume rendering per pixel, 3DGS training relies on differentiable rasterization of 2D splats, offering significantly faster training and inference speeds while maintaining comparable image quality. The method is distinguished from its siblings by its specific combination of adaptive density control driven by gradient magnitudes and the use of spherical harmonics for view-dependent color representation.
+ 
+ ### [Density Control and Densification](5337-density-control-and-densification.md)
+@@ -143,5 +152,5 @@
+ 
+ ### [SLAM and Tracking](22161-slam-and-tracking.md)
+-SLAM and Tracking in the context of 3D Gaussian Splatting refers to Simultaneous Localization and Mapping methods that estimate camera poses and reconstruct dynamic or static scenes using a set of 3D Gaussians as the scene representation . Unlike standard offline 3DGS optimization which assumes known poses, these methods jointly optimize camera trajectories and Gaussian attributes (position, covariance, opacity, color) in an online or semi-online manner. What sets this family apart from sibling methods like [3DGS Initialization Policy](1398-3d-gaussian-initialization-policy.md) or [Density Control and Densification](5337-density-control-and-densification.md) is the explicit coupling of pose estimation (tracking) with scene reconstruction (mapping), often leveraging differentiable rendering to backpropagate photometric and geometric errors to the camera pose .
++SLAM and Tracking in the context of 3D Gaussian Splatting refers to Simultaneous Localization and Mapping methods that estimate camera poses and reconstruct dynamic or static scenes using a set of 3D Gaussians as the scene representation. Unlike standard offline 3DGS optimization which assumes known poses, these methods jointly optimize camera trajectories and Gaussian attributes (position, covariance, opacity, color) in an online or semi-online manner. What sets this family apart from sibling methods like [3DGS Initialization Policy](1398-3d-gaussian-initialization-policy.md) or [Density Control and Densification](5337-density-control-and-densification.md) is the explicit coupling of pose estimation (tracking) with scene reconstruction (mapping), often leveraging differentiable rendering to backpropagate photometric and geometric errors to the camera pose.
+ 
+ ### Progressive Normal Propagation
+@@ -166,9 +175,9 @@
+ **Memory Complexity:** The final model size for synthetic scenes is 200–500K Gaussians per scene after 30K iterations [S1]. This results in a compact representation of 3.8 MB, compared to 9 MB for point-based models using one-fourth the point count [S1].
+ **Performance:** Rendering speeds reach 180–300 FPS for synthetic scenes [S1]. Quality is comparable to or slightly better than state-of-the-art NeRF methods like Mip-NeRF360 [S1].
+-**Strengths:** Real-time rendering capability, fast training, high visual fidelity, explicit representation allows for easy editing and compression.
++**Strengths:** Real-time rendering capability, fast training, high visual fidelity, explicit representation allows for easy editing and compression [S1][S3, unofficial].
+ **Limitations:** Artifacts in unseen regions, elongated "splotchy" Gaussians, and popping artifacts due to trivial rejection via guard bands or depth order switches [S1]. Limiting gradients to the N=10 front-most points leads to unstable optimization and severe quality degradation (11dB PSNR drop) [S1]. Angular missing regions can cause incorrect zero-order SH components [S1].
+ 
+ ## Background
+-Originated by Kerbl et al. in 2023 with the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" [S1]. It was developed to address the slow training and rendering speeds of neural radiance fields (NeRFs) while maintaining high visual quality. The method leverages differentiable rasterization of 3D Gaussians, a technique adapted from computer graphics, to enable efficient gradient-based optimization. It has since become a standard baseline for novel view synthesis and 3D reconstruction, inspiring numerous variants for dynamic scenes, compression, and text-to-3D generation [S2][S4, unofficial][S5, S6].
++Originated by Kerbl et al. in 2023 with the paper "3D Gaussian Splatting for Real-Time Radiance Field Rendering" [S1]. It was developed to address the slow training and rendering speeds of neural radiance fields (NeRFs) while maintaining high visual quality [S1]. The method leverages differentiable rasterization of 3D Gaussians, a technique adapted from computer graphics, to enable efficient gradient-based optimization [S2][S3, unofficial]. It has since become a standard baseline for novel view synthesis and 3D reconstruction, inspiring numerous variants for dynamic scenes, compression, and text-to-3D generation [S2][S4, unofficial][S5, S6].
+ 
+ ## Sources

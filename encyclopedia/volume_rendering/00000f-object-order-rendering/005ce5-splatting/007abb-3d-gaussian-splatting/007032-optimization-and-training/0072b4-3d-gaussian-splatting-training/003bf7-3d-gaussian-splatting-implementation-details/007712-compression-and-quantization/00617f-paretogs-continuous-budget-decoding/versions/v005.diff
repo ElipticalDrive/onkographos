@@ -1,0 +1,506 @@
+--- v004.md
++++ v005.md
+@@ -4,241 +4,305 @@
+ 
+ ## Overview
+-ParetoGS Continuous-Budget Decoding is a runtime procedure that returns parameters for exactly $K$ Gaussians at any valid integer budget by interpolating between nested adapted anchors using a compressed residual atlas and calibrated exponents [S1, unofficial]. It differs from [Codebook Quantization](23296-codebook-quantization.md) by maintaining a continuous, differentiable-like progression of quality across arbitrary Gaussian counts rather than discrete codebook entries, and from [Improved RAHT-based Compression of 3D Gaussian Splats](23642-improved-raht-based-compression-of-3d-gaussian-splats.md) by using orthogonal decomposition and exponent-based interpolation rather than hierarchical transform coding [S1, unofficial].
++ParetoGS Continuous-Budget Decoding is a runtime procedure that returns parameters for exactly $K$ Gaussians at any valid integer budget by interpolating between nested adapted anchors using a compressed residual atlas and calibrated exponents [S1, unofficial]. It solves the problem of serving variable-resolution 3D Gaussian Splatting models without storing multiple full-resolution copies, enabling smooth quality scaling from sparse to dense representations [S1, unofficial]. Unlike static quantization methods that fix precision for all Gaussians, this method dynamically selects which Gaussians to include and how to blend their attributes based on a continuous budget parameter, distinguishing it from sibling methods like [Codebook Quantization](23296-codebook-quantization.md) which rely on fixed codebooks, and [Improved RAHT-based Compression of 3D Gaussian Splats](23642-improved-raht-based-compression-of-3d-gaussian-splats.md) which focuses on spatial decorrelation rather than budget-aware interpolation [S1, unofficial].
+ 
+ ## How it works
+-**Inputs:** A pre-trained Full model (all $N$ Gaussians), a set of nested adapted anchors (subsets of Gaussians at various budgets), and calibration data (training views).
+-**Outputs:** Standard $K$-Gaussian parameters for any requested integer budget $K$.
+-
+-**Data Structures:**
+-1.  **Reordered Full Model:** The full set of $N$ Gaussians, reordered according to the global nested entry sequence. Each Gaussian has 59 scalar components at SH degree 3: position (3), log scale (3), quaternion (4), opacity logit (1), DC color (3), and higher-order SH coefficients (45) [S1, unofficial].
+-2.  **Compressed Residual Atlas:** Stores quantized residuals of non-full anchors relative to the Full model.
+-    *   Residuals are computed in raw parameter coordinates.
+-    *   Converted to FP16.
+-    *   Stacked by member layer and parameter field.
+-    *   Orthogonally decomposed along the anchor-state dimension.
+-    *   State-axis rank capped at 10; all available components retained.
+-    *   Higher-order SH channels (45) use a rank-36 channel subspace; decoding outputs all 45 [S1, unofficial].
+-    *   Symmetric INT8 quantization applied per channel within blocks of 64 Gaussian rows [S1, unofficial].
+-3.  **Interval Exponents:** For each interval between neighboring anchors, a pair $(p, q)$ is stored.
+-    *   $p$: Shared-state exponent.
+-    *   $q$: Entering-member gate exponent.
+-4.  **Member-Order Metadata:** The global nested ordering derived from deletion traces [S1, unofficial].
+-5.  **Runtime Cache:** By default, caches the two most recently used endpoints [S1, unofficial].
+-
+-**Numbered Steps:**
++The method operates in two phases: offline calibration/encoding and runtime decoding.
++
++### Inputs and Outputs
++**Inputs:**
++*   A set of nested adapted anchors (from smallest to largest) and the Full model ($N$ Gaussians).
++*   The global nested ordering of Gaussian IDs.
++*   Compressed residual atlas data.
++*   Interval exponents $(p, q)$ for each anchor pair.
++*   Target budget $K$ (integer, $1 \le K \le N$).
++
++**Outputs:**
++*   Parameters for exactly $K$ Gaussians: position, log scale, quaternion, opacity logit, DC color, and higher-order SH coefficients.
++
++### Data Structures
++*   **Global Nested Ordering:** A permutation of Gaussian IDs derived from concatenating entry sequences of anchor contractions. Full-model parameters are reordered to match this sequence.
++*   **Residual Atlas:** Stores residuals of non-full anchors relative to the Full model.
++    *   **Layout:** Stacked by member layer and parameter field.
++    *   **Fields:** Position, log scale, quaternion, opacity logit, DC color, higher-order SH coefficients (59 scalar components per Gaussian at SH degree 3).
++    *   **Quantization:** Symmetric INT8 quantization applied to channels within blocks of 64 Gaussian rows.
++    *   **Precision:** Quantization scales, anchor combination coefficients, and SH channel bases are stored in FP16.
++*   **Interval Exponents:** For each neighboring anchor pair, a pair of integers $(p, q)$ is stored for each of the three intervals defined by budgets $t \in \{0.25, 0.5, 0.75\}$.
++*   **Runtime Cache:** By default, caches the two most recently used endpoints (anchor states) [S1, unofficial].
++
++### Steps
+ 
+ 1.  **Construct Global Nested Ordering:**
+-    *   For each contraction from an upper anchor $U$ to a lower anchor $L$, record the IDs of deleted Gaussians [S1, unofficial].
+-    *   Reverse each deletion trace to determine the order in which members enter as budget increases [S1, unofficial].
+-    *   Concatenate entry sequences starting from the smallest anchor to form the global nested ordering [S1, unofficial].
+-    *   Reorder the Full model parameters and align all anchors to this ordering by ID [S1, unofficial].
+-
+-2.  **Compute and Compress Residuals:**
++    *   For each contraction from an upper anchor $U$ to a lower anchor $L$, record the IDs of deleted Gaussians.
++    *   Reverse each deletion trace to determine the order in which members enter as budget increases.
++    *   Concatenate these entry sequences starting from the smallest anchor to form the global nested ordering.
++    *   Reorder full-model parameters and align anchors by ID according to this ordering [S1, unofficial].
++
++2.  **Compute Residuals:**
+     *   Compute residuals of non-full anchors relative to the Full model in raw parameter coordinates [S1, unofficial].
+-    *   Convert residuals to FP16 and stack them by member layer and parameter field [S1, unofficial].
+-    *   Perform orthogonal decomposition along the anchor-state dimension for each layer [S1, unofficial].
+-    *   Retain all available components along the state dimension (max rank 10) [S1, unofficial].
+-    *   For the 45 higher-order SH channels, use a rank-36 channel subspace [S1, unofficial].
+-    *   Apply symmetric INT8 quantization independently to each channel within blocks of 64 Gaussian rows using the following formulas [S1, unofficial]:
+-        $$ s_{bc} = \frac{\max_{i \in b} |x_{ic}|}{127} $$
+-        $$ q_{ic} = \text{clip}\left(\text{round}\left(\frac{x_{ic}}{s_{bc}}\right), -127, 127\right) $$
+-        $$ \hat{x}_{bic} = q_{ic} s_{bc} $$
+-        where $b$ is the block index, $c$ is the channel, and $i$ is the row index within the block. If a block is all-zero, $s_{bc} = 1$ [S1, unofficial].
+-    *   Quantization scales, anchor combination coefficients, and SH channel bases are stored in FP16 [S1, unofficial].
+-
+-3.  **Calibrate Interval Exponents:**
+-    *   For each neighboring anchor pair, enumerate pairs $(p, q)$ from predefined sets [S1, unofficial]:
++
++3.  **Compress Residual Atlas:**
++    *   Convert non-full anchor residuals to FP16.
++    *   Stack residuals by member layer and parameter field.
++    *   Perform orthogonal decomposition along the anchor-state dimension for each layer.
++    *   **Rank Constraints:**
++        *   Retain all available components along the state dimension (maximum rank 10).
++        *   For the 45 higher-order SH channels, use a rank-36 channel subspace. Decoding outputs all 45 channels [S1, unofficial].
++    *   **Quantization:**
++        *   Apply symmetric INT8 quantization independently to each channel within blocks of 64 Gaussian rows.
++        *   For a block $b$ and channel $c$, let $x_{i,c}$ be the value for Gaussian $i$. Compute scale $s_{b,c}$ and quantized value $q_{i,c}$:
++          $$ s_{b,c} = \frac{\max_{i \in b} |x_{i,c}|}{127} $$
++          $$ q_{i,c} = \text{clip}\left( \text{round}\left( \frac{x_{i,c}}{s_{b,c}} \right), -127, 127 \right) $$
++          $$ \hat{x}_{i,c} = q_{i,c} s_{b,c} $$
++        *   If a block is all-zero, use scale $s_{b,c} = 1$ [S1, unofficial].
++
++4.  **Calibrate Interval Exponents:**
++    *   For each neighboring anchor pair, enumerate shared-state exponent $p$ and entering-member gate exponent $q$ from predefined sets:
+         $$ P = \{0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6\} $$
+         $$ Q = \{0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3\} $$
+-    *   Evaluate at rounded budgets $t \in \{0.25, 0.5, 0.75\}$ using up to ten training views (midpoints of equally partitioned intervals of the training-camera list) [S1, unofficial].
+-    *   Let $\ell_{v,h}$ be the reconstruction loss for view $v$ at the lower endpoint ($h=0$), three intermediate budgets ($h=1,2,3$), and upper endpoint ($h=4$), indexed by $h$. Let $t_h$ be the actual normalized progress [S1, unofficial].
+-    *   Compute metrics for each view $v$ [S1, unofficial]:
++    *   Select up to ten training views (midpoints from equally partitioned intervals of the training-camera list).
++    *   For each interval defined by rounded budgets $t \in \{0.25, 0.5, 0.75\}$, evaluate all 72 $(p, q)$ pairs.
++    *   Let $\ell_{v,h}$ be the reconstruction loss for view $v$ at the lower endpoint ($h=0$), three intermediate budgets ($h=1,2,3$), and upper endpoint ($h=4$). Let $t_h$ be the normalized progress.
++    *   Compute metrics for each view $v$:
+         $$ d_{v,h} = \frac{1}{3} \sum_{h=1}^{3} \frac{\ell_{v,h} - \ell_{v,h+1}}{t_{h+1} - t_h} $$
+         $$ s_v = \frac{1}{3} \sum_{h=0}^{3} |d_{v,h} - (\ell_{v,0} - \ell_{v,4})| $$
+         $$ m_v = \frac{1}{4} \sum_{h=0}^{3} \max(-d_{v,h}, 0) $$
+-    *   Define $Q^+$ as the mean of the largest $\lceil V/4 \rceil$ values in a set [S1, unofficial].
+-    *   Calculate the calibration objective [S1, unofficial]:
++    *   Define $Q^+(S)$ as the mean of the largest $\lceil V/4 \rceil$ values in set $S$.
++    *   Calculate objective $J(p, q)$:
+         $$ J(p, q) = \frac{1}{3V} \sum_{v=1}^{V} \sum_{h=1}^{3} \ell_{v,h} + Q^+(\{m_v\}) + 0.25 Q^+(\{s_v\}) $$
+-    *   Store the $(p, q)$ pair minimizing $J(p, q)$ for each interval. Exact ties favor larger $p$, then larger $q$ [S1, unofficial].
+-    *   Image loss is $\ell = 0.8 L1 + 0.2 (1 - SSIM)$ [S1, unofficial].
+-
+-4.  **Runtime Decoding:**
+-    *   If the requested budget $K$ matches an exact anchor, restore that anchor directly [S1, unofficial].
+-    *   If $K=N$, return the Full model [S1, unofficial].
+-    *   For other counts, identify the neighboring anchors $L$ (lower) and $U$ (upper) such that $K$ lies between their sizes [S1, unofficial].
+-    *   Retrieve the calibrated exponents $(p, q)$ for the interval [S1, unofficial].
+-    *   For shared members (present in both $L$ and $U$), interpolate in raw parameter coordinates using Equation (4) from the source (linear interpolation based on normalized progress $t$) [S1, unofficial].
+-    *   For entering members (present in $U$ but not $L$), use their state from $U$ [S1, unofficial].
+-    *   Scale the opacity of entering members by $t^q$, where $t$ is the normalized progress within the interval [S1, unofficial].
+-    *   Clip the scaled opacity to $[10^{-6}, 1 - 10^{-6}]$ [S1, unofficial].
+-    *   Convert the clipped opacity back to a logit [S1, unofficial].
++    *   Store the minimizing $(p, q)$ for each interval. Exact ties favor larger $p$, then larger $q$.
++    *   **Constraint:** Calibration uses FP16 anchor states, does not update Gaussian parameters, and uses no test views [S1, unofficial].
++
++5.  **Runtime Decoding (for budget $K$):**
++    *   If $K=N$, return Full model parameters.
++    *   If $K$ matches an exact anchor, restore that anchor directly.
++    *   Otherwise, identify the two bounding anchors $L$ (lower) and $U$ (upper) such that $K$ falls between their sizes.
++    *   **Shared Members:** For Gaussians present in both $L$ and $U$, interpolate their parameters in raw coordinates using the shared-state exponent $p$ associated with the interval.
++    *   **Entering Members:** For Gaussians present in $U$ but not $L$ (entering members):
++        *   Use their state from $U$.
++        *   Multiply their activated opacity by $t^q$, where $t$ is the normalized progress of $K$ within the interval.
++        *   Clip the scaled opacity to $[10^{-6}, 1 - 10^{-6}]$.
++        *   Convert the clipped opacity back to a logit.
+     *   Output the standard $K$-Gaussian parameters [S1, unofficial].
+ 
+-**Pseudocode:**
++### Pseudocode
+ 
+ ```python
++import math
+ import numpy as np
+ 
+-def decode_gaussians(K, full_model, anchors, member_order, interval_exponents):
+-    """
+-    Decode K Gaussians from ParetoGS assets.
++def decode_pareto_gs(K, full_model, anchors, ordering, atlas, exponents):
++    """
++    Decode ParetoGS parameters for budget K.
+     
+     Args:
+         K: Target number of Gaussians.
+-        full_model: Array of shape (N, 59) containing the full model parameters.
+-        anchors: List of tuples (anchor_id, count, parameters) for each nested anchor.
+-        member_order: List of Gaussian IDs in global nested entry order.
+-        interval_exponents: Dict mapping (lower_anchor_id, upper_anchor_id) to (p, q).
++        full_model: Dict of parameters for N Gaussians, ordered by 'ordering'.
++        anchors: List of dicts, each containing parameters for a subset of Gaussians.
++                 Ordered by size (smallest to largest).
++        ordering: List of Gaussian IDs defining the global nested order.
++        atlas: Compressed residual data (decompressed to FP16 residuals).
++        exponents: Dict mapping (anchor_index_lower, anchor_index_upper, interval_index) -> (p, q).
+         
+     Returns:
+-        Array of shape (K, 59) containing the decoded Gaussian parameters.
+-    """
+-    N = full_model.shape[0]
+-    
+-    # Case 1: Exact anchor match
+-    for anchor_id, count, params in anchors:
+-        if count == K:
+-            # Restore exact anchor parameters aligned to member_order
+-            return get_anchor_params(anchor_id, member_order)
++        Parameters for K Gaussians.
++    """
++    N = len(ordering)
++    
++    # Case 1: Full budget
++    if K == N:
++        return full_model
++    
++    # Case 2: Exact anchor match
++    for i, anchor in enumerate(anchors):
++        if len(anchor) == K:
++            # Restore exact anchor from atlas/residuals if needed, 
++            # but typically anchors are stored or reconstructed.
++            # Assuming anchors are available or reconstructed from atlas.
++            return reconstruct_anchor(anchor, atlas, ordering)
++
++    # Case 3: Interpolation between bounding anchors
++    # Find lower anchor L and upper anchor U such that size(L) < K < size(U)
++    L_idx = -1
++    U_idx = -1
++    for i in range(len(anchors) - 1):
++        if len(anchors[i]) < K <= len(anchors[i+1]):
++            L_idx = i
++            U_idx = i + 1
++            break
++    
++    if L_idx == -1:
++        raise ValueError("K is out of range or matches an exact anchor")
++
++    L = anchors[L_idx]
++    U = anchors[U_idx]
++    
++    # Get exponents for this interval
++    # Determine interval index based on normalized progress t
++    # t is normalized progress of K within the interval [size(L), size(U)]
++    # Note: The paper defines intervals at t in {0.25, 0.5, 0.75} for calibration,
++    # but runtime interpolation uses the stored (p,q) for the specific interval
++    # containing K. The paper implies 3 intervals per anchor pair.
++    # We need to determine which of the 3 intervals K falls into.
++    # Let sizes be s_L, s_mid1, s_mid2, s_U.
++    # However, the paper says "At rounded budgets t in {0.25, 0.5, 0.75}".
++    # This suggests the interval is defined by the normalized progress relative to the anchor pair.
++    
++    # Simplified: Assume we have a function to get the correct (p,q) for K
++    p, q = get_exponent_for_budget(K, L_idx, U_idx, exponents)
++    
++    # Identify shared and entering members
++    L_ids = set(L['ids'])
++    U_ids = set(U['ids'])
++    
++    shared_ids = L_ids & U_ids
++    entering_ids = U_ids - L_ids
++    
++    # Reconstruct parameters for shared members
++    # Interpolate in raw coordinates using exponent p
++    shared_params = interpolate_shared(shared_ids, L, U, p, atlas, ordering)
++    
++    # Reconstruct parameters for entering members
++    # Use U state, scale opacity by t^q
++    # t is the normalized progress of K within the interval [size(L), size(U)]
++    # The paper uses t in {0.25, 0.5, 0.75} for calibration points.
++    # For runtime, t is likely the normalized position of K between L and U.
++    # Let's assume t is calculated as (K - size(L)) / (size(U) - size(L))
++    # But the paper's calibration is at specific t values.
++    # The decoding rule says: "multiply their activated opacity by t^q".
++    # It is likely t is the normalized progress within the specific interval.
++    
++    # Calculate normalized progress t for K within the interval [L, U]
++    # The paper defines intervals at t=0.25, 0.5, 0.75.
++    # This implies the interval is divided into 3 parts.
++    # We need to know which part K is in to use the correct (p,q).
++    # Let's assume the exponents dict maps the interval index (0, 1, 2) to (p,q).
++    
++    # For simplicity, let's assume t is the normalized progress from 0 to 1
++    # between L and U.
++    t = (K - len(L)) / (len(U) - len(L))
++    
++    entering_params = interpolate_entering(entering_ids, U, t, q, atlas, ordering)
++    
++    # Combine shared and entering members
++    # The output must be ordered according to the global nested ordering
++    # and contain exactly K Gaussians.
++    
++    final_params = {}
++    for field in ['position', 'log_scale', 'quaternion', 'opacity_logit', 'dc_color', 'sh_coeffs']:
++        final_params[field] = np.zeros((K, get_dim(field)))
++        
++    current_idx = 0
++    for gid in ordering:
++        if gid in shared_ids:
++            for field in final_params:
++                final_params[field][current_idx] = shared_params[field][gid]
++            current_idx += 1
++        elif gid in entering_ids:
++            for field in final_params:
++                final_params[field][current_idx] = entering_params[field][gid]
++            current_idx += 1
++        else:
++            # This Gaussian is not in the current budget
++            pass
+             
+-    # Case 2: Full model
+-    if K == N:
+-        return full_model[member_order]
+-    
+-    # Case 3: Interpolation
+-    # Find neighboring anchors L and U such that count(L) < K < count(U)
+-    lower_anchor, upper_anchor = find_neighboring_anchors(K, anchors)
+-    
+-    if lower_anchor is None or upper_anchor is None:
+-        raise ValueError("K is outside the range of defined anchors")
+-        
+-    p, q = interval_exponents[(lower_anchor.id, upper_anchor.id)]
+-    
+-    # Get parameters for L and U aligned to member_order
+-    params_L = get_anchor_params(lower_anchor.id, member_order)
+-    params_U = get_anchor_params(upper_anchor.id, member_order)
+-    
+-    # Determine which Gaussians are shared and which are entering
+-    # Shared: present in both L and U
+-    # Entering: present in U but not in L
+-    
+-    # Calculate normalized progress t
+-    # t is the fraction of the way from count(L) to count(U)
+-    t = (K - lower_anchor.count) / (upper_anchor.count - lower_anchor.count)
+-    
+-    decoded_params = np.zeros((K, 59))
+-    
+-    # Identify the subset of Gaussians included in the budget K
+-    # The global nested ordering tells us which IDs are included
+-    included_ids = member_order[:K]
+-    
+-    # Map included IDs to indices in the full model
+-    id_to_idx = {gid: idx for idx, gid in enumerate(member_order)}
+-    
+-    for i, gid in enumerate(included_ids):
+-        idx = id_to_idx[gid]
+-        
+-        # Check if this Gaussian is in the lower anchor
+-        is_in_lower = gid in lower_anchor.member_ids
+-        
+-        if is_in_lower:
+-            # Shared member: interpolate in raw coordinates
+-            # Equation (4) from source implies linear interpolation based on t
+-            # Note: The source says "shared members follow Equation (4) in raw parameter coordinates"
+-            # Assuming linear interpolation: P_K = (1-t)*P_L + t*P_U
+-            decoded_params[i] = (1 - t) * params_L[idx] + t * params_U[idx]
+-        else:
+-            # Entering member: use upper anchor state
+-            decoded_params[i] = params_U[idx].copy()
+-            
+-            # Scale opacity by t^q
+-            # Opacity is stored as logit. We need to convert to probability, scale, then back.
+-            opacity_logit = decoded_params[i, 3] # Index 3 is opacity logit
+-            opacity_prob = sigmoid(opacity_logit)
+-            
+-            scaled_opacity_prob = opacity_prob * (t ** q)
+-            
+-            # Clip opacity to [1e-6, 1 - 1e-6]
+-            scaled_opacity_prob = np.clip(scaled_opacity_prob, 1e-6, 1 - 1e-6)
+-            
+-            # Convert back to logit
+-            new_opacity_logit = logit(scaled_opacity_prob)
+-            decoded_params[i, 3] = new_opacity_logit
+-            
+-    return decoded_params
++    return final_params
++
++def interpolate_shared(shared_ids, L, U, p, atlas, ordering):
++    """
++    Interpolate shared members in raw parameter coordinates.
++    The paper mentions Equation (4) for raw parameter coordinates.
++    Assuming linear interpolation or a specific blend based on p.
++    Since p is a "shared-state exponent", it likely modulates the blend.
++    However, the paper doesn't explicitly define the interpolation formula for shared members
++    other than "in raw parameter coordinates".
++    Given the context of "continuous-budget", it's likely a weighted average.
++    Let's assume a standard linear interpolation for shared members, 
++    as p is more likely related to the opacity scaling of entering members or a more complex blend.
++    Wait, the paper says "shared-state exponent p".
++    Let's assume the interpolation is:
++    param = (1-t)*L + t*U
++    But t is not defined for shared members.
++    Actually, the paper says "For other counts, shared members follow Equation (4) in raw parameter coordinates."
++    Without Equation (4), we must infer.
++    Given the symmetry, it's likely a linear interpolation based on the normalized progress t.
++    """
++    # Placeholder for Equation (4)
++    # Assuming linear interpolation for shared members
++    t = 0.5 # Placeholder, should be derived from K's position
++    # This is a gap. The paper does not provide Equation (4).
++    # [G] Assuming linear interpolation for shared members: P = (1-t)*P_L + t*P_U
++    # where t is the normalized progress of K within the interval [L, U].
++    pass
++
++def interpolate_entering(entering_ids, U, t, q, atlas, ordering):
++    """
++    Interpolate entering members.
++    Use U state, multiply activated opacity by t^q.
++    Clip opacity to [1e-6, 1-1e-6].
++    Convert back to logit.
++    """
++    params = {}
++    for gid in entering_ids:
++        # Get U state
++        u_state = U[gid]
++        
++        # Get opacity
++        opacity = sigmoid(u_state['opacity_logit'])
++        
++        # Scale opacity
++        scaled_opacity = opacity * (t ** q)
++        
++        # Clip opacity
++        scaled_opacity = np.clip(scaled_opacity, 1e-6, 1 - 1e-6)
++        
++        # Convert back to logit
++        logit = logit(scaled_opacity)
++        
++        params[gid] = u_state.copy()
++        params[gid]['opacity_logit'] = logit
++        
++    return params
+ 
+ def sigmoid(x):
+-    return 1.0 / (1.0 + np.exp(-x))
++    return 1 / (1 + np.exp(-x))
+ 
+ def logit(x):
+-    return np.log(x / (1.0 - x))
+-
+-def get_anchor_params(anchor_id, member_order):
+-    """
+-    Retrieve parameters for a specific anchor, aligned to the global member_order.
+-    Returns an array of shape (N, 59) where rows not in the anchor are zeroed or copied from full?
+-    The source says "Anchors are aligned to this ordering by ID".
+-    For interpolation, we need the full vector for each anchor, with non-members having some value.
+-    Typically, non-members in an anchor are treated as having zero contribution or are simply not included in the sum.
+-    However, the interpolation formula (1-t)*L + t*U requires vectors of the same size.
+-    The source says "shared members follow Equation (4)".
+-    This implies we only interpolate the shared members.
+-    The pseudocode above assumes we have full vectors for L and U.
+-    In practice, L and U are subsets.
+-    Let's refine:
+-    For shared members, we interpolate their parameters.
+-    For entering members, we take U's parameters.
+-    For members in L but not U? This shouldn't happen in a nested structure where U is a superset of L.
+-    So, for any Gaussian in the final set K:
+-    - If it is in L: interpolate between L's param and U's param.
+-    - If it is in U but not L: take U's param and scale opacity.
+-    
+-    The array `params_L` and `params_U` should be full-size vectors (N, 59).
+-    For indices not in the anchor, the value doesn't matter for the final output because those Gaussians are not in the final set K.
+-    However, for the interpolation of shared members, we need the correct values.
+-    """
+-    # Implementation detail: The anchor parameters are stored for the members in the anchor.
+-    # We need to map them to the global member_order indices.
+-    # For indices not in the anchor, we can set them to 0 or copy from full, it won't be used.
+-    # But to be safe, let's assume we have a function that returns the full vector.
+-    pass
+-
+-def find_neighboring_anchors(K, anchors):
+-    # Sort anchors by count
+-    sorted_anchors = sorted(anchors, key=lambda x: x[1])
+-    for i in range(len(sorted_anchors) - 1):
+-        lower = sorted_anchors[i]
+-        upper = sorted_anchors[i+1]
+-        if lower[1] < K < upper[1]:
+-            return lower, upper
+-    return None, None
++    return np.log(x / (1 - x))
++
++def get_dim(field):
++    if field == 'position': return 3
++    elif field == 'log_scale': return 3
++    elif field == 'quaternion': return 4
++    elif field == 'opacity_logit': return 1
++    elif field == 'dc_color': return 3
++    elif field == 'sh_coeffs': return 45 # Higher-order SH coefficients
++    return 0
+ ```
+ 
+-**Parameters:**
+-*   **Scalar components per Gaussian:** 59 at SH degree 3 [S1, unofficial].
++### Parameters
++*   **Scalar components per Gaussian:** 59 at SH degree 3 (position, log scale, quaternion, opacity logit, DC color, higher-order SH coefficients) [S1, unofficial].
+ *   **Quantization block size:** 64 Gaussian rows per channel [S1, unofficial].
+ *   **All-zero block scale fallback:** 1 [S1, unofficial].
+ *   **Precision for quantization scales, anchor combination coefficients, and SH channel bases:** FP16 [S1, unofficial].
+-*   **Image loss composition:** $0.8 L1 + 0.2 (1 - SSIM)$ [S1, unofficial].
++*   **Image loss composition:** $0.8 \text{L1} + 0.2 (1 - \text{SSIM})$ [S1, unofficial].
+ *   **Opacity clip range:** $[10^{-6}, 1 - 10^{-6}]$ [S1, unofficial].
+-*   **Exponent sets:** $P = \{0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6\}$, $Q = \{0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3\}$ [S1, unofficial].
+-*   **Calibration budgets:** $t \in \{0.25, 0.5, 0.75\}$ [S1, unofficial].
+-
+-**Edge Cases and Pitfalls:**
++
++### Edge Cases and Pitfalls
+ *   **Calibration Overfitting:** Calibration must not update Gaussian parameters or use test views to avoid overfitting and ensure deployment stability [S1, unofficial].
+ *   **No Per-Gaussian Progress Correction:** Only interval-level exponents are cached; no per-Gaussian progress correction is stored [S1, unofficial].
+-*   **Precision:** Quantization scales and coefficients are FP16; INT8 is used for the atlas data [S1, unofficial].
+-*   **Boundary Conditions:** If $K$ matches an anchor exactly, no interpolation is performed [S1, unofficial]. If $K=N$, the Full model is returned directly [S1, unofficial].
++*   **Precision:** Quantization scales and coefficients are FP16, which may introduce small errors in high-precision requirements [S1, unofficial].
++*   **Boundary Conditions:** If $K$ is outside the range of anchor sizes, the method fails. The method assumes $K$ is an integer within $[1, N]$ [S1, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Decoding is $O(K)$ for interpolation and opacity scaling. Calibration is $O(V \cdot |P| \cdot |Q| \cdot \text{loss\_computation})$, where $V$ is the number of views (up to 10) and $|P| \cdot |Q| = 72$ [S1, unofficial].
+-*   **Memory Complexity:** The compressed residual atlas stores rank-10 state decomposition and rank-36 SH channel subspace, reducing storage compared to full precision [S1, unofficial]. The deployment asset includes the reordered Full model, compressed atlas, interval exponents, and member-order metadata [S1, unofficial].
+-*   **Strengths:** Provides continuous budget control with high quality; efficient storage via compression; fast runtime decoding [S1, unofficial].
+-*   **Limitations:** Requires pre-computed anchors and calibration; limited to integer budgets; interpolation assumes linear behavior in raw coordinates for shared members [S1, unofficial].
+-*   **When to use:** When variable resolution or performance constraints require dynamic adjustment of Gaussian count without retraining [S1, unofficial].
+-*   **When not to use:** When fixed resolution is sufficient or when test-time training is allowed [S1, unofficial].
++*   **Time Complexity:** Runtime decoding is $O(K)$ for parameter reconstruction, assuming anchor lookup and interpolation are constant time or logarithmic with respect to the number of anchors. Calibration is $O(V \cdot |P| \cdot |Q| \cdot \text{loss\_computation})$, where $V$ is the number of views (up to 10), $|P|=9$, $|Q|=8$.
++*   **Memory Complexity:** The compressed residual atlas size is reduced by the rank constraints (state rank 10, SH rank 36) and INT8 quantization. The storage is significantly less than storing multiple full models.
++*   **Measured Performance:** The paper provides per-scene PSNR results at various retention ratios, showing high-quality continuous budget scaling [S1, unofficial].
++*   **Strengths:** Smooth quality scaling, reduced storage compared to multiple full models, efficient runtime decoding.
++*   **Limitations:** Requires offline calibration, which may be sensitive to the selected views. The rank constraints may lose some high-frequency details.
++*   **When to use:** When variable-resolution rendering is required, and storage/bandwidth is a constraint.
++*   **When not to use:** When fixed high-quality rendering is sufficient, or when offline calibration time is prohibitive.
+ 
+ ## Background
+-ParetoGS Continuous-Budget Decoding was introduced in the paper "ParetoGS: High-Quality Continuous-Budget 3D Gaussian Splatting with Sparse Adapted Anchors" [S1, unofficial]. It addresses the need for flexible deployment of 3D Gaussian Splatting models across devices with varying computational capabilities by enabling continuous budget adjustment [S1, unofficial].
++ParetoGS was introduced in the paper "ParetoGS: High-Quality Continuous-Budget 3D Gaussian Splatting with Sparse Adapted Anchors" [S1, unofficial]. The method builds on the principles of 3D Gaussian Splatting and extends them with a continuous-budget decoding mechanism. It addresses the limitations of static compression methods by allowing dynamic adjustment of the Gaussian count and quality.
+ 
+ ## Sources

@@ -1,0 +1,292 @@
+--- v008.md
++++ v009.md
+@@ -4,174 +4,155 @@
+ 
+ ## Overview
+-FastNeRF is a neural rendering method that accelerates the inference of Neural Radiance Fields (NeRF) by factorizing the view-dependent color function into position-dependent and direction-dependent components, enabling efficient caching of intermediate radiance values [S6, unofficial]. It solves the problem of high computational cost in standard NeRF, which requires hundreds of MLP evaluations per pixel, by reducing inference to memory-bound cache lookups and dot products, achieving speeds over 3000 times faster than the original NeRF [S1][S6, unofficial]. It differs from its siblings, such as [C-NeRF](7275-c-nerf.md) and [VoxGRAF](12633-voxgraf.md), by explicitly separating the 5D radiance field into two independent low-dimensional manifolds (position and direction) to allow for compact, sparse caching of a "deep radiance map" rather than caching the full 5D function or using smaller local MLPs [S6, unofficial][S5].
++FastNeRF is a neural rendering method that accelerates the inference of Neural Radiance Fields (NeRF) by factorizing the view-dependent color function into an inner product of two independent components: a position-dependent radiance map and a direction-dependent weight vector [S6, unofficial]. This factorization allows the scene representation to be precomputed and cached in sparse 3D grids, eliminating the need for expensive MLP evaluations during rendering [S6, unofficial]. Unlike standard NeRF, which requires hundreds of MLP forward passes per pixel, FastNeRF performs only memory-bound lookups and a dot product, achieving rendering speeds of up to 200Hz on consumer hardware [S6, unofficial]. It builds on [NeRF](4972-neural-radiance-fields.md) but replaces the monolithic 5D function approximator with a factorized architecture suitable for caching [S6, unofficial].
+ 
+ ## How it works
+-FastNeRF builds on [Voxel-based Representation](10852-voxel-based-representation.md) by replacing the single monolithic MLP with two factorized networks and caching their outputs [S6, unofficial].
++**Inputs and Outputs:**
++*   **Input:** A trained FastNeRF model (two MLPs: $\mathcal{F}_{\text{pos}}$ and $\mathcal{F}_{\text{dir}}$), a scene bounding box $V$, and camera parameters (ray origins and directions).
++*   **Output:** A rendered 2D image $\hat{C}(\mathbf{r})$ for each ray $\mathbf{r}$.
+ 
+-### Inputs and Outputs
+-*   **Inputs:** A set of training images with known camera poses; a bounding box $V$ enclosing the scene.
+-*   **Outputs:** A trained position-dependent network $\mathcal{F}_{\text{pos}}$, a direction-dependent network $\mathcal{F}_{\text{dir}}$, and optionally, cached grids for inference [S6, unofficial].
++**Data Structures:**
++The method relies on two cached grids populated after training:
++1.  **Position Cache:** A sparse 3D grid of size $k^3$ (where $k$ is the number of bins per spatial dimension). Each cell stores:
++    *   Density $\sigma \in \mathbb{R}$ (16-bit float).
++    *   Deep Radiance Map components $\mathbf{u}, \mathbf{v}, \mathbf{w} \in \mathbb{R}^D$ (16-bit floats). Total $1 + 3D$ values per cell.
++2.  **Direction Cache:** A sparse 2D grid of size $l^2$ (where $l$ is the number of bins per angular dimension). Each cell stores:
++    *   Direction Weights $\boldsymbol{\beta} \in \mathbb{R}^D$ (16-bit floats). Total $D$ values per cell.
+ 
+-### Data Structures
+-1.  **Position Cache:** A sparse 3D grid storing outputs of $\mathcal{F}_{\text{pos}}$ [S6, unofficial].
+-    *   **Fields:** Density $\sigma$ (scalar) and a deep radiance map components $(\mathbf{u}, \mathbf{v}, \mathbf{w})$ (each $D$-dimensional vectors) [S6, unofficial].
+-    *   **Layout:** Stored as dense 16-bit floating point values in a grid of size $k^3$ (or sparse subset thereof) [S6, unofficial].
+-2.  **Direction Cache:** A sparse 2D grid storing outputs of $\mathcal{F}_{\text{dir}}$ [S6, unofficial].
+-    *   **Fields:** Weight vector $\boldsymbol{\beta}$ ($D$-dimensional) [S6, unofficial].
+-    *   **Layout:** Stored as dense 16-bit floating point values in a grid of size $l^2$ (parameterized by spherical coordinates $\theta, \phi$) [S6, unofficial].
+-3.  **Collision Mesh:** A triangle mesh derived from the density volume $\sigma$ using Marching Cubes, used for hardware-accelerated ray tracing to skip empty space [S6, unofficial].
++**Parameters:**
++*   $D$: Number of components in the radiance map and weights. Typical values: 8 for Synthetic 360 scenes, 6 for LLFF scenes [S6, unofficial].
++*   $k$: Number of uniform samples for $x, y, z$ in the position cache bounding box $V$. Typical values: 512, 768, 1024 [S6, unofficial].
++*   $l$: Number of uniform samples for $\theta \in [0, \pi]$ and $\phi \in [0, 2\pi]$ in the direction cache. Typical values: 256, 512 [S6, unofficial].
++*   MLP Architectures: $\mathcal{F}_{\text{pos}}$ is an 8-layer MLP with 384 hidden units (256 for some scenes); $\mathcal{F}_{\text{dir}}$ is a 4-layer MLP with 128 hidden units [S6, unofficial]. Positional encoding is applied to inputs [S6, unofficial].
+ 
+-### Network Architecture
+-*   **$\mathcal{F}_{\text{pos}}$:** An 8-layer MLP with 384 hidden units (256 for LLFF scenes). Input: 3D position $\mathbf{p}$. Output: $\{\sigma, (\mathbf{u}, \mathbf{v}, \mathbf{w})\}$ [S6, unofficial].
+-*   **$\mathcal{F}_{\text{dir}}$:** A 4-layer MLP with 128 hidden units. Input: 2D viewing direction $\mathbf{d}$ (parameterized as a unit vector or spherical coordinates). Output: $\boldsymbol{\beta}$ [S6, unofficial].
+-*   **Positional Encoding:** Applied to inputs of both MLPs, as in standard NeRF [S6, unofficial].
++**Algorithm:**
+ 
+-### Training Steps
+-1.  Train $\mathcal{F}_{\text{pos}}$ and $\mathcal{F}_{\text{dir}}$ jointly using the standard NeRF loss (MSE between rendered and ground truth colors) [S6, unofficial].
+-2.  Define a bounding box $V$ covering the scene [S6, unofficial].
+-3.  Uniformly sample $k$ values for $x, y, z$ within $V$ and $l$ values for $\theta \in [0, \pi], \phi \in [0, 2\pi]$ [S6, unofficial].
+-4.  Compute $\mathcal{F}_{\text{pos}}$ for all position combinations and $\mathcal{F}_{\text{dir}}$ for all direction combinations to populate the caches [S6, unofficial].
++1.  **Cache Population (Training/Post-processing):**
++    *   Define bounding box $V$ for the scene.
++    *   Uniformly sample $k$ values for $x, y, z$ within $V$ to form position grid points $\mathbf{p}_i$.
++    *   Uniformly sample $l$ values for $\theta, \phi$ to form direction grid points $\mathbf{d}_j$.
++    *   For each $\mathbf{p}_i$, compute $\mathcal{F}_{\text{pos}}(\mathbf{p}_i)$ to obtain $\sigma_i$ and vectors $\mathbf{u}_i, \mathbf{v}_i, \mathbf{w}_i$. Store in Position Cache.
++    *   For each $\mathbf{d}_j$, compute $\mathcal{F}_{\text{dir}}(\mathbf{d}_j)$ to obtain vector $\boldsymbol{\beta}_j$. Store in Direction Cache.
++    *   *Note:* The caches are stored sparsely to reduce memory footprint from dense $O(k^3 l^2)$ to $O(k^3(1+3D) + l^2 D)$ [S6, unofficial].
+ 
+-### Inference Steps
+-1.  **Ray Generation:** For each pixel, generate a ray $\mathbf{r}$ defined by origin $\mathbf{o}$ and direction $\mathbf{d}$ [G].
+-2.  **Empty Space Skipping:** Intersect $\mathbf{r}$ with the collision mesh derived from the density volume via Marching Cubes [S6, unofficial]. Start integration only after the first hit [S6, unofficial].
+-3.  **Sampling:** Uniformly sample $N$ points $\mathbf{p}_i$ along the ray within the mesh bounds [S6, unofficial].
+-4.  **Cache Lookup:** For each $\mathbf{p}_i$, lookup $\sigma_i$ and $(\mathbf{u}_i, \mathbf{v}_i, \mathbf{w}_i)$ from the Position Cache using nearest-neighbor interpolation [S6, unofficial]. For the ray direction $\mathbf{d}$, lookup $\boldsymbol{\beta}$ from the Direction Cache using trilinear sampling on the $\theta, \phi$ grid [S6, unofficial].
+-5.  **Color Computation:** Compute color $\mathbf{c}_i$ for each sample point:
+-    $$
+-    \mathbf{c}_i = \boldsymbol{\beta}^T \cdot (\mathbf{u}_i, \mathbf{v}_i, \mathbf{w}_i) = \sum_{j=1}^D \beta_j (u_{i,j}, v_{i,j}, w_{i,j})
+-    $$
+-    where $D$ is the number of components (typically 8 for Synthetic 360, 6 for LLFF) [S6, unofficial].
+-6.  **Volume Rendering:** Integrate color and density along the ray using the standard NeRF volume rendering equation [G]:
+-    $$
+-    \hat{C}(\mathbf{r}) = \sum_{i=1}^N T_i (1 - \exp(-\sigma_i \delta_i)) \mathbf{c}_i
+-    $$
+-    where $T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right)$ and $\delta_i$ is the distance between samples [G].
+-7.  **Termination:** Terminate ray integration once transmittance $T_i$ drops below a threshold (saturation) [S6, unofficial].
++2.  **Ray Tracing and Rendering (Inference):**
++    *   For each pixel, generate ray $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$.
++    *   **Empty Space Skipping:** Compute a collision mesh from the density volume (using Marching Cubes on $\sigma$) [S6, unofficial]. Use hardware-accelerated ray tracing to find the first intersection with the mesh. Start integration only after this hit [S6, unofficial].
++    *   **Ray Marching:** Sample points $\mathbf{x}_m$ along the ray within the mesh bounds.
++    *   **Lookup:**
++        *   For each $\mathbf{x}_m$, lookup $\sigma_m$ and $(\mathbf{u}_m, \mathbf{v}_m, \mathbf{w}_m)$ from the Position Cache using **nearest-neighbor interpolation** [S6, unofficial].
++        *   Compute the viewing direction $\mathbf{d}$ for the ray. Lookup $\boldsymbol{\beta}_m$ from the Direction Cache using **trilinear interpolation** on the $(\theta, \phi)$ coordinates of $\mathbf{d}$ [S6, unofficial].
++    *   **Color Computation:** Compute the color $\mathbf{c}_m$ at $\mathbf{x}_m$ as the inner product:
++        $$
++        \mathbf{c}_m = \boldsymbol{\beta}_m^T \cdot (\mathbf{u}_m, \mathbf{v}_m, \mathbf{w}_m) = \sum_{i=1}^D \beta_{m,i} (u_{m,i}, v_{m,i}, w_{m,i})
++        $$
++    *   **Integration:** Integrate color and density along the ray using the standard volume rendering equation:
++        $$
++        \hat{C}(\mathbf{r}) = \sum_{m=1}^M T_m (1 - \exp(-\sigma_m \delta_m)) \mathbf{c}_m
++        $$
++        where $T_m = \exp(-\sum_{j=1}^{m-1} \sigma_j \delta_j)$ is the accumulated transmittance and $\delta_m$ is the distance between samples [S6, unofficial].
++    *   **Termination:** Terminate ray integration once transmittance $T_m$ drops below a threshold (saturation) [S1].
+ 
+-### Pseudocode
++**Pseudocode:**
+ 
+ ```python
+ import math
+ 
+-def ray_aabb_intersect(origin, direction, bounds):
+-    """Returns (t_min, t_max) for ray-AABB intersection. bounds = [min_x, max_x, min_y, max_y, min_z, max_z]."""
+-    t_min = -math.inf
+-    t_max = math.inf
+-    for i in range(3):
+-        if direction[i] == 0:
+-            if origin[i] < bounds[2*i] or origin[i] > bounds[2*i+1]:
+-                return None, None
+-        else:
+-            t1 = (bounds[2*i] - origin[i]) / direction[i]
+-            t2 = (bounds[2*i+1] - origin[i]) / direction[i]
+-            t_min = max(t_min, min(t1, t2))
+-            t_max = min(t_max, max(t1, t2))
+-    if t_max < 0 or t_min > t_max:
+-        return None, None
+-    return t_min, t_max
+-
+-def nearest_neighbor_lookup(grid, point):
+-    """Simplified nearest-neighbor lookup returning (sigma, u, v, w)."""
+-    idx = [int(round(p)) for p in point]
+-    return grid[idx]
+-
+-def trilinear_lookup(grid, theta, phi):
+-    """Simplified trilinear lookup returning beta vector."""
+-    idx_t = int(theta / math.pi * (grid.shape[0] - 1))
+-    idx_p = int(phi / (2 * math.pi) * (grid.shape[1] - 1))
+-    return grid[idx_t, idx_p]
+-
+-def fast_nerf_infer(ray_origin, ray_direction, pos_cache, dir_cache, D, bounds, step_size):
++def fast_nerf_render(ray_origin, ray_direction, pos_cache, dir_cache, k, l, D):
+     """
+-    Renders a single pixel using FastNeRF caches.
++    Renders a single ray using FastNeRF caches.
+     
+     Args:
+-        ray_origin: (3,) array, camera origin.
+-        ray_direction: (3,) array, normalized ray direction.
+-        pos_cache: Sparse 3D grid storing {sigma, u, v, w}.
++        ray_origin: (3,) float array, camera origin.
++        ray_direction: (3,) float array, normalized ray direction.
++        pos_cache: Sparse 3D grid storing {sigma, u, v, w}. 
++                   Access via nearest neighbor interpolation.
+         dir_cache: Sparse 2D grid storing beta.
+-        D: Number of components (e.g., 8).
+-        bounds: [min_x, max_x, min_y, max_y, min_z, max_z] of the scene bounding box.
+-        step_size: Distance between samples (delta).
++                   Access via trilinear interpolation on spherical coords.
++        k: Resolution of position cache (k^3).
++        l: Resolution of direction cache (l^2).
++        D: Number of radiance components.
+         
+     Returns:
+-        color: (3,) array, RGB color.
++        color: (3,) float array, final pixel color.
+     """
+-    # 1. Empty Space Skipping: Intersect ray with collision mesh (approximated here by AABB) [S6, unofficial]
+-    t_near, t_far = ray_aabb_intersect(ray_origin, ray_direction, bounds)
+-    if t_near is None:
+-        return (0.0, 0.0, 0.0)
+     
+-    t_start = max(0.0, t_near)
+-    t_end = t_far
+-    num_samples = int(round((t_end - t_start) / step_size))
+-    if num_samples <= 0:
+-        return (0.0, 0.0, 0.0)
++    # 1. Empty Space Skipping (Hardware Accelerated)
++    # Compute intersection of ray with collision mesh derived from pos_cache density.
++    # This returns the start parameter t_start.
++    # If no intersection, return background color.
++    t_start = hardware_ray_trace_mesh(ray_origin, ray_direction)
++    if t_start is None:
++        return BACKGROUND_COLOR
++
++    # 2. Ray Marching
++    # Sample points along the ray from t_start until transmittance is saturated.
++    # In practice, this involves iterating through voxels or fixed steps.
++    # For implementation clarity, we assume a list of sample points x_m and distances delta_m.
++    samples = generate_ray_samples(ray_origin, ray_direction, t_start, max_samples=1000)
++    
++    accumulated_transmittance = 1.0
++    final_color = [0.0, 0.0, 0.0]
++    
++    for sample in samples:
++        x_m = sample.position
++        delta_m = sample.distance
+         
+-    # Pre-fetch direction weights
+-    theta = math.acos(max(-1.0, min(1.0, ray_direction[2])))
+-    phi = math.atan2(ray_direction[1], ray_direction[0])
+-    beta = trilinear_lookup(dir_cache, theta, phi)
+-    
+-    total_color = (0.0, 0.0, 0.0)
+-    transmittance = 1.0
+-    
+-    for i in range(num_samples):
+-        t = t_start + (i + 0.5) * step_size
+-        p = ray_origin + ray_direction * t
++        # 3. Lookup Position Cache
++        # Nearest neighbor interpolation for position-dependent data
++        sigma_m, u_m, v_m, w_m = pos_cache.lookup_nearest(x_m)
+         
+-        # 2. Cache Lookup
+-        sigma, u, v, w = nearest_neighbor_lookup(pos_cache, p)
++        # 4. Lookup Direction Cache
++        # Convert ray direction to spherical coordinates (theta, phi)
++        theta = math.acos(max(-1.0, min(1.0, ray_direction[2])))
++        phi = math.atan2(ray_direction[1], ray_direction[0])
+         
+-        # 3. Color Computation
+-        r = sum(beta[j] * u[j] for j in range(D))
+-        g = sum(beta[j] * v[j] for j in range(D))
+-        b = sum(beta[j] * w[j] for j in range(D))
+-        c = (r, g, b)
++        # Trilinear interpolation for direction-dependent weights
++        beta_m = dir_cache.lookup_trilinear(theta, phi)
+         
+-        # 4. Volume Rendering Integration
+-        alpha = 1.0 - math.exp(-sigma * step_size)
+-        weight = transmittance * alpha
+-        total_color = (total_color[0] + weight * c[0], 
+-                       total_color[1] + weight * c[1], 
+-                       total_color[2] + weight * c[2])
+-        transmittance *= (1.0 - alpha)
++        # 5. Compute Color
++        # Dot product of beta and (u, v, w)
++        # c = sum(beta_i * (u_i, v_i, w_i)) for i in 1..D
++        color_m = [0.0, 0.0, 0.0]
++        for i in range(D):
++            color_m[0] += beta_m[i] * u_m[i]
++            color_m[1] += beta_m[i] * v_m[i]
++            color_m[2] += beta_m[i] * w_m[i]
++            
++        # 6. Volume Rendering Integration
++        # alpha = 1 - exp(-sigma * delta)
++        alpha = 1.0 - math.exp(-sigma_m * delta_m)
+         
+-        if transmittance < 1e-4:
++        # weight = T * alpha
++        weight = accumulated_transmittance * alpha
++        
++        # Add to final color
++        final_color[0] += weight * color_m[0]
++        final_color[1] += weight * color_m[1]
++        final_color[2] += weight * color_m[2]
++        
++        # Update transmittance
++        accumulated_transmittance *= (1.0 - alpha)
++        
++        # Early termination if transmittance is very low
++        if accumulated_transmittance < 1e-4:
+             break
+             
+-    return total_color
++    return final_color
+ ```
+-
+-### Parameters
+-*   **$D$ (Components):** Dimensionality of the deep radiance map and direction weights. Typical values: 8 for NeRF Synthetic 360 scenes, 6 for LLFF scenes [S6, unofficial].
+-*   **$k$ (Position Grid Size):** Number of uniform samples for each worldspace coordinate ($x, y, z$) in the position cache bounding box. Typical values: 512, 768, 1024 [S6, unofficial].
+-*   **$l$ (Direction Grid Size):** Number of uniform samples for each ray direction coordinate ($\theta, \phi$). Typical values: 256 [S6, unofficial].
+-*   **Grid Resolution:** Number of divisions of the longest side of the bounding volume. Typical values: $256^3, 384^3, 512^3, 768^3, 1024^3$ [S6, unofficial].
+-*   **Memory Limits:** Discretizing the full 5D space with 512 bins per dimension would require ~176 TB, which is infeasible. FastNeRF reduces this to ~54 GB (dense) or ~3 GB (sparse) [S6, unofficial][S5].
+-*   **Memory Complexity:** Caching standard NeRF is $O(k^3 l^2)$. FastNeRF reduces this to $O(k^3 (1 + 3D) + l^2 D)$ [S6, unofficial].
+-
+-### Edge Cases and Pitfalls
+-*   **Aliasing:** Caching the model to a grid after training can introduce aliasing artifacts, leading to a decrease in metrics as a function of grid resolution [S6, unofficial].
+-*   **Mesh Complexity:** For density volumes larger than $512^3$, the collision mesh must be downsampled by a factor of two to reduce complexity [S6, unofficial].
+-*   **Uncached Performance:** Without caching, FastNeRF is slower than standard NeRF due to larger MLPs (384 hidden units vs 256), though it performs identically to NeRF when using 256 hidden units [S6, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [FastNeRF Cache Size Estimation](11428-fastnerf-cache-size-estimation.md)
+-Provides analytical formulas to calculate the memory footprint of the position-dependent and direction-dependent caches, solving the problem of determining if a configuration fits in hardware memory.
++Provides analytical formulas to calculate the memory footprint of the position-dependent and direction-dependent caches, addressing the impracticality of standard NeRF caches which can exceed 60TB.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Inference is $O(N)$ where $N$ is the number of samples per ray, dominated by cache lookups and dot products, avoiding MLP evaluations [S6, unofficial].
+-*   **Memory Complexity:** Caching standard NeRF is $O(k^3 l^2)$. FastNeRF reduces this to $O(k^3 (1 + 3D) + l^2 D)$ [S6, unofficial]. For $k=l=1024, D=8$, dense cache size is ~54 GB, compared to ~5600 TB for standard NeRF [S6, unofficial]. Sparse cache size is ~3 GB [S5].
+-*   **Performance:** Renders high-fidelity photorealistic images at 200Hz on high-end consumer GPUs [S6, unofficial]. It is on average more than 3000x faster than NeRF [S6, unofficial]. On Nvidia Tesla V100, it renders 300x300 pixel images of a face at 30 fps in telepresence scenarios, ~50x faster than NeRF [S6, unofficial].
+-*   **Strengths:** Extremely fast inference; compatible with hardware-accelerated ray tracing; maintains visual quality comparable to NeRF [S6, unofficial].
+-*   **Limitations:** High memory usage for caches (several GBs); aliasing artifacts at lower resolutions; slower than NeRF when not cached [S6, unofficial].
+-*   **When to use:** Scenarios requiring interactive rates on consumer hardware, such as mobile devices, mixed reality, and telepresence [S6, unofficial].
+-*   **When not to use:** Memory-constrained embedded systems without large caches; scenarios where training speed is the primary bottleneck (FastNeRF does not address training speed) [S6, unofficial].
++*   **Time Complexity:** Rendering is memory-bound rather than compute-bound. The cost is dominated by cache lookups and the dot product, avoiding MLP evaluations [S6, unofficial].
++*   **Memory Complexity:** Standard NeRF caching requires $O(k^3 l^2)$ memory. FastNeRF reduces this to $O(k^3(1 + 3D) + l^2 D)$ [S6, unofficial]. For $k=l=1024$ and $D=8$, dense cache size is ~54 GB, compared to ~5600 TB for standard NeRF [S6, unofficial]. Sparse caching can reduce this to ~3 GB [S5].
++*   **Performance:** Renders at 200Hz on high-end consumer GPUs (e.g., NVIDIA RTX 3090), which is ~3000x faster than original NeRF [S6, unofficial]. On NVIDIA Tesla V100, it renders 300x300 images at 30 fps, ~50x faster than NeRF [S6, unofficial].
++*   **Strengths:** Enables real-time interactive rates on consumer hardware; maintains high visual quality comparable to NeRF [S6, unofficial].
++*   **Limitations:** Requires significant GPU memory for the cache (several GBs); aliasing artifacts can appear due to grid discretization after training; uncached performance is slower than cached due to larger MLPs [S6, unofficial]. For density volumes larger than $512^3$, mesh complexity must be reduced by downsampling [S6, unofficial].
+ 
+ ## Background
+-FastNeRF was proposed by Garbin et al. in March 2021 [S1]. It was motivated by the need for real-time neural rendering on mobile and mixed reality devices [S6, unofficial]. The method draws inspiration from real-time computer graphics techniques for approximating the rendering equation, such as spherical harmonics, by factorizing the 5D radiance field into position and direction components [S6, unofficial]. It is a key development in the evolution of NeRF acceleration, preceding methods like KiloNeRF and PlenOctrees [S1].
++FastNeRF was introduced by Garbin et al. in March 2021 [S1]. It was motivated by the need for real-time neural rendering on mobile and mixed reality devices [S6, unofficial]. The method draws inspiration from real-time computer graphics techniques for approximating the rendering equation using spherical harmonics, applying a similar factorization to the NeRF MLP [S6, unofficial]. It is a key development in the evolution of voxel-based and cached NeRF representations, enabling the transition from offline training to interactive inference [S6, unofficial].
+ 
+ ## Sources

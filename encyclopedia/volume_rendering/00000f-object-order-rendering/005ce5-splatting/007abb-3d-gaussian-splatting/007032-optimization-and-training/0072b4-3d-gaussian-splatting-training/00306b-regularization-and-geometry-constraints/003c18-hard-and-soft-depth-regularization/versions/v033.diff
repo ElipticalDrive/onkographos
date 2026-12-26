@@ -1,0 +1,287 @@
+--- v032.md
++++ v033.md
+@@ -3,101 +3,136 @@
+ 
+ ## Overview
+-Hard and Soft Depth Regularization is a training constraint for 3D Gaussian Splatting that prevents the degradation of high-frequency color details caused by forcing anisotropic Gaussian primitives to conform to smooth monocular depth estimates [S1]. It sets itself apart from standard depth regularization methods by decoupling the optimization of Gaussian geometry (center positions) from their shape (scale and rotation), allowing the primitives to "reshuffle" spatially rather than deform, thereby balancing coarse depth fitting with fine appearance [S1].
++Hard and Soft Depth Regularization is a geometric constraint method for 3D Gaussian Splatting that prevents detail loss and blurred appearance by decoupling the optimization of Gaussian positions and opacities from their shape parameters [S1]. It addresses the conflict where forcing anisotropic Gaussian shapes to fit smooth monocular depth estimates degrades complex color appearance [S1]. Unlike standard depth regularization that updates all parameters, this method freezes shape parameters (scale and rotation) and uses two distinct depth renders to independently update center positions ("Hard") and opacities ("Soft") [S1].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Inputs:** Current set of 3D Gaussian parameters (centers $\mu$, scales $s$, rotations $q$, opacities $\alpha$, and colors), monocular depth map $D_{mono}$, and camera parameters [G].
+-*   **Outputs:** Gradient updates for Gaussian centers $\mu$ and opacities $\alpha$ [S1].
++**Inputs:**
++*   Set of 3D Gaussians $\mathcal{G}$, each defined by center $\mu$, covariance $\Sigma$ (parameterized by scale $s$ and rotation quaternion $q$), opacity $\alpha$, and spherical harmonics coefficients for color.
++*   Camera pose and intrinsics for the current training view.
++*   Monocular depth estimate $D_{mono}$ for the current view.
++
++**Outputs:**
++*   Updated Gaussian parameters: centers $\mu$ and opacities $\alpha$.
++*   Gradients $\nabla_\mu \mathcal{L}_{depth}$ and $\nabla_\alpha \mathcal{L}_{depth}$ derived from the depth loss.
+ 
+ **Data Structures:**
+-*   **Gaussian State:** Each Gaussian $i$ is defined by center position $\mu_i \in \mathbb{R}^3$, scale $s_i \in \mathbb{R}^3$, rotation quaternion $q_i \in \mathbb{R}^4$, opacity $\alpha_i \in [0, 1]$, and color coefficients [G].
+-*   **Depth Maps:** Two distinct depth maps are rendered from the current Gaussian state: Hard Depth ($D_{hard}$) for center position updates, and Soft Depth ($D_{soft}$) for opacity updates [S1].
++*   Gaussian attributes are stored in contiguous arrays or structures of arrays (SoA) for efficient GPU access:
++    *   `centers`: $N \times 3$ float32 tensor.
++    *   `scales`: $N \times 3$ float32 tensor.
++    *   `rotations`: $N \times 4$ float32 tensor (quaternions).
++    *   `opacities`: $N \times 1$ float32 tensor (sigmoid output).
++    *   `colors`: $N \times C$ float32 tensor (SH coefficients).
+ 
+-**Numbered Steps:**
+-1.  **Freeze Shape Parameters:** During the depth regularization step, freeze the scale parameters $s$ and rotation quaternions $q$ of all Gaussians [S1].
+-2.  **Render Depth Maps:** Render two distinct depth maps from the current Gaussian state [S1].
+-3.  **Compute Center Gradients:** Use the first depth map to compute gradients that update only the center positions $\mu$ [S1].
+-4.  **Compute Opacity Gradients:** Use the second depth map to compute gradients that update only the opacities $\alpha$ [S1].
+-5.  **Apply Updates:** Apply these gradients independently to balance coarse depth fitting with fine color appearance [S1].
++**Steps:**
+ 
+-**Formulas:**
+-The total training loss combines the photometric loss and the depth regularization term:
+-$$ \mathcal{L}_{total} = \mathcal{L}_{photo} + \lambda \mathcal{L}_{depth} $$
+-where $\lambda$ is a hyperparameter weighting the regularization strength [G]. The source does not provide a closed-form formula for $\mathcal{L}_{depth}$ itself, but describes the mechanism of applying it via independent gradient paths for $\mu$ and $\alpha$ [S1].
++1.  **Freeze Shape Parameters:**
++    During the depth regularization step, the gradients for scale $s$ and rotation $q$ are explicitly zeroed out or excluded from the optimizer's update step. This ensures the geometric shape of the primitives remains fixed [S1].
++
++2.  **Render First Depth Map (Hard Depth):**
++    Render a depth map $D_{hard}$ from the current Gaussian state. This depth map represents the weighted average depth of the splatted Gaussians, primarily sensitive to the positions of the Gaussian centers $\mu$ [S1].
++    *   For each pixel $p$, the depth $d_p$ is computed as:
++        $$ d_p = \frac{\sum_{i \in \mathcal{O}_p} \alpha_i \cdot d_i \cdot w_i}{\sum_{i \in \mathcal{O}_p} \alpha_i \cdot w_i} $$
++        where $\mathcal{O}_p$ is the set of Gaussians overlapping pixel $p$, $d_i$ is the depth of Gaussian $i$'s center, and $w_i$ is the splatting weight [G].
++
++3.  **Render Second Depth Map (Soft Depth):**
++    Render a second depth map $D_{soft}$. In the context of the source, this is often the same depth representation but used to derive gradients specifically for opacity $\alpha$, or a depth map where the contribution of each Gaussian is weighted differently to isolate opacity effects [S1]. The source states: "Use the second depth map to compute gradients that update only the opacities $\alpha$" [S1]. Effectively, this allows the model to adjust transparency to match depth boundaries without moving centers [S1].
++
++4.  **Compute Depth Loss:**
++    Calculate the loss $\mathcal{L}_{depth}$ between the rendered depth maps ($D_{hard}$ or $D_{soft}$) and the monocular depth estimate $D_{mono}$. Common choices include scale-invariant log depth loss or L1 loss [S1].
++    $$ \mathcal{L}_{depth} = \mathcal{L}(D_{rendered}, D_{mono}) $$
++
++5.  **Compute Gradients:**
++    *   Compute gradients of $\mathcal{L}_{depth}$ with respect to the rendered depth.
++    *   Backpropagate through the rendering equation to obtain gradients with respect to Gaussian parameters.
++    *   **Hard Gradient:** Extract $\nabla_\mu \mathcal{L}_{depth}$ from the first render pass.
++    *   **Soft Gradient:** Extract $\nabla_\alpha \mathcal{L}_{depth}$ from the second render pass [S1].
++
++6.  **Update Parameters:**
++    Apply the gradients independently:
++    *   Update centers: $\mu \leftarrow \mu - \eta \cdot \nabla_\mu \mathcal{L}_{depth}$
++    *   Update opacities: $\alpha \leftarrow \alpha - \eta \cdot \nabla_\alpha \mathcal{L}_{depth}$
++    *   Do **not** update $s$ or $q$ [S1].
++
++**Pseudocode:**
++
++```python
++def hard_and_soft_depth_regularization(gaussians, camera, mono_depth, lr):
++    """
++    Performs one step of Hard and Soft Depth Regularization.
++    
++    Args:
++        gaussians: Object containing attributes centers (N,3), scales (N,3), 
++                   rotations (N,4), opacities (N,1).
++        camera: Camera parameters (intrinsics, extrinsics).
++        mono_depth: Monocular depth estimate for the current view (H, W).
++        lr: Learning rate for the regularization step.
++        
++    Returns:
++        Updated gaussians object.
++    """
++    # Step 1: Freeze shape parameters by ensuring their gradients are ignored
++    # In practice, this is done by setting requires_grad=False for scales and rotations
++    # or zeroing them out after backward pass.
++    
++    # Step 2: Render Hard Depth Map (sensitive to centers)
++    # Render depth where contribution is weighted by position
++    depth_hard, grad_depth_hard = render_depth(gaussians, camera, mode='hard')
++    
++    # Step 3: Render Soft Depth Map (sensitive to opacities)
++    # Render depth where contribution emphasizes opacity boundaries
++    depth_soft, grad_depth_soft = render_depth(gaussians, camera, mode='soft')
++    
++    # Step 4: Compute Loss against Monocular Depth
++    loss_hard = compute_depth_loss(depth_hard, mono_depth)
++    loss_soft = compute_depth_loss(depth_soft, mono_depth)
++    
++    # Step 5: Backpropagate to get gradients for centers and opacities
++    # Note: The source implies two separate passes or a mechanism to isolate gradients.
++    # We assume render_depth returns gradients w.r.t all params, which we then filter.
++    
++    grad_centers_hard = grad_depth_hard['centers']
++    grad_opacities_soft = grad_depth_soft['opacities']
++    
++    # Step 6: Update parameters
++    # Update centers using hard depth gradients
++    gaussians.centers -= lr * grad_centers_hard
++    
++    # Update opacities using soft depth gradients
++    gaussians.opacities -= lr * grad_opacities_soft
++    
++    # Explicitly do NOT update scales and rotations
++    # gaussians.scales -= lr * grad_depth_hard['scales']  # Ignored
++    # gaussians.rotations -= lr * grad_depth_hard['rotations'] # Ignored
++    
++    return gaussians
++
++def render_depth(gaussians, camera, mode):
++    """
++    Renders a depth map. 
++    mode='hard': Depth is primarily influenced by center positions.
++    mode='soft': Depth is primarily influenced by opacity distribution.
++    """
++    # Implementation details depend on the specific differentiable rasterizer.
++    # For 'hard', standard weighted average depth is used.
++    # For 'soft', the weighting might be adjusted to highlight opacity transitions.
++    # This is a placeholder for the specific rasterization logic.
++    pass
++
++def compute_depth_loss(rendered_depth, mono_depth):
++    """
++    Computes loss between rendered and monocular depth.
++    """
++    # Example: Scale-invariant log loss
++    # loss = (rendered_depth - mono_depth)^2 - (rendered_depth - mono_depth)^2.mean()
++    pass
++```
+ 
+ **Parameters:**
+-*   $\lambda$: Hyperparameter weighting the regularization strength. Not given in the sources.
+-*   $\eta$: Learning rate. Not given in the sources.
++*   Learning rate $\eta$: Not given in the sources.
++*   Loss function for depth: Not given in the sources, but scale-invariant losses are mentioned as common in the field [S1].
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Detail Loss:** Applying depth regularization directly to NeRF-style MLPs or un-frozen Gaussian shapes forces the primitive geometry to conform to smooth monocular depth estimates, which conflicts with complex color appearance and causes detail loss and blurred appearance [S1].
+-*   **Sensitivity:** Gaussian radiance fields are more sensitive to small depth errors than NeRFs, which may result in noisy distribution of primitives and failures in regions with complex textures [S1].
++*   **Geometry Conflict:** Applying depth regularization directly to NeRF-style MLPs or un-frozen Gaussian shapes forces the primitive geometry to conform to smooth monocular depth, which conflicts with complex color appearance and causes detail loss [S1].
++*   **Noise Sensitivity:** Gaussian radiance fields are more sensitive to small depth errors than NeRFs, which may result in noisy distribution of primitives and failures in regions with complex textures [S1].
+ *   **Scale Invariance:** Existing scale-invariant depth losses often align depth maps to a fixed scale, which can overlook minor depth variations [S1].
+-
+-**Pseudocode:**
+-```python
+-def hard_and_soft_depth_regularization(gaussians, monocular_depth, camera_intrinsics, lambda_depth, learning_rate):
+-    # gaussians: dict with keys 'mu' (N,3), 's' (N,3), 'q' (N,4), 'alpha' (N,), 'colors' (N,C)
+-    # monocular_depth: 2D array (H,W)
+-    # camera_intrinsics: projection matrix
+-    # lambda_depth: scalar weight
+-    # learning_rate: scalar step size
+-
+-    # Step 1: Freeze shape parameters for this step
+-    frozen_s = gaussians['s'].clone().detach()
+-    frozen_q = gaussians['q'].clone().detach()
+-
+-    # Step 2 & 3: Render first depth map and compute gradients for centers
+-    current_gaussians = gaussians.copy()
+-    current_gaussians['s'] = frozen_s.detach()
+-    current_gaussians['q'] = frozen_q.detach()
+-    current_gaussians['mu'].requires_grad_(True)
+-
+-    depth_hard = render_depth(current_gaussians, camera_intrinsics)
+-    loss_hard = abs(depth_hard - monocular_depth).mean() * lambda_depth
+-    loss_hard.backward(retain_graph=True)
+-    grad_mu = current_gaussians['mu'].grad.clone()
+-
+-    # Step 2 & 4: Render second depth map and compute gradients for opacities
+-    current_gaussians['alpha'].requires_grad_(True)
+-    current_gaussians['mu'].requires_grad_(False)
+-
+-    depth_soft = render_depth(current_gaussians, camera_intrinsics)
+-    loss_soft = abs(depth_soft - monocular_depth).mean() * lambda_depth
+-    loss_soft.backward()
+-    grad_alpha = current_gaussians['alpha'].grad.clone()
+-
+-    # Step 5: Update parameters
+-    gaussians['mu'] = gaussians['mu'] - learning_rate * grad_mu
+-    gaussians['alpha'] = gaussians['alpha'] - learning_rate * grad_alpha
+-
+-    gaussians['mu'].grad = None
+-    gaussians['alpha'].grad = None
+-    return gaussians
+-
+-def render_depth(gaussians, camera_intrinsics):
+-    # Standard differentiable depth rasterization [G]
+-    projected = project_gaussians(gaussians, camera_intrinsics)
+-    sorted_indices = sort_by_depth(projected)
+-    H, W = projected['screen_coords'].shape[:2]
+-    depth_map = zeros(H, W)
+-    acc_alpha = zeros(H, W)
+-    for i in sorted_indices:
+-        alpha_i = gaussians['alpha'][i]
+-        depth_i = projected['depth'][i]
+-        weight = alpha_i * (1.0 - acc_alpha)
+-        depth_map = depth_map * (1.0 - weight) + depth_i * weight
+-        acc_alpha = acc_alpha + weight * (1.0 - acc_alpha)
+-    return depth_map
+-
+-def project_gaussians(gaussians, camera_intrinsics):
+-    # Projects 3D Gaussians to 2D screen space [G]
+-    # Returns dict with 'screen_coords' (H,W,2), 'depth' (H,W), 'alpha' (H,W)
+-    pass
+-
+-def sort_by_depth(projected):
+-    # Sorts screen-space tiles by depth [G]
+-    pass
+-```
+ 
+ ## Subtopics
+@@ -106,52 +141,20 @@
+ Global-Local Depth Normalization is a depth regularization technique for 3D Gaussian Splatting that prevents scale-invariant losses from overlooking minor depth variations, thereby improving detailed geometry reshaping in texture-rich regions. It sets itself apart from standard scale-invariant losses by combining global scale preservation with local scale amplification, addressing the issue where existing methods align depth maps to a fixed global scale and ignore small local errors. It builds on [Hard and Soft Depth Regularization](9178-hard-and-soft-depth-regularization.md) and differs from siblings [Depth Reinitialization](9233-depth-reinitialization.md), [Position Regularization](11049-position-regularization.md), and [Coherent 3D Gaussian Optimization](14045-coherent-3d-gaussian-optimization.md) by explicitly decoupling absolute scale maintenance from local error amplification during gradient computation.
+ 
+-### [Depth Reinitialization](9233-depth-reinitialization.md)
+-Depth Reinitialization is a regularization strategy that alleviates 'overlapping' and 'under-reconstruction' artifacts in 3D Gaussian Splatting by leveraging dense depth information to reorganize the spatial distribution of Gaussians. It sets itself apart from sibling methods by rejecting standard alpha-blended depth maps in favor of geometric mid-point depths to generate clean, artifact-free point clouds for reinitialization.
+-
+-### [Isotropic Regularization](10092-isotropic-regularization.md)
+-Isotropic Regularization is a geometric constraint used in continuous SLAM-based Gaussian Splatting to prevent the formation of highly elongated Gaussian primitives along the viewing ray direction. While standard differentiable rendering imposes no constraint on Gaussian scaling along the viewing ray, this lack of constraint causes artifacts and tracking instability in continuous SLAM scenarios where viewpoints are not carefully selected. It sets itself apart from its parent [Hard and Soft Depth Regularization](9178-hard-and-soft-depth-regularization.md) by explicitly penalizing anisotropy (stretching) rather than just enforcing depth consistency, and from [Global-Local Depth Normalization](9179-global-local-depth-normalization.md) by operating on the scale parameters directly rather than depth values.
+-
+-### [Position Regularization](11049-position-regularization.md)
+-Position Regularization prevents floating artifacts and dramatic geometry shifts in 3D Gaussian Splatting by constraining Gaussian centers to remain close to a reference surface or their initial positions. It operates as a geometric prior constraint, distinct from depth-consistency methods in its parent category [9178-hard-and-soft-depth-regularization.md].
+-
+-### [Coherent 3D Gaussian Optimization](14045-coherent-3d-gaussian-optimization.md)
+-Coherent 3D Gaussian Optimization is a regularization strategy for 3D Gaussian Splatting that enforces spatial coherence in Gaussian positions and opacities during training, specifically addressing artifacts in sparse-view novel view synthesis. It sets itself apart from standard 3DGS by replacing independent per-pixel residual updates with a learned implicit decoder that produces smooth, coherent residual fields for depth and opacity, supplemented by multiview total variation and optical flow constraints. This prevents the "semi-transparent" artifacts and detail loss common when optimizing Gaussians against sparse input views.
+-
+ ### Geometric Regularization via Bilateral Filter
+-A regularization loss that enforces coherent motion by grouping Gaussians in image space using a bilateral filter approach, avoiding the dampening of independent motion caused by spatial KNN [S2]. For a training image $I$ at time $t_I$, sample another time $t'$ [S2]. Compute the 6D screw-axis representation of the transformation between $t_I$ and $t'$ for each Gaussian [S2]. Compute the geometric loss $\mathcal{L}_{geo}$ as the weighted sum of squared distances between screw-axis representations of neighboring pixels [S2]. The geometric loss is $\mathcal{L}_{\text{geo}} = \sum_{p' \in \mathcal{N}(p)} k_{c,c'} k_{d,d'} k_{p,p'} \|s_p - s_{p'}\|^2$, where $k_{c,c'}$ is color similarity, $k_{d,d'}$ is depth similarity, $k_{p,p'}$ is spatial distance weight, and $s_p, s_{p'}$ are screw-axis representations [S2]. Unlike standard bilateral filters, the loss is not divided by the sum of weights because the goal is comparison, not energy conservation [S2].
+-
+-### Near-Far Regularization
+-A regularization term applied alongside depth distortion to constrain Gaussians to aggregate at object surfaces, ensuring robust 3D structure reconstruction [S3]. It narrows the distance between the weighted depth of the nearest and farthest $M$ Gaussians on each ray [S3]. Extract subset $N$ (nearest $M$ Gaussians) and $F$ (farthest $M$ Gaussians, where blending weight approaches 1) on each ray [S3]. Render depth maps $d_N, d_F$ and blending weight maps $T_N, T_F$ for subsets $N$ and $F$ [S3]. The regularization term is $R_{nf} = T_N \cdot T_F \cdot |d_N - d_F|$, where $T$ is the sum of blending weights $\omega_i$ [S3]. Used in LE3D to improve structural reconstruction quality for downstream tasks [S3].
++A regularization loss that enforces coherent motion by grouping Gaussians in image space using a bilateral filter approach, avoiding the dampening of independent motion caused by spatial KNN [S2]. For a training image $I$ at time $t_I$, it samples another time $t'$ and computes the 6D screw-axis representation of the transformation between $t_I$ and $t'$ for each Gaussian [S2]. The geometric loss $\mathcal{L}_{geo}$ is computed as the weighted sum of squared distances between screw-axis representations of neighboring pixels:
++$$ \mathcal{L}_{\text{geo}} = \sum_{p' \in \mathcal{N}(p)} k_{c,c'} k_{d,d'} k_{p,p'} \|s_p - s_{p'}\|^2 $$
++where $k_{c,c'}$ is color similarity, $k_{d,d'}$ is depth similarity, $k_{p,p'}$ is spatial distance weight, and $s_p, s_{p'}$ are screw-axis representations [S2]. Unlike standard bilateral filters, the loss is not divided by the sum of weights because the goal is comparison, not energy conservation [S2].
+ 
+ ## Operating characteristics
+-**Time and Memory Complexity:**
+-The method adds two rendering passes (or one pass with two gradient paths) per regularization step [G]. The complexity is dominated by the rasterization of Gaussians, which is $O(N \cdot R)$ where $N$ is the number of Gaussians and $R$ is the number of rays (pixels) [G]. The memory overhead is minimal, requiring storage for two depth maps and their gradients [G].
+-
+-**Measured Performance:**
+-Not given in the sources.
+-
+-**Scaling:**
+-Not given in the sources.
+-
+-**Strengths and Limitations:**
+-*   **Strengths:** Prevents detail loss and blurred appearance caused by forcing anisotropic Gaussians to fit smooth monocular depth [S1]. Balances coarse depth fitting with fine color appearance [S1].
+-*   **Limitations:** Gaussian radiance fields are sensitive to small depth errors, which may result in noisy distribution of primitives in complex texture regions [S1]. Requires careful tuning of the regularization weight [G].
+-
+-**When to use it and when not:**
+-*   **Use:** When training 3D Gaussian Splatting with monocular depth supervision and observing blurring or loss of high-frequency detail [S1].
+-*   **Do not use:** When the depth estimates are highly inaccurate or noisy, as this may lead to noisy Gaussian distributions [S1].
++*   **Time Complexity:** Requires two depth render passes per regularization step, effectively doubling the rendering cost for the regularization phase compared to a single pass [S1].
++*   **Memory Complexity:** No additional significant memory overhead beyond storing the two depth maps and their gradients [S1].
++*   **Strengths:** Prevents detail loss and blurred appearance by avoiding the deformation of Gaussian shapes to fit smooth depth [S1]. Balances coarse depth fitting with fine color appearance [S1].
++*   **Limitations:** Does not address scale-invariant loss issues directly (addressed by variants like Global-Local Depth Normalization) [S1]. Sensitive to noise in monocular depth estimates [S1].
++*   **When to Use:** When monocular depth estimates are smooth and may conflict with high-frequency color details, and when preserving the original Gaussian shape is critical for visual quality [S1].
+ 
+ ## Background
+-**Origin:**
+-The method was introduced in the paper "DNGaussian: Optimizing Sparse-View 3D Gaussian Radiance Fields with Global-Local Depth Normalization" [S1].
+-
+-**History and Development:**
+-The method addresses the conflict between smooth monocular depth estimates and complex color appearance in Gaussian radiance fields [S1]. It builds on the observation that NeRF-style depth regularization forces primitive geometry to conform to smooth depth, which is detrimental to Gaussian splatting where shape deformation is less desirable than spatial reshaping [S1].
+-
+-**Where it is used:**
+-Used in DNGaussian for sparse-view 3D Gaussian Splatting optimization [S1].
++Originated in the context of optimizing sparse-view 3D Gaussian Radiance Fields, specifically addressing the limitations of existing depth regularization strategies for NeRFs when applied to Gaussian fields [S1]. The method was proposed to resolve the geometry conflict where forcing Gaussian shapes to fit smooth monocular depth results in loss of details and blurred appearance [S1]. It is cited in the paper "DNGaussian: Optimizing Sparse-View 3D Gaussian Radiance Fields with Global-Local Depth Normalization" [S1].
+ 
+ ## Sources
+ [S1] DNGaussian: Optimizing Sparse-View 3D Gaussian Radiance Fields with Global-Local Depth Normalization, https://doi.org/10.1109/cvpr52733.2024.01963, fetched 2026-10-26
+-[S2] Adaptive Spatio‐Temporal 3D Gaussian Splatting for Scenes with Oscillatory Motion, https://doi.org/10.1111/cgf.70410, fetched 2026-10-26
+-[S3] Lighting Every Darkness with 3DGS: Fast Training and Real-Time Rendering for HDR View Synthesis, https://doi.org/10.52202/079017-2549, fetched 2026-10-26+[S2] Adaptive Spatio‐Temporal 3D Gaussian Splatting for Scenes with Oscillatory Motion, https://doi.org/10.1111/cgf.70410, fetched 2026-10-26

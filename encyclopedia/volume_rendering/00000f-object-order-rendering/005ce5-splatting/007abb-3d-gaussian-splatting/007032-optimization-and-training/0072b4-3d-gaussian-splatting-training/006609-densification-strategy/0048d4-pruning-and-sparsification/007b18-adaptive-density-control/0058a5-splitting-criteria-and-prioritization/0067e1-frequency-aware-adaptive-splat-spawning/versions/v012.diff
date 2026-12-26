@@ -1,0 +1,193 @@
+--- v011.md
++++ v012.md
+@@ -9,5 +9,5 @@
+ **Inputs and Outputs:**
+ - **Inputs:** Current set of 3D Gaussians $\mathcal{G}$ with attributes (means, scales, quaternions, colors, opacities), camera parameters (world-to-camera matrix $W2C$ with rotation $R$ and translation $t$, intrinsic matrix $K$ with focal lengths $f_x, f_y$ and principal points $c_x, c_y$), rendered image $I_{pred}$, rendered alpha map $\alpha_{pred}$, current training step $t$, total iterations $T$, target splat count $N_{target}$, and a set of existing cloud points [S1, unofficial].
+-- **Outputs:** Updated set of 3D Gaussians $\mathcal{G}'$ with new splats added [S1, unofficial].
++- **Outputs:** Updated set of 3D Gaussians $\mathcal{G}'$ with new splats added and existing Gaussians split [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -30,5 +30,5 @@
+     
+     b. **Alpha Gap:** Compute the alpha gap map $A_{gap}$ to identify holes (regions with low opacity):
+-       $$ A_{gap} = \max(0, 0.5 - \alpha_{pred}) $$
++       $$ A_{gap} = \max(0, 0.5 - \alpha_{pred}.squeeze(-1)) $$
+        where $\alpha_{pred}$ is squeezed to 2D [S1, unofficial].
+     
+@@ -92,5 +92,5 @@
+ 
+ def frequency_aware_spawn(
+-    splats,      # Dict of tensors: means, scales, quats, colors, opacities (N, D)
++    splats,      # Dict of tensors: means (N,3), scales (N,3), quats (N,4), colors (N,3), opacities (N,1)
+     w2c,         # (3, 4) world-to-camera matrix [R | t]
+     K,           # (3, 3) intrinsic matrix
+@@ -100,5 +100,6 @@
+     T,           # Total iterations
+     N_target,    # Target number of splats
+-    cloud_pts    # (M, 3) existing cloud points
++    cloud_pts,   # (M, 3) existing cloud points
++    max_spawn=5000 # Max splats to spawn per step
+ ):
+     R_cam = w2c[:3, :3]
+@@ -107,34 +108,80 @@
+     cx, cy = K[0, 2], K[1, 2]
+     H, W = I_pred.shape[:2]
++    N = splats['means'].shape[0]
+ 
+     # 1. Check conditions
+     if step <= 100 or step % 50 != 0 or step >= T * 85 // 100:
+         return splats
+-    if splats['means'].shape[0] >= N_target:
++    if N >= N_target:
+         return splats
+     if N_target <= 0:
+         N_target = 500000
+ 
+-    # 2. Compute Scores
+-    # Source does not specify frequency gap computation [S1, unofficial]
+-    F_gap = torch.zeros(H, W, device=I_pred.device) # Placeholder for high-pass filter
+-    A_gap = torch.relu(0.5 - alpha_pred.squeeze(-1))
+-    S_spawn = F_gap + 2.0 * A_gap
+-
++    # 2. Compute Spawn Scores (for splitting existing splats)
++    means_cam = splats['means'] @ R_cam.T + t_cam
++    z_cam = means_cam[:, 2]
++    valid_mask = z_cam > 0.1
++    u = ((means_cam[:, 0] / z_cam) * fx + cx).long()
++    v = ((means_cam[:, 1] / z_cam) * fy + cy).long()
++    in_bounds = (u >= 0) & (u < W) & (v >= 0) & (v < H)
++    valid_idx = torch.where(valid_mask & in_bounds)[0]
++
++    # Frequency gap (standard high-pass filter [G])
++    # Source does not specify exact computation [S1, unofficial]
++    I_gray = torch.mean(I_pred, dim=-1)
++    freq_gap = torch.abs(torch.diff(I_gray, dim=0)) + torch.abs(torch.diff(I_gray, dim=1))
++    freq_gap = freq_gap / (freq_gap.max() + 1e-6)
++
++    alpha_gap = torch.relu(0.5 - alpha_pred.squeeze(-1))
++
++    splat_scores = torch.zeros(N, device=I_pred.device)
++    splat_scores[valid_idx] = freq_gap[v[valid_idx], u[valid_idx]]
++    splat_scores[valid_idx] += 2.0 * alpha_gap[v[valid_idx], u[valid_idx]]
++
++    # 3. Split Top Splats
++    cur_n = splats['means'].shape[0]
++    n_split = min(cur_n // 10, N_target - cur_n, 5000)
++    if n_split > 0:
++        split_idx = torch.topk(splat_scores, n_split, largest=True)[1]
++        parent_means = splats['means'][split_idx]
++        parent_scales = splats['scales'][split_idx]
++        parent_quats = splats['quats'][split_idx]
++        parent_colors = splats['colors'][split_idx]
++        parent_opacities = splats['opacities'][split_idx]
++
++        R_splat = _quat_to_rotmat(parent_quats)
++        longest_ax = parent_scales.argmax(dim=-1)
++        ax_dir = R_splat[torch.arange(n_split), :, longest_ax]
++        offset_dist = torch.exp(parent_scales[torch.arange(n_split), longest_ax]) * 0.5
++        offset = ax_dir * offset_dist.unsqueeze(-1)
++
++        new_means = torch.cat([parent_means + offset, parent_means - offset], dim=0)
++        new_scales = torch.cat([parent_scales - 0.693, parent_scales - 0.693], dim=0)
++        new_quats = torch.cat([parent_quats, parent_quats], dim=0)
++        new_colors = torch.cat([parent_colors, parent_colors], dim=0)
++        new_opacities = torch.cat([parent_opacities, parent_opacities], dim=0)
++
++        # Replace parents with two children
++        keep_mask = torch.ones(N, dtype=torch.bool)
++        keep_mask[split_idx] = False
++        splats['means'] = torch.cat([splats['means'][keep_mask], new_means], dim=0)
++        splats['scales'] = torch.cat([splats['scales'][keep_mask], new_scales], dim=0)
++        splats['quats'] = torch.cat([splats['quats'][keep_mask], new_quats], dim=0)
++        splats['colors'] = torch.cat([splats['colors'][keep_mask], new_colors], dim=0)
++        splats['opacities'] = torch.cat([splats['opacities'][keep_mask], new_opacities], dim=0)
++
++    # 4. Spawn New Splats from Cloud Points
++    S_spawn = freq_gap.unsqueeze(0).expand(H, W) + 2.0 * alpha_gap
+     S_flat = S_spawn.view(-1)
+     if S_flat.sum().item() < 1e-6:
+         return splats
+ 
+-    # 3. Determine N_spawn
+-    n_spawn = min(n_spawn, (S_flat > 0).sum().item(), len(cloud_pts))
+-    
++    n_spawn = min(max_spawn, (S_flat > 0).sum().item(), len(cloud_pts))
+     if n_spawn == 0:
+         return splats
+ 
+-    # 4. Sample Pixels
+     probs = S_flat / S_flat.sum()
+     pixel_idx = torch.multinomial(probs, n_spawn, replacement=False)
+ 
+-    # 5. Unproject Pixels
+     py = (pixel_idx // W).float()
+     px = (pixel_idx % W).float()
+@@ -144,12 +191,11 @@
+         (py - cy) / fy,
+         torch.ones_like(px)
+-    ], dim=-1) # (N_spawn, 3)
++    ], dim=-1)
+     
+     cam_pos = -R_cam.T @ t_cam
+-    dirs_world = (R_cam.T @ dirs_cam.T).T # (N_spawn, 3)
++    dirs_world = (R_cam.T @ dirs_cam.T).T
+     dirs_world = torch.nn.functional.normalize(dirs_world, dim=-1)
+ 
+-    # 6. Find Nearest Cloud Points
+-    cloud_cam = cloud_pts @ R_cam.T + t_cam # (M, 3)
++    cloud_cam = cloud_pts @ R_cam.T + t_cam
+     valid_mask = cloud_cam[:, 2] > 0.1
+     valid_indices = torch.where(valid_mask)[0]
+@@ -161,12 +207,11 @@
+     cloud_u = cloud_cam_valid[:, 0] / cloud_cam_valid[:, 2] * fx + cx
+     cloud_v = cloud_cam_valid[:, 1] / cloud_cam_valid[:, 2] * fy + cy
+-    cloud_uv = torch.stack([cloud_u, cloud_v], dim=-1).cpu().numpy() # (M_valid, 2)
++    cloud_uv = torch.stack([cloud_u, cloud_v], dim=-1).cpu().numpy()
+ 
+     tree = KDTree(cloud_uv)
+-    spawn_uv = torch.stack([px, py], dim=-1).cpu().numpy() # (N_spawn, 2)
++    spawn_uv = torch.stack([px, py], dim=-1).cpu().numpy()
+     _, nn_idx = tree.query(spawn_uv)
+-    orig_idx = valid_indices[nn_idx] # (N_spawn,)
+-
+-    # 7. Spawn New Splats
++    orig_idx = valid_indices[nn_idx]
++
+     new_means = splats['means'][orig_idx].clone()
+     new_scales = splats['scales'][orig_idx].clone()
+@@ -183,7 +228,19 @@
+     return splats
+ 
+-def _compute_freq_gap(I_pred):
+-    # Frequency gap computation not specified in sources [S1, unofficial]
+-    return torch.zeros_like(I_pred[..., 0])
++def _quat_to_rotmat(q):
++    # Standard quaternion-to-rotation-matrix conversion [G]
++    q = q / q.norm(dim=-1, keepdim=True)
++    w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
++    R = torch.zeros(q.shape[0], 3, 3, device=q.device)
++    R[:, 0, 0] = 1 - 2 * (y**2 + z**2)
++    R[:, 0, 1] = 2 * (x*y - w*z)
++    R[:, 0, 2] = 2 * (x*z + w*y)
++    R[:, 1, 0] = 2 * (x*y + w*z)
++    R[:, 1, 1] = 1 - 2 * (x**2 + z**2)
++    R[:, 1, 2] = 2 * (y*z - w*x)
++    R[:, 2, 0] = 2 * (x*z - w*y)
++    R[:, 2, 1] = 2 * (y*z + w*x)
++    R[:, 2, 2] = 1 - 2 * (x**2 + y**2)
++    return R
+ ```
+ 
+@@ -197,8 +254,8 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Not given in the sources [S1, unofficial].
+-- **Memory Complexity:** Not given in the sources [S1, unofficial].
+-- **Measured Performance:** Not given in the sources [S1, unofficial].
+-- **Scaling:** Scales with the number of Gaussians and image resolution [S1, unofficial]. The spawning is limited by $N_{spawn}$ to prevent excessive growth [S1, unofficial].
++- **Time Complexity:** Not given in the sources.
++- **Memory Complexity:** Not given in the sources.
++- **Measured Performance:** Not given in the sources.
++- **Scaling:** Not given in the sources.
+ - **Strengths:** Effective at filling holes (low opacity regions) and adding detail in high-frequency areas [S1, unofficial].
+ - **Limitations:** Relies on single-view information [S1, unofficial].

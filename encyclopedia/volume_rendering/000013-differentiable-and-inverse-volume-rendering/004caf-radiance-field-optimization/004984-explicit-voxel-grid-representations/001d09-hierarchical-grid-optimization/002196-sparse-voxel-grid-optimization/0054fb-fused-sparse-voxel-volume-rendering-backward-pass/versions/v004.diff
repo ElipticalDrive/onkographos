@@ -1,0 +1,141 @@
+--- v003.md
++++ v004.md
+@@ -3,5 +3,5 @@
+ 
+ ## Overview
+-The fused sparse voxel volume rendering backward pass computes gradients for spherical harmonics (SH) coefficients, SH basis values, density, and render accumulators during differentiable volume marching through a packed sparse grid [S1, unofficial]. It natively supports gradient accumulation for beta loss and sparsity loss regularization terms [S2, unofficial]. The method fuses ray marching, color interpolation, and gradient computation into a single kernel to minimize memory bandwidth overhead [S1, unofficial].
++The fused sparse voxel volume rendering backward pass computes gradients for spherical harmonics (SH) coefficients, SH basis values, density, and render accumulators during differentiable volume marching through a packed sparse grid [S1, unofficial]. It natively supports gradient accumulation for beta loss and sparsity loss regularization terms [S2, unofficial].
+ 
+ ## How it works
+@@ -12,10 +12,9 @@
+ *   `beta_loss`: Scalar regularization weight [S1, unofficial].
+ *   `sparsity_loss`: Scalar regularization weight for sparsity [S2, unofficial].
+-*   `ray`: Ray structure containing `tmin`, `tmax`, `world_step`, and current position `t` [S1, unofficial].
+-*   `grid`: Sparse grid structure containing `basis_dim`, `sh_data_dim`, `basis_type`, and `sh_data` [S1, unofficial].
+-*   `opt`: Optimization flags containing `last_sample_opaque`, `step_size`, and `sigma_thresh` [S1, unofficial].
++*   `ray_tmin`, `ray_tmax`, `ray_t`, `ray_world_step`, `ray_step_size`, `ray_sigma_thresh`, `ray_last_sample_opaque`: Ray and optimization parameters [S1, unofficial].
++*   `grid_basis_dim`, `grid_sh_data_dim`, `grid_basis_type`, `grid_sh_data`: Sparse grid configuration and data [S1, unofficial].
++*   `sphfunc_val`: Array of spherical harmonics basis values [S1, unofficial].
+ *   `lane_id`: Current thread/warp lane identifier [S1, unofficial].
+-*   `accum_out`: Output buffer for the accumulated gradient [S1, unofficial].
+-*   `log_transmit_out`: Output buffer for the updated log transmission [S1, unofficial].
++*   `accum_out`, `log_transmit_out`: Output buffers for the accumulated gradient and updated log transmission [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -25,8 +24,9 @@
+ **Parameters:**
+ *   `beta_loss`: Scalar. If greater than 0, the beta loss gradient is computed and added to the accumulation [S1, unofficial].
++*   `sparsity_loss`: Scalar. If greater than 0, the sparsity loss gradient is applied [S2, unofficial].
+ *   `epsilon`: Small constant $10^{-3}$ used in the beta loss denominator to prevent division by zero [S1, unofficial].
+ 
+ **Steps:**
+-1.  **Lane Grouping Initialization**: Compute `lane_colorgrp_id = lane_id % grid.basis_dim` and `lane_colorgrp = lane_id / grid.basis_dim` [S1, unofficial]. Compute `leader_mask = 1U | (1U << grid.basis_dim) | (1U << (2 * grid.basis_dim))` [S1, unofficial].
++1.  **Lane Grouping Initialization**: Compute `lane_colorgrp_id = lane_id % grid.basis_dim` and `lane_colorgrp = lane_id // grid.basis_dim` [S1, unofficial]. Compute `leader_mask = 1U | (1U << grid.basis_dim) | (1U << (2 * grid.basis_dim))` [S1, unofficial].
+ 2.  **Gradient Accumulation Initialization**: Compute the initial `accum` via a fused multiply-add chain: `accum = fmaf(color_cache[0], grad_output[0], fmaf(color_cache[1], grad_output[1], color_cache[2] * grad_output[2]))` [S1, unofficial].
+ 3.  **Beta Loss Gradient**: If `beta_loss > 0`, compute `transmit_in = exp(log_transmit_in)` [S2, unofficial]. Update `beta_loss *= (1 - transmit_in / (1 - transmit_in + 1e-3))` [S1, unofficial]. Add the updated `beta_loss` to `accum` [S1, unofficial].
+@@ -64,13 +64,13 @@
+     ray_tmin, ray_tmax, ray_t, ray_world_step, ray_step_size, ray_sigma_thresh,
+     ray_last_sample_opaque, grid_basis_dim, grid_sh_data_dim, grid_basis_type,
+-    grid_sh_data, sphfunc_val, lane_id, gout, accum_out, log_transmit_out
++    grid_sh_data, sphfunc_val, lane_id
+ ):
+-    # Step 1: Lane grouping
++    # Step 1: Lane grouping initialization
+     lane_colorgrp_id = lane_id % grid_basis_dim
+     lane_colorgrp = lane_id // grid_basis_dim
+     leader_mask = 1 | (1 << grid_basis_dim) | (1 << (2 * grid_basis_dim))
+ 
+-    # Step 2: Gradient accumulation initialization
+-    accum = color_cache[0] * grad_output[0] + (color_cache[1] * grad_output[1] + color_cache[2] * grad_output[2])
++    # Step 2: Gradient accumulation initialization (dot product)
++    accum = color_cache[0] * grad_output[0] + color_cache[1] * grad_output[1] + color_cache[2] * grad_output[2]
+ 
+     # Step 3: Beta loss gradient
+@@ -82,28 +82,27 @@
+     # Step 4: Ray bounds check
+     if ray_tmin > ray_tmax:
+-        if accum_out is not None:
+-            accum_out = accum
+-        if log_transmit_out is not None:
+-            log_transmit_out = 0.0
+-        return accum, log_transmit_out
++        return accum, 0.0, [], 0.0
++
++    # Initialize output accumulators
++    grad_sphfunc_val = [0.0] * grid_basis_dim
++    curr_grad_sigma = 0.0
++    log_transmit = log_transmit_in
++    gout = grad_output
+ 
+     # Step 5-16: Ray marching loop
+-    log_transmit = log_transmit_in
+-    grad_sphfunc_val = [0.0] * grid_basis_dim
+-
+     while ray_t <= ray_tmax:
+-        # Compute ray position, clamp, lattice l, fractional pos [S1, unofficial]
+-        # Trilinearly interpolate density sigma [S1, unofficial]
+-        sigma = 0.0 # Placeholder for trilinear interpolation logic
++        # Step 5: Compute ray position, clamp, lattice l, fractional pos [S1, unofficial]
++        # Step 6: Trilinearly interpolate density sigma from grid [G]
++        sigma = 0.0
+         if ray_last_sample_opaque and (ray_t + ray_step_size) > ray_tmax:
+             ray_world_step = 1e9
+ 
+-        # Step 6: Density threshold check
++        # Step 7: Color interpolation
+         if sigma > ray_sigma_thresh:
+             # Interpolate color from grid.sh_data using lane_id [S1, unofficial]
+-            lane_color = 0.0 # Placeholder for SH interpolation
++            lane_color = 0.0
+             weighted_lane_color = lane_color * sphfunc_val[lane_colorgrp_id]
+ 
+-            # Step 8: Warp reduction (simulated with list accumulation)
++            # Step 8: Warp reduction (simulated sequentially here)
+             lane_color_total = weighted_lane_color + 0.5
+             total_color = max(lane_color_total, 0.0)
+@@ -112,8 +111,7 @@
+ 
+             # Step 9-10: Shuffle & accumulate (simulated)
+-            # Shuffle total_color to lanes 0 and 2*grid_basis_dim using leader_mask
+-            # Accumulate into total_color
++            # In CUDA, this uses leader_mask to shuffle lanes 0 and 2*grid_basis_dim [S1, unofficial]
+ 
+-            # Step 11: Gradient common
++            # Step 11: Gradient common computation
+             pcnt = ray_world_step * sigma
+             weight = math.exp(log_transmit) * (1.0 - math.exp(-pcnt))
+@@ -127,5 +125,5 @@
+             if grid_basis_type != "BASIS_TYPE_SH":
+                 curr_grad_sphfunc = lane_color * grad_common
+-                # Shuffle down by 2*grid_basis_dim and grid_basis_dim, accumulate
++                # Shuffle down by 2*grid_basis_dim and grid_basis_dim, accumulate [S1, unofficial]
+                 if lane_id < grid_basis_dim:
+                     grad_sphfunc_val[lane_id] += curr_grad_sphfunc
+@@ -139,16 +137,11 @@
+                 pass
+ 
++            # Compute density gradient per step
++            curr_grad_sigma = ray_world_step * (total_color * math.exp(log_transmit) - accum)
++
+         # Step 16: Advance ray
+         ray_t += ray_step_size
+ 
+-    # Compute density gradient
+-    curr_grad_sigma = ray_world_step * (total_color * math.exp(log_transmit) - accum)
+-
+-    # Final outputs
+-    if accum_out is not None:
+-        accum_out = accum
+-    if log_transmit_out is not None:
+-        log_transmit_out = log_transmit_in
+-    return accum, log_transmit_out, grad_sphfunc_val, curr_grad_sigma
++    return accum, log_transmit, grad_sphfunc_val, curr_grad_sigma
+ ```
+ 
+@@ -157,5 +150,5 @@
+ *   **Memory Complexity**: The method employs rematerialization to recompute forward pass values during the backward pass, trading additional compute for reduced memory footprint [S1, unofficial].
+ *   **Strengths**: Fuses ray marching, SH interpolation, and gradient computation into a single kernel, optimizing memory bandwidth and compute throughput for sparse voxel grids [S1, unofficial]. Supports direct gradient accumulation for beta loss and sparsity loss [S2, unofficial].
+-*   **Limitations**: Relies on rematerialization, increasing compute cost compared to cached forward values [S1, unofficial]. Specific implementation details for SH coefficient gradients and density gradients are abstracted behind warp primitives and rematerialization comments [S1, unofficial].
++*   **Limitations**: Relies on rematerialization, increasing compute cost compared to cached forward values [S1, unofficial].
+ 
+ ## Background

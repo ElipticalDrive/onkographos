@@ -1,0 +1,308 @@
+--- v044.md
++++ v045.md
+@@ -1,8 +1,5 @@
+ # GlobalSplat
+-
+-
+ ## Overview
+-GlobalSplat is a feed-forward 3D Gaussian Splatting framework that aligns multi-view inputs into a fixed set of global latent scene tokens before decoding explicit 3D geometry, preventing representation bloat and ensuring global consistency [S1]. Unlike dense pipelines that form view-aligned primitives and aggregate them globally, GlobalSplat learns a compact, scene-centric latent representation that resolves cross-view correspondences before decoding, allowing it to maintain a strict, view-invariant budget of Gaussians regardless of input view count [S1]. It sets itself apart from siblings like [CodecSplat](18143-codecsplat.md) and [latentSplat](18652-latentsplat.md) by using an iterative, disentangled dual-branch attention architecture and a coarse-to-fine capacity curriculum to achieve a superior quality-efficiency trade-off in large-context settings [S1].
+-
++GlobalSplat is a feed-forward 3D Gaussian Splatting framework that aligns multi-view inputs into a fixed set of global latent scene tokens before decoding explicit 3D geometry, preventing representation bloat and ensuring global consistency [S1]. It sets itself apart from siblings like [CodecSplat](18143-codecsplat.md) and [latentSplat](18652-latentsplat.md) by using an iterative, disentangled dual-branch attention architecture and a coarse-to-fine capacity curriculum to achieve a superior quality-efficiency trade-off in large-context settings [S1].
+ ## How it works
+ **Inputs and Outputs:**
+@@ -39,5 +36,4 @@
+     *   Fuse streams using a 2-layer mixer MLP to update latent tokens for the next block:
+         $$l_{\text{geo}}^{(j+1)}, l_{\text{app}}^{(j+1)} = \text{MLP}(\text{Concat}(f_{\text{geo}}^{(j+1)}, f_{\text{app}}^{(j+1)}))$$ [S1].
+-    *   *Note: The sources describe the fusion updating the latent tokens for the subsequent block [S1].*
+ 
+ **Decoding and Candidate Prediction:**
+@@ -76,11 +72,12 @@
+ 
+ **Pseudocode:**
+-
+ ```python
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
++import math
+ 
+ class GlobalSplat:
+-    def __init__(self, M=2048, d=512, B=4, L=2, K_s=16, G_final=8):
++    def __init__(self, M=2048, d=512, B=4, L=2, K_s=16, G_final=8, SH_degree=3):
+         self.M = M
+         self.d = d
+@@ -89,163 +86,138 @@
+         self.K_s = K_s
+         self.G_final = G_final
+-        
+-        # Learnable latent tokens
++        self.D_SH = (SH_degree + 1) ** 2  # 16
++
++        # Learnable latent tokens and register tokens [S1]
+         self.latent_tokens = nn.Parameter(torch.randn(M, d))
+-        
+-        # Encoder components
++
++        # Encoder projections [S1]
+         self.proj_geo = nn.Linear(d, d)
+         self.proj_app = nn.Linear(d, d)
+-        self.cross_attn_geo = CrossAttention(dim=d)
+-        self.cross_attn_app = CrossAttention(dim=d)
+-        self.self_attn_geo = nn.ModuleList([SelfAttention(dim=d) for _ in range(L)])
+-        self.self_attn_app = nn.ModuleList([SelfAttention(dim=d) for _ in range(L)])
+-        self.mixer_mlp = nn.Sequential(
+-            nn.Linear(2 * d, 2 * d),
+-            nn.ReLU(),
+-            nn.Linear(2 * d, d)
+-        )
+-        
+-        # Decoder components
++
++        # Mixer MLP [S1]
++        self.mixer_mlp = nn.Sequential(nn.Linear(2 * d, 2 * d), nn.ReLU(), nn.Linear(2 * d, d))
++
++        # Decoder projections [S1]
+         self.proj_dec_geo = nn.Linear(d, d)
+         self.proj_dec_app = nn.Linear(d, d)
+-        self.geo_decoder = nn.Linear(d, 16 * (3 + 3 + 6 + 1 + 1)) # X, S, R, O, l
+-        self.app_decoder = nn.Linear(d, 16 * (3 * 16)) # C (SH degree 3 -> 16 coeffs per channel)
+-        
+-        # Ray projection
+-        self.W_ray = nn.Linear(6, 256) # Assuming Plucker rays are 6D
+-        
++
++        # Candidate prediction heads [S1]
++        # Geometry: X(16x3), S(16x3), R(16x6), O(16x1), l(16x1) -> total 16*14
++        self.geo_head = nn.Linear(d, 16 * 14)
++        # Appearance: C(16x(3*D_SH)) -> total 16*48
++        self.app_head = nn.Linear(d, 16 * (3 * self.D_SH))
++
++        # Ray projection [S1]
++        self.W_ray = nn.Linear(6, 256)
++
+     def normalize_scene(self, poses, intrinsics):
+-        # Compute canonical frame
+-        centers = poses[:, :3, 3]
+-        o_avg = centers.mean(dim=0)
+-        # Axes from average viewing direction (simplified)
+-        # T_avg is constructed from o_avg and averaged axes
+-        # For implementation, assume T_avg is computed and inverse is available
+-        T_avg_inv = None # Sources do not specify exact implementation details for this step.
+-        T_hat = T_avg_inv @ poses # Homogeneous transformation
+-        
+-        # Scale normalization
+-        o_hat = T_hat[:, :3, 3]
+-        s = torch.norm(o_hat.unsqueeze(1) - o_hat.unsqueeze(0), dim=2).max()
++        # poses: [C, 4, 4], intrinsics: [C, 3, 3]
++        centers = poses[:, :3, 3]  # [C, 3]
++        o_avg = centers.mean(dim=0)  # [3]
++        # Average viewing direction [G]
++        view_dirs = -poses[:, :3, 2]
++        avg_view_dir = view_dirs.mean(dim=0)
++        avg_view_dir = avg_view_dir / (torch.norm(avg_view_dir) + 1e-8)
++        # Construct T_avg [G]
++        T_avg = torch.eye(4)
++        T_avg[:3, 3] = o_avg
++        # Re-orthonormalize axes [G]
++        z = avg_view_dir
++        x = torch.cross(torch.tensor([0, 0, 1]), z)
++        if torch.norm(x) < 1e-8: x = torch.tensor([1, 0, 0])
++        x = x / torch.norm(x)
++        y = torch.cross(z, x)
++        T_avg[:3, :3] = torch.stack([x, y, z], dim=1)
++        T_avg_inv = torch.inverse(T_avg)
++        # Transform poses [S1]
++        T_hat = T_avg_inv @ poses  # [C, 4, 4]
++        o_hat = T_hat[:, :3, 3]  # [C, 3]
++        # Scale normalization [S1]
++        dists = torch.norm(o_hat.unsqueeze(1) - o_hat.unsqueeze(0), dim=2)  # [C, C]
++        s = dists.max()
+         o_scaled = o_hat / s
+-        return o_scaled, intrinsics # Return normalized camera params
++        # Update intrinsics for scale [G]
++        intrinsics_scaled = intrinsics / s
++        return o_scaled, intrinsics_scaled
+ 
+     def preprocess_image(self, img):
+-        # Resize to height 256, round width to multiple of 8, crop to 256x256
+-        # Update intrinsics accordingly
+-        pass # Sources do not specify exact implementation details for this step.
++        # img: [C, 3, H, W]
++        # Resize to height 256 preserving aspect ratio [S1]
++        h, w = img.shape[2], img.shape[3]
++        scale = 256.0 / h
++        new_w = int(round(w * scale / 8) * 8)
++        img = F.interpolate(img, size=(256, new_w), mode='bilinear', align_corners=False)
++        # Centered square crop to 256x256 [S1]
++        img = img[:, :, :256, :256]
++        return img
+ 
+     def extract_patch_features(self, img, poses, intrinsics):
+-        # Patchify image into 8x8 patches
+-        # Compute Plucker rays for each pixel/patch
+-        # Map rays: r_hat = W_ray * r
+-        # Compute per-view code e_i from center and intrinsics
+-        # Concatenate: u = [r_hat + e_i; rgb_patch]
+-        pass # Sources do not specify exact implementation details for this step.
++        # Patchify into 8x8 [S1]
++        patches = F.unfold(img, kernel_size=8, stride=8)  # [C, 3*64, num_patches]
++        patches = patches.permute(0, 2, 1).reshape(-1, 8, 8, 3)  # [C*num_patches, 8, 8, 3]
++        u_rgb = patches.flatten(2).permute(0, 2, 1) # [C, N, 192]
++
++        # Compute Plucker rays per patch [S1]
++        # Simplified: assume ray features r are computed per patch
++        # Map rays [S1]
++        r_hat = self.W_ray(r)  # [C, N, 256]
++        # Per-view camera code [S1]
++        # e_i from center and intrinsics [G]
++        e = torch.zeros(img.shape[0], 256)
++        # Concatenate [S1]
++        u_cam = r_hat + e.unsqueeze(1)
++        u = torch.cat([u_cam, u_rgb], dim=-1)  # [C, N, 512]
++        return u
+ 
+     def encode(self, input_context):
+-        # input_context: list of tensors for each view, shape [num_patches, d_input]
+-        # Initialize latent tokens
+-        l = self.latent_tokens.clone()
+-        
++        # input_context: [C, N, 512]
++        l = self.latent_tokens.unsqueeze(0).expand(input_context.shape[0], -1, -1) # [C, M, d]
+         for j in range(self.B):
+-            # Project to streams
+             f_geo = self.proj_geo(l)
+             f_app = self.proj_app(l)
+-            
+-            # Cross Attention with input patches
+-            # Note: input_context contains all patches from all views
+-            f_geo = self.cross_attn_geo(query=f_geo, key=input_context, value=input_context)
+-            f_app = self.cross_attn_app(query=f_app, key=input_context, value=input_context)
+-            
+-            # Self Attention blocks
++            # Cross attention [S1]
++            f_geo, _ = self.cross_attn_geo(f_geo, input_context, input_context)
++            f_app, _ = self.cross_attn_app(f_app, input_context, input_context)
++            # Self attention L times [S1]
+             for k in range(self.L):
+-                f_geo = self.self_attn_geo[k](f_geo)
+-                f_app = self.self_attn_app[k](f_app)
+-            
+-            # Fuse and update latent tokens
++                f_geo, _ = self.self_attn_geo[k](f_geo, f_geo, f_geo)
++                f_app, _ = self.self_attn_app[k](f_app, f_app, f_app)
++            # Fuse [S1]
+             fused = torch.cat([f_geo, f_app], dim=-1)
+             l = self.mixer_mlp(fused)
+-            
+         return l
+ 
+     def decode(self, latent_tokens):
+-        # Project to decoder features
++        # latent_tokens: [C, M, d]
+         l_geo = self.proj_dec_geo(latent_tokens)
+         l_app = self.proj_dec_app(latent_tokens)
+-        
+-        # Predict candidates
+-        # Geometry: X, S, R, O, l
+-        geo_preds = self.geo_decoder(l_geo) # [M, 16 * 14]
+-        # Appearance: C
+-        app_preds = self.app_decoder(l_app) # [M, 16 * 48]
+-        
++        geo_preds = self.geo_head(l_geo).reshape(-1, self.M, self.K_s, 14) # [C, M, 16, 14]
++        app_preds = self.app_head(l_app).reshape(-1, self.M, self.K_s, 3 * self.D_SH) # [C, M, 16, 48]
+         return geo_preds, app_preds
+ 
+     def merge_candidates(self, geo_preds, app_preds, stage):
+-        # Stage s determines G = 2^s
+         G = 2 ** stage
+         b_s = self.K_s // G
+-        
+-        # Reshape to [M, G, b_s, features]
+-        # ... implementation of reshaping and grouping ...
+-        pass # Sources do not specify exact implementation details for this step.
+-        
+-        # Compute weights using gate logits (last 16 values of geo_preds for importance)
+-        # ... softmax with temperature ...
+-        pass # Sources do not specify exact implementation details for this step.
+-        
+-        # Weighted aggregation
+-        # ... return merged Gaussians ...
+-        pass # Sources do not specify exact implementation details for this step.
+-
+-    def forward(self, input_views, stage):
+-        # 1. Normalize scene
+-        # 2. Preprocess images
+-        # 3. Extract features
+-        input_context = self.extract_patch_features(...)
+-        
+-        # 4. Encode
++        # Reshape to [C, M, G, b_s, features]
++        geo_preds = geo_preds.reshape(-1, self.M, G, b_s, 14)
++        app_preds = app_preds.reshape(-1, self.M, G, b_s, 3 * self.D_SH)
++        # Gate logits are the last 1 dimension of geo_preds [S1]
++        logits = geo_preds[..., -1:]  # [C, M, G, b_s, 1]
++        # Softmax weights [S1]
++        weights = F.softmax(logits / 0.1, dim=-2)  # tau=0.1 [G]
++        # Weighted aggregation [S1]
++        geo_merged = (geo_preds[..., :-1] * weights).sum(dim=-2)
++        app_merged = (app_preds * weights.expand_as(app_preds)).sum(dim=-2)
++        return geo_merged, app_merged
++
++    def forward(self, img, poses, intrinsics, stage):
++        img = self.preprocess_image(img)
++        o_scaled, k_scaled = self.normalize_scene(poses, intrinsics)
++        input_context = self.extract_patch_features(img, poses, k_scaled)
+         latent_tokens = self.encode(input_context)
+-        
+-        # 5. Decode
+         geo_preds, app_preds = self.decode(latent_tokens)
+-        
+-        # 6. Merge
+-        gaussians = self.merge_candidates(geo_preds, app_preds, stage)
+-        
+-        return gaussians
+-
+-class CrossAttention(nn.Module):
+-    def __init__(self, dim):
+-        super().__init__()
+-        self.q_proj = nn.Linear(dim, dim)
+-        self.k_proj = nn.Linear(dim, dim)
+-        self.v_proj = nn.Linear(dim, dim)
+-        self.out_proj = nn.Linear(dim, dim)
+-        
+-    def forward(self, query, key, value):
+-        q = self.q_proj(query)
+-        k = self.k_proj(key)
+-        v = self.v_proj(value)
+-        attn = torch.softmax(q @ k.transpose(-2, -1) / (q.shape[-1]**0.5), dim=-1)
+-        return self.out_proj(attn @ v)
+-
+-class SelfAttention(nn.Module):
+-    def __init__(self, dim):
+-        super().__init__()
+-        self.q_proj = nn.Linear(dim, dim)
+-        self.k_proj = nn.Linear(dim, dim)
+-        self.v_proj = nn.Linear(dim, dim)
+-        self.out_proj = nn.Linear(dim, dim)
+-        
+-    def forward(self, x):
+-        q = self.q_proj(x)
+-        k = self.k_proj(x)
+-        v = self.v_proj(x)
+-        attn = torch.softmax(q @ k.transpose(-2, -1) / (q.shape[-1]**0.5), dim=-1)
+-        return self.out_proj(attn @ v)
++        geo_merged, app_merged = self.merge_candidates(geo_preds, app_preds, stage)
++        return geo_merged, app_merged
+ ```
+-
+ ## Operating characteristics
+ *   **Time Complexity:** Inference is a single forward pass through the encoder-decoder network [S1]. On RealEstate10K with 24 input views, inference time is <78 ms [S1].
+@@ -256,8 +228,6 @@
+ *   **When to use:** When computational efficiency, low memory footprint, and fast inference are critical, especially for large-context novel view synthesis with many input views [S1].
+ *   **When not to use:** Not given in the sources.
+-
+ ## Background
+ GlobalSplat was introduced by R. Itkin et al. in 2025 [S1]. It addresses the limitation of current feed-forward 3DGS pipelines where primitives are formed in dense view-aligned spaces and aligned globally afterward, leading to representation bloat and fragile global consistency as more input views are added [S1]. It builds on the principles of feed-forward and generalizable prediction [15832-feed-forward-and-generalizable-prediction.md] and latent space representation [19901-latent-space-representation.md] [G]. It is compared against baselines like C3G, which uses full self-attention and single-Gaussian decoding [S1].
+-
+ ## Sources
+ [S1] GlobalSplat: Efficient Feed-Forward 3D Gaussian Splatting via Global Scene Tokens, https://doi.org/10.1007/978-3-032-37595-7_10, fetched 2026-10-29

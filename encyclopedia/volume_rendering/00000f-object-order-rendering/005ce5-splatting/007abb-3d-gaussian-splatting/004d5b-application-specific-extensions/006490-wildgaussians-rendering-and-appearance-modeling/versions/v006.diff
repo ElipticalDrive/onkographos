@@ -1,0 +1,159 @@
+--- v005.md
++++ v006.md
+@@ -25,19 +25,24 @@
+ **1. 3D Gaussian Representation**
+ Each Gaussian $i$ stores:
+-*   $\mu_i \in \mathbb{R}^3$: 3D mean position [S1].
+-*   $\Sigma_i \in \mathbb{R}^{3 \times 3}$: 3D covariance matrix (represented as rotation $R_i$ and scale $S_i$) [S1].
+-*   $\alpha_i \in \mathbb{R}$: Opacity [S1].
++*   $\mathbf{p}_i \in \mathbb{R}^3$: 3D mean position [G].
++*   $\mathbf{R}_i \in \mathbb{R}^{3 \times 3}$: Rotation matrix [G].
++*   $\mathbf{S}_i \in \mathbb{R}^{3 \times 3}$: Scale matrix [G].
++*   $\alpha_i \in \mathbb{R}$: Opacity [G].
+ *   $\bar{c}_i \in \mathbb{R}^3$: 0-th order Spherical Harmonic (SH) coefficient (base color) used as MLP input [S1].
+ *   $g_i \in \mathbb{R}^d$: Per-Gaussian appearance embedding vector [S1].
+ 
+-**2. Per-Image Embedding**
++**2. 2D Projected Parameters (used in blending)**
++*   $\mu'_i \in \mathbb{R}^2$: 2D mean position after projection [S1].
++*   $\Sigma'_i \in \mathbb{R}^{2 \times 2}$: 2D covariance matrix after projection [S1].
++
++**3. Per-Image Embedding**
+ *   $e_j \in \mathbb{R}^d$: Trainable embedding vector for training image $j$ [S1]. Initialized to zeros for test-time optimization [S1].
+ 
+-**3. Appearance MLP**
++**4. Appearance MLP**
+ *   $f: \mathbb{R}^{2d + 3} \to \mathbb{R}^6$: A Multi-Layer Perceptron [S1].
+     *   Input: Concatenation of $e_j$, $g_i$, and $\bar{c}_i$ [S1].
+     *   Output: Affine parameters $(\beta, \gamma) \in \mathbb{R}^6$, where $(\beta, \gamma) = \{\{\beta_k, \gamma_k\}\}_{k=1}^3$ for each color channel $k$ [S1].
+ 
+-**4. Uncertainty Predictor**
++**5. Uncertainty Predictor**
+ *   Input: DINO v2 features (patch-wise, $14 \times 14$) [S1].
+ *   Operation: Trainable affine mapping followed by softplus activation [S1].
+@@ -64,6 +69,6 @@
+ **Step 1: Project Gaussians**
+ Project each 3D Gaussian $i$ to the 2D image plane using the camera projection matrix $W$ and the Jacobian $J$ of the affine approximation of the projection [S1].
+-*   Compute 2D mean $\mu'_i$ by projecting $\mu_i$ [S1].
+-*   Compute 2D covariance $\Sigma'_i = J_{1:2,1:2} \Sigma_i J_{1:2,1:2}^T$ [S1].
++*   Compute 2D mean $\mu'_i$ by projecting $\mathbf{p}_i$ [S1].
++*   Compute 2D covariance $\Sigma'_i = J_{1:2,1:2} \mathbf{\Sigma}_i J_{1:2,1:2}^T$ [S1].
+ 
+ **Step 2: Compute Base View-Dependent Color**
+@@ -128,19 +133,11 @@
+ import torch.nn.functional as F
+ 
+-def project_3d_to_2d(mu_3d, cov_3d, J):
+-    """Project 3D Gaussian to 2D image plane using affine approximation."""
+-    # mu_2d is obtained by projecting mu_3d using camera projection matrix W [S1]
+-    # For this self-contained example, we assume W is applied externally or mu_3d is already in camera space.
+-    # We compute the 2D covariance using the Jacobian J of the affine approximation [S1].
+-    cov_2d = J[:2, :2] @ cov_3d @ J[:2, :2].T
+-    return mu_3d[:2], cov_2d
+-
+-def get_0th_order_sh(sh_coeffs):
+-    """Extract 0-th order SH coefficient (base color) from SH coefficients."""
++def evaluate_sh(sh_coeffs, ray_dir):
++    """Evaluate view-dependent color from SH coefficients [G]."""
++    # For 0-th order, returns base color. Higher orders use ray_dir [G].
+     return sh_coeffs[:, :3]
+ 
+ def compute_dssim(img1, img2):
+-    """Compute DSSIM metric [S1]."""
+-    # Standard DSSIM implementation [G]
++    """Compute DSSIM metric [G]."""
+     window_size = 11
+     mu1 = F.avg_pool2d(img1, window_size, 1)
+@@ -159,5 +156,5 @@
+ 
+ def rasterize_alpha_composite(gaussians, colors, image_shape):
+-    """Front-to-back alpha compositing rasterizer."""
++    """Front-to-back alpha compositing rasterizer [G]."""
+     H, W = image_shape
+     out_color = torch.zeros(H, W, 3)
+@@ -165,10 +162,12 @@
+     # Sort by depth (distance to image plane) [S1]
+     gaussians = sorted(gaussians, key=lambda g: g['depth'])
++    # Create pixel coordinate grid [G]
++    y, x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
++    X = torch.stack([x.float(), y.float()], dim=-1).to(colors.device)
+     for g in gaussians:
+-        mu, sigma, opacity, color = g['mu_2d'], g['sigma_2d'], g['opacity'], color
+-        # Compute 2D Gaussian weights for pixels within bounding box [S1]
+-        # Standard rasterization step [G]
+-        # We assume `x` is a grid of pixel coordinates matching the bounding box
+-        weights = torch.exp(-0.5 * (x - mu).T @ torch.inverse(sigma) @ (x - mu))
++        mu, sigma, opacity, color = g['mu_2d'], g['sigma_2d'], g['opacity'], colors[g['idx']]
++        # Compute 2D Gaussian weights for all pixels [S1]
++        diff = X - mu.unsqueeze(0).unsqueeze(0)
++        weights = torch.exp(-0.5 * (diff @ torch.inverse(sigma) * diff).sum(dim=-1))
+         blend_alpha = opacity * weights
+         out_color = out_color * (1 - blend_alpha) + color * blend_alpha
+@@ -188,5 +187,5 @@
+         )
+         self.lambda_dssim = 0.2
+-        self.lambda_prior = 1.0  # Standard prior weight [S1]
++        # lambda_prior is a hyperparameter; value not specified in sources [S1]
+ 
+     def init_gaussian_embeddings(self, point_cloud):
+@@ -205,5 +204,5 @@
+         image_emb = self.image_embs(image_idx)
+         projected_gaussians = []
+-        for g in gaussians:
++        for i, g in enumerate(gaussians):
+             mu_2d, sigma_2d = project_3d_to_2d(g.pos, g.cov, camera_params.J)
+             base_color = get_0th_order_sh(g.sh_coeffs)
+@@ -216,14 +215,13 @@
+                 'mu_2d': mu_2d, 'sigma_2d': sigma_2d, 'opacity': g.opacity,
+                 'sh_coeffs': g.sh_coeffs, 'g_emb': g.g_emb, 'beta': beta, 'gamma': gamma,
+-                'depth': g.depth
++                'depth': g.depth, 'idx': i
+             })
+ 
+         # Compute view-dependent colors and apply affine toning per pixel [S1]
+-        C_toned, _ = rasterize_alpha_composite(projected_gaussians,
+-                                               lambda g, r: g['gamma'] * SH_eval(g['sh_coeffs'], r) + g['beta'],
+-                                               camera_params.shape)
+-        C_base, _ = rasterize_alpha_composite(projected_gaussians,
+-                                              lambda g, r: SH_eval(g['sh_coeffs'], r),
+-                                              camera_params.shape)
++        base_colors = torch.stack([evaluate_sh(g['sh_coeffs'], camera_params.rays) for g in projected_gaussians])
++        toned_colors = projected_gaussians[0]['gamma'] * base_colors + projected_gaussians[0]['beta']
++        
++        C_toned, _ = rasterize_alpha_composite(projected_gaussians, toned_colors, camera_params.shape)
++        C_base, _ = rasterize_alpha_composite(projected_gaussians, base_colors, camera_params.shape)
+ 
+         # Uncertainty prediction [S1]
+@@ -252,26 +250,12 @@
+ *   **Test-Time Optimization:** The per-image embedding must be initialized to zeros [S1]. All other parameters (3DGS, MLP, per-Gaussian embeddings) must be frozen [S1].
+ 
+-## Subtopics
+-
+-### Normalized 3D Gaussian Function
+-Defines the mathematical basis for the Gaussian splats [S1]. [Link](1064-normalized-3d-gaussian-function.md)
+-
+-### Gaussian in the Wild (GS-W)
+-A sibling method that also handles appearance changes but uses a different approach (likely NeRF-based or different embedding strategy) [S1]. [Link](1386-gaussian-in-the-wild-gs-w.md)
+-
+-### 3DGUT
+-Another extension for unconstrained settings [S1]. [Link](1474-3dgut.md)
+-
+-### CoR-GS
+-Focuses on consistency and robustness [S1]. [Link](1486-cor-gs.md)
+-
+ ## Operating characteristics
+ 
+-*   **Time Complexity**: Rendering is $O(N)$ per pixel, where $N$ is the number of Gaussians [S1]. The appearance MLP adds a small constant overhead per Gaussian [S1]. Test-time optimization adds $O(I \cdot N)$ where $I$ is the number of optimization iterations [S1].
+-*   **Memory Complexity**: $O(N \cdot d)$ for per-Gaussian embeddings, where $d$ is the embedding dimension. $O(N)$ for standard 3DGS parameters [S1].
+-*   **Strengths**: Handles complex appearance changes (illumination, weather) better than standard 3DGS. Robust to transient objects via uncertainty modeling [S1].
+-*   **Limitations**: Requires test-time optimization for new images (unless pre-computed). More complex training pipeline due to uncertainty and appearance modeling [S1].
+-*   **When to Use**: When rendering 3DGS from unconstrained image collections with varying appearance [S1].
+-*   **When Not to Use**: When real-time rendering of many different appearances is required without test-time optimization (use pre-computed affine parameters instead) [S1].
++*   **Time Complexity:** Rendering is $O(N)$ per pixel, where $N$ is the number of Gaussians [S1]. The appearance MLP adds a small constant overhead per Gaussian [S1]. Test-time optimization adds $O(I \cdot N)$ where $I$ is the number of optimization iterations [S1].
++*   **Memory Complexity:** $O(N \cdot d)$ for per-Gaussian embeddings, where $d$ is the embedding dimension. $O(N)$ for standard 3DGS parameters [S1].
++*   **Strengths:** Handles complex appearance changes (illumination, weather) better than standard 3DGS. Robust to transient objects via uncertainty modeling [S1].
++*   **Limitations:** Requires test-time optimization for new images (unless pre-computed). More complex training pipeline due to uncertainty and appearance modeling [S1].
++*   **When to Use:** When rendering 3DGS from unconstrained image collections with varying appearance [S1].
++*   **When Not to Use:** When real-time rendering of many different appearances is required without test-time optimization (use pre-computed affine parameters instead) [S1].
+ 
+ ## Background

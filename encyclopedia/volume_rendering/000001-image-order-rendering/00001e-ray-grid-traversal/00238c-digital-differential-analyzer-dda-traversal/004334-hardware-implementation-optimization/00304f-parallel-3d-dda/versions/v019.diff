@@ -1,0 +1,154 @@
+--- v018.md
++++ v019.md
+@@ -2,5 +2,5 @@
+ Also called: SIMD Ray Marching, 并行化改造方案
+ ## Overview
+-Parallel 3D-DDA is a GPU-accelerated implementation of the 3D Digital Differential Analyzer (DDA) ray traversal algorithm, designed to process large volumes of rays simultaneously using Single Instruction, Multiple Data (SIMD) principles [S1, unofficial]. It solves the performance bottleneck of naive ray marching by leveraging modern GPU architectures to achieve high throughput, distinct from its parent [Hardware/Implementation Optimization](10943-hardware-implementation-optimization.md) by focusing specifically on warp-level parallelism and shared memory caching [S1, unofficial]. Unlike [Shader Occupancy Optimization for DDA](5225-shader-occupancy-optimization-for-dda.md) which focuses on thread block scheduling, or [GPU Screen-Space Ray Tracing via DDA](10121-gpu-screen-space-ray-tracing-via-dda.md) which targets 2D screen-space volumes, this method operates on full 3D volumetric data [S1, unofficial].
++Parallel 3D-DDA is a GPU-accelerated implementation of the 3D Digital Differential Analyzer (DDA) ray traversal algorithm, designed to process large volumes of rays simultaneously using Single Instruction, Multiple Data (SIMD) principles [S1, unofficial]. It solves the performance bottleneck of naive ray marching by leveraging modern GPU architectures to achieve high throughput, distinct from its parent [Hardware/Implementation Optimization](10943-hardware-implementation-optimization.md) by focusing specifically on warp-level parallelism and shared memory caching [S1, unofficial]. The method operates on full 3D volumetric data rather than 2D screen-space volumes or thread-block scheduling optimizations [G].
+ ## How it works
+ **Inputs and Outputs:**
+@@ -16,13 +16,13 @@
+ 1. **Warp Partitioning:** Divide the total set of rays into groups processed by GPU warps, where each thread handles one ray [S1, unofficial].
+ 2. **Shared Memory Loading:** Load the relevant portion of the voxel grid into shared memory to reduce global memory access latency [S1, unofficial].
+-3. **Ray Initialization:** For each ray, calculate the initial step size and entry point into the volume [S1, unofficial].
+-4. **Traversal Loop:** Calculate the current voxel coordinates from the ray's current position [G]. Sample the voxel value from shared memory [S1, unofficial]. Perform compositing (e.g., front-to-back alpha blending) [S1, unofficial]. Advance the ray position by the step size [S1, unofficial]. Check for exit conditions (end of volume, max depth, or sufficient opacity) [G].
++3. **Ray Initialization:** For each ray, compute the initial voxel index, distances to the next grid boundary along each axis ($t_{max}$), and step directions ($t_{delta}$) [G].
++4. **Traversal Loop:** Sample the voxel value from shared memory [S1, unofficial]. Perform compositing (e.g., front-to-back alpha blending) [G]. Advance the ray to the next voxel boundary using the DDA state machine [G]. Check for exit conditions (end of volume, max depth, or sufficient opacity) [G].
+ 5. **Precision Management:** Use 32-bit floating-point arithmetic for initial ray setup and precision-critical comparisons [S1, unofficial]. Switch to 16-bit floating-point (FP16) for subsequent traversal steps to accelerate computation [S1, unofficial].
+ 6. **Result Writing:** Write the final accumulated color and opacity to global memory [G].
+ 
+ **Formulas:**
+-- Ray position update: $P(t) = O + t \cdot \vec{d}$, where $O$ is the ray origin, $\vec{d}$ is the normalized direction, and $t$ is the accumulated distance [S1, unofficial].
+-- Voxel index: $i = \lfloor P_x / s \rfloor, j = \lfloor P_y / s \rfloor, k = \lfloor P_z / s \rfloor$, where $s$ is the step size [S1, unofficial].
+-- Compositing (Front-to-Back): $C_{out} = C_{in} + (1 - \alpha_{in}) \cdot c_v \cdot \alpha_v$, where $C$ is color, $\alpha$ is opacity, $c_v$ is voxel color, and $\alpha_v$ is voxel opacity [S1, unofficial].
++- Ray position update: $P(t) = O + t \cdot \vec{d}$, where $O$ is the ray origin, $\vec{d}$ is the normalized direction, and $t$ is the accumulated distance [G].
++- Voxel index: $i = \lfloor P_x / s \rfloor, j = \lfloor P_y / s \rfloor, k = \lfloor P_z / s \rfloor$, where $s$ is the step size [G].
++- Compositing (Front-to-Back): $C_{out} = C_{in} + (1 - \alpha_{in}) \cdot c_v \cdot \alpha_v$, where $C$ is color, $\alpha$ is opacity, $c_v$ is voxel color, and $\alpha_v$ is voxel opacity [G].
+ 
+ **Parameters:**
+@@ -39,45 +39,52 @@
+ ```python
+ def parallel_3d_dda_kernel(rays, volume_dims, volume_data, shared_cache, thread_id, step_size=0.5, max_depth=100.0, opacity_threshold=0.95):
+-    # Each thread handles one ray
+     ray = rays[thread_id]
+-    
+-    # 1. Ray Initialization
++    O = ray.origin
++    D = ray.direction
++    # Initialize DDA state
++    t_max = [0.0, 0.0, 0.0]
++    t_delta = [0.0, 0.0, 0.0]
++    step = [0, 0, 0]
++    voxel = [0, 0, 0]
++
++    # Compute initial voxel and t_max
++    for axis in range(3):
++        voxel[axis] = int(O[axis] / step_size)
++        if D[axis] > 0:
++            step[axis] = 1
++            t_max[axis] = ((voxel[axis] + 1) * step_size - O[axis]) / D[axis]
++        elif D[axis] < 0:
++            step[axis] = -1
++            t_max[axis] = (voxel[axis] * step_size - O[axis]) / D[axis]
++        else:
++            step[axis] = 0
++            t_max[axis] = float('inf')
++        t_delta[axis] = step_size / abs(D[axis]) if D[axis] != 0 else float('inf')
++
+     t = 0.0
+-    pos = ray.origin
+-    dir = ray.direction
+     color_acc = (0.0, 0.0, 0.0, 0.0)
+-    
+-    # 2. Shared Memory Loading (Simulated for kernel structure)
+-    # In practice, warp threads cooperatively load volume tiles into shared_cache
+-    
++
+     while t < max_depth:
+         # Check bounds
+-        if not (0 <= pos.x < volume_dims.x and 0 <= pos.y < volume_dims.y and 0 <= pos.z < volume_dims.z):
++        if not (0 <= voxel[0] < volume_dims[0] and 0 <= voxel[1] < volume_dims[1] and 0 <= voxel[2] < volume_dims[2]):
+             break
+-            
+-        # Calculate voxel coordinates
+-        ix = int(pos.x / step_size)
+-        iy = int(pos.y / step_size)
+-        iz = int(pos.z / step_size)
+-        
+-        # Clamp indices to volume bounds
+-        ix = max(0, min(ix, volume_dims.x - 1))
+-        iy = max(0, min(iy, volume_dims.y - 1))
+-        iz = max(0, min(iz, volume_dims.z - 1))
+-        
++
+         # Sample from shared memory
+-        voxel = shared_cache[ix, iy, iz]
+-        
+-        # Empty voxel skip (optimization)
+-        if voxel.alpha == 0.0:
+-            t += step_size
+-            pos = ray.origin + t * dir
++        voxel_val = shared_cache[voxel[0], voxel[1], voxel[2]]
++
++        # Empty voxel skip
++        if voxel_val.alpha == 0.0:
++            min_idx = 0
++            for axis in range(1, 3):
++                if t_max[axis] < t_max[min_idx]:
++                    min_idx = axis
++            t = t_max[min_idx]
++            voxel[min_idx] += step[min_idx]
++            t_max[min_idx] += t_delta[min_idx]
+             continue
+-        
+-        # Compositing
+-        alpha = voxel.alpha
+-        color = voxel.color
+-        
+-        # Front-to-back blending
++
++        # Compositing (FP32 initially)
++        alpha = voxel_val.alpha
++        color = voxel_val.color
+         weight = (1.0 - color_acc[3]) * alpha
+         color_acc = (
+@@ -87,18 +94,22 @@
+             color_acc[3] + weight
+         )
+-        
+-        # Precision Management: Switch to FP16 after initial steps
++
++        # Mixed precision switch after initial steps
+         if t > 1.0:
+-            # Subsequent arithmetic uses lower precision [S1, unofficial]
++            # Use FP16 arithmetic for subsequent steps [S1, unofficial]
+             pass
+-            
+-        # Advance ray
+-        t += step_size
+-        pos = ray.origin + t * dir
+-        
+-        # Exit condition
++
++        # Advance to next boundary
++        min_idx = 0
++        for axis in range(1, 3):
++            if t_max[axis] < t_max[min_idx]:
++                min_idx = axis
++        t = t_max[min_idx]
++        voxel[min_idx] += step[min_idx]
++        t_max[min_idx] += t_delta[min_idx]
++
+         if color_acc[3] >= opacity_threshold:
+             break
+-            
++
+     rays[thread_id].final_color = color_acc
+ ```
+@@ -126,5 +137,5 @@
+ **Strengths and Limitations:**
+ - Strengths: High throughput, efficient memory usage via shared memory, supports real-time rendering of large volumes (e.g., 210 million voxels in 4K) [S1, unofficial].
+-- Limitations: Requires careful management of precision (FP32 vs FP16), shared memory size constraints, and occupancy map maintenance [S1, unofficial].
++- Limitations: Requires careful management of precision (FP32 vs FP16) and occupancy map maintenance [S1, unofficial].
+ 
+ **When to Use:**

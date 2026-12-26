@@ -1,0 +1,92 @@
+--- v005.md
++++ v006.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-This method refines coarse camera poses by learning a per-camera correction in the SE(3) Lie algebra space, conditioned on 2D image coordinates and a learnable embedding [S2, unofficial]. It addresses pose inaccuracies in sparse or noisy initial estimates by jointly optimizing the pose corrections alongside the radiance field, avoiding the instability of direct global pose optimization [S1][S2, unofficial]. Unlike methods that rely solely on geometric consistency or robust PnP variants [S1], this approach uses a differentiable neural network to predict local SE(3) warps, allowing for end-to-end training with photometric and multi-view losses. It builds on [Camera Pose Optimization](15669-camera-pose-optimization.md).
++This method refines coarse camera poses by learning a per-camera correction in the SE(3) Lie algebra space, conditioned on 2D image coordinates and a learnable embedding [S2, unofficial]. It addresses pose inaccuracies in sparse or noisy initial estimates by jointly optimizing the pose corrections alongside the radiance field, avoiding the instability of direct global pose optimization [S1][S2, unofficial]. It builds on [Camera Pose Optimization](15669-camera-pose-optimization.md).
+ 
+ ## How it works
+@@ -12,5 +12,5 @@
+ *   **Inputs:**
+     *   Initial camera poses $P_{init} \in SE(3)^{N}$ (rotation $R_{init}$, translation $t_{init}$) [S1][S2, unofficial].
+-    *   Inverse intrinsics $K^{-1}$ [S2, unofficial].
++    *   Inverse intrinsics matrix `intr_inv` passed to coordinate gathering [S2, unofficial].
+     *   Ray indices or pixel coordinates [S2, unofficial].
+     *   Per-camera embeddings $E \in \mathbb{R}^{N \times d_{emb}}$ [S2, unofficial].
+@@ -47,5 +47,5 @@
+ 
+ 3.  **Coordinate Extraction:**
+-    *   Gather 3D camera coordinates for the sampled rays: $C_{3D} = \text{gather\_camera\_cords\_grid\_3D}(opt, batch\_size, K^{-1}, ray\_idx)$ [S2, unofficial].
++    *   Gather 3D camera coordinates for the sampled rays: $C_{3D} = \text{gather\_camera\_cords\_grid\_3D}(opt, batch\_size, intr\_inv, ray\_idx)$ [S2, unofficial].
+     *   Extract 2D coordinates from the 3D grid: $C_{2D} = C_{3D}[:, :, :2]$ [S2, unofficial].
+ 
+@@ -100,5 +100,5 @@
+ ### Edge Cases and Pitfalls
+ 
+-*   **Background Artifacts:** In LLFF joint optimization, applying multi-view correspondence and depth consistency losses from the start can cause the background to appear in front of the foreground [S1]. It is recommended to use only photometric loss for the first 1,000 iterations [S1].
++*   **Background Artifacts:** In LLFF joint optimization, applying multi-view correspondence and depth consistency losses from the start can cause the background to appear in front of the foreground [S1]. For LLFF, only photometric loss is used for the first 1,000 iterations [S1].
+ *   **Hierarchical Sampling:** For LLFF, hierarchical sampling provides no significant benefit over a single MLP and increases training time [S1]. A single MLP is preferred for efficiency [S1].
+ *   **Precision:** The Gram-Schmidt process for rotation reconstruction requires careful normalization to avoid numerical instability, especially when $a_1$ or the residual vector is near zero [S1].
+@@ -114,27 +114,30 @@
+     omega = lie_algebra[..., :3]
+     trans = lie_algebra[..., 3:]
+-    w = torch.stack([
+-        torch.zeros_like(omega[..., 0]), -omega[..., 2], omega[..., 1],
+-        omega[..., 2], torch.zeros_like(omega[..., 0]), -omega[..., 0],
+-        -omega[..., 1], omega[..., 0], torch.zeros_like(omega[..., 0])
+-    ], dim=-1).reshape(*lie_algebra.shape[:-1], 3, 3)
+     theta = torch.norm(omega, dim=-1, keepdim=True)
++    eps = 1e-8
++    mask = (theta > eps).unsqueeze(-1).unsqueeze(-1)
++    theta_safe = torch.where(mask, theta, torch.ones_like(theta))
++    K = omega / theta_safe
++    sin_t = torch.sin(theta)
++    cos_t = torch.cos(theta)
+     I3 = torch.eye(3, device=lie_algebra.device).unsqueeze(0).unsqueeze(0)
+-    R = I3 + torch.sin(theta).unsqueeze(-1) * w + (1 - torch.cos(theta)).unsqueeze(-1) * torch.bmm(w, w)
+-    S = I3 * theta + (1 - torch.cos(theta)).unsqueeze(-1) * w + (theta - torch.sin(theta)).unsqueeze(-1) * torch.bmm(w, w)
++    K2 = torch.bmm(K, K)
++    R = I3 + sin_t * K + (1 - cos_t) * K2
++    S = I3 + ((1 - cos_t) / (theta_safe ** 2)) * K + ((theta - sin_t) / (theta_safe ** 3)) * K2
+     T = torch.bmm(S, trans.unsqueeze(-1)).squeeze(-1)
+-    M = torch.cat([torch.cat([R, T.unsqueeze(-1)], dim=-1),
+-                   torch.tensor([[[0, 0, 0, 1]]], device=lie_algebra.device).expand(*lie_algebra.shape[:-1], 1, 4)], dim=-2)
++    bottom_row = torch.tensor([[[0.0, 0.0, 0.0, 1.0]]], device=lie_algebra.device)
++    bottom_row = bottom_row.expand(*lie_algebra.shape[:-1], 1, 4)
++    M = torch.cat([torch.cat([R, T.unsqueeze(-1)], dim=-1), bottom_row], dim=-2)
+     return M
+ 
+ def gather_camera_cords_grid_3D(initial_pose, intr_inv, ray_indices, batch_size):
+     """Gather 3D camera coordinates for sampled rays [G]."""
+-    ones = torch.ones(ray_indices.shape[0], ray_indices.shape[1], 1, device=ray_indices.device)
++    ones = torch.ones_like(ray_indices[..., :1])
+     uv1 = torch.cat([ray_indices.float(), ones], dim=-1)
+     cam_coords = torch.bmm(uv1, intr_inv.transpose(-1, -2))
+     cam_coords_homo = torch.cat([cam_coords, torch.ones_like(cam_coords[..., :1])], dim=-1)
+     pose_inv = torch.inverse(initial_pose)
+-    world_coords = torch.bmm(cam_coords_homo, pose_inv.transpose(-1, -2))
+-    return world_coords[..., :3]
++    world_coords_homo = torch.bmm(cam_coords_homo, pose_inv.transpose(-1, -2))
++    return world_coords_homo[..., :3]
+ 
+ class LocalSE3WarpRefinement:
+@@ -159,6 +162,5 @@
+         base_poses_expanded = base_poses.unsqueeze(1).expand(-1, num_rays, 4, 4)
+         local_pose = torch.matmul(local_pose_refine, base_poses_expanded)
+-        refined_pose = local_pose.mean(dim=1)
+-        return refined_pose
++        return local_pose
+ ```
+ 
+@@ -184,7 +186,7 @@
+     *   Requires careful tuning of learning rates for network weights vs. poses [S1].
+     *   May suffer from background artifacts if multi-view losses are applied too early in LLFF scenes [S1].
+-    *   Relies on the quality of initial poses; poor initializations may require robust outlier handling [S3].
+-*   **When to Use:** Not given in the sources. [G]
+-*   **When Not to Use:** Not given in the sources. [G]
++    *   Confidence estimation differentiates inlier and outlier poses, enabling targeted geometric constraints for inliers and Monte Carlo re-localization for outliers [S3].
++*   **When to Use:** Not given in the sources.
++*   **When Not to Use:** Not given in the sources.
+ 
+ ## Background

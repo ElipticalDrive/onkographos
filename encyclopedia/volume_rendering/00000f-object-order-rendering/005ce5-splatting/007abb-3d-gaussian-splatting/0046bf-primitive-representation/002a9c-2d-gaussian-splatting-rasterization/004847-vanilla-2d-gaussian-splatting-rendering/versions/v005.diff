@@ -1,0 +1,150 @@
+--- v004.md
++++ v005.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Vanilla 2D Gaussian Splatting Rendering is the core rasterization pass for 2D Gaussian Splatting (2DGS), a differentiable rendering method that represents scenes as a collection of 2D Gaussian primitives [S1][S2, unofficial]. It solves the problem of projecting these 3D-aware 2D primitives onto a 2D image plane to produce RGB, alpha, depth, and normal maps [S2, unofficial]. What sets it apart from its siblings, such as [Per-Primitive Texture Mapping for Reflective Gaussian Splatting](8629-per-primitive-texture-mapping-for-reflective-gaussian-splatt.md) which adds complex lighting, is its reliance on standard volumetric alpha blending for color accumulation and a deferred geometry pass for normals and depth, without pre-computed 3D covariance matrices [S2, unofficial]. It builds on [2D Gaussian Splatting Rasterization](4815-2d-gaussian-splatting-rasterization.md) by providing the high-level API and post-processing logic (depth/normal extraction) that consumes the raw rasterized attributes [S2, unofficial].
++Vanilla 2D Gaussian Splatting Rendering is the core rasterization pass for 2D Gaussian Splatting (2DGS), a differentiable rendering method that represents scenes as a collection of 2D Gaussian primitives [S1][S2, unofficial]. It solves the problem of projecting these 3D-aware 2D primitives onto a 2D image plane to produce RGB, alpha, depth, and normal maps [S2, unofficial]. What sets it apart from its siblings, such as [Per-Primitive Texture Mapping for Reflective Gaussian Splatting](8629-per-primitive-texture-mapping-for-reflective-gaussian-splatt.md) which adds complex lighting, is its reliance on standard volumetric alpha blending for color accumulation and a deferred geometry pass for normals and depth, without pre-computed 3D covariance matrices [S1][S2, unofficial]. It builds on [2D Gaussian Splatting Rasterization](4815-2d-gaussian-splatting-rasterization.md) by providing the high-level API and post-processing logic (depth/normal extraction) that consumes the raw rasterized attributes [S2, unofficial].
+ 
+ ## How it works
+@@ -89,57 +89,16 @@
+     }
+     
+-    # 2. Rasterization (Python implementation of accumulation)
+-    # Note: The sources describe a custom CUDA rasterizer; this Python loop implements the core accumulation logic.
+-    H, W = camera['height'], camera['width']
+-    rendered_image = torch.zeros(H, W, 3, device=means3D.device)
+-    allmap = torch.zeros(H, W, 7, device=means3D.device)
+-    
+-    # Sort Gaussians by depth (z-coordinate in camera space)
+-    # Project means3D to camera space to get depth
+-    cam_means = torch.matmul(means3D, camera['view_matrix'][:3, :3].T) + camera['view_matrix'][:3, 3]
+-    depths = cam_means[:, 2]
+-    sort_idx = torch.argsort(depths, dim=0, descending=True)
+-    
+-    sorted_means3D = means3D[sort_idx]
+-    sorted_means2D = means2D[sort_idx]
+-    sorted_shs = shs[sort_idx]
+-    sorted_opacities = opacities[sort_idx]
+-    
+-    # Accumulate color and attributes
+-    running_alpha = torch.zeros(H, W, device=means3D.device)
+-    for i in range(len(sort_idx)):
+-        mu = sorted_means2D[i]
+-        sigma = sorted_opacities[i]
+-        
+-        # Compute 2D Gaussian value: G(u) = exp(-(u^2 + v^2)/2)
+-        # Assuming unit variance for simplicity as per standard 2DGS formulation
+-        u = torch.arange(W, device=means3D.device).float() - mu[0]
+-        v = torch.arange(H, device=means3D.device).float() - mu[1]
+-        uu, vv = torch.meshgrid(u, v, indexing='ij')
+-        G = torch.exp(-(uu**2 + vv**2) / 2)
+-        
+-        # Weight: wi = oi * Gi * Π(1 - oj * Gj)
+-        weight = sigma * G * (1 - running_alpha)
+-        
+-        # Accumulate color: c(x) = Σ wi ci
+-        color = sorted_shs[i]
+-        rendered_image += weight.unsqueeze(-1) * color
+-        
+-        # Accumulate attributes to allmap
+-        # Expected depth (index 0), Alpha (index 1), Normals (2-4), Median depth (5), Distortion (6)
+-        # For simplicity, we accumulate depth and alpha here
+-        running_alpha += weight
+-        allmap[:, :, 1] += weight
+-        allmap[:, :, 0] += weight * depths[i]
+-        
+-    # Normalize accumulated values
++    # 2. Rasterization
++    # The sources describe a custom CUDA rasterizer; this step calls it directly.
++    # [S2, unofficial]
++    rendered_image, radii, allmap = rasterize_gaussians(
++        means3D, means2D, shs, opacities, scales, rotations,
++        raster_settings
++    )
++    
++    # 3. Alpha Extraction
+     render_alpha = allmap[:, :, 1]
+-    expected_depth = torch.where(render_alpha > 0, allmap[:, :, 0] / render_alpha, 0.0)
+-    allmap[:, :, 0] = expected_depth
+-    
+-    # 3. Extract Alpha
+-    render_alpha = allmap[:, :, 1]
+-    
+-    # 4. Extract View-Space Normals and Transform to World Space
++    
++    # 4. Normal Extraction (View Space)
+     view_normal = allmap[:, :, 2:5]
+     R_cam = camera['world_to_cam_rot']
+@@ -156,10 +115,10 @@
+     surf_depth = depth_ratio * median_depth + (1 - depth_ratio) * expected_depth
+     
+-    # 6. Surface Normal from Depth
++    # 6. Surface Normal Derivation
+     surf_normal = depth_to_normal(surf_depth, camera)
+     surf_normal = surf_normal * render_alpha.unsqueeze(-1).detach()
+     
+     # 7. Return Results
+-    visibility_filter = torch.zeros(H, W, dtype=torch.bool, device=means3D.device) # Placeholder for radii > 0
++    visibility_filter = radii > 0
+     
+     return {
+@@ -167,5 +126,5 @@
+         'viewspace_points': means2D,
+         'visibility_filter': visibility_filter,
+-        'radii': visibility_filter.int(),
++        'radii': radii,
+         'rend_alpha': render_alpha,
+         'rend_normal': view_normal,
+@@ -189,5 +148,5 @@
+     # Pad to maintain size
+     dx = torch.cat([dx, dx[:, :, -1:]], dim=2)
+-    dy = torch.cat([dy, dy[:, -1:, :], dim=1)
++    dy = torch.cat([dy, dy[:, -1:, :]], dim=1)
+     
+     # Compute normal via cross product and normalize
+@@ -221,9 +180,18 @@
+     pts_3d_cam = rays * depth_map.unsqueeze(-1)
+     
+-    # Transform to world space using camera extrinsics
+-    # Assuming camera['world_to_cam'] is the transformation matrix
+-    # pts_3d_world = inv(camera['world_to_cam']) @ pts_3d_cam
+-    # For this implementation, we return camera-space points as a placeholder
+     return pts_3d_cam
++
++def rasterize_gaussians(
++    means3D: torch.Tensor, means2D: torch.Tensor, shs: torch.Tensor,
++    opacities: torch.Tensor, scales: torch.Tensor, rotations: torch.Tensor,
++    settings: dict
++) -> tuple:
++    """
++    Calls the custom CUDA rasterizer to accumulate color, alpha, and attributes.
++    Implements: c(x) = Σ wi ci, where wi = oi Gi(u(x)) Π(1 - oj Gj(u(x))) [S1].
++    """
++    # Placeholder for custom CUDA kernel invocation [S2, unofficial]
++    # In practice, this invokes the optimized rasterization backend.
++    raise NotImplementedError("Custom CUDA rasterizer call [S2, unofficial]")
+ ```
+ 
+@@ -232,10 +200,9 @@
+ *   **Covariance Calculation:** Setting `cov3D_precomp` to `None` requires the rasterizer to correctly compute the 2D projection covariance from 3D scales and rotations [S2, unofficial].
+ *   **Normal Orientation:** The transformation from view-space to world-space normals must use the correct rotation matrix (transpose of world-to-camera) [S2, unofficial].
+-*   **Depth Ratio:** Choosing the wrong `depth_ratio` (0 vs 1) can lead to inaccurate surface reconstruction in bounded vs. unbounded scenes [S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### Gaussian Splatting Rendering with Plane Output
+-Renders a scene using Gaussian Splatting, outputting plane geometry and normals [S4, unofficial]. It sets up rasterization settings, computes tangent FOV values, handles SH conversion, and calls a specialized `PlaneGaussianRasterizer` [S4, unofficial]. It constructs an `input_all_map` where indices 0-2 are local normals, index 3 is 1.0, and index 4 is local distance [S4, unofficial]. This variant is chosen when plane-based geometry representation is required instead of standard point-based normals [S4, unofficial].
++Renders a scene using Gaussian Splatting, outputting plane geometry and normals [S4, unofficial]. It sets up rasterization settings, computes tangent FOV values, handles SH conversion, and calls a specialized `PlaneGaussianRasterizer` [S4, unofficial]. It constructs an `input_all_map` where indices 0-2 are local normals, index 3 is 1.0, and index 4 is local distance [S4, unofficial].
+ 
+ ## Operating characteristics
+@@ -246,8 +213,7 @@
+ *   **Limitations:** Requires careful handling of depth extraction (expected vs. median) and covariance computation [S2, unofficial].
+ *   **When to Use:** When high-quality, differentiable rendering of 2D Gaussian primitives is needed for training or visualization [S2, unofficial].
+-*   **When Not to Use:** When complex lighting models (like reflections) are required, in which case [Reflective Gaussian Splatting](12321-reflective-gaussian-splatting.md) is more appropriate [S2, unofficial].
+ 
+ ## Background
+-2D Gaussian Splatting (2DGS) was introduced as an extension of 3D Gaussian Splatting, representing surfaces with 2D Gaussian disks to better handle thin structures and surfaces [S1]. The rendering method described here is the standard rasterization pass for 2DGS, as implemented in various open-source projects like `gaussian-splatting-lightning` [S2, unofficial]. It builds on the foundational work of 3DGS [S1] but adapts the primitive representation and rasterization logic to 2D Gaussians. The method is widely used in neural rendering and 3D reconstruction pipelines [S1][S2, unofficial].
++2D Gaussian Splatting (2DGS) was introduced as an extension of 3D Gaussian Splatting, representing surfaces with 2D Gaussian disks to better handle thin structures and surfaces [S1]. The rendering method described here is the standard rasterization pass for 2DGS, as implemented in various open-source projects like `gaussian-splatting-lightning` [S2, unofficial]. It builds on the foundational work of 3DGS [S1] but adapts the primitive representation and rasterization logic to 2D Gaussians.
+ 
+ ## Sources

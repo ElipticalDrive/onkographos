@@ -1,0 +1,579 @@
+--- v004.md
++++ v005.md
+@@ -1,324 +1,289 @@
+ # Fast Shear-Warp with Runlength Encoding
+ 
+-Also called: Fast shear-warp with RLE, Lacroute and Levoy method, Lacroute and Levoy 52, Volpack
++Also called: Fast shear-warp with RLE, Shear Warp with Run Length Encoding, Shear Warp Algorithm using RLE, Lacroute and Levoy
+ 
+ ## Overview
+-Fast Shear-Warp with Runlength Encoding is a scanline-based volume rendering algorithm optimized for parallel projections that uses run-length encoding (RLE) of voxel scanlines and intermediate image pixels to skip transparent voxels and occluded pixels, assuming a fixed opacity transfer function [S2]. It achieves sub-second rendering times for moderately-sized datasets, with quality rivaling raycasting and splatting at unity magnification [S3]. Unlike the Simple Shear-Warp Algorithm, which traverses every voxel, this method leverages object coherence (transparent voxel runs) and image coherence (occluded pixel runs) to significantly reduce the number of shading and compositing operations [S2].
++Fast Shear-Warp with Runlength Encoding (RLE) is a high-performance software volume rendering algorithm that accelerates the Shear-Warp factorization by encoding voxel data and intermediate image pixels into run-length structures to skip transparent voxels and occluded pixels [S1, unofficial][S3]. It solves the performance bottleneck of standard shear-warp by exploiting spatial coherence in both object space (volume) and image space (screen), achieving sub-second rendering times for moderately sized datasets [S6]. Unlike standard shear-warp which processes every voxel, this method simultaneously traverses RLE-encoded voxel runs and pixel runs, skipping large blocks of empty or fully occluded data [S3]. It is distinct from [Simple Shear-Warp Algorithm](6736-simple-shear-warp-algorithm.md) by its explicit use of RLE compression for both volume and image data to enable early termination and skipping, whereas the simple version typically processes all voxels in the view direction [S1, unofficial][S3].
+ 
+ ## How it works
++The method combines the Shear-Warp factorization with Run-Length Encoding (RLE) to skip redundant data. It relies on a 1:1 ratio between pixels and voxels to apply RLE across object space (voxels) and image space (pixels) [S1, unofficial].
++
+ ### Inputs and Outputs
+-**Inputs:**
+-*   A 3D volume dataset with dimensions $D_x \times D_y \times D_z$ [S5, unofficial].
+-*   A scalar opacity transfer function (SOTF) or an isovalue threshold [S5, unofficial].
+-*   A view matrix, decomposed into shear, warp, and permutation components [S1, unofficial].
+-*   An opacity threshold (for compositing) or isovalue (for isosurface/MIP) [S5, unofficial].
+-
+-**Outputs:**
+-*   A final 2D screen image [S1, unofficial].
+-*   Precomputed RLE structures for three principal viewing axes [S1, unofficial].
++*   **Input:** A 3D volume dataset (scalar values), a viewing direction (defined by a normalized vector), an opacity threshold (for classifying transparent vs. opaque voxels), and an opacity threshold for image pixels (for occlusion culling) [S3][S8, unofficial].
++*   **Output:** A 2D screen image with composited colors and opacities [S1, unofficial].
+ 
+ ### Data Structures
+-The method relies on three primary data structures, implemented as templated classes in VTK [S5, unofficial]:
+-
+-1.  **`vtkShearWarpVoxelData<T>`**: Stores metadata for each opaque voxel [S5, unofficial].
+-    *   `T Value`: The scalar value of the voxel.
+-    *   `unsigned short EncodedNormal`: Pre-computed normal for shading.
+-    *   `unsigned char GradientMagnitude`: Pre-computed gradient magnitude.
+-2.  **`vtkShearWarpRLERun<T>`**: Represents a contiguous run of voxels or pixels [S5, unofficial].
+-    *   `unsigned char Length`: The number of elements in the run. This is capped at 254 to prevent overflow during increment operations; runs longer than 254 are split into multiple entries [S5, unofficial].
+-    *   `vtkShearWarpVoxelData<T> *VoxelData`: A pointer to the first voxel in the run. For transparent runs, this is `NULL` [S5, unofficial].
+-3.  **`vtkShearWarpRLESlice<T>`**: Represents a 2D slice of the volume encoded along a specific axis [S5, unofficial].
+-    *   `vtkShearWarpRLERun<T> *LineRuns[jCount]`: An array of pointers to the first run of each scanline (row) in the slice [S5, unofficial].
+-    *   `vtkShearWarpRLERun<T> SliceRuns[currentRun]`: A flat array containing all runs in the slice [S5, unofficial].
+-    *   `vtkShearWarpVoxelData<T> VoxelData[voxelIndex]`: A flat array containing the data for all opaque voxels in the slice [S5, unofficial].
+-
+-**Image RLE:**
+-*   For the intermediate image, each opaque pixel stores an `Offset` field pointing to the next non-opaque pixel in the same scanline [S2]. This is computed on-the-fly during rendering [S2].
+-
+-### Preprocessing: RLE Construction
+-Three view-independent RLE encodings are constructed, one for each principal viewing direction (X, Y, Z), to avoid transposing the volume during rendering [S1, unofficial]. The encoding is performed in two passes per slice [S5, unofficial].
+-
+-**Parameters:**
+-*   `axis`: `VTK_X_AXIS` (0), `VTK_Y_AXIS` (1), or `VTK_Z_AXIS` (2) [S5, unofficial].
+-*   `opacityThreshold`: Float threshold. Voxels with opacity $> threshold$ are opaque [S5, unofficial].
+-*   `isoValue`: Float threshold. Voxels with scalar $\ge isoValue$ are opaque [S5, unofficial].
+-
+-**Step 1: Determine Strides and Bounds**
+-Based on the `axis` and volume dimensions $D_x, D_y, D_z$:
+-*   Let $plane = D_x \times D_y$.
+-*   **X-axis:** $iCount = D_y, jCount = D_z, vk = k, iIncrement = D_x, jIncrement = plane$ [S5, unofficial].
+-*   **Y-axis:** $iCount = D_z, jCount = D_x, vk = k \times D_x, iIncrement = plane, jIncrement = 1$ [S5, unofficial].
+-*   **Z-axis:** $iCount = D_x, jCount = D_y, vk = k \times plane, iIncrement = 1, jIncrement = D_x$ [S5, unofficial].
+-
+-**Step 2: Pass 1 (Count Runs)**
+-Iterate through the slice to count the number of runs (`currentRun`) and opaque voxels (`voxelIndex`) [S5, unofficial]. Initialize: `currentIndex = 0`, `currentRun = 0`, `voxelIndex = 0`, `transparentRun = false` [S5, unofficial].
+-
+-For each line $j$ from $0$ to $jCount-1$:
+-  For each voxel $i$ from $0$ to $iCount-1$:
+-    1.  Compute linear location: $location = vi + vj + vk$ [S5, unofficial].
+-    2.  Fetch scalar: $scalar = dptr[location]$ [S5, unofficial].
+-    3.  Determine opacity:
+-        *   If using opacity mode: $opacity = SOTF[scalar]$ [S5, unofficial].
+-        *   If using scalar/isosurface mode: $opacity = (scalar \ge isoValue)$ [S5, unofficial].
+-    4.  If opaque:
+-        *   If `!transparentRun` and $i > 0$ and $currentIndex < 254$:
+-            *   $currentIndex++$ [S5, unofficial].
+-        *   Else:
+-            *   $currentIndex = 0$ [S5, unofficial].
+-            *   $currentRun++$ [S5, unofficial].
+-            *   $transparentRun = false$ [S5, unofficial].
+-        *   $voxelIndex++$ [S5, unofficial].
+-    5.  Else (transparent):
+-        *   If `transparentRun` and $i > 0$ and $currentIndex < 254$:
+-            *   $currentIndex++$ [S5, unofficial].
+-        *   Else:
+-            *   $currentIndex = 0$ [S5, unofficial].
+-            *   $currentRun++$ [S5, unofficial].
+-            *   $transparentRun = true$ [S5, unofficial].
+-
+-**Step 3: Allocate Memory**
+-*   `LineRuns = new vtkShearWarpRLERun<T>*[jCount]` [S5, unofficial].
+-*   `SliceRuns = new vtkShearWarpRLERun<T>[currentRun]` [S5, unofficial].
+-*   `VoxelData = new vtkShearWarpVoxelData<T>[voxelIndex]` [S5, unofficial].
+-*   `activeRun = &SliceRuns[0]` [S5, unofficial].
+-*   Reset `voxelIndex = 0`, `currentRun = 0` [S5, unofficial].
+-
+-**Step 4: Pass 2 (Encode Runs)**
+-Iterate through the slice again to populate the structures [S5, unofficial].
+-For each line $j$ from $0$ to $jCount-1$:
+-  1.  `LineRuns[j] = activeRun` [S5, unofficial].
+-  2.  `currentIndex = 0` [S5, unofficial].
+-  3.  For each voxel $i$ from $0$ to $iCount-1$:
+-      1.  Compute $location = vi + vj + vk$ [S5, unofficial].
+-      2.  Fetch $scalar = dptr[location]$ [S5, unofficial].
+-      3.  Determine opacity as in Step 2 [S5, unofficial].
+-      4.  If opaque:
+-          *   If `!transparentRun` and $i > 0$ and $currentIndex < 254$:
+-              *   $currentIndex++$ [S5, unofficial].
+-          *   Else:
+-              *   If $i > 0$:
+-                  *   `activeRun->Length = currentIndex + 1` [S5, unofficial].
+-                  *   `activeRun++` [S5, unofficial].
+-                  *   `currentRun++` [S5, unofficial].
+-                  *   $currentIndex = 0$ [S5, unofficial].
+-              *   `activeRun->VoxelData = &VoxelData[voxelIndex]` [S5, unofficial].
+-              *   $transparentRun = false$ [S5, unofficial].
+-          *   `VoxelData[voxelIndex].Value = scalar` [S5, unofficial].
+-          *   `VoxelData[voxelIndex].EncodedNormal = nptr[location]` [S5, unofficial].
+-          *   `VoxelData[voxelIndex].GradientMagnitude = gptr[location]` [S5, unofficial].
+-          *   $voxelIndex++$ [S5, unofficial].
+-      5.  Else (transparent):
+-          *   If `transparentRun` and $i > 0$ and $currentIndex < 254$:
+-              *   $currentIndex++$ [S5, unofficial].
+-          *   Else:
+-              *   If $i > 0$:
+-                  *   `activeRun->Length = currentIndex + 1` [S5, unofficial].
+-                  *   `activeRun++` [S5, unofficial].
+-                  *   `currentRun++` [S5, unofficial].
+-                  *   $currentIndex = 0$ [S5, unofficial].
+-              *   `activeRun->VoxelData = NULL` [S5, unofficial].
+-              *   $transparentRun = true$ [S5, unofficial].
+-  4.  End of row: `activeRun->Length = currentIndex + 1`, `activeRun++`, `currentRun++` [S5, unofficial].
+-
+-*Note: The check $i > 0$ prevents creating a zero-length run for the first voxel. The final row end explicitly sets the length of the last run [S5, unofficial].*
+-
+-### Rendering
+-1.  **Select Encoding:** Choose one of the three precomputed RLE encodings based on the permutation matrix $P$ in the shear-warp factorization [S1, unofficial].
+-2.  **Shear:** Shear the selected encoded volume such that rays are perpendicular to the volume slices [S2].
+-3.  **Traverse and Composite:**
+-    *   March through the volume and the intermediate image simultaneously in scanline order [S2].
+-    *   Use the **Voxel RLE** to skip runs of transparent voxels [S2].
+-    *   Use the **Image RLE** to skip runs of opaque (occluded) pixels. An image pixel is opaque if its accumulated opacity exceeds the threshold [S2].
+-    *   For non-skipped voxel runs, execute a tightly-coded loop:
+-        *   **Resampling:** Use bilinear interpolation with a gather-type convolution (backward projection). Two voxel scanlines are traversed to compute one intermediate image scanline [S2]. Since the shear transformation is a translation, resampling weights are constant for all voxels in a slice [S2].
+-        *   **Shading:** Apply shading using a lookup-table based system [S2].
+-        *   **Compositing:** Accumulate color and opacity. The opaque pixel links achieve early ray termination; an offset is stored with each opaque pixel to skip to the next non-opaque pixel [S2].
+-4.  **Warp:** Transform the intermediate image into the final screen image using a general-purpose affine image warper with a bilinear filter [S2].
++The algorithm requires pre-processing to build three view-independent RLE encodings of the volume, one for each major viewing axis (X, Y, Z) [S3]. This avoids transposing the volume during rendering [S3].
++
++**Voxel RLE Structure:**
++The volume is encoded into a linked list of runs. Each run is defined by:
++*   `VoxelData`: A pointer to an array of voxel values (scalars, normals, gradients) for opaque runs. For transparent runs, this is `NULL` [S8, unofficial].
++*   `Length`: The number of voxels in the run. In VTK implementations, this is an unsigned char, capped at 254 to prevent overflow when incrementing [S8, unofficial]. If a run exceeds 254 voxels, it is split into multiple RLE entries [S8, unofficial].
++*   **Run Types:** Two types of runs exist:
++    1.  **Opaque Run:** Voxels with opacity > threshold (or scalar >= isoValue). Contains `VoxelData` [S8, unofficial].
++    2.  **Transparent Run:** Voxels with opacity <= threshold. `VoxelData` is `NULL` [S8, unofficial].
++
++The structure includes:
++*   `LineRuns[jCount]`: An array of pointers to the first run of each scanline (j-dimension) in the slice [S8, unofficial].
++*   `SliceRuns[currentRun]`: A flat array of all runs in the slice [S8, unofficial].
++*   `VoxelData[voxelIndex]`: A flat array storing the actual voxel values for all opaque voxels [S8, unofficial].
++
++**Image RLE Structure:**
++Computed on-the-fly during rendering. For each opaque intermediate image pixel, an offset is stored to the next non-opaque pixel in the same scanline [S3]. This allows skipping runs of occluded pixels [S3].
++
++### Numbered Steps
++
++1.  **Preprocessing (RLE Construction):**
++    *   Construct three RLE encodings of the volume, one for each principal axis (X, Y, Z) [S3].
++    *   For each axis, iterate through the volume slices.
++    *   Classify voxels as opaque or transparent based on the opacity threshold [S8, unofficial].
++    *   Encode runs:
++        *   If the voxel is opaque:
++            *   If not currently in a transparent run and not the first voxel of the line:
++                *   Finalize the previous run (set length, advance pointer).
++                *   Start a new opaque run.
++            *   Add voxel data to `VoxelData` array.
++        *   If the voxel is transparent:
++            *   If not currently in an opaque run and not the first voxel of the line:
++                *   Finalize the previous run.
++                *   Start a new transparent run.
++        *   Handle run length cap (254): If `currentIndex` reaches 254, finalize the current run and start a new one [S8, unofficial].
++    *   Store `LineRuns` pointers for each scanline [S8, unofficial].
++
++2.  **Select Encoding:**
++    *   Based on the viewing direction, select the precomputed RLE encoding corresponding to the major viewing axis (permutation matrix P in shear-warp factorization) [S3].
++
++3.  **Shear Phase:**
++    *   Shear the selected encoded volume such that the rays become perpendicular to the volume slices [S2, unofficial].
++    *   The shear matrix $S$ projects points in the permuted volume space onto the base plane (the face of the volume most parallel to the viewing plane) [S2, unofficial].
++    *   For perspective projection, apply a shear and a scale so that slices get smaller as they move away from the viewpoint [S1, unofficial].
++
++4.  **Traversal and Compositing (Simultaneous RLE Traversal):**
++    *   Iterate through the sheared volume slices from back to front [S1, unofficial].
++    *   For each slice, iterate through scanlines (j-dimension) [S8, unofficial].
++    *   For each scanline, retrieve the active voxel run from `LineRuns` [S8, unofficial].
++    *   Simultaneously traverse the voxel RLE and the image RLE:
++        *   **Skip Transparent Voxels:** If the current voxel run is transparent, skip it entirely [S1, unofficial].
++        *   **Skip Opaque Pixels:** If the current image pixel is opaque (occluded), skip it using the image RLE offset [S3].
++        *   **Process Non-Skipped Voxels:**
++            *   For non-skipped opaque voxel runs, execute a tightly-coded loop [S3].
++            *   Sample voxel values using bilinear interpolation within the slice [S2, unofficial]. The resampling weights are the same for all voxels in a slice because the transformation is a translation [S3].
++            *   Calculate the linear memory location for the current voxel: `location = vi + vj + vk` [S8, unofficial].
++            *   Fetch scalar value: `voxelScalar = dptr[location]` [S8, unofficial].
++            *   Apply shading using a lookup table [S3].
++            *   Composite: Add color and opacity to the intermediate image pixel using back-to-front compositing [S1, unofficial].
++            *   Update the image RLE: If the pixel becomes opaque, store an offset to the next non-opaque pixel [S3].
++
++5.  **Warp Phase:**
++    *   Warp the intermediate base-plane image into the final screen image using a general-purpose affine image warper with bilinear filtering [S3].
++    *   The warp matrix $W$ transforms the volume-parallel base-plane image to the screen image [S2, unofficial].
+ 
+ ### Formulas
+-The DVRI (Digital Volume Ray Interval) distance $\Delta s$ is view-dependent and calculated as:
+-$$\Delta s = \sqrt{\left(\frac{dx}{dz}\right)^2 + \left(\frac{dy}{dz}\right)^2} + 1$$
+-where $dx, dy, dz$ is the normalized viewing vector reordered such that $dz$ is the major viewing direction [S1, unofficial].
++
++**DVRI Interval Distance ($\Delta s$):**
++The distance between samples along the ray is view-dependent:
++$$ \Delta s = \sqrt{\left(\frac{dx}{dz}\right)^2 + \left(\frac{dy}{dz}\right)^2} + 1 $$
++where $dx, dy, dz$ is the normalized viewing vector reordered such that $dz$ is the major viewing direction [S2, unofficial].
++
++**Compositing:**
++Standard front-to-back or back-to-front compositing is used for non-transparent voxels:
++$$ C_\lambda(s_i) = C_\lambda(i\Delta s) $$
++$$ \alpha(s_i) = \alpha(i\Delta s) $$
++$$ f(s_i) = f(i\Delta s) $$
++where $C_\lambda$ is color, $\alpha$ is opacity, and $f$ is the transfer function value [S2, unofficial].
++
++### Parameters
++*   **Opacity Threshold:** User-specified threshold defining transparent vs. non-transparent voxel runs [S3].
++*   **IsoValue:** Float threshold for scalar-based isosurface extraction (voxels with scalar >= isoValue are opaque) [S8, unofficial].
++*   **Voxel-to-Pixel Ratio:** Must be 1:1 [S1, unofficial].
++*   **LL Optimizations (Optional):**
++    *   Skip low-opacity (<0.05) voxels [S4].
++    *   Skip nearly opaque (>0.95) pixels [S4].
++    *   Monochrome imaging [S4].
++    *   Orthographic projection [S4].
++
++### Edge Cases and Pitfalls
++*   **Aliasing:** Due to the 1:1 pixel-to-voxel ratio and bilinear interpolation (along X and Y only), zooming into the data can cause aliasing artifacts in columns [S1, unofficial].
++*   **Nyquist Violation:** The Nyquist theorem is potentially violated for non-axis-aligned views because $\Delta s$ varies from 1.0 (axis-aligned) to 1.41 (edge-on) to 1.73 (corner-on), and supersampling along the ray is not possible [S2, unofficial].
++*   **Artifacts at 45 Degrees:** Artifacts increase significantly when the view rotation approaches 45 degrees due to interpolation reducing to less accurate bilinear interpolation and varying ray sampling distance [S5, book].
++*   **Run Length Overflow:** `currentIndex` is an unsigned char (max 255). The condition `currentIndex < 254` prevents overflow. If a run exceeds 254 voxels, it is split into multiple RLE entries [S8, unofficial].
++*   **First Voxel Handling:** The `i > 0` check prevents creating a zero-length run for the very first voxel of the slice. The final row end explicitly sets `activeRun->Length = currentIndex + 1` to capture the last run [S8, unofficial].
++*   **Opacity Transfer Function Changes:** The RLE must be recomputed whenever the voxel classification function changes [S7].
++*   **Opaque Pixel Coherence:** Effectiveness of opaque pixel skipping depends on coherence of opaque regions. If opaque regions are not coherent, skipping is less effective [S3].
++*   **Volpack Viewport Limit:** Volpack limits rays to the number of pixels in the base plane. Larger viewports require bilinear interpolation of the base plane image after back-warping, resulting in low image quality if the viewport is significantly larger than the volume resolution [S2, unofficial].
++*   **Zoom Blurring:** Only one interpolated value per voxel-slice 4-neighborhood, so zooming can only occur during warping, leading to blurring artifacts at zoom factors greater than 2 [S5, book].
+ 
+ ### Pseudocode
++
+ ```python
+-def decompose_view_matrix(view_matrix):
+-    """Standard shear-warp factorization returning shear, warp, and permutation matrices."""
+-    # Implementation details omitted; returns 3x3 matrices S, W, P
+-    return S, W, P
+-
+-def encode_rle_slice(dptr, sotf, iso_value, opacity_threshold, axis, dimensions, k):
+-    plane = dimensions[0] * dimensions[1]
+-    if axis == 0: # X-axis
+-        iCount, jCount, vk, iInc, jInc = dimensions[1], dimensions[2], k, dimensions[0], plane
+-    elif axis == 1: # Y-axis
+-        iCount, jCount, vk, iInc, jInc = dimensions[2], dimensions[0], k * dimensions[0], plane, 1
+-    else: # Z-axis
+-        iCount, jCount, vk, iInc, jInc = dimensions[0], dimensions[1], k * plane, 1, dimensions[0]
+-
+-    currentRun, voxelIndex, currentIndex, transparentRun = 0, 0, 0, False
+-    # Pass 1: Count runs
+-    for j in range(jCount):
+-        vj = j * jInc
+-        for i in range(iCount):
+-            vi = i * iInc
+-            location = vi + vj + vk
+-            scalar = dptr[location]
+-            opacity = sotf[scalar] if sotf else (scalar >= iso_value)
+-            is_opaque = opacity > opacity_threshold if sotf else (scalar >= iso_value)
++# Preprocessing: Build RLE for a given axis
++def build_rle(volume, axis, opacity_threshold):
++    # Determine dimensions and strides based on axis
++    if axis == X_AXIS:
++        i_count = dim[1]
++        j_count = dim[2]
++        vk = k
++        i_inc = dim[0]
++        j_inc = dim[0] * dim[1]
++    elif axis == Y_AXIS:
++        i_count = dim[2]
++        j_count = dim[0]
++        vk = k * dim[0]
++        i_inc = dim[0] * dim[1]
++        j_inc = 1
++    else: # Z_AXIS
++        i_count = dim[0]
++        j_count = dim[1]
++        vk = k * (dim[0] * dim[1])
++        i_inc = 1
++        j_inc = dim[0]
++
++    # Pass 1: Count runs and opaque voxels
++    current_run = 0
++    voxel_index = 0
++    for j in range(j_count):
++        for i in range(i_count):
++            location = vk + i * i_inc + j * j_inc
++            scalar = volume[location]
++            opacity = get_opacity(scalar, opacity_threshold)
++            is_opaque = opacity > opacity_threshold
+             
+             if is_opaque:
+-                if not transparentRun and i > 0 and currentIndex < 254:
+-                    currentIndex += 1
+-                else:
+-                    currentIndex = 0
+-                    currentRun += 1
+-                    transparentRun = False
+-                voxelIndex += 1
++                voxel_index += 1
++                # Logic to count runs would go here
++                # ...
+             else:
+-                if transparentRun and i > 0 and currentIndex < 254:
+-                    currentIndex += 1
+-                else:
+-                    currentIndex = 0
+-                    currentRun += 1
+-                    transparentRun = True
+-
++                # Logic to count runs would go here
++                # ...
++    
+     # Allocate arrays
+-    LineRuns = [None] * jCount
+-    SliceRuns = [None] * currentRun
+-    VoxelData = [None] * voxelIndex
+-    activeRun = 0
+-    voxelIndex = 0
+-    currentRun = 0
+-    transparentRun = False
+-
++    line_runs = [None] * j_count
++    slice_runs = [None] * current_run
++    voxel_data = [None] * voxel_index
++    
+     # Pass 2: Encode runs
+-    for j in range(jCount):
+-        vj = j * jInc
+-        LineRuns[j] = activeRun
+-        currentIndex = 0
+-        for i in range(iCount):
+-            vi = i * iInc
+-            location = vi + vj + vk
+-            scalar = dptr[location]
+-            opacity = sotf[scalar] if sotf else (scalar >= iso_value)
+-            is_opaque = opacity > opacity_threshold if sotf else (scalar >= iso_value)
++    active_run = slice_runs[0]
++    voxel_index = 0
++    current_run = 0
++    current_index = 0
++    transparent_run = False
++    
++    for j in range(j_count):
++        line_runs[j] = active_run
++        current_index = 0
++        for i in range(i_count):
++            location = vk + i * i_inc + j * j_inc
++            scalar = volume[location]
++            opacity = get_opacity(scalar, opacity_threshold)
++            is_opaque = opacity > opacity_threshold
+             
+             if is_opaque:
+-                if not transparentRun and i > 0 and currentIndex < 254:
+-                    currentIndex += 1
++                if not transparent_run and i > 0 and current_index < 254:
++                    current_index += 1
+                 else:
+                     if i > 0:
+-                        SliceRuns[activeRun] = {'Length': currentIndex + 1, 'VoxelData': None}
+-                        activeRun += 1
+-                        currentRun += 1
+-                        currentIndex = 0
+-                    SliceRuns[activeRun] = {'Length': 0, 'VoxelData': voxelIndex}
+-                    transparentRun = False
+-                VoxelData[voxelIndex] = {'Value': scalar, 'EncodedNormal': 0, 'GradientMagnitude': 0}
+-                voxelIndex += 1
++                        active_run.length = current_index + 1
++                        active_run = slice_runs[current_run] # Advance
++                        current_run += 1
++                        current_index = 0
++                    active_run.voxel_data = &voxel_data[voxel_index]
++                    transparent_run = False
++                
++                voxel_data[voxel_index].value = scalar
++                voxel_data[voxel_index].encoded_normal = normals[location]
++                voxel_data[voxel_index].gradient_magnitude = gradients[location]
++                voxel_index += 1
+             else:
+-                if transparentRun and i > 0 and currentIndex < 254:
+-                    currentIndex += 1
++                if transparent_run and i > 0 and current_index < 254:
++                    current_index += 1
+                 else:
+                     if i > 0:
+-                        SliceRuns[activeRun] = {'Length': currentIndex + 1, 'VoxelData': None}
+-                        activeRun += 1
+-                        currentRun += 1
+-                        currentIndex = 0
+-                    SliceRuns[activeRun] = {'Length': 0, 'VoxelData': None}
+-                    transparentRun = True
+-        SliceRuns[activeRun] = {'Length': currentIndex + 1, 'VoxelData': None}
+-        activeRun += 1
+-        currentRun += 1
+-
+-    return {'LineRuns': LineRuns, 'SliceRuns': SliceRuns, 'VoxelData': VoxelData, 'jCount': jCount}
+-
+-def composite_intermediate_linear_rle(rle_slice, intermediate_image, sotf, opacity_threshold, shear_matrix, screen_width, screen_height):
+-    # Initialize intermediate image RLE state
+-    img_opaque = [False] * (screen_width * screen_height)
+-    img_offset = [0] * (screen_width * screen_height)
+-
+-    for line_idx in range(rle_slice['jCount']):
+-        line_runs = rle_slice['LineRuns'][line_idx]
++                        active_run.length = current_index + 1
++                        active_run = slice_runs[current_run] # Advance
++                        current_run += 1
++                        current_index = 0
++                    active_run.voxel_data = None
++                    transparent_run = True
+         
+-        # Map sheared volume coordinates to intermediate image coordinates
+-        img_y = int(line_idx * shear_matrix[1][1] + shear_matrix[1][2])
+-        img_start = max(0, img_y * screen_width)
+-        img_end = min(screen_width * (img_y + 1), len(intermediate_image))
++        # End of row
++        active_run.length = current_index + 1
++        active_run = slice_runs[current_run] # Advance
++        current_run += 1
++
++    return line_runs, slice_runs, voxel_data
++
++# Rendering: Composite using RLE
++def composite_rle(line_runs, slice_runs, voxel_data, image_width, image_height, opacity_threshold):
++    # Initialize image RLE (offsets)
++    image_offsets = [0] * (image_width * image_height)
++    
++    for j in range(image_height):
++        # Get active voxel run for this scanline
++        active_voxel_run = line_runs[j]
+         
+-        # Skip fully occluded scanlines using Image RLE
+-        current_img_idx = img_start
+-        while current_img_idx < img_end and img_opaque[current_img_idx]:
+-            current_img_idx = img_offset[current_img_idx]
+-        if current_img_idx >= img_end:
+-            continue
+-
+-        for run in line_runs:
+-            if run['VoxelData'] is None:
+-                continue # Skip transparent run
+-
+-            # Map voxel run to intermediate image pixel range
+-            img_run_start = img_start
+-            img_run_end = img_end
+-            
+-            # Check for occlusion using Image RLE
+-            if img_run_start >= img_run_end:
++        # Get active image pixel
++        current_pixel = j * image_width
++        
++        while active_voxel_run is not None:
++            # Check if voxel run is transparent
++            if active_voxel_run.voxel_data is None:
++                # Skip transparent voxels
++                active_voxel_run = active_voxel_run.next
+                 continue
+-
+-            # Process non-skipped voxels
+-            for k in range(run['Length']):
+-                voxel_data = run['VoxelData'][k]
+-                scalar = voxel_data['Value']
+-                opacity = sotf[scalar]
+-                
+-                # Compute resampling weights (bilinear, constant for slice)
+-                # Gather from two adjacent voxel scanlines
+-                weights = [0.5, 0.5] # Standard bilinear weights for translation shear
+-                
+-                # Map to intermediate image pixel
+-                img_x = img_run_start + k
+-                if img_x < img_start or img_x >= img_end:
+-                    continue
+-                
+-                # Back-to-front compositing
+-                old_color, old_alpha = intermediate_image[img_x]
+-                new_alpha = old_alpha + opacity * (1.0 - old_alpha)
+-                new_color = (old_color * old_alpha + scalar * opacity * (1.0 - old_alpha)) / new_alpha if new_alpha > 0 else scalar
+-                
+-                intermediate_image[img_x] = (new_color, new_alpha)
+-                
+-                # Update Image RLE if pixel becomes opaque
+-                if new_alpha > opacity_threshold and not img_opaque[img_x]:
+-                    img_opaque[img_x] = True
+-                    # Find next non-opaque pixel for offset
+-                    next_idx = img_x + 1
+-                    while next_idx < img_end and img_opaque[next_idx]:
+-                        next_idx = img_offset[next_idx]
+-                    img_offset[img_x] = next_idx
+-
+-    # Warp intermediate image to screen
+-    final_image = [intermediate_image[i] for i in range(screen_width * screen_height)]
+-    return final_image
++            
++            # Check if current pixel is opaque (occluded)
++            if is_pixel_opaque(current_pixel, image_offsets, opacity_threshold):
++                # Skip opaque pixels using image RLE offset
++                current_pixel += image_offsets[current_pixel]
++                continue
++            
++            # Process voxel run
++            for k in range(active_voxel_run.length):
++                if k >= 254: # Handle split runs
++                    break
++                
++                # Sample voxel
++                voxel = active_voxel_run.voxel_data[k]
++                color = apply_shading(voxel.value, voxel.encoded_normal)
++                opacity = get_opacity(voxel.value, opacity_threshold)
++                
++                # Composite
++                image_color, image_opacity = composite_pixel(current_pixel, color, opacity)
++                
++                # Update image RLE if pixel becomes opaque
++                if image_opacity > opacity_threshold and not is_pixel_opaque(current_pixel, image_offsets, opacity_threshold):
++                    # Calculate offset to next non-opaque pixel
++                    offset = find_next_non_opaque(current_pixel, image_width, image_height, image_offsets, opacity_threshold)
++                    image_offsets[current_pixel] = offset
++                
++                current_pixel += 1
++            
++            active_voxel_run = active_voxel_run.next
++
++    return image_color, image_opacity
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Proportional to the number of non-transparent, non-occluded voxels. The RLE skips transparent voxels and occluded pixels, reducing the effective work significantly for sparse volumes [S2].
+-*   **Memory Complexity:** Requires storing three RLE encodings (one per axis). The encoded volume is typically much smaller than the original volume because transparent voxels are not stored [S1, unofficial].
+-*   **Performance:** Achieves sub-second rendering times for moderately-sized datasets [S3].
+-*   **Strengths:** High performance for parallel projections with fixed transfer functions. Early ray termination via image RLE offsets [S2].
+-*   **Limitations:**
+-    *   Requires a fixed opacity transfer function; recomputing RLE is necessary if the classification function changes [S4].
+-    *   Image quality degrades at off-axis views due to the fixed interpolation distance (DVRI) varying from 1.0 (axis-aligned) to 1.73 (corner-on), potentially violating the Nyquist theorem [S3].
+-    *   Effectiveness of opaque pixel skipping depends on the coherence of opaque regions [S2].
+-    *   Interactive transfer function variation is challenging due to the opacity-encoded volume requirement [S3].
++*   **Time Complexity:** The algorithm is fast due to skipping transparent voxels and occluded pixels. The preprocessing step is $O(N)$ where $N$ is the number of voxels. Rendering time depends on the number of non-transparent voxels and non-opaque pixels.
++*   **Memory Complexity:** Requires three RLE encodings of the volume, one for each major viewing direction, tripling the memory required for runs [S5, book]. However, the RLE encoding saves considerable space compared to the original volume [S3].
++*   **Measured Performance:** Enables framerates in excess of 10 frames/s on current PC processors for a $128^3$ volume [S5, book]. Achieves sub-second rendering times for moderately-sized datasets [S6].
++*   **Scaling:** Performance degrades at off-axis views [S6]. Image quality degrades at off-axis views; this can be mitigated by using a volume with extra interpolated slices [S6].
++*   **Strengths:** High performance, simple implementation, good quality at unity magnification [S6].
++*   **Limitations:** Aliasing artifacts at zoom factors > 2 and near 45-degree views [S1, unofficial][S5, book]. Requires pre-classified opacities, making interactive transfer function variation challenging [S6]. Volpack limits rays to the number of pixels in the base plane, resulting in low image quality for large viewports [S2, unofficial].
++*   **When to Use:** When high performance is required for moderately sized datasets and the viewing direction is known or changes slowly. Suitable for orthographic projections [S4].
++*   **When Not to Use:** When interactive transfer function variation is required [S6]. When high-quality off-axis views are needed [S6]. When large viewports are required [S2, unofficial].
+ 
+ ## Background
+-The algorithm was developed by Lacroute and Levoy as part of the Shear-Warp factorization framework [S1, unofficial]. It is a core component of the VTK (Visualization Toolkit) volume rendering module, specifically `vtkVolumeShearWarpMapper` [S4]. The method is designed to leverage the coherence of volume data and image space to accelerate rendering on CPUs [S2].
++*   **Origin:** Proposed by Lacroute and Levoy in 1994 [S2, unofficial][S4].
++*   **History:** It was recognized as the fastest software renderer at the time [S2, unofficial]. An implementation was publicly distributed as the volpack package from Stanford University [S5, book].
++*   **Usage:** Used in various volume rendering frameworks, including VTK [S8, unofficial].
+ 
+ ## Sources
+-[S1] Volume Visualization and Volume Rendering Techniques, https://www.cs.unh.edu/~cs880/visualization/Meissner-VolRenderingEGTutorial-rdb.pdf, fetched 2026-10-27 (unofficial)
+-[S2] Fast Volume Rendering Using a Shear-warp Factorization of The Viewing Transformation, http://i.stanford.edu/pub/cstr/reports/csl/tr/95/678/CSL-TR-95-678.pdf, fetched 2026-11-04
+-[S3] A Practical Evaluation of Popular Volume Rendering Algorithms, https://courses.cs.duke.edu/spring03/cps296.8/papers/PracticalEvaluationofVolumeRenderingAlgorithms.pdf, fetched 2026-10-29
+-[S4] Shear Warp, https://www.cg.tuwien.ac.at/courses/Visualisierung/2002-2003/Beispiel2/2-BrucknerSt-SeemannR/index2.htm, fetched 2026-10-29
+-[S5] VTK_SHEAR_WARP_COMPOSITE_FUNCTION, https://davis.lbl.gov/Manuals/VTK-4.5/vtkVolumeShearWarpDataStructure_8h-source.html, fetched 2026-10-29 (unofficial)+[S1] Visualization Lecture 11: VolVis Part 5-The Shear Warp Algorithm, Run Length Encoding, https://www.youtube.com/watch?v=IgwFJ1x_YbY, fetched 2026-10-27 (unofficial)
++[S2] Volume Visualization and Volume Rendering Techniques, https://www.cs.unh.edu/~cs880/visualization/Meissner-VolRenderingEGTutorial-rdb.pdf, fetched 2026-10-27 (unofficial)
++[S3] PDF Fast Volume Rendering Using a Shear-warp Factorization of The Viewing ..., http://i.stanford.edu/pub/cstr/reports/csl/tr/95/678/CSL-TR-95-678.pdf, fetched 2026-11-04
++[S4] Direct Volume Rendering with Shading via Three- ..., https://www.cg.tuwien.ac.at/~bruckner/ss2004/seminar/A1a/VanGelder1996%20-%20Direct%20Volume%20Rendering%20with%20Shading%20via%20Three-Dimensional%20Textures.pdf, fetched 2026-10-28
++[S5] PDF Volume Visualization and Volume Graphics, https://www3.cs.stonybrook.edu/~mueller/teaching/cse332/volvisChapter.pdf, fetched 2026-10-28 (book)
++[S6] A Practical Evaluation of Popular Volume Rendering ..., https://courses.cs.duke.edu/spring03/cps296.8/papers/PracticalEvaluationofVolumeRenderingAlgorithms.pdf, fetched 2026-10-29
++[S7] Shear Warp, https://www.cg.tuwien.ac.at/courses/Visualisierung/2002-2003/Beispiel2/2-BrucknerSt-SeemannR/index2.htm, fetched 2026-10-29
++[S8] VTK_SHEAR_WARP_COMPOSITE_FUNCTION, https://davis.lbl.gov/Manuals/VTK-4.5/vtkVolumeShearWarpDataStructure_8h-source.html, fetched 2026-10-29 (unofficial)

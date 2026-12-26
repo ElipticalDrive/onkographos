@@ -1,0 +1,167 @@
+--- v011.md
++++ v012.md
+@@ -9,5 +9,5 @@
+ **Inputs and Outputs:**
+ *   **Inputs:** Current Gaussian primitives $G$, camera views $V_t$ for tile $t$, ground truth images $I$, current error map $E$, current age map $A$, training progress $\rho_t$, and sampling rate parameters $(K_t, r_t)$ [S1, unofficial].
+-*   **Outputs:** Updated Gaussian parameters $G$, updated error map $E$, updated age map $A$, and gradients $\nabla G$ [S1, unofficial].
++*   **Outputs:** Gradients $\nabla G$ for Gaussian parameters, and updated error/age maps $E, A$ [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -17,7 +17,7 @@
+ 
+ **Numbered Steps:**
+-1.  **Query Sampling Schedule:** Determine the target sampling rate $(K_t, r_t)$ for the current tile based on maximum/minimum rates, initial error, and training progress [G].
++1.  **Query Sampling Schedule:** Determine the target sampling parameters $(K_t, r_t)$ for the current tile based on maximum/minimum rates, initial error, and training progress [G].
+ 2.  **View Selection:** Select a subset of views $V_t$ for the tile using geometry-aware view sampling (GVS) [S1, unofficial].
+-3.  **Tile-Wise Pixel Sampling:** For each view $v \in V_t$, identify pixels within the tile boundaries [G]. Rank pixels by a combined score of their current error value $E(p)$ and age $A(p)$ [S1, unofficial]. Select the top $K_t$ pixels (or a fraction $r_t$ of the tile area) to form the sampled set $P_{t,v}$ [S1, unofficial]. Pixels not selected are skipped for gradient computation in this iteration [S1, unofficial].
++3.  **Tile-Wise Pixel Sampling:** For each view $v \in V_t$, identify pixels within the tile boundaries [G]. Rank pixels by a combined score of their current error value $E(p)$ and age $A(p)$ [S1, unofficial]. Select pixels based on both $K_t$ and $r_t$ (e.g., $\max(K_t, \lfloor r_t \times \text{tile\_area} \rfloor)$) to form the sampled set $P_{t,v}$ [S1, unofficial]. Pixels not selected are skipped for gradient computation in this iteration [S1, unofficial].
+ 4.  **Gather Ground Truth and Error:** Retrieve ground truth colors $c^*$ and current errors $e^*$ for the sampled pixels $P_{t,v}$ from the image buffer and error map [S1, unofficial].
+ 5.  **Sparse Forward Rendering:** Perform rasterization only for the sampled pixels $P_{t,v}$ [S1, unofficial]. Compute the rendered colors $o$ and depths $d$ for these specific pixels [S1, unofficial].
+@@ -27,9 +27,9 @@
+ 7.  **EMA Error-Map Update:** Update the global error map $E$ using an exponential moving average of the computed pixel losses $L_{pix}$ for the sampled pixels [S1, unofficial]. For sampled pixels: $E(p) \leftarrow \alpha E(p) + (1-\alpha) L_{pix}(p)$ [S1, unofficial]. For unsampled pixels, $E(p)$ remains unchanged [G].
+ 8.  **Gaussian Backward:** Propagate gradients $\nabla c, \nabla d$ back to the Gaussian primitives using the per-Gaussian backward mechanism (splat-parallel computation) [S1, unofficial]. This yields gradients $\nabla G$ for the Gaussian parameters (position, scale, rotation, opacity, SH coefficients) [S1, unofficial].
+-9.  **Solve Gaussian Updates:** Apply the optimizer (e.g., a hybrid solver with Hessian-informed updates and Adam moment damping) to update the Gaussian parameters $G$ using $\nabla G$ [S1, unofficial].
++9.  **Solve Gaussian Updates:** Apply the optimizer (e.g., a hybrid solver with Hessian-informed updates and Adam moment damping) to compute updates $\Delta G$ for the Gaussian parameters using $\nabla G$ [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def error_guided_sparse_pixel_sampling(G, views, images, E, A, progress, K_max, K_min, E_init, alpha_ema):
++def error_guided_sparse_pixel_sampling(G, views, images, E, A, progress, K_max, K_min, alpha_ema, lambda_ncc, window_size, tile_u_start, tile_u_end, tile_v_start, tile_v_end):
+     """
+     G: List of Gaussian primitives
+@@ -40,72 +40,66 @@
+     progress: Training progress [0, 1)
+     K_max, K_min: Sampling rate bounds
+-    E_init: Initial error value
+     alpha_ema: EMA decay factor for error map
+-    
++    lambda_ncc: Weighting coefficient for sparse NCC loss
++    window_size: Local window size for NCC computation
++    tile_u_start, tile_u_end, tile_v_start, tile_v_end: Tile boundary coordinates
+     Returns: Updated G, E, A
+     """
+     # 1. Query Sampling Schedule [G]
+-    # Schedule logic not detailed in sources; typically interpolates between K_max and K_min based on progress
+     K_t = K_max - (K_max - K_min) * progress
+-    
+-    # 2. View Selection [G]
+-    # Geometry-aware view selection not detailed in sources; returns subset of views
+-    selected_views = views
+-    
+-    # 3. Tile-Wise Pixel Sampling
+-    sampled_pixels = []  # List of (view_idx, u, v)
+-    for v_idx, view in enumerate(selected_views):
+-        # Get pixel coordinates within the tile boundaries for view v [G]
++    r_t = 0.5 # Fraction derived from schedule [G]
++
++    sampled_pixels = []
++    for v_idx, view in enumerate(views):
++        tile_area = (tile_u_end - tile_u_start) * (tile_v_end - tile_v_start)
++        num_to_sample = max(K_t, int(r_t * tile_area))
++
+         tile_coords = [(u, v) for u in range(tile_u_start, tile_u_end) for v in range(tile_v_start, tile_v_end)]
+-        
+-        # Compute sampling score combining error and age [S1, unofficial]
+         scores = [E[u, v] + A[u, v] for u, v in tile_coords]
+-        
+-        # Rank pixels by score in descending order
+         ranked_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+-        
+-        # Select top K_t pixels
+-        num_to_sample = min(K_t, len(tile_coords))
+         selected_indices = ranked_indices[:num_to_sample]
+-        
+-        # Add to global sampled set for this tile
++
+         for idx in selected_indices:
+             u, v = tile_coords[idx]
+             sampled_pixels.append((v_idx, u, v))
+-            
+-    # 4. Gather Ground Truth and Error
++
++    # 4. Gather Ground Truth and Error [S1, unofficial]
+     gt_colors = [images[v_idx][u, v] for v_idx, u, v in sampled_pixels]
+-    
+-    # 5. Sparse Forward Rendering
+-    rendered_colors, rendered_depths = sparse_rasterize_forward(G, sampled_pixels)
+-    
+-    # 6. Sparse Loss and Gradients
++
++    # 5. Sparse Forward Rendering [S1, unofficial]
++    rendered_colors, rendered_depths = [], []
++    for v_idx, u, v in sampled_pixels:
++        o, d = forward_rasterize_pixel(G, v_idx, u, v) # Standard forward splatting [G]
++        rendered_colors.append(o)
++        rendered_depths.append(d)
++
++    # 6. Sparse Loss and Gradients [S1, unofficial]
+     l1_losses = [abs(rendered_colors[i] - gt_colors[i]) for i in range(len(sampled_pixels))]
+-    # Sparse NCC loss computation [S1, unofficial]
+-    ncc_losses = compute_sparse_ncc(rendered_depths, sampled_pixels)
++    ncc_losses = []
++    for i, (v_idx, u, v) in enumerate(sampled_pixels):
++        ncc_val = compute_ncc_window(rendered_colors[i], gt_colors[i], u, v, window_size) # Standard NCC [G]
++        ncc_losses.append(ncc_val)
++
+     losses = [l1_losses[i] + lambda_ncc * ncc_losses[i] for i in range(len(sampled_pixels))]
+-    
+-    # Compute gradients w.r.t rendered values [G]
+-    grad_rendered = [losses[i] for i in range(len(sampled_pixels))]
+-    
+-    # 7. EMA Error-Map Update
++    grad_rendered = losses # Gradients w.r.t rendered values [G]
++
++    # 7. EMA Error-Map Update [S1, unofficial]
+     for v_idx, u, v in sampled_pixels:
+         loss_val = losses[sampled_pixels.index((v_idx, u, v))]
+         E[u, v] = alpha_ema * E[u, v] + (1 - alpha_ema) * loss_val
+-        
+-    # 8. Gaussian Backward
+-    grad_G = sparse_rasterize_backward(G, sampled_pixels, grad_rendered)
+-    
++
++    # 8. Gaussian Backward [S1, unofficial]
++    grad_G = backward_rasterize_pixels(G, sampled_pixels, grad_rendered) # Per-Gaussian backward [S1, unofficial]
++
+     # 9. Solve Gaussian Updates [G]
+-    # Optimizer step not detailed in sources; applies Hessian-informed updates with Adam moment damping
+-    G = optimizer_step(G, grad_G)
+-    
+-    # Update Age Map
++    G = optimizer_step(G, grad_G) # Hybrid solver with Hessian-informed updates and Adam moment damping [S1, unofficial]
++
++    # Update Age Map [G]
+     for v_idx, u, v in sampled_pixels:
+         A[u, v] = 0
+     for u, v in tile_coords:
+-        if (selected_views.index(views[v_idx]), u, v) not in sampled_pixels:
++        if (u, v) not in [(u2, v2) for _, u2, v2 in sampled_pixels]:
+             A[u, v] += 1
+-            
++
+     return G, E, A
+ ```
+@@ -113,5 +107,5 @@
+ **Parameters:**
+ *   $\alpha_{ema}$: EMA decay factor for error map update. Typical value: Not explicitly given in sources [S1, unofficial].
+-*   $K_t$: Number of pixels to sample per tile. Typical value: Not explicitly given, but results show significant reduction in NGS (Number of Gaussians/Splats processed) [S1, unofficial].
++*   $K_t$: Base number of pixels to sample per tile. Typical value: Not explicitly given, but results show significant reduction in NGS (Number of Gaussians/Splats processed) [S1, unofficial].
+ *   $\lambda_\tau^{ncc}$: Weighting coefficient for sparse NCC loss. Typical value: Not given in sources [S1, unofficial].
+ 
+@@ -132,13 +126,13 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Significantly reduces training time [S1, unofficial]. On Mip-NeRF 360, Err-SPS reduces training time from 891s to 85s compared to vanilla 3DGS [S1, unofficial].
+-*   **Memory Complexity:** Reduces the number of Gaussians/Splats processed (NGS) from 2.73M to 0.76M, lowering memory bandwidth usage during rasterization and backward pass [S1, unofficial].
++*   **Memory Complexity:** Reduces the number of Gaussians/Splats processed (NGS) from 2.73M to 0.76M [S1, unofficial].
+ *   **Measured Performance:** On Mip-NeRF 360, Err-SPS alone reduces training time by ~90% and NGS by ~72% [S1, unofficial]. Full TurboGS (with all components) achieves 77s training time and 0.64M NGS [S1, unofficial].
+ *   **Strengths:** Drastic reduction in training time; efficient allocation of computation to informative pixels; preserves tile-parallel forward execution [S1, unofficial].
+-*   **Limitations:** Can introduce subtle rippling artifacts in low-frequency regions with weak texture variations (e.g., walls or ceilings) if sparse supervision is not balanced with regularization [S1, unofficial]. Requires careful tuning of sampling rates and EMA parameters [S1, unofficial].
++*   **Limitations:** Can introduce subtle rippling artifacts in low-frequency regions with weak texture variations (e.g., walls or ceilings) if sparse supervision is not balanced with regularization [S1, unofficial].
+ *   **When to Use:** When training time is a bottleneck and high-frequency detail preservation is critical (with complementary NCC loss) [S1, unofficial].
+ *   **When Not to Use:** When training on scenes with large uniform regions without complementary regularization, or when random sampling is used instead (which performs poorly) [S1, unofficial].
+ 
+ ## Background
+-Error-Guided Sparse Pixel Sampling was introduced as part of the TurboGS framework by Hanson et al. in 2026 (preprint) [S1, unofficial]. It addresses the observation that as 3DGS training progresses, only a small subset of pixels remains difficult to reconstruct, while most become well-explained and yield marginal gradients [S1, unofficial]. The method builds on the concept of prioritized sampling, adapting it to the tile-wise rasterization structure of 3DGS [S1, unofficial].
++Error-Guided Sparse Pixel Sampling was introduced as part of the TurboGS framework by Hanson et al. in 2025 (preprint) [S1, unofficial]. It addresses the observation that as 3DGS training progresses, only a small subset of pixels remains difficult to reconstruct, while most become well-explained and yield marginal gradients [S1, unofficial]. The method builds on the concept of prioritized sampling, adapting it to the tile-wise rasterization structure of 3DGS [S1, unofficial].
+ 
+ ## Sources

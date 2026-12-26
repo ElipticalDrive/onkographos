@@ -1,0 +1,125 @@
+--- v003.md
++++ v004.md
+@@ -20,4 +20,5 @@
+ *   $u_n, u_f$: Near and far bounds for ray marching [S1].
+ *   $T$: Number of time samples for the output signal [S1].
++*   $N_\theta, N_\phi, N_r$: Number of spherical and ray samples (typical values: $80, 40, 64$) [S1].
+ 
+ **Method Steps:**
+@@ -36,5 +37,5 @@
+     $$ h_\omega(t) = \frac{1}{t_v} \int_{u_n}^{u_f} L(u) \sigma(p(u)) s\left(t - \frac{u}{v}; p(u), \omega\right) du $$
+     where $L(x)$ is the transmittance:
+-    $$ L(x) = \exp\left( -\int_{u_n}^{x} \sigma(p(x')) dx' \right) $$
++    $$ L(x) = \exp\left( -\int_{u_n}^x \sigma(p(x')) dx' \right) $$
+     [S1]
+     *   **Time Delay:** The signal $s(t)$ is delayed by $u/v$ to account for sound propagation time [S1].
+@@ -52,26 +53,46 @@
+ import numpy as np
+ 
+-def acoustic_volume_rendering(p_l, p_e, omega_e, v, t_v, F_theta, u_n, u_f, N_theta, N_phi, N_r, T):
++def hash_grid_encode(x, res=16):
++    """Simple hash grid encoding: quantize coordinates and concatenate sin/cos features."""
++    idx = np.floor(x * res).astype(int) % res
++    return np.concatenate([np.sin(idx * np.pi), np.cos(idx * np.pi)], axis=-1)
++
++class NeuralField:
++    """Implements F_Theta: hash grid encoding + 6-layer MLP per source architecture."""
++    def __init__(self, hidden_dim=256, T=256):
++        self.hidden_dim = hidden_dim
++        self.T = T
++        # Initialize learned weights (zeros for reproducibility; replaced by trained values in practice)
++        self.W_loc = [np.zeros((hidden_dim, hidden_dim)) for _ in range(3)]
++        self.b_loc = [np.zeros(hidden_dim) for _ in range(3)]
++        self.W_dir = [np.zeros((hidden_dim, hidden_dim)) for _ in range(3)]
++        self.b_dir = [np.zeros(hidden_dim) for _ in range(3)]
++        self.W_out = np.zeros((T, hidden_dim))
++        self.b_out = np.zeros(T)
++
++    def __call__(self, p, omega, p_e, omega_e):
++        # Encode locations and directions
++        loc_enc = np.concatenate([hash_grid_encode(p_e), hash_grid_encode(p)], axis=-1)
++        dir_enc = np.concatenate([hash_grid_encode(omega_e), hash_grid_encode(omega)], axis=-1)
++        
++        # First 3 layers on locations -> predict density sigma and feature
++        x = loc_enc
++        for i in range(3):
++            x = np.tanh(x @ self.W_loc[i] + self.b_loc[i])
++        sigma = np.tanh(x @ self.W_loc[3] + self.b_loc[3]) # Scalar density
++        feature = x # 256-dim feature
++        
++        # Concatenate feature with encoded directions
++        x = np.concatenate([feature, dir_enc], axis=-1)
++        # Last 3 layers -> output signal sequence s[n]
++        for i in range(3):
++            x = np.tanh(x @ self.W_dir[i] + self.b_dir[i])
++        s = x @ self.W_out + self.b_out
++        return sigma, s
++
++def acoustic_volume_rendering(p_l, p_e, omega_e, v, t_v, F_theta, u_n, u_f, N_theta, N_phi, N_r, T, G_func=None):
+     """
+     Synthesize impulse response h(t) at listener position p_l using Acoustic Volume Rendering.
+-    
+-    Args:
+-        p_l: Listener position (3,)
+-        p_e: Emitter position (3,)
+-        omega_e: Emitter orientation (3,)
+-        v: Speed of sound
+-        t_v: Energy decay constant
+-        F_theta: Neural network function returning (sigma, s)
+-        u_n: Near bound for ray marching
+-        u_f: Far bound for ray marching
+-        N_theta: Number of theta samples for spherical integration
+-        N_phi: Number of phi samples for spherical integration
+-        N_r: Number of samples along the ray
+-        T: Number of time samples for output signal
+-        
+-    Returns:
+-        h: Discrete impulse response (T,)
+     """
+-    
+     # 1. Generate uniform samples on the sphere for spherical integration
+     thetas = np.linspace(0, np.pi, N_theta)
+@@ -87,5 +108,5 @@
+     
+     # 2. Initialize accumulator for h(t)
+-    h_accum = np.zeros(T, dtype=np.complex128)
++    h_accum = np.zeros(T, dtype=np.float64)
+     
+     # 3. Spherical Integration
+@@ -102,9 +123,10 @@
+         sigma_cum = np.cumsum(sigma) * d_u
+         L = np.exp(-sigma_cum)
+-        L = np.concatenate([[1.0], L]) # L[0] = 1.0
++        # Prepend 1.0 for L(u_n)=1, then slice to match segment count
++        L = np.concatenate([[1.0], L])[:-1] 
+         
+         # Frequency domain rendering for time delay
+         S_k = np.fft.fft(s, axis=1) # (N_r, T)
+-        f = np.fft.fftfreq(T, d=1.0) # Assuming normalized sampling rate
++        f = np.fft.fftfreq(T, d=1.0) # Normalized sampling rate
+         delays = u_samples / v
+         phase_shift = np.exp(-1j * 2 * np.pi * f[np.newaxis, :] * delays[:, np.newaxis])
+@@ -117,6 +139,9 @@
+         # Acoustic volume rendering integral: h_omega(t) = int L(u) sigma(u) s(t - u/v) du
+         # Discrete approximation: sum L[i] * sigma[i] * s_shifted[i] * d_u
+-        # Fix broadcasting: expand dims for (N_r,) arrays to match (N_r, T)
+-        h_dir = np.sum(L[:-1][:, np.newaxis] * sigma[:, np.newaxis] * s_shifted * d_u, axis=0)
++        h_dir = np.sum(L[:, np.newaxis] * sigma[:, np.newaxis] * s_shifted * d_u, axis=0)
++        
++        # Apply listener gain pattern G(omega) if provided, else assume omnidirectional (G=1)
++        if G_func is not None:
++            h_dir = h_dir * G_func(omega)
+         
+         # Accumulate directional signal
+@@ -134,9 +159,9 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Depends on the number of spherical samples and ray samples [S1].
++*   **Time Complexity:** Computation scales linearly with spherical integration samples ($N_\theta \times N_\phi$) and ray marching steps ($N_r$) [S1].
+ *   **Memory Complexity:** Depends on the neural network size (hash grid + 6-layer MLP) and the storage of frequency-domain signals [S1].
+ *   **Performance:** AVR achieves state-of-the-art performance in synthesizing impulse responses for novel poses, surpassing current leading methods by a substantial margin in both simulated and real-world datasets [S1].
+ *   **Strengths:** Handles complex sound interactions (absorption, reflection, scattering); supports zero-shot rendering of binaural audio; integrates individual HRTFs at inference time; uses frequency-domain rendering to handle time delays and reduce spatial variation [S1].
+-*   **Limitations:** Relies on accurate acoustic simulation data (e.g., from AcoustiX) for training; simplifies energy decay with a constant factor; requires spherical integration which can be computationally expensive [S1].
++*   **Limitations:** Training uses simulated or measured impulse responses; the authors developed AcoustiX to provide more accurate simulations than existing tools [S1]. Energy decay is simplified to a constant scalar factor $1/t_v$ [S1].
+ *   **When to Use:** Virtual and augmented reality applications requiring realistic audio synthesis; scenarios where capturing complex acoustic phenomena is essential [S1].
+ 

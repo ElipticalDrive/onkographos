@@ -1,0 +1,418 @@
+--- v011.md
++++ v012.md
+@@ -4,195 +4,240 @@
+ 
+ ## Overview
+-Two-Stage Inverse Rendering Optimization decouples the recovery of scene geometry from material reflectance and illumination to resolve the ill-posed nature of inverse rendering [S1]. It first optimizes a geometric proxy using an approximate differentiable renderer focused on silhouette consistency, then freezes this geometry to optimize physically-based material parameters and environment lighting using a ray-traced differentiable renderer [S1]. This separation distinguishes it from monolithic approaches like [NeRF Training Loop](970-nerf-training-loop.md) or [PhySG](https://doi.org/10.1145/3450626.3459746) that jointly optimize implicit fields and spherical Gaussian materials, allowing for direct deployment on graphics engines and superior specular handling [S1].
++Two-Stage Inverse Rendering Optimization decouples the recovery of scene geometry from material reflectance to resolve the ambiguity inherent in inverse rendering problems. It first optimizes geometry using a computationally efficient, approximate differentiable renderer (such as a soft rasterizer or Gaussian splatting) focused on silhouette and structural consistency, and subsequently optimizes physically-based material parameters (albedo, roughness) and illumination using a rigorous ray-tracing differentiable renderer. This separation allows for the use of triangle meshes and Cook-Torrance BRDFs, enabling direct deployment in graphics engines and superior specular handling compared to implicit field-based methods like NeRF or PhySG [S1, S2].
+ 
+ ## How it works
+-The method operates in two distinct phases, utilizing different rendering backends and loss functions for each [S1, S2].
++The method operates in two distinct phases, each with specific inputs, data structures, and optimization objectives.
+ 
+ ### Inputs and Outputs
+-**Inputs:**
+-*   A set of $N$ input images $\{I_k\}_{k=1}^N$ with known camera parameters [S1].
+-*   (Optional) Binary foreground masks $M_k$ for each image [S2].
+-*   (Optional) Sparse point cloud and rough mesh from Structure-from-Motion (SfM) and Multi-View Stereo (MVS) as initialization [S1].
+-
+-**Outputs:**
+-*   Optimized geometry: Vertex positions $\theta_p$ (mesh) or Gaussian attributes $\{\mu, \Sigma, \alpha, n\}$ (Gaussian Splatting) [S1, S2].
+-*   Optimized material: Diffuse albedo $\theta_d$ (or $\rho$), specular albedo $\theta_s$ (or $\rho_s$), and roughness $r$ [S1, S2].
+-*   Optimized illumination: Environment map $L_{env}$ [S1, S2].
++*   **Inputs:** A set of $N$ input images $\{I_k\}_{k=1}^N$ with known camera parameters (intrinsics and extrinsics). For the mesh-based approach [S1], an initial coarse mesh is required (typically from SfM/MVS). For the Gaussian-based approach [S2], an initial 3D Gaussian field is required.
++*   **Outputs:** Optimized vertex positions (or Gaussian centers), diffuse albedo texture $\theta_d$, specular albedo texture $\theta_s$ (or BRDF parameters $\rho, r$), and the HDR environment map $L_{env}$.
+ 
+ ### Data Structures and Layout
+-The scene representation varies by the specific implementation variant (Mesh-based [S1] vs. Gaussian-based [S2]), but the parameter separation remains consistent.
+-
+-**Mesh Variant [S1]:**
+-*   **Geometry:** Vertex position matrix $V \in \mathbb{R}^{n \times 3}$, where $n$ is the number of vertices.
+-*   **Material:** Diffuse albedo texture $\theta_d$, Specular albedo texture $\theta_s$.
+-*   **Lighting:** Environment map $L_{env}$ of resolution $512 \times 128$ [S1].
+-
+-**Gaussian Variant [S2]:**
+-*   **Geometry (Frozen in Stage 2):**
+-    *   $\mu$: Position ($\mathbb{R}^3$).
+-    *   $\Sigma$: Covariance matrix (or rotation/scale parameters).
+-    *   $\alpha$: Opacity (scalar).
+-    *   $n$: Normal vector ($\mathbb{R}^3$).
+-*   **Material (Optimized in Stage 2):**
+-    *   $\rho$: Albedo (diffuse/specular).
+-    *   $r$: Roughness.
+-*   **Lighting:** Environment map $L_{env}$ (e.g., $16 \times 32$ or $512 \times 128$) [S2].
+-
+-### Numbered Steps
+-
+-#### Stage 1: Geometry Optimization
+-The goal is to establish a robust geometric proxy [S2].
+-
+-1.  **Initialization:**
+-    *   If using Mesh: Generate initial mesh via SfM and MVS [S1].
+-    *   If using Gaussians: Pretrain a standard 3D Gaussian Splatting model [S2].
+-    *   Initialize Environment Map $L_{env}$ to white light with channels $(0.5, 0.5, 0.5)$ [S1].
+-
+-2.  **Forward Pass (Approximate Renderer):**
+-    *   Render silhouette images $I_{sil}(\theta_p)$ using an approximate differentiable renderer (e.g., Soft Rasterizer) [S1].
+-    *   For Gaussians, render color $I_c$, opacity $\hat{\alpha}$, and normals $\hat{n}$ [S2].
+-
+-3.  **Loss Computation:**
+-    *   Compute Silhouette Loss $L_{sil}$ comparing rendered silhouette $I_{sil}$ with ground truth silhouette $\tilde{I}_{sil}$:
+-        $$ L_{sil} = 1 - \frac{\tilde{I}_{sil} \otimes I_{sil}}{\tilde{I}_{sil} \oplus I_{sil}} $$
+-        where $\otimes$ and $\oplus$ are element-wise product and sum [S1].
+-    *   Compute Regularization Losses:
+-        *   Laplacian Loss: $L_{lap} = \|LV\|_2$, where $L$ is the Laplacian matrix [S1].
+-        *   Normal Consistency Loss: $L_{normal} = \sum_{i,j} [1 - (n_i \cdot n_j)]$, summed over adjacent triangle pairs [S1].
+-        *   Edge Length Loss: $L_{edge} = \sum_i e_i$, where $e_i$ is edge length [S1].
+-    *   (Gaussian Variant Only) Compute Opacity-Mask Loss: $L_{mask} = \|\hat{\alpha} - M\|_1$, where $M$ is the binary foreground mask [S2].
+-    *   (Gaussian Variant Only) Compute Color Loss $L_c$ and Normal Loss $L_n$ from standard splatting [S2].
+-
+-4.  **Total Loss and Update:**
+-    *   Mesh Total Loss:
+-        $$ L_{geo} = \lambda_{sil} L_{sil} + \lambda_{lap} L_{lap} + \lambda_{normal} L_{normal} + \lambda_{edge} L_{edge} $$
+-    *   Gaussian Total Loss:
+-        $$ L_{init} = L_c + L_n + \lambda_{mask} L_{mask} $$
+-    *   Update geometry parameters ($\theta_p$ or $\{\mu, \Sigma, \alpha, n\}$) using gradient descent [S1, S2].
+-
+-5.  **Iteration:**
+-    *   Repeat steps 2-4 for a fixed number of iterations (e.g., 30,000 for Gaussians [S2], or 200 iterations per view for Mesh [S1]).
+-
+-#### Stage 2: Reflectance and Illumination Optimization
+-The goal is to recover physically accurate materials and lighting [S1].
+-
+-1.  **Freeze Geometry:**
+-    *   Freeze all geometric parameters ($\theta_p$ or $\{\mu, \Sigma, \alpha, n\}$) [S1, S2].
+-
+-2.  **Forward Pass (Physically-Based Renderer):**
+-    *   Use a ray-traced differentiable renderer (e.g., Mitsuba 2, OptiX) [S1, S2].
+-    *   Trace rays with bounce depth limited to 3 [S1].
+-    *   Downsample input images by a factor of 4 [S1].
+-    *   Use 4 samples per pixel (spp) [S1].
+-    *   For Gaussians, use normal-based hemisphere sampling to reduce ray count [S2].
+-
+-3.  **Reflectance Model:**
+-    *   The surface reflectance $f_r$ is modeled as:
+-        $$ f_r(\omega_o, \omega_i; x) = \theta_d(x) + \theta_s(\omega_o, \omega_i; x) $$
+-    *   Diffuse term: $\theta_d(x) = \rho_d(x)/\pi$ [S1].
+-    *   Specular term (Cook-Torrance):
+-        $$ \theta_s(\omega_o, \omega_i; x) = \rho_s(x) \frac{D(h, \alpha) G(\omega_o, \omega_i, n(x))}{(n(x) \cdot \omega_i)(n(x) \cdot \omega_o)\pi} $$
+-        where $D$ is the GGX microfacet distribution [S1], $h$ is the halfway vector, and Fresnel effects are ignored [S1].
+-
+-4.  **Loss Computation:**
+-    *   Photometric Loss: $L_{rgb} = \|\tilde{I}_{rgb} - I_{rgb}(\theta_r)\|_1$, where $\tilde{I}_{rgb}$ is ground truth and $I_{rgb}$ is rendered color [S1].
+-    *   Regularization $R(\theta_r)$:
+-        $$ R(\theta_r) = \sum_p \left( \theta_s[p] - \frac{\sum_q \theta_s[q] k_{p,q}}{\sum_q k_{p,q}} \right)^2 + \sum_p \frac{(\theta_d[p] - \theta_d[q])^2}{2\sigma_2^2} $$
+-        where $k_{p,q} = \exp\left(-\frac{\|p-q\|_2^2}{2\sigma_1^2}\right)$ is a Gaussian kernel between vertices/pixels $p, q$ [S1].
+-    *   Total Loss:
+-        $$ L_{ref} = \lambda_{rgb} L_{rgb} + \lambda_{reg} R(\theta_r) $$
+-        (Note: [S2] uses a simple L1 photometric loss $L_{1pbr}$ with unit weight).
+-
+-5.  **Update:**
+-    *   Update material parameters ($\theta_d, \theta_s$ or $\rho, r$) and environment map $L_{env}$ [S1, S2].
+-
+-6.  **Iteration:**
+-    *   Repeat for a limited number of iterations (e.g., 400) [S1, S2].
++The scene representation differs slightly between the two primary implementations found in the literature, but both follow a two-stage variable separation.
++
++**Variables:**
++*   $\mu$: Position (vertex coordinates or Gaussian centers).
++*   $\Sigma$: Covariance (Gaussian spread).
++*   $c$: Color (initial vertex/Gaussian color).
++*   $\alpha$: Opacity.
++*   $n$: Surface normal.
++*   $\rho$: Albedo (diffuse $\rho_d$ and specular $\rho_s$).
++*   $r$: Roughness.
++*   $L_{env}$: Environment map radiance.
++
++**Stage 1 Variables:** $\{\mu, \Sigma, c, \alpha, n\}$ (Geometry proxy).
++**Stage 2 Variables:** $\{\rho, r, L_{env}\}$ (Reflectance and Lighting).
++
++### Step 1: Geometry Optimization (Stage 1)
++The goal is to establish a geometric proxy that accurately matches the object silhouettes and surface normals from the input views.
++
++**1.1 Initialization (Optional but recommended):**
++If starting from scratch, generate a coarse mesh using Structure-from-Motion (SfM) [Schonberger and Frahm, 2016] and Multi-View Stereo (MVS) [Schönberger et al., 2016], followed by Poisson surface reconstruction [Kazhdan et al., 2006]. Set initial vertex colors from input images. Initialize the environment map channels to $(0.5, 0.5, 0.5)$ representing white light [S1].
++
++**1.2 Forward Pass (Approximate Renderer):**
++Render a silhouette image $I_{sil}(\theta_p)$ and/or color image using an approximate differentiable renderer (e.g., Soft Rasterizer [Liu et al., 2019] or 3D Gaussian Splatting).
++*   For mesh-based: Compute silhouette occupancy.
++*   For Gaussian-based: Splat Gaussians to obtain rendered opacity $\hat{\alpha}$ and color.
++
++**1.3 Loss Computation:**
++Compute the total loss $L_{init}$ (or $L_{geo}$) based on the implementation variant.
++
++*Variant A: Mesh-Based [S1]*
++$$
++L_{geo} = \lambda_{sil} L_{sil} + \lambda_{lap} L_{lap} + \lambda_{normal} L_{normal} + \lambda_{edge} L_{edge}
++$$
++Where:
++*   $L_{sil} = 1 - \frac{\tilde{I}_{sil} \otimes I_{sil}}{\tilde{I}_{sil} \oplus I_{sil}}$ (Silhouette loss, $\otimes$ and $\oplus$ are element-wise product and sum). $\tilde{I}_{sil}$ is ground truth silhouette, $I_{sil}$ is rendered silhouette.
++*   $L_{lap} = \|LV\|_2$ (Laplacian loss), where $V$ is the $n \times 3$ vertex coordinate matrix and $L$ is the $n \times n$ Laplacian matrix.
++*   $L_{normal} = \sum_{i,j} [1 - (n_i \cdot n_j)]$ (Normal consistency loss), summed over triangle pairs $(i,j)$ sharing an edge.
++*   $L_{edge} = \sum_i e_i$ (Edge length loss), where $e_i$ is the length of the $i$-th edge.
++
++*Variant B: Gaussian-Based [S2]*
++$$
++L_{init} = L_c + L_n + \lambda_{mask} L_{mask}
++$$
++Where:
++*   $L_c$: Standard color reconstruction loss from Gaussian splatting.
++*   $L_n$: Normal consistency loss.
++*   $L_{mask} = \|\hat{\alpha} - M\|_1$ (Opacity-mask loss), where $\hat{\alpha}$ is rendered opacity and $M$ is the binary foreground mask.
++
++**1.4 Optimization:**
++Update $\theta_p$ (vertex positions) or $\{\mu, \Sigma, c, \alpha, n\}$ (Gaussian attributes) using gradient descent.
++*   **Parameters:** 30,000 iterations for Gaussian [S2]; ~0.5 hours per example on NVIDIA RTX 3090 for mesh [S1].
++*   **Learning Rate:** $0.0001$ [S1].
++
++### Step 2: Reflectance Optimization (Stage 2)
++With geometry fixed, optimize material properties and lighting using a physically-based differentiable renderer (e.g., Mitsuba 2, NVIDIA OptiX).
++
++**2.1 Forward Pass (Physically-Based Renderer):**
++Render the scene using the fixed geometry and current estimates of $\rho, r, L_{env}$.
++*   **Ray Tracing:** Trace rays with a maximum bounce depth of 3 [S1].
++*   **Lighting Model:** Use a Cook-Torrance BRDF.
++    $$
++    f_r(\omega_o, \omega_i; x) = \frac{\rho_d(x)}{\pi} + \rho_s(x) \frac{D(h, \alpha) G(\omega_o, \omega_i, n(x))}{(n(x) \cdot \omega_i)(n(x) \cdot \omega_o)\pi}
++    $$
++    Where:
++    *   $\rho_d, \rho_s$: Diffuse and specular albedos.
++    *   $D(h, \alpha)$: GGX microfacet distribution [Walter et al., 2007].
++    *   $G$: Shadowing-masking function.
++    *   Fresnel effect is ignored [S1].
++*   **Rendering Equation:**
++    $$
++    L_o(\omega_o; x) = \int_{\Omega} L_i(\omega_i) f_r(\omega_o, \omega_i; x) (\omega_i \cdot n) d\omega_i
++    $$
++*   **Sampling:** Use 4 samples per pixel (spp) [S1]. Downsample input images by a factor of 4 [S1]. For Gaussian-based, use normal-based hemisphere sampling with a compact environment map (e.g., $16 \times 32$ or $512 \times 128$) [S1, S2].
++
++**2.2 Loss Computation:**
++$$
++L_{ref} = \lambda_{rgb} L_{rgb} + \lambda_{reg} R(\theta_r)
++$$
++Where:
++*   $L_{rgb} = \|\tilde{I}_{rgb} - I_{rgb}(\theta_r)\|_1$ (Photometric loss).
++*   $R(\theta_r)$: Regularization for albedo smoothness and correlation.
++    $$
++    R(\theta_r) = \sum_p \left( \theta_s[p] - \frac{\sum_q \theta_s[q] k_{p,q}}{\sum_q k_{p,q}} \right)^2 + \sum_p \frac{(\theta_d[p] - \theta_d[q])^2}{2\sigma_2^2}
++    $$
++    Where $k_{p,q} = \exp\left(-\frac{\|p-q\|_2^2}{2\sigma_1^2}\right)$ is a Gaussian kernel between vertices/pixels $p, q$.
++*   **Note:** In the Gaussian-based implementation [S2], a simple L1 photometric loss $L_{1pbr}$ with unit weight is used, omitting the explicit albedo regularization term found in [S1].
++
++**2.3 Optimization:**
++Update $\theta_r = (\theta_d, \theta_s)$ (or $\rho, r$) and $L_{env}$.
++*   **Parameters:** 400 iterations per view [S1, S2].
++*   **Runtime:** 1.5–2.5 hours per example on NVIDIA RTX 3090 [S1]; ~10 minutes on NVIDIA RTX A6000 [S2].
++*   **Pitfall:** Longer training in Stage 2 degrades relighting quality as the albedo absorbs illumination information [S2].
+ 
+ ### Pseudocode
+ 
+ ```python
+-def two_stage_inverse_rendering(input_images, camera_params, masks=None):
+-    # Initialization
+-    L_env = torch.full((3, 512, 128), 0.5)  # White light init [S1]
+-    geometry_params = initialize_geometry()  # SfM/MVS mesh or 3DGS [S1, S2]
+-    material_params = initialize_materials()  # Diffuse/specular albedos [S1]
+-
+-    # Stage 1: Geometry Optimization
+-    material_params.requires_grad = False
+-    L_env.requires_grad = False
+-    stage1_iters = 30000 if is_gaussian else 200 * len(input_images)  # [S1, S2]
+-    for _ in range(stage1_iters):
+-        I_sil = soft_rasterize(geometry_params, camera_params)  # [S1]
+-        if is_gaussian:
+-            I_color, alpha_hat, n_hat = splat_gaussians(geometry_params, camera_params)  # [S2]
+-            L_c = l1_loss(I_color, input_images)  # [S2]
+-            L_n = normal_loss(n_hat)  # [S2]
+-            L_mask = l1_loss(alpha_hat, masks)  # [S2]
+-            loss = L_c + L_n + lambda_mask * L_mask
++def two_stage_inverse_rendering(input_images, camera_params, initial_geometry):
++    """
++    input_images: List of ground truth images.
++    camera_params: Intrinsics and extrinsics for each image.
++    initial_geometry: Mesh vertices/indices or 3D Gaussian parameters.
++    """
++    
++    # --- Stage 1: Geometry Optimization ---
++    
++    # Initialize variables
++    if is_mesh(initial_geometry):
++        theta_p = initial_geometry.vertices
++        theta_d, theta_s = initial_geometry.textures # Initial colors
++        # Environment map initialized to white (0.5, 0.5, 0.5)
++        L_env = create_env_map(resolution=(512, 128), value=0.5)
++    else:
++        # Gaussian Splatting initialization
++        gaussians = initial_geometry # Contains mu, Sigma, c, alpha, n
++        theta_d, theta_s = None, None # Not used in Stage 1
++        L_env = None # Not used in Stage 1
++
++    # Optimization Loop for Stage 1
++    for iteration in range(30000): # [S2] specifies 30,000
++        loss = 0
++        
++        for img, cam in zip(input_images, camera_params):
++            # Render using approximate differentiable renderer
++            if is_mesh(initial_geometry):
++                # Soft Rasterizer
++                I_sil = soft_rasterize_silhouette(theta_p, cam)
++                # Compute losses
++                L_sil = silhouette_loss(I_sil, img.mask)
++                L_lap = laplacian_smoothness(theta_p)
++                L_normal = normal_consistency(theta_p)
++                L_edge = edge_length_loss(theta_p)
++                loss += lambda_sil * L_sil + lambda_lap * L_lap + \
++                        lambda_normal * L_normal + lambda_edge * L_edge
++            else:
++                # Gaussian Splatting
++                rendered_color, rendered_alpha = gaussian_splat(gaussians, cam)
++                L_c = color_loss(rendered_color, img)
++                L_n = normal_loss(gaussians.n, img.normal_gt)
++                L_mask = l1_loss(rendered_alpha, img.foreground_mask)
++                loss += L_c + L_n + lambda_mask * L_mask
++        
++        # Backpropagate and update geometry variables
++        if is_mesh(initial_geometry):
++            theta_p.backward(loss)
+         else:
+-            I_gt_sil = compute_ground_truth_silhouettes(camera_params)  # [S1]
+-            L_sil = 1.0 - (I_gt_sil * I_sil) / (I_gt_sil + I_sil)  # [S1]
+-            L_lap = laplacian_smoothness(geometry_params.vertices)  # [S1]
+-            L_normal = normal_consistency(geometry_params.faces)  # [S1]
+-            L_edge = edge_length(geometry_params.edges)  # [S1]
+-            loss = lambda_sil * L_sil + lambda_lap * L_lap + lambda_normal * L_normal + lambda_edge * L_edge
+-        loss.backward()
+-        optimizer_geometry.step()
+-        optimizer_geometry.zero_grad()
+-
+-    # Stage 2: Reflectance and Illumination Optimization
+-    geometry_params.requires_grad = False
+-    for _ in range(400):  # [S1, S2]
+-        I_pbr = trace_rays(geometry_params, material_params, L_env, camera_params, bounce_depth=3, spp=4, downsample=4)  # [S1, S2]
+-        L_rgb = l1_loss(I_pbr, input_images)  # [S1]
+-        R_material = albedo_regularization(material_params)  # [S1]
+-        loss = lambda_rgb * L_rgb + lambda_reg * R_material
+-        loss.backward()
+-        optimizer_material.step()
+-        optimizer_lighting.step()
+-        optimizer_material.zero_grad()
+-        optimizer_lighting.zero_grad()
+-
+-    return geometry_params, material_params, L_env
+-
+-# Helper definitions (standard operations)
+-def soft_rasterize(geometry, cameras): ... # Approximate differentiable rasterization [S1]
+-def splat_gaussians(geometry, cameras): ... # 3D Gaussian splatting forward pass [S2]
+-def compute_ground_truth_silhouettes(cameras): ... # Binary masks from input images [S1]
+-def laplacian_smoothness(vertices): ... # ||LV||_2 mesh Laplacian [S1]
+-def normal_consistency(faces): ... # Sum over adjacent face normals [S1]
+-def edge_length(edges): ... # Sum of edge lengths [S1]
+-def l1_loss(pred, target): ... # ||pred - target||_1 [S1, S2]
+-def normal_loss(normals): ... # Standard normal reconstruction loss [S2]
+-def trace_rays(geometry, materials, env_map, cameras, bounce_depth, spp, downsample): ... # Physically-based ray tracing [S1, S2]
+-def albedo_regularization(materials): ... # Gaussian kernel smoothness prior [S1]
+-def initialize_geometry(): ... # SfM/MVS or 3DGS initialization [S1, S2]
+-def initialize_materials(): ... # Albedo texture initialization [S1]
++            gaussians.backward(loss)
++            
++    # Freeze geometry
++    if is_mesh(initial_geometry):
++        frozen_vertices = theta_p.detach()
++        frozen_normals = compute_normals(frozen_vertices)
++    else:
++        frozen_gaussians = gaussians.detach()
++
++    # --- Stage 2: Reflectance Optimization ---
++    
++    # Initialize Reflectance and Lighting
++    if is_mesh(initial_geometry):
++        theta_d = learnable_texture(shape=mesh_tex_shape)
++        theta_s = learnable_texture(shape=mesh_tex_shape)
++        L_env = learnable_env_map(resolution=(512, 128))
++    else:
++        # Gaussian-based uses compact env map
++        rho = learnable_albedo(shape=gauss_tex_shape)
++        r = learnable_roughness(shape=gauss_tex_shape)
++        L_env = learnable_env_map(resolution=(16, 32))
++
++    # Optimization Loop for Stage 2
++    for iteration in range(400): # [S1, S2] specify 400
++        loss = 0
++        
++        for img, cam in zip(input_images, camera_params):
++            # Render using physically-based differentiable renderer
++            if is_mesh(initial_geometry):
++                # Mitsuba 2 / Ray Tracing
++                # Max bounce depth 3, spp 4, image downsampling 4
++                I_rgb = ray_trace_mesh(
++                    vertices=frozen_vertices, 
++                    normals=frozen_normals,
++                    diffuse_albedo=theta_d, 
++                    specular_albedo=theta_s,
++                    env_map=L_env, 
++                    cam=cam,
++                    max_bounces=3,
++                    spp=4
++                )
++                L_rgb = l1_loss(I_rgb, img)
++                # Regularization R(theta_r)
++                R = albedo_regularization(theta_d, theta_s)
++                loss += lambda_rgb * L_rgb + lambda_reg * R
++            else:
++                # Gaussian + Ray Tracing (OptiX)
++                # Use frozen gaussians for visibility/occlusion
++                I_rgb = ray_trace_gaussians(
++                    gaussians=frozen_gaussians,
++                    albedo=rho,
++                    roughness=r,
++                    env_map=L_env,
++                    cam=cam
++                )
++                L_rgb = l1_loss(I_rgb, img)
++                loss += L_rgb
++        
++        # Backpropagate and update reflectance/lighting
++        if is_mesh(initial_geometry):
++            theta_d.backward(loss)
++            theta_s.backward(loss)
++            L_env.backward(loss)
++        else:
++            rho.backward(loss)
++            r.backward(loss)
++            L_env.backward(loss)
++
++    return frozen_vertices, theta_d, theta_s, L_env
+ ```
+ 
+-### Parameters and Typical Values
+-*   **Environment Map Resolution:** $512 \times 128$ [S1] or $16 \times 32$ [S2].
+-*   **Ray Tracing Bounce Depth:** 3 [S1].
+-*   **Samples Per Pixel (spp):** 4 [S1].
+-*   **Image Downsampling:** Factor of 4 [S1].
+-*   **Stage 1 Iterations:** 30,000 (Gaussians) [S2] or 200 per view (Mesh) [S1].
+-*   **Stage 2 Iterations:** 400 [S1, S2].
+-*   **Microfacet Distribution:** GGX [S1].
+-*   **Fresnel Effect:** Ignored [S1].
+-
+-### Edge Cases and Pitfalls
+-*   **Overfitting in Stage 2:** Longer training in Stage 2 degrades relighting quality because the albedo begins to absorb illumination information [S2].
+-*   **Boundary Defects:** Initial SfM/MVS geometry may have defects in boundary regions, necessitating the silhouette-based optimization in Stage 1 [S1].
+-*   **Memory Consumption:** Physically-based rendering is memory-intensive; downsampling and limiting bounce depth are required [S1].
+-
+ ## Operating characteristics
+-*   **Time Complexity:** Stage 1 is fast (~0.5 hours per example on RTX 3090 for Mesh [S1], ~15 mins for Gaussians on RTX A6000 [S2]). Stage 2 is slower (1.5–2.5 hours per example on RTX 3090 [S1], ~10 mins for Gaussians on RTX A6000 [S2]).
+-*   **Memory Complexity:** High during Stage 2 due to ray tracing; mitigated by downsampling and limited bounce depth [S1].
+-*   **Strengths:** Decouples geometry and material estimation, leading to better specular handling and direct compatibility with graphics engines compared to implicit field methods [S1].
+-*   **Limitations:** Requires a good initial geometry proxy; performance depends on the quality of the Stage 1 output.
++*   **Time Complexity:** The method splits the computational load. Stage 1 is fast (approx. 0.5 hours on RTX 3090 for mesh [S1]; 15 mins on RTX A6000 for Gaussian [S2]). Stage 2 is significantly slower due to ray tracing (1.5–2.5 hours on RTX 3090 [S1]; 10 mins on RTX A6000 [S2]).
++*   **Memory Complexity:** Stage 1 uses low memory. Stage 2 memory usage is controlled by limiting ray bounce depth (3) and using image downsampling (factor 4) [S1].
++*   **Strengths:** Decoupling geometry and reflectance prevents the optimizer from getting stuck in local minima where albedo and geometry trade off incorrectly. The use of explicit meshes and PBR materials allows for direct integration into game engines and better handling of specular highlights compared to implicit fields [S1].
++*   **Limitations:** Requires a good initial geometry estimate (from SfM/MVS) for the mesh variant. The Gaussian variant requires careful tuning of the mask loss to prevent background leakage. Long training in Stage 2 degrades relighting quality [S2].
++*   **When to use:** When high-fidelity specular reflections and relighting are required, and the scene geometry can be approximated by a mesh or Gaussian field.
++*   **When not to use:** For scenes with complex transparent/translucent materials (refraction is ignored in the reflectance model [S1]) or when computational resources are extremely limited for the second stage.
+ 
+ ## Background
+-The method was introduced in "Efficient Multi-View Inverse Rendering Using a Hybrid Differentiable Rendering Method" (IJCAI-23) [S1]. It addresses the limitations of NeRF, IDR, and PhySG, which use SDFs/occupancy functions and Spherical Gaussians, by employing triangle meshes and PBR materials (Cook-Torrance) [S1]. A related Gaussian-splatting variant, "VisibilitySplat," applies a similar two-stage strategy (pretraining Gaussians, then optimizing BRDF/lighting) to handle ray-traced occlusion for relighting [S2].
++The method was introduced in "Efficient Multi-View Inverse Rendering Using a Hybrid Differentiable Rendering Method" (IJCAI-23) [S1], which proposed using a hybrid renderer (Soft Rasterizer for geometry, Mitsuba for reflectance) with triangle meshes and Cook-Torrance BRDFs. It differs from prior works like NeRF [Mildenhall et al., 2020], IDR [Yariv et al., 2020], and PhySG [Zhang et al., 2021b] by avoiding SDFs and Spherical Gaussians in favor of explicit geometry and physically-based materials. A later variation, "VisibilitySplat" [S2], adapted this two-stage strategy to 3D Gaussian Splatting, using Gaussian splatting for geometry proxy and ray tracing for occlusion-aware relighting.
+ 
+ ## Sources

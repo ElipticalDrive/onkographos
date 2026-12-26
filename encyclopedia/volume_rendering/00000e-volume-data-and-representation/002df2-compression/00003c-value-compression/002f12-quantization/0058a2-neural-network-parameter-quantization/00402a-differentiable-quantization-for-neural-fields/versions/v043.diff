@@ -1,0 +1,147 @@
+--- v042.md
++++ v043.md
+@@ -4,33 +4,29 @@
+ 
+ ## Overview
+-Differentiable quantization for neural fields reduces render-time memory consumption by compressing grid values to single bytes during the optimization process, rather than after training [S1]. This approach prevents the quality degradation caused by the mismatch between the optimized model and the quantized rendering model [S1]. It sets itself apart from post-training quantization by integrating the quantization operation directly into the training loop via a straight-through estimator, allowing gradients to flow through the non-differentiable rounding operation [S1].
++Differentiable quantization for neural fields reduces the memory footprint of 3D Gaussian or grid-based scene representations by mapping continuous parameters to discrete byte-sized values during the training process [S1]. Unlike post-training quantization, which applies fixed rounding after convergence and causes significant quality degradation, this method integrates quantization into the optimization loop using a Straight-Through Estimator (STE) [S1]. This ensures that the model optimizes for the quantized representation directly, maintaining rendering quality while enabling real-time synthesis in unbounded scenes [S1]. It sets itself apart from siblings like [Global Quantization](15134-global-quantization.md) by applying per-component affine scaling and sigmoid mapping tailored to the specific statistical properties of densities versus colors [S1].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** Raw grid values $\tilde{\mathbf{t}}$ (densities, diffuse colors, or features) before final nonlinearities.
+-*   **Output:** Quantized grid values $\tilde{\mathbf{t}}'$ stored in memory, which are later interpolated and processed by subsequent nonlinearities (e.g., exponential for density) [S1].
++- **Input:** Continuous grid values $\tilde{\mathbf{t}}$ (densities, colors, features) optimized during training.
++- **Output:** Quantized grid values $\tilde{\mathbf{t}}'$ stored as single bytes (uint8) at render time [S1].
+ 
+ **Data Structures:**
+-*   Grid values are stored as single bytes (8-bit integers) [S1].
+-*   The mapping involves an initial sigmoid, a quantization step, and an affine transformation [S1].
++- The grid stores values as 8-bit unsigned integers (bytes) [S1].
++- Each component (density, color, feature) is quantized independently [S1].
+ 
+ **Parameters:**
+-*   $m$: Scaling factor for the affine mapping.
+-    *   $m = 14$ for densities (which use an exponential nonlinearity) [S1].
+-    *   $m = 7$ for diffuse colors and features [S1].
+-*   Number of quantization levels: $2^8 - 1 = 255$ [S1].
++- $m$: Affine scaling factor.
++  - $m = 14$ for densities (due to exponential nonlinearity) [S1].
++  - $m = 7$ for diffuse colors and features [S1].
++- $B = 2^8 - 1 = 255$: Number of quantization levels [S1].
+ 
+ **Steps:**
+-1.  **Sigmoid Mapping:** Map the raw grid values $\tilde{\mathbf{t}}$ to the range $[0, 1]$ using a sigmoid function $\sigma(\cdot)$ [S1].
+-2.  **Quantization:** Apply the byte quantization function $q(\cdot)$ to the sigmoid-mapped values [S1].
+-3.  **Affine Mapping:** Scale and shift the quantized values to the range $[-m, m]$ using the formula:
+-    $$ \tilde{\mathbf{t}}' = 2m \cdot q(\sigma(\tilde{\mathbf{t}})) - m $$
+-    [S1]
+-4.  **Interpolation and Nonlinearity:** During rendering, linearly interpolate the quantized values $\tilde{\mathbf{t}}'$ and apply the specific nonlinearities (e.g., exponential for density) as defined in the base neural field formulation [S1].
+-
+-**Quantization Function:**
+-The quantization function $q(x)$ maps a value $x \in [0, 1]$ to the nearest discrete level in $[0, 1]$ with 256 levels (0 to 255), using a straight-through estimator for gradients [S1]. The formula is:
+-$$ q(x) = x + \mathcal{V}\left(\frac{\lfloor (2^8 - 1)x + 1/2 \rfloor}{2^8 - 1} - x\right) $$
+-where $\mathcal{V}$ denotes the straight-through estimator (STE) operator, which passes the gradient of the identity function through the rounding operation [S1]. Specifically, the gradient of $q(x)$ with respect to $x$ is 1, ignoring the discontinuity of the floor function [S1].
++1. **Sigmoid Mapping:** Map the continuous value $\tilde{\mathbf{t}}$ to the range $[0, 1]$ using a sigmoid function $\sigma(\cdot)$ [S1].
++   $$ x = \sigma(\tilde{\mathbf{t}}) $$
++2. **Quantization:** Apply the byte quantization function $q(x)$ to map $x \in [0, 1]$ to one of 256 discrete levels [S1].
++   $$ q(x) = x + \text{stop-gradient}\left( \frac{\lfloor (2^8 - 1)x + 1/2 \rfloor}{2^8 - 1} - x \right) $$
++   Here, $\lfloor \cdot \rfloor$ denotes the floor function, and `stop-gradient` prevents gradients from flowing through the rounding operation during backpropagation [S1].
++3. **Affine Mapping:** Map the quantized value back to the range $[-m, m]$ [S1].
++   $$ \tilde{\mathbf{t}}' = 2m \cdot q(x) - m $$
+ 
+ **Pseudocode:**
+@@ -39,63 +35,61 @@
+ import torch.nn.functional as F
+ 
+-def sigmoid_quantize(t_raw, m, is_density=False):
++def differentiable_quantize(t, m):
+     """
+-    Quantizes grid values for differentiable training.
++    Quantizes continuous tensor t to single-byte precision during training.
+     
+     Args:
+-        t_raw (torch.Tensor): Raw grid values.
+-        m (float): Scaling factor (14 for density, 7 for color/features).
+-        is_density (bool): If True, applies exponential nonlinearity later. 
+-                           Note: The quantization itself is the same, 
+-                           but m differs.
+-    
++        t: Continuous tensor of shape (..., D).
++        m: Scaling factor (14 for density, 7 for color/features).
++        
+     Returns:
+-        torch.Tensor: Quantized and affine-mapped values.
++        Quantized tensor t' in range [-m, m], but gradients flow through t.
+     """
+     # Step 1: Sigmoid mapping to [0, 1]
+-    t_sigmoid = torch.sigmoid(t_raw)
++    x = torch.sigmoid(t)
+     
+-    # Step 2: Quantization to single byte (256 levels)
+-    # Formula: floor((2^8 - 1) * x + 0.5) / (2^8 - 1)
+-    # Using straight-through estimator for gradients
+-    levels = 255
+-    quantized_float = torch.floor((levels * t_sigmoid) + 0.5) / levels
++    # Step 2: Quantization to 256 levels
++    # Calculate the rounded index
++    levels = 255  # 2^8 - 1
++    rounded = torch.floor(levels * x + 0.5)
++    quantized_x = rounded / levels
+     
+-    # Straight-through estimator: gradient is 1
+-    # In PyTorch, we can use detach for the forward pass of the quantized value
+-    # and use the original sigmoid value for the backward pass gradient.
+-    quantized_val = quantized_float.detach() + (t_sigmoid - t_sigmoid.detach())
++    # Straight-Through Estimator: use quantized value for forward pass,
++    # but pass gradient through the original x (or identity)
++    # The formula in [S1] is: q(x) = x + stop_grad(rounded/levels - x)
++    # This simplifies to: forward = rounded/levels, backward = 1
++    t_prime = quantized_x + (x - quantized_x).detach()
+     
+     # Step 3: Affine mapping to [-m, m]
+-    # Formula: 2 * m * quantized_val - m
+-    t_quantized = 2 * m * quantized_val - m
++    t_out = 2 * m * t_prime - m
+     
+-    return t_quantized
++    return t_out
+ 
+ # Example usage for density (m=14) and color (m=7)
+-# density_quantized = sigmoid_quantize(density_raw, m=14)
+-# color_quantized = sigmoid_quantize(color_raw, m=7)
++density_quantized = differentiable_quantize(density_grid, m=14)
++color_quantized = differentiable_quantize(color_grid, m=7)
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Post-Training Quantization:** Simply quantizing grid values after training leads to a mismatch between the optimized model and the rendering model, causing a significant drop in rendering quality [S1].
+-*   **Nonlinearity Placement:** The nonlinearities (e.g., exponential for density) are applied *after* linear interpolation and summation of the quantized values, not before quantization [S1].
++- **Post-Training Quantization:** Simply quantizing grid values after training creates a mismatch between the optimized model and the rendering model, leading to quality drops [S1].
++- **Nonlinearity Application:** The non-linearities (e.g., exponential for density) are applied *after* linear interpolation and summation of the quantized values, not before [S1].
++- **Occupancy:** Content is only baked in regions considered occupied by the proposal MLP during training to avoid wasting memory on empty space [S1].
+ 
+ ## Subtopics
+ 
+ ### [Quantization-Aware Fine-Tuning](11387-quantization-aware-fine-tuning.md)
+-Quantization-Aware Fine-Tuning (QAT) is a post-clustering optimization step designed to recover visual quality lost during the initial compression of neural scene representations. It addresses the information loss inherent in vector quantization or clustering by re-optimizing scene parameters under the constraint of reduced bit-rates. Unlike post-training quantization, which applies fixed rounding after training, QAT simulates quantization noise during the optimization process, allowing gradients to flow through the quantization operation to minimize reconstruction error. It sets itself apart from its sibling [Learned Bitwidth Quantization (LBQ)](16775-learned-bitwidth-quantization-lbq.md) by using fixed precision schemes (e.g., 8-bit or 16-bit) with learned centroids or min-max ranges, rather than learning the bitwidth itself.
++A post-clustering optimization step to recover visual quality lost during initial compression by re-optimizing scene parameters under reduced bit-rate constraints.
+ 
+ ### [Learned Bitwidth Quantization (LBQ)](16775-learned-bitwidth-quantization-lbq.md)
+-Learned Bitwidth Quantization (LBQ) is a differentiable quantization framework for neural radiance fields that treats integer bitwidth as a continuous, learnable variable ("soft bitwidth") rather than a fixed hyperparameter. It solves the accuracy-efficiency trade-off by automatically aligning model complexity with scene intricacy, eliminating the need for trial-and-error bitwidth selection required by traditional Quantization-Aware Training (QAT). Unlike fixed-bitwidth QAT methods like LSQ, LBQ allows bitwidth to adapt per-component during training via gradient descent.
++A framework that treats integer bitwidth as a continuous, learnable variable, automatically aligning model complexity with scene intricacy.
+ 
+ ## Operating characteristics
+-*   **Memory Reduction:** Reduces grid memory consumption to single bytes per value [S1].
+-*   **Performance:** Enables real-time view synthesis in unbounded scenes by reducing memory bandwidth requirements [S1].
+-*   **Quality:** Maintains high rendering quality when integrated into the optimization process, avoiding the quality drops associated with post-training quantization [S1].
+-*   **Limitations:** The method is specific to grid-based neural fields and requires careful selection of the scaling factor $m$ for different value types (density vs. color) [S1].
++- **Memory Reduction:** Reduces grid storage to single bytes per dimension, significantly lowering render-time memory consumption [S1].
++- **Performance:** Enables real-time view synthesis in unbounded scenes by reducing memory bandwidth requirements [S1].
++- **Quality:** Maintains high rendering quality when integrated during training via STE, avoiding the degradation seen in post-training quantization [S1].
++- **Limitations:** Requires careful selection of scaling factors ($m$) for different components (e.g., 14 for density, 7 for color) to handle dynamic range differences [S1].
+ 
+ ## Background
+-The method was introduced in the MERF (Memory-Efficient Radiance Fields) paper, which focuses on real-time view synthesis in unbounded scenes [S1]. The key insight is that quantizing during optimization, rather than after, prevents the mismatch between the trained model and the quantized rendering model [S1].
++This method was introduced in the MERF (Memory-Efficient Radiance Fields) paper, which focuses on real-time view synthesis in unbounded scenes [S1]. The approach addresses the high memory costs associated with storing high-precision parameters in neural field representations by leveraging differentiable quantization to maintain quality while reducing storage [S1].
+ 
+ ## Sources

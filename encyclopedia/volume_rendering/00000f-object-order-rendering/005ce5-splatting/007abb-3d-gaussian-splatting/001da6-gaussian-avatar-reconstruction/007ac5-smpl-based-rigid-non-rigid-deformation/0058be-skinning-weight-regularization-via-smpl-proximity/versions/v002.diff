@@ -1,0 +1,147 @@
+--- v001.md
++++ v002.md
+@@ -8,10 +8,10 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** The canonical position $\mathbf{p}_i$ of a 3D Gaussian $i$, the set of SMPL mesh vertices $\{\mathbf{p}_j\}$, and the SMPL LBS weights $\{\mathbf{W}_j\}$ for those vertices.
+-*   **Output:** A regularized target weight vector $\hat{\mathbf{W}}_i$ used to compute the LBS regularization loss.
++*   **Input:** The canonical position $\mathbf{p}_i$ of a 3D Gaussian $i$, the set of SMPL mesh vertices $\{\mathbf{p}_j\}$, and the SMPL LBS weights $\{\mathbf{W}_j\}$ for those vertices [S1].
++*   **Output:** A regularized target weight vector $\hat{\mathbf{W}}_i$ used to compute the LBS regularization loss [S1].
+ 
+ **Data Structures:**
+-*   **Gaussian Parameters:** Each Gaussian $i$ has a canonical position $\mathbf{p}_i \in \mathbb{R}^3$ and a learnable LBS weight vector $\mathbf{W}_i \in \mathbb{R}^{N_{bones}}$.
+-*   **SMPL Data:** The SMPL mesh provides vertex positions $\mathbf{p}_j \in \mathbb{R}^3$ and pre-computed LBS weights $\mathbf{W}_j \in \mathbb{R}^{N_{bones}}$ for each vertex $j$.
++*   **Gaussian Parameters:** Each Gaussian $i$ has a canonical position $\mathbf{p}_i \in \mathbb{R}^3$ and a learnable LBS weight vector $\mathbf{W}_i \in \mathbb{R}^{N_{bones}}$ [G].
++*   **SMPL Data:** The SMPL mesh provides vertex positions $\mathbf{p}_j \in \mathbb{R}^3$ and pre-computed LBS weights $\mathbf{W}_j \in \mathbb{R}^{N_{bones}}$ for each vertex $j$ [G].
+ 
+ **Algorithm:**
+@@ -32,19 +32,20 @@
+ **Parameters:**
+ *   $k$: Number of nearest neighbors on the SMPL mesh. Value: 6 [S1].
+-*   $\sigma$: Scaling factor for the exponential weight decay. Not given in the sources.
++*   $\sigma$: Scaling factor for the exponential weight decay. Not given in the sources [S1].
+ 
+ **Pitfalls:**
+-*   **Joint Ambiguity:** Points located near the intersection of joints (e.g., armpits, groin) may have ambiguous $k$-nearest neighbor results. Using SMPL weights directly without learning in these regions can lead to visible artifacts [S1]. This method mitigates but does not fully eliminate this issue by allowing $\mathbf{W}_i$ to deviate from $\hat{\mathbf{W}}_i$ if necessary, though it pulls them together [S1].
++*   **Joint Ambiguity:** Points located near the intersection of joints (e.g., armpits, groin) may have ambiguous $k$-nearest neighbor results [S1]. Using SMPL weights directly without learning in these regions can lead to visible artifacts [S1]. This method mitigates but does not fully eliminate this issue by allowing $\mathbf{W}_i$ to deviate from $\hat{\mathbf{W}}_i$ if necessary, though it pulls them together [S1].
+ 
+ **Pseudocode:**
+ ```python
+-def compute_lbs_regularization(gaussian_pos, smpl_vertices, smpl_weights, k=6, sigma=1.0):
++def compute_lbs_regularization(gaussian_positions, learned_weights, smpl_vertices, smpl_weights, k=6, sigma=1.0):
+     """
+     Computes the LBS regularization loss for a batch of Gaussians.
+     
+     Args:
+-        gaussian_pos: Tensor of shape (N, 3), canonical positions of Gaussians.
++        gaussian_positions: Tensor of shape (N, 3), canonical positions of Gaussians.
++        learned_weights: Tensor of shape (N, B), learnable LBS weights for Gaussians.
+         smpl_vertices: Tensor of shape (V, 3), positions of SMPL mesh vertices.
+-        smpl_weights: Tensor of shape (V, B), LBS weights of SMPL vertices (B = num bones).
++        smpl_weights: Tensor of shape (V, B), LBS weights of SMPL vertices.
+         k: Number of nearest neighbors.
+         sigma: Scaling factor for distance weighting.
+@@ -53,71 +54,32 @@
+         loss: Scalar LBS regularization loss.
+     """
++    # Assumes standard array operations: sqrt, sum, exp, argsort
+     # Step 1: Find k nearest SMPL vertices for each Gaussian
+-    # dists: (N, V), idx: (N, k)
+-    dists, idx = torch.topk(torch.cdist(gaussian_pos, smpl_vertices), k=k, largest=False)
+-    
+-    # Gather SMPL weights for the k neighbors
+-    # neighbor_weights: (N, k, B)
+-    neighbor_weights = smpl_weights[idx]
+-    
+-    # Gather SMPL vertex positions for the k neighbors
+-    # neighbor_pos: (N, k, 3)
++    # Compute pairwise Euclidean distances between Gaussians and SMPL vertices
++    dists = sqrt(sum((gaussian_positions[:, None, :] - smpl_vertices[None, :, :])**2, dim=2))
++    # Get indices of k nearest neighbors
++    idx = argsort(dists, axis=1)[:, :k]
++    # Gather neighbor data
+     neighbor_pos = smpl_vertices[idx]
++    neighbor_w = smpl_weights[idx]
+     
+     # Step 2: Compute distance-weighted average
+-    # Calculate Euclidean distance between Gaussian and neighbor
+-    # dist_p: (N, k)
+-    dist_p = torch.norm(gaussian_pos.unsqueeze(1) - neighbor_pos, dim=2)
++    # Distance in position space
++    dist_p = sqrt(sum((gaussian_positions[:, None, :] - neighbor_pos)**2, dim=2))
++    # Distance in weight space
++    diff_w = neighbor_w - learned_weights[:, None, :]
++    dist_w = sqrt(sum(diff_w**2, dim=2))
++    # Combined metric
++    metric = dist_p * dist_w
++    # Exponential weights
++    omega = exp(-metric / (2 * sigma**2))
++    # Normalize
++    omega_sum = sum(omega, axis=1, keepdims=True)
++    norm_omega = omega / omega_sum
++    # Weighted average target
++    target_w = sum(norm_omega[:, :, None] * neighbor_w, axis=1)
+     
+-    # Calculate weight difference norm
+-    # Note: smpl_weights[idx] are the neighbors' weights. 
+-    # We need the difference between the Gaussian's CURRENT learned weight and the neighbor's weight.
+-    # However, the formula in [S1] uses ||Wi - Wj||. 
+-    # In the loss implementation context, Wi is the variable being optimized.
+-    # We must compute this term carefully.
+-    
+-    # Wi shape: (N, B). Wj shape: (N, k, B).
+-    # diff_w: (N, k, B)
+-    diff_w = gaussian_pos.unsqueeze(1).expand(-1, k, -1) # This is wrong, Wi is weights, not pos.
+-    # Correction:
+-    # Wi is the learned weight for Gaussian i.
+-    # We need to broadcast Wi to match neighbor dimensions.
+-    # Wi: (N, B) -> (N, 1, B)
+-    # neighbor_weights: (N, k, B)
+-    # diff_w: (N, k, B)
+-    diff_w = neighbor_weights - gaussian_pos.unsqueeze(1) # Wait, gaussian_pos is position.
+-    # Let's assume 'learned_weights' is passed or available. 
+-    # In the context of the loss function during backprop, Wi is the tensor W_i.
+-    
+-    # Re-defining inputs for clarity in pseudocode:
+-    # learned_weights: (N, B)
+-    
+-    # Recalculating diff_w correctly
+-    # learned_weights: (N, B)
+-    # neighbor_weights: (N, k, B)
+-    diff_w = neighbor_weights - learned_weights.unsqueeze(1)
+-    norm_w = torch.norm(diff_w, dim=2) # (N, k)
+-    
+-    # Combined distance metric
+-    # dist_metric: (N, k)
+-    dist_metric = dist_p * norm_w
+-    
+-    # Exponential weights
+-    # omega: (N, k)
+-    omega = torch.exp(-dist_metric / (2 * sigma**2))
+-    
+-    # Normalize weights
+-    # omega_sum: (N, 1)
+-    omega_sum = torch.sum(omega, dim=1, keepdim=True)
+-    normalized_omega = omega / omega_sum # (N, k)
+-    
+-    # Weighted average of SMPL weights
+-    # target_weights: (N, B)
+-    target_weights = torch.sum(normalized_omega.unsqueeze(2) * neighbor_weights, dim=1)
+-    
+-    # Step 3: Compute Loss
+-    # loss: Scalar
+-    loss = torch.sum((learned_weights - target_weights)**2)
+-    
++    # Step 3: Loss
++    loss = sum((learned_weights - target_w)**2)
+     return loss
+ ```
+@@ -129,6 +91,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The dominant operation is the $k$-nearest neighbor search, which is $O(N \log V)$ or $O(N \cdot V)$ depending on the implementation, where $N$ is the number of Gaussians and $V$ is the number of SMPL vertices [S1]. The paper uses an efficient CUDA k-nn implementation from PyTorch3D [S1].
+-*   **Memory Complexity:** Requires storing the SMPL mesh vertices and weights, plus the $k$-nearest neighbor indices for each Gaussian.
++*   **Time Complexity:** Not given in the sources. The implementation uses an efficient CUDA k-nearest neighbor search [S1].
++*   **Memory Complexity:** Not given in the sources.
+ *   **Strengths:** Prevents artifacts in unseen poses by enforcing anatomical plausibility on skinning weights [S1].
+ *   **Limitations:** Ambiguity in $k$-nn results at joint intersections can still cause artifacts if the learned weights are constrained too tightly or if the SMPL weights themselves are inaccurate in those regions [S1].

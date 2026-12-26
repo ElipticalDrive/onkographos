@@ -1,0 +1,151 @@
+--- v006.md
++++ v007.md
+@@ -4,15 +4,15 @@
+ 
+ ## Overview
+-This method performs GPU-accelerated volume rendering by decoupling the hierarchical octree traversal from the raycasting loop, using rasterization to cull empty space and shadow mapping for lighting. It solves the performance bottleneck of branch-intensive tree traversal in traditional raycasting by rasterizing proxy geometry to identify visible bricks and macrocells [S2, abstract only, unofficial]. Unlike sibling methods that traverse the tree per-ray, this approach uses a rasterization pass to generate per-pixel lists of intersected nodes, enabling efficient empty-space skipping at both the brick and macrocell levels [S2, abstract only, unofficial].
++This method renders large out-of-core volume data on the GPU by decoupling hierarchical octree traversal from the raycasting loop and using rasterization for empty-space culling [S2, abstract only, unofficial]. It solves the performance bottleneck of branch-intensive tree traversal in traditional raycasting by rasterizing proxy geometry to identify visible bricks and macrocells [S2, abstract only, unofficial]. Unlike sibling methods that traverse the tree per-ray, such as [Tile-based Octree Traversal](6483-tile-based-octree-traversal.md), [Camera-Driven Octree Subdivision](7636-camera-driven-octree-subdivision.md), or [Octree-based Isosurface and Geometry Extraction](15494-octree-based-isosurface-and-geometry-extraction.md), this approach uses a rasterization pass to generate per-pixel lists of intersected nodes, enabling efficient empty-space skipping at both the brick and macrocell levels [S2, abstract only, unofficial]. The rendering pass conditionally applies shadow mapping to compute lighting [S1, unofficial].
+ 
+ ## How it works
+-The method operates in two main phases: a traversal/rasterization phase to identify visible volume segments, and a rendering phase (with optional shadow mapping) to compute color.
++The method executes a hierarchical traversal loop that progressively refines the active job range, followed by a rendering pass that either generates a shadow map or composites the final image.
+ 
+ ### Inputs and Outputs
+-*   **Inputs**: Octree data structure (composed of bricks and macrocells), camera parameters, light parameters, frame dimensions ($m\_frameWidth$, $m\_frameHeight$).
+-*   **Outputs**: Final color buffer (RGBA), shadow map (if enabled).
++*   **Inputs**: Octree data structure (composed of bricks and macrocells), camera parameters, light parameters, frame dimensions ($m\_frameWidth$, $m\_frameHeight$) [S1, unofficial][S2, abstract only, unofficial].
++*   **Outputs**: Final color buffer (RGBA), shadow map (if enabled) [S1, unofficial][S2, abstract only, unofficial].
+ 
+ ### Data Structures
+-*   **Traversal Queue**: A device pointer `dTravQueuePtr` used to manage the range of jobs for the current octree level. The first element `dTravQueuePtr[0]` tracks the end of the current batch [S1, unofficial].
++*   **Traversal Queue**: A device pointer `dTravQueuePtr` used to manage the range of jobs for the current octree level. The first element `dTravQueuePtr[0]` tracks the end of the current batch and is updated by the traverse kernel [S1, unofficial].
+ *   **Texture Descriptor**: `depthBufferTexDesc` configured for shadow map access:
+     *   `addressMode[0] = cudaAddressModeClamp`
+@@ -24,9 +24,7 @@
+ ### Algorithm Steps
+ 1.  **Initialization**:
+-    *   Set `hStartIndex = 0`.
++    *   Set `hStartIndex = 0` [S1, unofficial].
+     *   Set `hEndIndex = obj.data()->jobs().size()` [S1, unofficial].
+-    *   Initialize `dTravQueuePtr[0] = hEndIndex` to prevent infinite loops or premature termination [S1, unofficial].
+-    *   Set `octreeLevel = 0` [S1, unofficial].
+-
++    *   Initialize `dTravQueuePtr[0] = hEndIndex` before traversal to prevent infinite loops or premature termination [S1, unofficial].
+ 2.  **Traversal Loop**:
+     *   While `hEndIndex - hStartIndex > 0`:
+@@ -35,63 +33,61 @@
+         3.  Update `hEndIndex = dTravQueuePtr[0]` (the value written by the kernel for the next level) [S1, unofficial].
+         4.  Increment `octreeLevel` [S1, unofficial].
+-
+ 3.  **Rendering Pass**:
+     *   If `shadowPass` is true:
+-        1.  Launch the **drawShadowMap kernel**.
+-        2.  Initialize `minDepth = INT_MAX` for each pixel [S1, unofficial].
+-        3.  If voxels are found, update `shadowMap[index]` with the minimum depth; if no voxels are found, `minDepth` remains `INT_MAX` and the shadow map is not written for that pixel [S1, unofficial].
++        1.  Launch the **drawShadowMap kernel** [S1, unofficial].
++        2.  Initialize `minDepth = INT_MAX` within the shadow map kernel [S1, unofficial].
++        3.  If voxels are found, update `shadowMap[index]` with the minimum depth; if no voxels are found, `minDepth` remains `INT_MAX` and `shadowMap[index]` is not written [S1, unofficial].
+     *   Else:
+-        1.  Launch the **draw kernel** to render the final image using the per-pixel lists generated in the rasterization pass [S1, unofficial].
++        1.  Launch the **draw kernel** to render the final image [S1, unofficial].
+ 
+ ### Pseudocode
+ ```python
+-def render_octree_volume(model, camera, light, frame_width, frame_height):
++import numpy as np
++
++def render_octree_volume(model, camera, light, frame_width, frame_height, shadow_pass):
+     # Initialization
+     h_start_index = 0
+-    h_end_index = model.data.jobs.size()
++    h_end_index = len(model.data.jobs)
+     octree_level = 0
+-    
+-    # Initialize queue pointer to prevent infinite loops
+-    d_trav_queue_ptr[0] = h_end_index
+-    
++    trav_queue_ptr = [h_end_index]
++
+     # Traversal Loop
+     while h_end_index - h_start_index > 0:
+-        # Launch traverse kernel for current level
+-        # Kernel uses job range [h_start_index, h_end_index)
+-        launch_traverse_kernel(
+-            jobs=model.data.jobs[h_start_index:h_end_index],
+-            octree_level=octree_level,
+-            camera=camera,
+-            output_queue_ptr=d_trav_queue_ptr
+-        )
++        # Kernel processes jobs in range [h_start_index, h_end_index)
++        # Updates trav_queue_ptr[0] for the next level
++        traverse_kernel(model.data.jobs[h_start_index:h_end_index], octree_level, camera, trav_queue_ptr)
++        h_start_index = h_end_index
++        h_end_index = trav_queue_ptr[0]
++        octree_level += 1
++
++    # Rendering Pass
++    if shadow_pass:
++        # Shadow map kernel initializes min_depth to INT_MAX
++        # Updates shadow_map[index] only if voxels are found
++        shadow_map = np.full((frame_height, frame_width), np.iinfo(np.int32).max, dtype=np.int32)
++        draw_shadow_map_kernel(shadow_map, model, light)
++    else:
++        # Draw kernel renders final image using per-pixel lists
++        color_buffer = np.zeros((frame_height, frame_width, 4), dtype=np.uint8)
++        draw_kernel(color_buffer, model, camera, light)
+         
+-        # Update indices for next level
+-        h_start_index = h_end_index
+-        h_end_index = d_trav_queue_ptr[0]
+-        octree_level += 1
+-        
+-    # Rendering Pass
+-    if shadow_pass_enabled:
+-        # Shadow Map Generation
+-        # Initialize min_depth to INT_MAX for all pixels
+-        shadow_map = array_of_ints(width=frame_width, height=frame_height, init=INT_MAX)
+-        
+-        # Launch shadow map kernel
+-        # Kernel updates shadow_map[index] only if voxels are found
+-        launch_draw_shadow_map_kernel(
+-            shadow_map=shadow_map,
+-            min_depth=INT_MAX,
+-            model=model,
+-            light=light
+-        )
+-    else:
+-        # Final Image Rendering
+-        # Uses per-pixel lists captured during rasterization
+-        launch_draw_kernel(
+-            color_buffer=final_color,
+-            model=model,
+-            camera=camera,
+-            light=light
+-        )
++    return color_buffer, shadow_map if shadow_pass else None
++
++def traverse_kernel(jobs, octree_level, camera, trav_queue_ptr):
++    # Processes jobs for the current octree level
++    # Updates trav_queue_ptr[0] with the end index for the next level
++    # Source does not provide kernel internals [G]
++    pass
++
++def draw_shadow_map_kernel(shadow_map, model, light):
++    # Initializes min_depth to INT_MAX per pixel
++    # Writes to shadow_map[index] only if voxels are found
++    # Source does not provide kernel internals [G]
++    pass
++
++def draw_kernel(color_buffer, model, camera, light):
++    # Renders final image using per-pixel lists from rasterization
++    # Source does not provide kernel internals [G]
++    pass
+ ```
+ 
+@@ -102,5 +98,5 @@
+ ### Edge Cases and Pitfalls
+ *   **Queue Pointer Update**: `dTravQueuePtr[0]` must be correctly updated by the traverse kernel. If not, the loop may infinite loop or terminate prematurely [S1, unofficial].
+-*   **Shadow Map Initialization**: `minDepth` is initialized to `INT_MAX`. If no voxels are found for a pixel, `minDepth` remains `INT_MAX` and `shadowMap[index]` is not written, potentially leaving stale data or requiring explicit clearing [S1, unofficial].
++*   **Shadow Map Initialization**: `minDepth` is initialized to `INT_MAX` within the shadow map kernel. If no voxels are found for a pixel, `minDepth` remains `INT_MAX` and `shadowMap[index]` is not written, potentially leaving stale data or requiring explicit clearing [S1, unofficial].
+ 
+ ## Subtopics

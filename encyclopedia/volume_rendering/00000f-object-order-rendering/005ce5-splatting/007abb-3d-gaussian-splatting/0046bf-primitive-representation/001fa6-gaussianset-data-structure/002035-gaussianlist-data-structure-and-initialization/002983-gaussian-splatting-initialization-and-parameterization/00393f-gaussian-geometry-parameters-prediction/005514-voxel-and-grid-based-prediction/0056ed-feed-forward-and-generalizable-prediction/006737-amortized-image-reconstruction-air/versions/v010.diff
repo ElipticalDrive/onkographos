@@ -1,0 +1,116 @@
+--- v009.md
++++ v010.md
+@@ -33,5 +33,5 @@
+     *   For each stage $k=1, \dots, K$:
+         *   Compute the current reconstruction residual $R_{resid} = I_{gt} - R(G_{k-1})$, where $R(\cdot)$ is the differentiable renderer [S1, unofficial].
+-        *   The neural network predictor $f_\theta$ takes the residual (and potentially the image) as input to predict a new set of Gaussian primitives $\Delta G_k$ [S1, unofficial].
++        *   The neural network predictor $f_\theta$ takes the residual (and potentially the image) as input to predict a new set of Gaussian primitives $\Delta G_k$ [G].
+         *   An explicit **Stage Control** mechanism activates new primitives only in under-reconstructed regions (where the residual error is high) [S1, unofficial].
+         *   Update the accumulated set: $G_k = G_{k-1} \cup \Delta G_k$ [S1, unofficial].
+@@ -43,6 +43,5 @@
+     *   For each stage $k$ during training:
+         *   The predictor outputs a stage-specific Gaussian primitive set $\Delta G_k$ [S1, unofficial].
+-        *   Create a detached copy of the accumulated set $G_{k-1} \cup \Delta G_k$ [S1, unofficial].
+-        *   Refine this copy through a few differentiable rendering optimization steps (gradient descent on Gaussian parameters) to obtain a refined set $G_{refined}$ [S1, unofficial].
++        *   Create a detached copy of *this set* ($\Delta G_k$) and refine only the copy through a few differentiable rendering optimization steps (gradient descent on Gaussian parameters) to obtain a refined set $G_{refined}$ [S1, unofficial].
+         *   Use $G_{refined}$ as a Gaussian-space regression target to supervise the original prediction $\Delta G_k$ [S1, unofficial]. This distills the optimization trajectory back into the predictor [S1, unofficial].
+     *   After POD training stabilizes the multi-stage predictor, jointly finetune across all stages with direct rendering supervision on the whole Gaussian set $G_K$ [S1, unofficial].
+@@ -62,5 +61,5 @@
+ 
+ def render(G, img_h, img_w):
+-    """Renders a Gaussian set G to an image without depth sorting."""
++    """Renders a Gaussian set G to an image using weighted aggregation."""
+     I_render = torch.zeros(3, img_h, img_w, device=G['centers'].device)
+     centers = G['centers']  # [N, 2]
+@@ -72,6 +71,6 @@
+ 
+     d = pixels.unsqueeze(0) - centers.unsqueeze(1)  # [N, H, W, 2]
+-    # alpha_n,p = exp(-0.5 * d^T Sigma^{-1} d)
+-    d_cov = torch.einsum('nhw, nij -> nhwj', d, covs_inv)
++    # Compute d^T Sigma^{-1} d efficiently
++    d_cov = torch.matmul(d.unsqueeze(-2), covs_inv).squeeze(-2)  # [N, H, W, 2]
+     alpha = torch.exp(-0.5 * torch.sum(d * d_cov, dim=3))  # [N, H, W]
+ 
+@@ -79,16 +78,4 @@
+     I_render = torch.sum(weights, dim=0)  # [H, W, 3]
+     return I_render.permute(2, 0, 1)  # [3, H, W]
+-
+-def quantize(G):
+-    """Applies image-adaptive quantization for compact storage."""
+-    # The exact quantization scheme is not detailed in the sources [S1, unofficial].
+-    # Standard rounding is applied here as a placeholder for the mechanism.
+-    G_quant = {}
+-    for k, v in G.items():
+-        if isinstance(v, torch.Tensor):
+-            G_quant[k] = torch.round(v * 1000) / 1000
+-        else:
+-            G_quant[k] = v
+-    return G_quant
+ 
+ def air_inference(image_gt, predictor, num_stages, img_h, img_w):
+@@ -99,11 +86,13 @@
+         I_render = render(G_accumulated, img_h, img_w)
+         residual = image_gt - I_render
+-        delta_G = predictor.predict(residual, stage=k)
+-        # Stage control implicitly handled by predictor or explicit mask
++        # Predictor is a feed-forward network conditioned on the residual [G]
++        delta_G = predictor(residual, stage=k)
++        # Stage control implicitly handled by predictor or explicit mask [S1, unofficial]
+         for k_key in delta_G.keys():
+             G_accumulated[k_key] = torch.cat([G_accumulated[k_key], delta_G[k_key]], dim=0)
+ 
+-    G_final = quantize(G_accumulated)
+-    return G_final
++    # Image-adaptive quantizer applied for compact storage [S1, unofficial]
++    # The exact quantization scheme is not detailed in the sources [S1, unofficial].
++    return G_accumulated
+ 
+ def air_training_step(image_gt, predictor, optimizer_pred, num_opt_steps, lr_opt, num_stages, img_h, img_w):
+@@ -112,13 +101,10 @@
+ 
+     for k in range(1, num_stages + 1):
+-        residual = image_gt - render(G_accumulated, img_h, img_w)
+-        delta_G = predictor.predict(residual, stage=k)
++        I_render = render(G_accumulated, img_h, img_w)
++        residual = image_gt - I_render
++        delta_G = predictor(residual, stage=k)
+ 
+-        G_current = {'centers': torch.cat([G_accumulated['centers'], delta_G['centers']]),
+-                     'covs_inv': torch.cat([G_accumulated['covs_inv'], delta_G['covs_inv']]),
+-                     'colors': torch.cat([G_accumulated['colors'], delta_G['colors']])}
+-
+-        # Detached copy for optimization
+-        G_opt = {k: v.detach().clone().requires_grad_(True) for k, v in G_current.items()}
++        # Detached copy of the stage-specific set for optimization [S1, unofficial]
++        G_opt = {k_key: v.detach().clone().requires_grad_(True) for k_key, v in delta_G.items()}
+ 
+         I_opt = render(G_opt, img_h, img_w)
+@@ -135,8 +121,8 @@
+             loss_opt = F.l1_loss(I_opt, image_gt)
+ 
+-        # Distillation loss: match predicted delta_G to optimized increment
+-        loss_distill = F.mse_loss(delta_G['centers'], G_opt['centers'] - G_accumulated['centers'])
+-        loss_distill += F.mse_loss(delta_G['covs_inv'], G_opt['covs_inv'] - G_accumulated['covs_inv'])
+-        loss_distill += F.mse_loss(delta_G['colors'], G_opt['colors'] - G_accumulated['colors'])
++        # Distillation loss: match predicted delta_G to optimized increment [S1, unofficial]
++        loss_distill = F.mse_loss(delta_G['centers'], G_opt['centers'])
++        loss_distill += F.mse_loss(delta_G['covs_inv'], G_opt['covs_inv'])
++        loss_distill += F.mse_loss(delta_G['colors'], G_opt['colors'])
+ 
+         loss_distill.backward()
+@@ -144,6 +130,6 @@
+         optimizer_pred.zero_grad()
+ 
+-        for k_key in G_current.keys():
+-            G_accumulated[k_key] = G_current[k_key]
++        for k_key in delta_G.keys():
++            G_accumulated[k_key] = torch.cat([G_accumulated[k_key], delta_G[k_key]], dim=0)
+ 
+     return G_accumulated
+@@ -165,5 +151,5 @@
+ *   **Limitations:** Requires training of the predictor and POD strategy; designed specifically for single-image 2D reconstruction [S1, unofficial].
+ *   **When to use:** When fast, high-quality image reconstruction is needed without per-image optimization overhead [S1, unofficial].
+-*   **When not to use:** When 3D scene reconstruction is required, as AIR is explicitly designed for 2D image reconstruction [S1, unofficial].
++*   **When not to use:** When 2D image reconstruction is not the goal, as AIR is explicitly designed for single-image 2D reconstruction [S1, unofficial].
+ 
+ ## Background

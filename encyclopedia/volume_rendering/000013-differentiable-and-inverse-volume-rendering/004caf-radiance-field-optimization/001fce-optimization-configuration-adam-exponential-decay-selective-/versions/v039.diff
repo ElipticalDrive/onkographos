@@ -1,0 +1,336 @@
+--- v038.md
++++ v039.md
+@@ -4,182 +4,191 @@
+ 
+ ## Overview
+-This configuration defines the optimization procedure for training implicit representations in volume rendering, encompassing optimizer settings, learning rate scheduling, and regularization strategies [S2]. It sets itself apart from specialized solvers by focusing on the hyperparameter configuration and training schedule rather than the gradient computation method or loss function formulation itself [S2].
++This configuration defines the standard optimization procedure for training neural radiance field models, combining the Adam optimizer with an exponential learning rate decay schedule and selective L2 regularization [S2][S4, unofficial]. It serves as the foundational hyperparameter setup for implicit representations, ensuring stable convergence and high-fidelity reconstruction of geometry and appearance [S2]. It distinguishes itself from specialized solvers (e.g., BFGS, CGLS) by focusing on the hyperparameter configuration and training schedule rather than the gradient computation method or loss function formulation itself [S2]. It builds on [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) by specifying the exact update rule and decay logic applied in Step 5 of the loop.
+ 
+ ## How it works
+-The method configures the parameter update rule for differentiable volume rendering by assigning specific optimizers and learning rate schedules to distinct parameter groups [S4, unofficial]. It employs selective L2 regularization to prevent divergence in sensitive components while maintaining stability in others [S4, unofficial].
++The method configures the optimizer state and learning rate schedule for one or more parameter groups (e.g., network weights, appearance embeddings). It applies Adam's adaptive moment estimation with specific hyperparameters and an exponential decay schedule for the learning rate. L2 regularization is applied selectively to specific parameter subsets to prevent divergence, while being disabled for others like position encoders [S4, unofficial].
+ 
+ ### Inputs and Outputs
+ *   **Inputs:**
+-    *   Model parameters $\theta$, partitioned into groups (e.g., network weights, appearance embeddings) [S4, unofficial].
+-    *   Initial learning rates $lr$ for each group [S4, unofficial].
+-    *   Total training iterations $T_{total}$ [S2].
+-    *   L2 regularization mask $M$, dictating which parameters receive weight decay [S4, unofficial].
+-    *   L2 regularization coefficient $\lambda_{L2} = 10^{-6}$ [S4, unofficial].
++    *   `params`: Dictionary or list of parameter tensors to optimize.
++    *   `initial_lr`: Scalar, initial learning rate (e.g., $5 \times 10^{-4}$ [S2], $10^{-3}$ [S3], $2 \cdot 10^{-3}$ [S6, unofficial]).
++    *   `decay_rate`: Scalar, multiplicative factor for decay (e.g., $1/3$ [S4, unofficial], $10^{-1}$ over iterations [S2]).
++    *   `transition_steps`: Integer, number of steps before decay begins (e.g., 10,000 [S4, unofficial]).
++    *   `transition_begin`: Integer, steps to hold initial LR before first decay (e.g., 10,000 [S4, unofficial]).
++    *   `end_value`: Scalar, minimum learning rate (e.g., `initial_lr / 100` [S4, unofficial], $10^{-5}$ [S3][S6, unofficial]).
++    *   `mask`: Boolean mask dictating where L2 decay is applied (e.g., `{"nerf": {"density_mlp": True, "rgb_mlp": True, "position_encoder": False}, "bg": True, "appearance_embeddings": False}` [S4, unofficial]).
++    *   `weight_decay`: Scalar, L2 regularization coefficient (e.g., $10^{-6}$ [S4, unofficial]).
+ *   **Outputs:**
+-    *   Updated parameters $\theta_{t+1}$ and optimizer states after each iteration $t$ [S1].
++    *   `optimizer_state`: Internal state for Adam (first and second moment estimates).
++    *   `lr_schedule`: Function or state tracking current learning rate.
+ 
+ ### Data Structures
+-The configuration relies on a parameter labeling system to map model components to their respective optimizer targets [S4, unofficial].
+-
+-**Parameter Labels (`param_labels`):**
+-A dictionary mapping parameter names to optimizer targets [S4, unofficial].
+-*   Layout: `{"nerf": "network", "bg": "network", "appearance_embeddings": "ae"}` [S4, unofficial].
+-
+-**L2 Decay Mask (`mask`):**
+-A boolean mask dictating where L2 decay is applied [S4, unofficial].
+-*   Layout:
+-    *   `"nerf"`: `{"density_mlp": True, "rgb_mlp": True, "position_encoder": False}` [S4, unofficial].
+-    *   `"bg"`: `True` [S4, unofficial].
+-    *   `"appearance_embeddings"`: `False` [S4, unofficial].
+-
+-### Algorithm Steps
+-1.  **Initialize Optimizers:**
+-    *   Create the network optimizer using Adam with parameters $\beta_1=0.9$, $\beta_2=0.99$, $\epsilon=10^{-15}$, and $\epsilon_{root}=10^{-15}$ [S4, unofficial].
+-    *   Create the appearance embedding optimizer using Adam with parameters $\beta_1=0.9$, $\beta_2=0.99$, $\epsilon=10^{-8}$, and $\epsilon_{root}=0$ [S4, unofficial].
+-    *   Combine optimizers via a multi-transform mapping: `{"network": optimizer_network, "ae": optimizer_ae}` [S4, unofficial].
+-2.  **Initialize Learning Rate Schedule:**
+-    *   Use exponential decay with `init_value=lr`, `transition_steps=10,000`, `decay_rate=1/3`, `staircase=True`, `transition_begin=10,000`, and `end_value=lr/100` [S4, unofficial].
+-    *   *Note:* `staircase=True` combined with `transition_begin=10,000` delays the first learning rate drop to step 20,000, as the initial LR is held for the first 10k steps before the staircase division triggers [S4, unofficial].
+-3.  **Training Loop (for $t = 1$ to $T_{total}$):**
+-    *   **Sample Rays:** Randomly select 1024 rays per iteration [S2].
+-    *   **Forward Pass:** Compute the rendered prediction using the current parameters $\theta_t$ [S1].
+-    *   **Loss Computation:** Calculate the loss $\mathcal{L}$ using weights $\lambda_1=0.1$, $\lambda_2=10$, and $\lambda_3=6 \times 10^3$ [S2].
+-    *   **Backward Pass:** Compute gradients $\nabla_\theta \mathcal{L}$ [S1].
+-    *   **Apply L2 Regularization:**
+-        *   For each parameter group $g$, apply L2 decay with coefficient $10^{-6}$ only if $M[g]$ is True [S4, unofficial].
+-        *   Explicitly disable L2 decay for position encoders and appearance embeddings to prevent divergence or suboptimal convergence during long training runs [S4, unofficial].
+-    *   **Update Parameters:**
+-        *   Update network parameters using `optimizer_network` with the current learning rate from the schedule [S4, unofficial].
+-        *   Update appearance embeddings using `optimizer_ae` with a fixed learning rate of $10^{-4}$ [S4, unofficial].
++*   **Optimizer State (Adam):**
++    *   `m`: List of tensors, same shape as params, initialized to 0. Stores first moment estimate.
++    *   `v`: List of tensors, same shape as params, initialized to 0. Stores second moment estimate.
++    *   `t`: Integer, current iteration step.
++*   **Mask Layout:**
++    *   A dictionary mapping parameter group names (e.g., "nerf", "bg", "appearance_embeddings") to boolean values or nested dictionaries indicating which sub-components receive L2 decay.
++
++### Parameters and Typical Values
++*   **Adam Hyperparameters:**
++    *   $\beta_1$: 0.9 [S3][S4, unofficial].
++    *   $\beta_2$: 0.99 or 0.999 [S3][S4, unofficial].
++    *   $\epsilon$ (eps): $10^{-15}$ [S4, unofficial] or $10^{-8}$ [S4, unofficial].
++    *   $\epsilon_{root}$ (eps_root): $10^{-15}$ [S4, unofficial] or 0 [S4, unofficial].
++*   **Learning Rate Schedule:**
++    *   `staircase`: Boolean, `True` [S4, unofficial]. Enables integer division for step calculation.
++    *   `decay_rate`: $1/3$ [S4, unofficial] or $10^{-1}$ over $2.5 \times 10^5$ iterations [S2].
++    *   `transition_steps`: 10,000 [S4, unofficial].
++    *   `transition_begin`: 10,000 [S4, unofficial].
++    *   `end_value`: `initial_lr / 100` [S4, unofficial] or $10^{-5}$ [S3][S6, unofficial].
++*   **L2 Regularization:**
++    *   `weight_decay`: $10^{-6}$ [S4, unofficial].
++    *   Applied to: Density MLP, RGB MLP, Background fields.
++    *   Not applied to: Position encoders, Appearance embeddings [S4, unofficial].
++
++### Formulas
++1.  **Learning Rate Schedule (Staircase Exponential Decay):**
++    $$
++    \text{lr}(t) = \max\left(\text{end\_value}, \text{initial\_lr} \times \text{decay\_rate}^{\lfloor \frac{t - \text{transition\_begin}}{\text{transition\_steps}} \rfloor}\right)
++    $$
++    Where $t$ is the current step. If $t < \text{transition\_begin}$, $\text{lr}(t) = \text{initial\_lr}$.
++    *Note: [S4, unofficial] specifies `transition_begin=10_000` and `transition_steps=10_000`, meaning the first decay occurs at step 20,000.*
++
++2.  **Adam Update:**
++    For each parameter $p$ with gradient $g$:
++    $$
++    m_t = \beta_1 m_{t-1} + (1 - \beta_1) g
++    $$
++    $$
++    v_t = \beta_2 v_{t-1} + (1 - \beta_2) g^2
++    $$
++    $$
++    \hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \quad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}
++    $$
++    $$
++    p_t = p_{t-1} - \text{lr}(t) \cdot \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}
++    $$
++
++3.  **Selective L2 Regularization:**
++    The gradient used in the Adam update includes the L2 term only if the parameter is included in the mask:
++    $$
++    g_{total} = g_{loss} + \lambda \cdot p \cdot \mathbb{I}_{\text{mask}}(p)
++    $$
++    Where $\lambda$ is `weight_decay` and $\mathbb{I}_{\text{mask}}$ is 1 if the parameter is masked, 0 otherwise.
+ 
+ ### Pseudocode
+ ```python
+-def compute_lr_schedule(step, init_value, transition_steps, decay_rate, transition_begin, staircase):
+-    """Computes the learning rate using exponential decay with optional staircase behavior."""
+-    if step < transition_begin:
+-        return init_value
+-    if staircase:
+-        steps_elapsed = (step - transition_begin) // transition_steps
+-    else:
+-        steps_elapsed = (step - transition_begin) / transition_steps
+-    return init_value * (decay_rate ** steps_elapsed)
+-
+-def apply_l2_decay(grads, params, mask, weight_decay):
+-    """Adds L2 weight decay to gradients where mask is True."""
+-    decay_term = weight_decay * params
+-    if isinstance(mask, dict):
+-        for key in mask:
+-            if key in grads and key in params:
+-                grads[key] = apply_l2_decay(grads[key], params[key], mask[key], weight_decay)
+-        return grads
+-    return grads + decay_term * mask
+-
+-def adam_step(params, grads, state, lr, b1, b2, eps, eps_root):
+-    """Standard Adam optimizer step."""
+-    m, v = state['m'], state['v']
+-    m = b1 * m + (1 - b1) * grads
+-    v = b2 * v + (1 - b2) * (grads ** 2)
+-    m_hat = m / (1 - b1 ** (state['t'] + 1))
+-    v_hat = v / (1 - b2 ** (state['t'] + 1))
+-    update = lr * m_hat / (v_hat ** 0.5 + eps + eps_root)
+-    new_params = params - update
+-    state['m'], state['v'], state['t'] = m, v, state['t'] + 1
+-    return new_params, state
+-
+-def train_step(params, optimizer_states, rays, targets, mask, weight_decay=1e-6):
+-    # [G] Forward pass: render predictions from params and rays
+-    predictions = render(params, rays)
+-    # [G] Loss computation: weighted sum of discrepancies
+-    loss = compute_loss(predictions, targets, lambda1=0.1, lambda2=10, lambda3=6e3)
+-    # [G] Backward pass: compute gradients
+-    grads = compute_gradients(loss, params)
+-    # Apply selective L2 regularization
+-    grads = apply_l2_decay(grads, params, mask, weight_decay)
+-    # Update parameters using pre-configured optimizers
+-    # Network params use schedule lr_sch, AE params use fixed lr 1e-4
+-    return params, optimizer_states, loss
+-
+-# Main Loop
+-params = initialize_scene() # Initialize scene parameters [S1]
+-optimizer_network, optimizer_ae = initialize_optimizers() # From S4, unofficial
+-optimizer_states = init_states(params) # Initialize Adam moments [G]
+-
+-# Learning rate schedule: exponential decay [S4, unofficial]
+-lr_sch = lambda step: compute_lr_schedule(
+-    step, init_value=lr, transition_steps=10000, 
+-    decay_rate=1/3, transition_begin=10000, staircase=True
+-)
+-
+-for t in range(total_iterations):
+-    # Sample 1024 rays [S2]
+-    rays = sample_rays(1024)
+-    # Get current learning rate for network
+-    current_lr = lr_sch(t)
+-    # Update
+-    params, optimizer_states, loss = train_step(
+-        params, optimizer_states, rays, targets, mask
+-    )
++import math
++
++class AdamExponentialSelectiveL2:
++    def __init__(self, params, initial_lr=5e-4, decay_rate=1/3, transition_steps=10000, 
++                 transition_begin=10000, end_value=None, beta1=0.9, beta2=0.99, 
++                 eps=1e-15, eps_root=1e-15, weight_decay=1e-6, mask=None):
++        self.params = params
++        self.initial_lr = initial_lr
++        self.decay_rate = decay_rate
++        self.transition_steps = transition_steps
++        self.transition_begin = transition_begin
++        self.end_value = end_value if end_value is not None else initial_lr / 100
++        self.beta1 = beta1
++        self.beta2 = beta2
++        self.eps = eps
++        self.eps_root = eps_root
++        self.weight_decay = weight_decay
++        self.mask = mask if mask is not None else {}
++        self.t = 0
++        
++        # Initialize Adam state
++        self.m = [0.0 for _ in params]
++        self.v = [0.0 for _ in params]
++
++    def get_lr(self):
++        if self.t < self.transition_begin:
++            return self.initial_lr
++        else:
++            steps = (self.t - self.transition_begin) // self.transition_steps
++            lr = self.initial_lr * (self.decay_rate ** steps)
++            return max(lr, self.end_value)
++
++    def step(self, gradients):
++        self.t += 1
++        lr = self.get_lr()
++        
++        for i, (param, grad) in enumerate(zip(self.params, gradients)):
++            # Apply selective L2 regularization
++            if self.mask and self.mask.get(i, False):
++                grad = grad + self.weight_decay * param
++            
++            # Adam update
++            self.m[i] = self.beta1 * self.m[i] + (1 - self.beta1) * grad
++            self.v[i] = self.beta2 * self.v[i] + (1 - self.beta2) * (grad ** 2)
++            
++            m_hat = self.m[i] / (1 - self.beta1 ** self.t)
++            v_hat = self.v[i] / (1 - self.beta2 ** self.t)
++            
++            param = param - lr * (m_hat / (math.sqrt(v_hat) + self.eps))
++            
++            # Note: In a real framework, param would be updated in place or returned
++            # Here we assume param is mutable or we return updated params
++            # For this pseudocode, we assume param is updated directly if it's a tensor reference
++            # In Python, we might need to assign back if using lists of tensors
++            # self.params[i] = param # Depending on framework
++            
++        return self.params
++
++    def zero_grad(self):
++        # Placeholder for gradient clearing logic
++        pass
+ ```
+ 
+-### Parameters and Typical Values
+-*   **Network Optimizer:** Adam with $\beta_1=0.9$, $\beta_2=0.99$, $\epsilon=10^{-15}$, $\epsilon_{root}=10^{-15}$ [S4, unofficial].
+-*   **Appearance Embedding Optimizer:** Adam with $\beta_1=0.9$, $\beta_2=0.99$, $\epsilon=10^{-8}$, $\epsilon_{root}=0$ [S4, unofficial].
+-*   **Learning Rate Schedule:** Exponential decay with `init_value=lr`, `transition_steps=10,000`, `decay_rate=1/3`, `staircase=True`, `transition_begin=10,000`, `end_value=lr/100` [S4, unofficial].
+-*   **L2 Regularization Coefficient:** $10^{-6}$ [S4, unofficial].
+-*   **Ray Sampling:** 1024 randomly chosen rays per iteration [S2].
+-*   **Scene Normalization:** Translate and scale each scene to lie within a $[-1, 1]^3$ bounding cube [S2].
+-*   **Positional Encoding:** 8 bands for point coordinates, 4 bands for view direction vector [S2].
+-*   **Alternative Configurations:** Some implementations use Adam with $\beta_1=0.9$, $\beta_2=0.999$ and exponential decay from $10^{-3}$ to $10^{-5}$ over 200,000 iterations [S3]. Others use a decay by a factor of $10^{-1}$ over 250,000 iterations [S2].
+-
+ ### Edge Cases and Pitfalls
+-*   **L2 Decay on Encoders:** Applying L2 decay to position encoders or appearance embeddings is explicitly disabled to prevent divergence or suboptimal convergence during long training runs [S4, unofficial].
+-*   **Staircase Delay:** `staircase=True` combined with `transition_begin=10,000` delays the first learning rate drop to step 20,000 [S4, unofficial].
++*   **Staircase Delay:** Setting `staircase=True` with `transition_begin=10_000` delays the first learning rate drop to step 20,000, as the initial LR is held for the first 10k steps before the staircase division triggers [S4, unofficial].
++*   **Divergence from L2 on Encoders:** Applying L2 decay to position encoders or appearance embeddings is explicitly disabled to prevent divergence or suboptimal convergence during long training runs [S4, unofficial].
++*   **Precision:** Use `eps_root` for numerical stability in the denominator if gradients are very small [S4, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Gradient Descent Solver](3280-gradient-descent-solver.md)
+-The Gradient Descent Solver is a matrix-free optimization method used to update voxel grid parameters in differentiable volume rendering. It minimizes a loss function via iterative gradient steps, offering stable behavior for ill-conditioned systems. It distinguishes itself from its siblings by supporting both constant update rates and the Adam optimizer, and by allowing the choice between $l_2$-norm (least squares) and $l_1$-norm (least absolute deviations) loss functions, whereas methods like CGLS are strictly least-squares solvers and BFGS requires Hessian approximations.
++A matrix-free method supporting SGD with Nesterov momentum and Adam, allowing choice between L2 and L1 loss.
+ 
+ ### [BFGS Solver with Moreau Envelope](3781-bfgs-solver-with-moreau-envelope.md)
+-This method minimizes a composite objective function for inverse problems, such as tomographic reconstruction, by combining a squared L2 data fidelity term with a regularizer smoothed via the Moreau envelope. It replaces the non-smooth Group L1 norm with its Moreau envelope to ensure differentiability, enabling the use of the BFGS quasi-Newton solver.
++Minimizes composite objectives using BFGS with a smoothed L1 regularizer.
+ 
+ ### [Training Protocol](4528-training-protocol.md)
+-The Training Protocol defines the standard optimization procedure for neural networks in volume rendering, encompassing optimizer settings, learning rate scheduling, and data augmentation strategies. It serves as the foundational configuration for training implicit representations, ensuring stable convergence and high-fidelity reconstruction of geometry and appearance. It sets itself apart from specialized solvers by focusing on the hyperparameter configuration and training schedule rather than the gradient computation method or loss function formulation itself.
++Defines standard optimizer settings and schedules for neural networks, focusing on hyperparameter configuration.
+ 
+ ### [Inverse Rendering Optimization Setup](7165-inverse-rendering-optimization-setup.md)
+-This method configures the optimization loop for inverse rendering of implicit surfaces, using the Adam optimizer with an L2 loss function. It recovers geometry from multi-view observations by minimizing the difference between rendered and ground-truth images.
++Configures Adam with L2 loss for inverse rendering of implicit surfaces.
+ 
+ ### [Euclidean Projection for Material Constraints](7899-euclidean-projection-for-material-constraints.md)
+-This method enforces physical validity on material parameters during differentiable rendering optimization by projecting updated values back into their feasible domain after each optimizer step. It addresses unconstrained gradient updates driving color or BSDF parameters outside physically plausible ranges, which causes numerical instability or non-physical reflectance. It differs from its siblings by being a post-update constraint enforcement mechanism rather than a solver or training schedule, building on [Optimization Configuration (Adam + Exponential Decay + Selective L2)](2133-optimization-configuration-adam-exponential-decay-selective-.md) by applying a hard boundary check after the parameter update.
++Enforces physical validity by projecting parameters back into feasible domains after update.
+ 
+ ### [Parameter and Optimizer Update](18359-parameter-and-optimizer-update.md)
+-A utility to update model parameters and their corresponding optimizer states using custom functions, handling both optimized and un-optimized parameters. It separates parameters into those managed by an optimizer and those updated directly, allowing flexible integration of custom update rules.
++Utility for updating parameters and optimizer states with custom rules.
+ 
+ ### [Anisotropic Spatiotemporal Filtering Optimizer](18453-anisotropic-spatiotemporal-filtering-optimizer.md)
+-The Anisotropic Spatiotemporal Filtering Optimizer accelerates convergence in inverse rendering by enforcing piecewise smoothness on optimization parameter updates through a lightweight spatial domain cross-bilateral filter applied to gradients, in addition to Adam's temporal filtering. It generalizes Adam and Laplacian Smoothing by applying an anisotropic cross-bilateral filter to the gradient across space, in addition to temporal filtering like Adam. Unlike isotropic spatial filters (inverse Laplacian operator) which oversmooth gradients and hurt convergence at sharp regions, the cross-bilateral filter applies strong filtering in smooth regions and weak filtering around sharp features, preserving edges. Unlike Adam which only performs per-component temporal filtering and is insufficient for highly noisy gradients or highly anisotropic loss landscapes, this method adds spatial preconditioning to handle anisotropy and noise.
++Adds spatial preconditioning to Adam using cross-bilateral filtering.
+ 
+ ### [Optimization Configuration](21691-optimization-configuration.md)
+-This configuration specifies the optimizer and learning rate schedule for training radiance field models, targeting the color MLP, Gaussian color features, and Gaussian biases. It combines the Adam optimizer with a cosine decay schedule that reduces learning rates from group-specific initial values to a common final rate of $1.0 \times 10^{-5}$.
+-
+-#### CATRF Training Configuration
+-*   **Steps:** 1. Train radiance-field backbone for 30k iterations [S5]. 2. Apply progressive scaling: bilinearly upsample plane resolutions (and line vectors) at steps [2000, 3000, 4000, 5500, 7000] [S5]. 3. Recompute alpha-mask on schedule [2000, 4000, 6000, 11000, 16000, 21000, 26000] [S5]. 4. Use Adam optimizer with lr=0.02 for radiance-field model and lr=0.001 for renderer MLP [S5]. 5. Renderer MLP has two hidden layers (128 units, ReLU) and a 3-channel head with sigmoid [S5].
+-*   **Parameters:** Learning rate is 0.02 for radiance-field model and 0.001 for renderer MLP [S5]. Quantization bounds: Static branch (TensoRF) density planes quantized in [-25, 25], appearance planes in [-5, 5] [S5]. Dynamic branch (DVGO) density and appearance planes quantized in [-20, 20] [S5]. Epsilon for change-based refresh in STE-based caching is 0.05 (5% normalized L2 drift) [S5].
+-
+-#### Implementation Details
+-*   **Parameters:** Optimizer is Adam. Learning rate decays from $2 \cdot 10^{-3}$ to $2 \cdot 10^{-5}$ [S6, unofficial]. Masking: Render a rough mask with pyrender and only apply volume rendering in the masked area to speed up evaluation [S6, unofficial].
+-*   **Performance:** Convergence takes ~3K iterations (~12 minutes) on a single NVIDIA GeForce GTX 3090 GPU for a 540x540 monocular video of 200 frames [S6, unofficial].
+-*   **Usage:** Implemented on top of torch-ngp codebase [S6, unofficial].
++Specifies Adam with cosine decay for radiance field models.
++
++### CATRF Training Configuration
++Uses Adam with lr=0.02 for radiance-field model and lr=0.001 for renderer MLP. Includes progressive scaling of plane resolutions and alpha-mask recomputation. Quantization bounds are applied to density and appearance planes [S5].
++
++### Implementation Details
++Uses Adam with LR decaying from $2 \cdot 10^{-3}$ to $2 \cdot 10^{-5}$. Applies volume rendering only in masked areas to speed up evaluation. Converges in ~3K iterations on a single NVIDIA GeForce GTX 3090 GPU [S6, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Convergence time varies by scene size and hardware. On a single NVIDIA RTX 3090 GPU, convergence takes between 9 and 13 hours [S2]. For specific applications like human NeRF from monocular video, convergence can be achieved in ~3K iterations (~12 minutes) [S6, unofficial].
+-*   **Memory Complexity:** Not given in the sources [S2].
+-*   **Scaling:** The method supports progressive scaling of plane resolutions and alpha-mask recomputation schedules for large-scale or high-resolution training [S5].
+-*   **Strengths:** The selective L2 regularization prevents divergence in sensitive components like position encoders [S4, unofficial].
+-*   **Limitations:** The staircase learning rate schedule introduces a fixed delay in the first decay step [S4, unofficial].
+-*   **When to use:** Suitable for training implicit representations where stable convergence and prevention of over-regularization in specific components are critical [S2].
+-*   **When not to use:** Not suitable for methods requiring Hessian approximations (e.g., BFGS) or those using different optimizer families (e.g., SGD with Nesterov momentum) [S1].
++*   **Time Complexity:** Per iteration, the cost is dominated by the forward and backward passes of the renderer and the Adam state updates, which are linear in the number of parameters. The learning rate calculation is constant time.
++*   **Memory Complexity:** Stores two moment estimates ($m, v$) per parameter, doubling the memory requirement for parameters.
++*   **Measured Performance:** Convergence time varies by scene and hardware. For example, 9-13 hours on a single NVIDIA RTX 3090 GPU for certain scenes [S2]. ~12 minutes for a 540x540 monocular video of 200 frames (~3K iterations) on a single NVIDIA GeForce GTX 3090 GPU [S6, unofficial].
++*   **Strengths:** Stable convergence for ill-conditioned systems [S1]. Adaptive learning rates help with varying gradient scales. Selective L2 prevents overfitting or divergence in sensitive parameters like encoders.
++*   **Limitations:** Exponential decay may be too aggressive or too slow depending on the scene. Staircase decay can cause abrupt changes in learning rate if not configured carefully.
++*   **When to Use:** Standard training of neural radiance fields where stable convergence is prioritized. When using positional encodings or appearance embeddings that are sensitive to L2 regularization.
++*   **When Not to Use:** When real-time convergence is critical and simpler optimizers (e.g., SGD) might suffice. When the loss landscape is highly non-convex and requires second-order methods (e.g., BFGS) [S1].
+ 
+ ## Background
+-The configuration originates from the need to stabilize the training of neural radiance fields, which are sensitive to learning rate choices and regularization [S2]. The use of Adam with exponential decay and selective L2 regularization was introduced to address issues of divergence in position encoders and appearance embeddings during long training runs [S4, unofficial]. It builds on the foundational differentiable optimization loop defined in [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) [S1].
++The Adam optimizer was introduced by Kingma and Ba [S2]. The specific configuration of Adam with exponential decay and selective L2 regularization is widely used in neural volume rendering, particularly in methods like [S2] and [S4, unofficial]. It addresses the challenges of optimizing high-dimensional implicit representations, ensuring that parameters like position encoders do not diverge due to L2 penalties [S4, unofficial]. The method is a standard baseline in the field, often compared against other optimization procedures like [Optimization Baselines](6675-optimization-baselines.md) [S1].
+ 
+ ## Sources

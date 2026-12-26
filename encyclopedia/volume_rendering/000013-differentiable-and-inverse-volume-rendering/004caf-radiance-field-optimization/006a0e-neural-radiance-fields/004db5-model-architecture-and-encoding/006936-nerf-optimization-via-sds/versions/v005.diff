@@ -1,0 +1,478 @@
+--- v004.md
++++ v005.md
+@@ -3,128 +3,97 @@
+ 
+ ## Overview
+-This method optimizes the parameters of a Neural Radiance Field (NeRF) to match a user-provided text prompt by leveraging Score Distillation Sampling (SDS) gradients from a pretrained 2D diffusion model [S1, unofficial]. Unlike standard NeRF training which minimizes pixel-wise reconstruction error against ground-truth images, this approach treats the NeRF as a differentiable renderer that generates images for a diffusion model to evaluate, enabling text-to-3D generation [S1, unofficial]. It distinguishes itself from sibling methods like SUDS by incorporating specific view-dependent text conditioning based on camera azimuth angles and explicit regularization terms for entropy and orientation [S1, unofficial].
++NeRF Optimization via SDS (Score Distillation Sampling) optimizes the parameters of a Neural Radiance Field (NeRF) to match a user-provided text prompt by leveraging gradients from a pre-trained 2D diffusion model [S1, unofficial]. Unlike traditional NeRF training which minimizes photometric error against ground-truth images, this method treats the NeRF as a differentiable renderer within a latent diffusion loop, enabling text-to-3D generation [S1, unofficial]. It distinguishes itself from mesh-based SDS methods by utilizing a volumetric ray-marching representation and incorporating view-dependent text conditioning based on camera azimuth angles [S1, unofficial].
+ 
+ ## How it works
++
++### Inputs and Outputs
+ **Inputs:**
+-*   A text prompt string.
+-*   Optional negative prompt string.
+-*   A pretrained 2D diffusion model (e.g., Stable Diffusion) capable of encoding images and computing SDS losses.
+-*   A NeRF network architecture (as defined in [Model Architecture and Encoding](13550-model-architecture-and-encoding.md)).
+-*   A dataset of camera poses and optional ground-truth images (used for initialization or evaluation, though the primary signal is text).
++*   Text prompt and optional negative prompt.
++*   Camera poses and intrinsics for training views.
++*   Hyperparameters: learning rate base ($lr=10^{-3}$), optimizer settings, regularization weights ($\lambda_{entropy}, \lambda_{orient}$), iteration ratios ($\lambda_{latent}, \lambda_{ambient}$), and background radius ($R_{bg}$) [S1, unofficial].
+ 
+ **Outputs:**
+-*   Optimized NeRF network weights.
++*   Optimized NeRF network weights (MLP parameters for density and color branches).
+ *   Rendered images matching the text description.
+ 
+-**Data Structures:**
+-*   **NeRF Network:** Implements the dual-branch MLP structure defined in the parent article [Model Architecture and Encoding](13550-model-architecture-and-encoding.md).
+-*   **Text Embeddings:** A dictionary mapping text conditions (e.g., "front", "side", "back", "default") to latent vectors extracted from the diffusion model's text encoder.
+-*   **Optimizer State:** Maintained by the Adan optimizer.
+-
+-**Parameters:**
+-*   `lr`: Base learning rate, typically $1 \times 10^{-3}$ [S1, unofficial].
+-*   `optimizer_lr_multiplier`: Multiplier for the Adan optimizer learning rate, set to 5 [S1, unofficial].
+-*   `eps`: Adan optimizer epsilon, $1 \times 10^{-8}$ [S1, unofficial].
+-*   `weight_decay`: Adan optimizer weight decay, $2 \times 10^{-5}$ [S1, unofficial].
+-*   `max_grad_norm`: Gradient clipping threshold, 5.0 [S1, unofficial].
+-*   `latent_iter_ratio`: Threshold ratio for switching shading modes [S1, unofficial].
+-*   `min_ambient_ratio`: Minimum ambient lighting ratio [S1, unofficial].
+-*   `textureless_ratio`: Probability of using "textureless" shading [S1, unofficial].
+-*   `bg_radius`: Radius for background sampling; if $>0$, enables background network [S1, unofficial].
+-*   `view_dep_text`: Boolean flag to enable view-dependent text conditioning [S1, unofficial].
+-*   `lambda_entropy`: Scaling factor for entropy regularization [S1, unofficial].
+-*   `lambda_orient`: Scaling factor for orientation regularization [S1, unofficial].
+-*   `exp_start_iter`, `exp_end_iter`: Iteration range for exponential scheduling [S1, unofficial].
+-*   `iters`: Total number of iterations [S1, unofficial].
+-*   `loss_scaling`: Boolean flag for mixed precision gradient scaling [S1, unofficial].
+-
+-**Numbered Steps:**
+-
+-1.  **Prepare Text Embeddings:**
+-    Generate text embeddings using the diffusion model's text encoder. If `view_dep_text` is enabled, generate embeddings for specific viewpoints: "front", "side", and "back". Otherwise, generate a single "default" embedding. Handle negative prompts if provided.
+-    *   *Note:* The specific implementation uses a helper `prepare_embeddings(sds, prompt, neg_prompt, view_dependent=True)` [S1, unofficial].
+-
+-2.  **Initialize NeRF:**
+-    Instantiate the `NeRFNetwork` model and move it to the target device (e.g., GPU). Initialize weights according to the parent architecture [Model Architecture and Encoding](13550-model-architecture-and-encoding.md).
+-
+-3.  **Configure Optimizer:**
+-    Create an Adan optimizer for the NeRF parameters.
+-    *   Learning Rate: $5 \times lr$ (where $lr = 10^{-3}$).
+-    *   Epsilon: $10^{-8}$.
+-    *   Weight Decay: $2 \times 10^{-5}$.
+-    *   Max Grad Norm: 5.0.
+-    *   Scheduler: Constant LambdaLR scheduler [S1, unofficial].
+-
+-4.  **Load Data:**
+-    Load training and test datasets (`NeRFDataset`). Each dataset item provides images, camera parameters (intrinsic and extrinsic), and optional masks. The dataset handles coordinate transformations from screen space to camera space as defined in the parent article [Model Architecture and Encoding](13550-model-architecture-and-encoding.md).
+-
+-5.  **Training Loop:**
+-    Iterate through epochs and batches. For each global step `global_step`:
+-
+-    a.  **Calculate Schedule Ratio:**
+-        $$ \text{exp\_iter\_ratio} = \frac{\text{global\_step} - \text{args.exp\_start\_iter}}{\text{args.exp\_end\_iter} - \text{args.exp\_start\_iter}} $$
+-        Clamp or handle division by zero if the denominator is zero [S1, unofficial].
++### Data Structures
++The implementation relies on standard PyTorch tensors and the `NeRFNetwork` architecture defined in the parent article [Parent](13550-model-architecture-and-encoding.md). Key structures include:
++*   **Text Embeddings:** A dictionary mapping view angles to CLIP text embeddings (e.g., `{"front": ..., "side": ..., "back": ..., "default": ...}`) [S1, unofficial].
++*   **Latents:** 512x512 latent space representations of rendered images, output by the diffusion encoder [S1, unofficial].
++*   **Alphas:** Volume density accumulation weights along rays, used for entropy regularization [S1, unofficial].
++
++### Algorithm Steps
++
++1.  **Text Embedding Preparation:**
++    Generate text embeddings for the prompt and negative prompt using a diffusion model's text encoder. If view-dependent conditioning is enabled (`args.view_dep_text`), generate embeddings for "front", "side", and "back" views [S1, unofficial].
++
++2.  **Initialization:**
++    Initialize the `NeRFNetwork` and move it to the target device (GPU). Create an Adan optimizer with the following parameters:
++    *   Learning rate: $5 \times lr$ (where $lr = 10^{-3}$)
++    *   Epsilon: $10^{-8}$
++    *   Weight decay: $2 \times 10^{-5}$
++    *   Max gradient norm: $5.0$
++    Use a constant LambdaLR scheduler [S1, unofficial].
++
++3.  **Dataset Loading:**
++    Load training and test datasets (`NeRFDataset`) containing images, camera poses, and masks. The dataset provides rays, MVP matrices, and image dimensions ($H, W$) [S1, unofficial].
++
++4.  **Training Loop:**
++    Iterate through epochs and batches. For each global step $t$:
++
++    a.  **Calculate Iteration Ratios:**
++        $$ \text{exp\_iter\_ratio} = \frac{t - t_{start}}{t_{end} - t_{start}} $$
++        where $t_{start}$ and $t_{end}$ are defined by `args.exp_start_iter` and `args.exp_end_iter` [S1, unofficial].
+ 
+     b.  **Determine Shading and Background:**
+-        *   If $\text{exp\_iter\_ratio} \le \text{args.latent\_iter\_ratio}$:
+-            *   Set `ambient_ratio = 1.0`.
+-            *   Set `shading = "normal"`.
+-            *   Set `bg_color = None`.
++        *   If $\text{exp\_iter\_ratio} \le \lambda_{latent}$ (where $\lambda_{latent} = \text{args.latent\_iter\_ratio}$):
++            *   Set ambient ratio $A = 1.0$.
++            *   Set shading type to "normal".
++            *   Set background color $C_{bg} = \text{None}$.
+         *   Else:
+-            *   Sample `ambient_ratio` uniformly between `args.min_ambient_ratio` and $1.0$.
+-            *   Sample `shading`: "textureless" with probability `args.textureless_ratio`, otherwise "lambertian".
++            *   Sample $A$ uniformly from $[\lambda_{min\_ambient}, 1.0]$ (where $\lambda_{min\_ambient} = \text{args.min\_ambient\_ratio}$).
++            *   Select shading type: "textureless" with probability $\lambda_{textureless}$ (where $\lambda_{textureless} = \text{args.textureless\_ratio}$), otherwise "lambertian".
+         
+         *   Background Color Selection:
+-            *   If `args.bg_radius > 0` and a random number $> 0.5$:
+-                *   Use a background network `bg_net` to generate color (with `bg_color=None` passed to renderer).
+-            *   Else:
+-                *   Sample a random RGB color from a uniform distribution: `bg_color = torch.rand(3).to(device)` [S1, unofficial].
+-
+-    c.  **Render Image:**
+-        *   Construct rays from the camera parameters and image dimensions ($H, W$).
+-        *   Perform a forward pass through the NeRF model using the rays, MVP matrix, image size, and the determined shading/background parameters.
+-        *   Obtain the predicted RGB image `pred_rgb` and reshape it to $[B, 3, H, W]$ [S1, unofficial].
+-
+-    d.  **Select Text Condition:**
+-        *   If `args.view_dep_text` is true:
+-            *   Calculate the azimuth angle of the camera.
+-            *   If $|\text{azimuth}| \le 45^\circ$: Use `embeddings["front"]`.
+-            *   If $45^\circ < |\text{azimuth}| \le 135^\circ$: Use `embeddings["side"]`.
+-            *   Else: Use `embeddings["back"]`.
+-        *   Else:
+-            *   Use `embeddings["default"]` [S1, unofficial].
+-
+-    e.  **Encode to Latent Space:**
+-        *   Resize `pred_rgb` to $512 \times 512$ using bilinear interpolation.
+-        *   Pass the resized image through the diffusion model's encoder to obtain latents:
+-            $$ \text{latents} = \text{sds.encode\_imgs}(\text{pred\_rgb}_{512 \times 512}) $$
+-            [S1, unofficial].
+-
+-    f.  **Compute SDS Loss:**
+-        *   Calculate the SDS loss using the latents, the selected text condition, and the unconditional text condition (if applicable):
+-            $$ \text{loss} = \text{sds.sds\_loss}(\text{latents}, \text{text\_cond}, \text{text\_uncond}) $$
+-            [S1, unofficial].
+-
+-    g.  **Apply Regularization (Optional):**
+-        *   **Entropy Regularization:**
+-            If `args.lambda_entropy > 0`:
+-            1.  Extract alpha values (opacity/transparency) from the rendering output.
+-            2.  Clamp alphas to $[10^{-5}, 1 - 10^{-5}]$.
+-            3.  Compute binary entropy:
+-                $$ \text{loss\_entropy} = \left( -\alpha \log_2(\alpha) - (1 - \alpha) \log_2(1 - \alpha) \right).\text{mean}() $$
+-            4.  Scale the loss:
+-                $$ \text{loss\_entropy} \leftarrow \text{args.lambda\_entropy} \times \min\left(1, \frac{2 \times \text{global\_step}}{\text{args.iters}}\right) \times \text{loss\_entropy} $$
+-            5.  Add to total loss [S1, unofficial].
+-        
+-        *   **Orientation Regularization:**
+-            If `args.lambda_orient > 0` and the NeRF output contains `loss_orient`:
+-            $$ \text{loss} \leftarrow \text{loss} + \text{args.lambda\_orient} \times \text{loss\_orient} $$
+-            [S1, unofficial].
+-
+-    h.  **Backward Pass:**
+-        *   Perform backward pass on the total loss.
+-        *   If `args.loss_scaling` is true, use `GradScaler` for mixed precision training; otherwise, use standard backward [S1, unofficial].
+-
+-**Pseudocode:**
++            *   If $R_{bg} > 0$ and random $> 0.5$: Use a learned background network $C_{bg} = \text{bg\_net}()$.
++            *   Else: Sample $C_{bg} \sim \text{Uniform}(0, 1)^3$ [S1, unofficial].
++
++    c.  **NeRF Rendering:**
++        Perform a forward pass through the NeRF model using the current rays, camera matrices, and shading/background parameters. Obtain the predicted RGB image $\hat{I}$ reshaped to $[B, 3, H, W]$ [S1, unofficial].
++
++    d.  **View-Dependent Text Conditioning:**
++        Determine the text embedding $E_{text}$ based on the camera's azimuth angle $\theta$:
++        *   If $|\theta| \le 45^\circ$: $E_{text} = \text{embeddings}[\text{"front"}]$
++        *   If $45^\circ < |\theta| \le 135^\circ$: $E_{text} = \text{embeddings}[\text{"side"}]$
++        *   Else: $E_{text} = \text{embeddings}[\text{"back"}]$
++        *   If view-dependent conditioning is disabled: $E_{text} = \text{embeddings}[\text{"default"}]$ [S1, unofficial].
++
++    e.  **Latent Encoding:**
++        Resize $\hat{I}$ to $512 \times 512$ using bilinear interpolation. Encode the resized image into latent space:
++        $$ L = \mathcal{E}(\hat{I}_{512}) $$
++        where $\mathcal{E}$ is the diffusion model's encoder [S1, unofficial].
++
++    f.  **SDS Loss Computation:**
++        Compute the Score Distillation Sampling loss:
++        $$ \mathcal{L}_{SDS} = \mathcal{L}_{\text{sds}}(L, E_{text}, E_{neg}) $$
++        where $E_{neg}$ is the negative prompt embedding [S1, unofficial].
++
++    g.  **Entropy Regularization:**
++        If $\lambda_{entropy} > 0$:
++        Clamp alphas $\alpha$ to $[10^{-5}, 1 - 10^{-5}]$. Compute entropy loss:
++        $$ \mathcal{L}_{entropy} = -\frac{1}{N} \sum_{i=1}^{N} \left( \alpha_i \log_2 \alpha_i + (1 - \alpha_i) \log_2 (1 - \alpha_i) \right) $$
++        Scale the loss:
++        $$ \mathcal{L}_{entropy\_scaled} = \mathcal{L}_{entropy} \times \lambda_{entropy} \times \min\left(1, \frac{2t}{T_{total}}\right) $$
++        where $T_{total}$ is the total number of iterations [S1, unofficial].
++
++    h.  **Orientation Regularization:**
++        If $\lambda_{orient} > 0$ and orientation loss $\mathcal{L}_{orient}$ is available from the NeRF output:
++        $$ \mathcal{L}_{orient\_scaled} = \mathcal{L}_{orient} \times \lambda_{orient} $$
++
++    i.  **Total Loss and Backpropagation:**
++        $$ \mathcal{L}_{total} = \mathcal{L}_{SDS} + \mathcal{L}_{entropy\_scaled} + \mathcal{L}_{orient\_scaled} $$
++        Perform backward pass. If mixed precision is enabled (`args.loss_scaling`), use `GradScaler`; otherwise, use standard backward [S1, unofficial].
++
++### Pseudocode
+ 
+ ```python
+@@ -132,38 +101,37 @@
+ import torch.nn.functional as F
+ 
+-def train_nerf_sds(
+-    nerf_model, 
+-    sds_pipeline, 
+-    text_prompt, 
+-    neg_prompt, 
+-    dataset, 
+-    optimizer, 
+-    scheduler,
+-    args,
+-    device
+-):
+-    # Step 1: Prepare Text Embeddings
+-    view_dependent = args.view_dep_text
++def train_nerf_sds(nerf, optimizer, dataset, sds_model, args):
++    """
++    Train NeRF using SDS gradients.
++    
++    Args:
++        nerf: NeRFNetwork instance
++        optimizer: Adan optimizer instance
++        dataset: NeRFDataset instance
++        sds_model: Diffusion model instance (with encode_imgs and sds_loss methods)
++        args: Configuration object containing hyperparameters
++        
++    Returns:
++        None
++    """
++    device = next(nerf.parameters()).device
++    total_iters = args.exp_end_iter - args.exp_start_iter
++    
++    # Prepare text embeddings
+     embeddings = prepare_embeddings(
+-        sds=sds_pipeline, 
+-        prompt=text_prompt, 
+-        neg_prompt=neg_prompt, 
+-        view_dependent=view_dependent
++        sds=sds_model, 
++        prompt=args.prompt, 
++        neg_prompt=args.neg_prompt, 
++        view_dependent=args.view_dep_text
+     )
+     
+-    # Step 2 & 3: Model and Optimizer already initialized externally
+-    
+-    # Step 4: Dataset iterator
+-    dataloader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size, shuffle=True)
+-    
+-    global_step = 0
+     for epoch in range(args.epochs):
+-        for images, cameras, masks in dataloader:
+-            images = images.to(device)
+-            
+-            # Step 5a: Calculate Schedule Ratio
+-            exp_iter_ratio = (global_step - args.exp_start_iter) / (args.exp_end_iter - args.exp_start_iter)
+-            
+-            # Step 5b: Determine Shading and Background
++        for batch_idx, (images, cameras, masks) in enumerate(dataset):
++            global_step = epoch * len(dataset) + batch_idx
++            
++            # 1. Calculate iteration ratio
++            exp_iter_ratio = (global_step - args.exp_start_iter) / total_iters
++            
++            # 2. Determine shading and background parameters
+             if exp_iter_ratio <= args.latent_iter_ratio:
+                 ambient_ratio = 1.0
+@@ -178,68 +146,60 @@
+                 bg_color = None # Placeholder, determined below
+             
+-            # Background Color Selection
++            # Background color selection
+             if args.bg_radius > 0 and torch.rand(1).item() > 0.5:
+-                bg_net_active = True
+-                bg_color = None
+-            else:
+-                bg_net_active = False
++                bg_color = None # Use bg_net (implementation detail omitted, assumed handled in render)
++                # In practice, bg_net() would be called here if implemented
++            else:
+                 bg_color = torch.rand(3, device=device)
+             
+-            # Step 5c: Render Image
+-            # Assume render function handles ray construction from cameras
+-            pred_rgb, alphas, loss_orient = nerf_model.render(
+-                cameras=cameras,
+-                ambient_ratio=ambient_ratio,
+-                shading=shading,
+-                bg_color=bg_color,
+-                bg_net=bg_net_active
++            # 3. Render NeRF
++            # Assume render function returns pred_rgb [B, 3, H, W], alphas, and optionally loss_orient
++            pred_rgb, alphas, outputs = nerf.render(
++                rays=dataset.get_rays(cameras), 
++                mvp=dataset.get_mvp(cameras), 
++                H=dataset.H, 
++                W=dataset.W, 
++                ambient_ratio=ambient_ratio, 
++                shading=shading, 
++                bg_color=bg_color
+             )
+-            # pred_rgb shape: [B, H, W, 3]
+-            
+-            # Step 5d: Select Text Condition
+-            if view_dependent:
+-                # Calculate azimuth from camera extrinsics
+-                # Placeholder for azimuth calculation logic
+-                azimuth = calculate_azimuth(cameras) 
+-                if abs(azimuth) <= 45:
+-                    text_cond = embeddings["front"]
+-                elif abs(azimuth) <= 135:
+-                    text_cond = embeddings["side"]
+-                else:
+-                    text_cond = embeddings["back"]
+-            else:
+-                text_cond = embeddings["default"]
+-            
+-            text_uncond = embeddings.get("uncond", None) # If negative prompt was used
+-            
+-            # Step 5e: Encode to Latent Space
+-            # Resize to 512x512
+-            pred_rgb_resized = F.interpolate(
+-                pred_rgb.permute(0, 3, 1, 2), # [B, 3, H, W]
+-                size=(512, 512),
+-                mode="bilinear",
+-                align_corners=False
+-            )
+-            latents = sds_pipeline.encode_imgs(pred_rgb_resized)
+-            
+-            # Step 5f: Compute SDS Loss
+-            loss = sds_pipeline.sds_loss(latents, text_cond, text_uncond)
+-            
+-            # Step 5g: Apply Regularization
++            
++            # 4. Select text conditioning based on azimuth
++            if args.view_dep_text:
++                azimuths = dataset.get_azimuths(cameras)
++                embeddings_selected = []
++                for az in azimuths:
++                    if abs(az) <= 45:
++                        embeddings_selected.append(embeddings["front"])
++                    elif abs(az) <= 135:
++                        embeddings_selected.append(embeddings["side"])
++                    else:
++                        embeddings_selected.append(embeddings["back"])
++                text_cond = torch.stack(embeddings_selected, dim=0)
++            else:
++                text_cond = embeddings["default"].expand(pred_rgb.shape[0], -1, -1)
++            
++            text_uncond = embeddings["neg_prompt"].expand(pred_rgb.shape[0], -1, -1)
++            
++            # 5. Encode to latent space
++            pred_rgb_resized = F.interpolate(pred_rgb, size=(512, 512), mode="bilinear", align_corners=False)
++            latents = sds_model.encode_imgs(pred_rgb_resized)
++            
++            # 6. Compute SDS Loss
++            loss = sds_model.sds_loss(latents, text_cond, text_uncond)
++            
++            # 7. Entropy Regularization
+             if args.lambda_entropy > 0:
+-                # Clamp alphas
+                 alphas_clamped = torch.clamp(alphas, 1e-5, 1 - 1e-5)
+-                # Binary entropy
+-                entropy = -(alphas_clamped * torch.log2(alphas_clamped) + 
+-                            (1 - alphas_clamped) * torch.log2(1 - alphas_clamped))
+-                loss_entropy = entropy.mean()
+-                # Scale
+-                scale_factor = min(1.0, 2 * global_step / args.iters)
+-                loss = loss + args.lambda_entropy * scale_factor * loss_entropy
+-            
+-            if args.lambda_orient > 0 and loss_orient is not None:
+-                loss = loss + args.lambda_orient * loss_orient
+-            
+-            # Step 5h: Backward Pass
++                entropy_loss = -(alphas_clamped * torch.log2(alphas_clamped) + 
++                                 (1 - alphas_clamped) * torch.log2(1 - alphas_clamped)).mean()
++                entropy_scale = min(1.0, 2 * global_step / total_iters)
++                loss += args.lambda_entropy * entropy_scale * entropy_loss
++            
++            # 8. Orientation Regularization
++            if args.lambda_orient > 0 and "loss_orient" in outputs:
++                loss += args.lambda_orient * outputs["loss_orient"]
++            
++            # 9. Backward pass
+             if args.loss_scaling:
+                 scaler = torch.cuda.amp.GradScaler()
+@@ -251,27 +211,63 @@
+                 optimizer.step()
+             
+-            scheduler.step()
+             optimizer.zero_grad()
+-            global_step += 1
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Division by Zero:** If `args.exp_end_iter` equals `args.exp_start_iter`, the `exp_iter_ratio` calculation will divide by zero. Implementers must guard against this [S1, unofficial].
+-*   **Precision:** Mixed precision (`GradScaler`) is supported but requires careful handling of loss scaling to avoid overflow in SDS gradients [S1, unofficial].
+-*   **Azimuth Calculation:** The method relies on calculating the azimuth angle of the camera. The exact formula for azimuth from the camera rotation matrix is not detailed in the source but is critical for view-dependent conditioning [S1, unofficial].
+-*   **Background Network:** If `bg_radius > 0`, a separate background network `bg_net` is used. The architecture of `bg_net` is not specified in the source notes [S1, unofficial].
++### Parameters
++*   **Learning Rate:** $5 \times 10^{-3}$ [S1, unofficial].
++*   **Optimizer:** Adan [S1, unofficial].
++*   **Weight Decay:** $2 \times 10^{-5}$ [S1, unofficial].
++*   **Max Grad Norm:** $5.0$ [S1, unofficial].
++*   **Latent Iteration Ratio ($\lambda_{latent}$):** Threshold for switching from normal shading to textureless/lambertian shading [S1, unofficial].
++*   **Min Ambient Ratio ($\lambda_{min\_ambient}$):** Lower bound for ambient ratio sampling [S1, unofficial].
++*   **Textureless Ratio ($\lambda_{textureless}$):** Probability of choosing "textureless" shading [S1, unofficial].
++*   **Background Radius ($R_{bg}$):** If $>0$, enables background network usage [S1, unofficial].
++*   **View-Dependent Text ($\text{view\_dep\_text}$):** Boolean flag for azimuth-based text selection [S1, unofficial].
++*   **Entropy Weight ($\lambda_{entropy}$):** Scaling factor for entropy regularization [S1, unofficial].
++*   **Orient Weight ($\lambda_{orient}$):** Scaling factor for orientation regularization [S1, unofficial].
++
++### Edge Cases and Pitfalls
++*   **Precision:** Mixed precision training (`GradScaler`) is recommended for stability but requires careful scaling [S1, unofficial].
++*   **Boundaries:** Alphas must be clamped to $[10^{-5}, 1-10^{-5}]$ before computing log2 entropy to avoid NaNs [S1, unofficial].
++*   **Degenerate Input:** If the text prompt is empty or invalid, the text encoder may fail; ensure valid prompts are provided [G].
++*   **View Dependence:** Incorrect azimuth calculation can lead to mismatched text conditioning; ensure camera coordinate systems are consistent [G].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by the forward pass of the NeRF (ray marching) and the encoding step of the diffusion model (VAE encoder). The SDS loss computation involves sampling noise from the diffusion model, adding significant overhead per iteration compared to standard pixel-reconstruction NeRF training.
+-*   **Memory Complexity:** Requires storing the NeRF weights, the diffusion model weights (if loaded locally), and intermediate latents. The NeRF memory footprint is determined by the MLP size defined in the parent article [Model Architecture and Encoding](13550-model-architecture-and-encoding.md).
+-*   **Measured Performance:** On the "Truck" dataset (1000 images), the method achieved a Mean PSNR of 27.717 and Mean SSIM of 0.926 [S1, unofficial].
+-*   **Strengths:** Enables text-to-3D generation without ground-truth 3D data. View-dependent conditioning improves consistency across viewpoints.
+-*   **Limitations:** Computationally expensive due to diffusion model involvement. Quality depends heavily on the text prompt and diffusion model capabilities.
+-*   **When to Use:** When generating 3D assets from text descriptions is required.
+-*   **When Not to Use:** When ground-truth multi-view images are available and high-fidelity reconstruction is the primary goal (standard NeRF optimization is more efficient and accurate in that case).
++
++### Time and Memory Complexity
++*   **Time:** Each iteration involves a NeRF forward pass (ray marching), image resizing, diffusion encoding, and SDS loss computation. The diffusion model encoding is the most expensive step, typically requiring significant GPU memory and compute time per step.
++*   **Memory:** Requires storing the NeRF weights, diffusion model weights, and intermediate latents. Memory usage scales with batch size and image resolution (fixed at 512x512 for encoding) [S1, unofficial].
++
++### Measured Performance
++*   **Quality:** Achieves a Mean PSNR of 27.717 and Mean SSIM of 0.926 on the evaluated dataset (Truck) [S1, unofficial].
++*   **Hardware:** Requires a GPU capable of running large diffusion models and NeRF rendering simultaneously [S1, unofficial].
++
++### Scaling
++*   Scales with the number of training iterations and the complexity of the text prompt. View-dependent conditioning adds minor computational overhead for text embedding selection [S1, unofficial].
++
++### Strengths and Limitations
++*   **Strengths:** Enables text-to-3D generation without ground-truth images. View-dependent conditioning improves consistency across views. Regularization terms (entropy, orientation) improve geometry quality [S1, unofficial].
++*   **Limitations:** Computationally expensive due to diffusion model usage. Quality depends heavily on the text prompt and diffusion model capabilities. May suffer from "over-saturation" or artifacts if regularization is not tuned [S1, unofficial].
++
++### When to Use
++*   Use when generating 3D assets from text descriptions.
++*   Use when ground-truth multi-view images are unavailable.
++
++### When Not to Use
++*   Use traditional NeRF optimization when ground-truth images are available.
++*   Use mesh-based SDS when computational resources are limited and mesh representation is sufficient [S1, unofficial].
+ 
+ ## Background
+-This method was introduced by Shashwat Chawla in the repository "Diffusion-guided-3D-Representations" [S1, unofficial]. It builds upon the concept of Score Distillation Sampling (SDS) applied to 3D representations, adapting it specifically for Neural Radiance Fields with view-dependent text conditioning. The approach leverages the rich semantic understanding of 2D diffusion models to guide the optimization of 3D neural fields.
++
++### Origin
++The method is described in the repository "Diffusion-guided-3D-Representations" by Shashwat Chawla [S1, unofficial]. It builds upon the concept of Score Distillation Sampling (SDS) applied to 3D representations, specifically adapting it for NeRFs with view-dependent text conditioning and specific regularization techniques [S1, unofficial].
++
++### History and Development
++The approach extends earlier work on text-to-3D generation using SDS, such as DreamFusion, by incorporating NeRF-specific optimizations like view-dependent text conditioning and entropy/orientation regularization to improve geometric fidelity [S1, unofficial].
++
++### Usage
++Used in applications requiring text-guided 3D asset creation, such as game development, virtual reality, and digital content creation [S1, unofficial].
+ 
+ ## Sources
++
+ [S1] ShashwatChawla/Diffusion-guided-3D-Representations, https://github.com/ShashwatChawla/Diffusion-guided-3D-Representations, fetched 2026-10-27 (unofficial)

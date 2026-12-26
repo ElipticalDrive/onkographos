@@ -1,0 +1,121 @@
+--- v009.md
++++ v010.md
+@@ -4,11 +4,11 @@
+ 
+ ## Overview
+-Parallel Prefix Sum (Scan) Orchestration computes cumulative sums of an input array in parallel, serving as the fundamental indexing engine for stream compaction and hierarchical subdivision [S3, unofficial][S4, unofficial]. It maps parallel culling decisions or fragment counts to sequential indices in a compacted list, allowing data to be reorganized without data races [S2, unofficial]. Unlike [Naive Parallel Prefix Sum (Scan)](10348-naive-parallel-prefix-sum-scan.md) which uses iterative global memory reductions, this method employs a work-efficient balanced binary tree approach with up-sweep and down-sweep phases to optimize memory access and parallelism [S2, unofficial].
++Parallel Prefix Sum (Scan) Orchestration computes cumulative sums of an input array in parallel using a multi-timestep iterative reduction with a ping-pong buffer strategy [S1, unofficial]. It implements a work-efficient balanced binary tree approach with up-sweep and down-sweep phases to optimize memory access and parallelism [S2, unofficial].
+ 
+ ## How it works
+ ### Inputs and Outputs
+-- Input: An array $I$ of size $N$ (typically padded to the next power of two, $n_{p2}$) [S2, unofficial].
+-- Output: An array $O$ representing the prefix sum (exclusive or inclusive) [S3, unofficial].
+-- Auxiliary: A host-accessible buffer to retrieve the total sum (the last element of the output) [S1, unofficial].
++- Input: An array of size $N$ [S1, unofficial].
++- Output: The computed prefix sum array [S1, unofficial].
++- Auxiliary: A host-accessible buffer to retrieve the total sum from the last element of the active buffer [S1, unofficial].
+ 
+ ### Data Structures
+@@ -18,9 +18,11 @@
+ 
+ ### Numbered Steps
+-1. **Initialization:** Allocate ping-pong buffers of size $n_{p2}$, copy input data $I$ into the ping buffer, and calculate iteration and group counts [S1, unofficial].
+-2. **Timestep Loop:** Iterate $t$ from $0$ to `iters` inclusive, pushing $t$ as a 32-bit constant and dispatching the compute shader [S1, unofficial].
+-3. **Thread Execution:** Each thread computes its global index, checks bounds, and applies the even/odd timestep formulas to read from the source buffer and write to the destination buffer [S1, unofficial].
+-4. **Buffer Swap & Synchronization:** Swap the ping-pong buffers and apply synchronization barriers based on timestep parity to ensure write completion before the next read [S1, unofficial].
+-5. **Finalization:** After the loop, copy the final sum from index $N-1$ of the active buffer to `totalSumBufferHost` based on iteration parity, and convert to an inclusive scan if required [S1, unofficial][S2, unofficial].
++1. **Initialization:** Initialize the compute shader with a local group size of 256x1x1 and bind the two ping-pong storage buffers [S1, unofficial].
++2. **Iteration Setup:** Calculate the iteration count as `iters = ceil(log2(N))` and the workgroup count as `numGroups = ceil(N / 256)` [S1, unofficial].
++3. **Timestep Loop:** Loop over timesteps $t$ from 0 to `iters` inclusive. Push the current timestep as a 32-bit constant and dispatch the compute shader [S1, unofficial].
++4. **Thread Execution:** Each thread calculates its global index `index = gl_GlobalInvocationID.x`. If `index >= N`, the thread returns immediately [S1, unofficial].
++5. **Timestep Formulas:** Apply the even/odd timestep formulas to read from the source buffer and write to the destination buffer based on the current stride $s = 2^t$ [S1, unofficial].
++6. **Buffer Swap & Synchronization:** Swap the ping-pong buffers and apply synchronization barriers based on timestep parity to ensure write completion before the next read [S1, unofficial].
++7. **Finalization:** After the loop, copy the final sum from index $N-1$ of the active buffer to `totalSumBufferHost` based on iteration parity [S1, unofficial]. Convert to an inclusive scan if required [S2, unofficial].
+ 
+ ### Formulas
+@@ -28,35 +30,30 @@
+ - **Even timesteps ($t \pmod 2 = 0$):** $dst[i] = src[i]$ if $i < s$, else $dst[i] = src[i] + src[i - s]$ [S1, unofficial].
+ - **Odd timesteps ($t \pmod 2 = 1$):** $src[i] = dst[i]$ if $i < s$, else $src[i] = dst[i] + dst[i - s]$ [S1, unofficial].
+-- **Total Sum:** $S_{total} = O[N-1]$ [S1, unofficial].
++- **Total Sum:** $S_{total} = \text{active\_buffer}[N-1]$ [S1, unofficial].
+ 
+ ### Parameters
+-- $N$: Number of valid input elements [S1, unofficial].
+-- $n_{p2}$: Input size padded to the next power of two ($n_{p2} = 2^{\lceil \log_2 N \rceil}$) [S2, unofficial].
++- $N$: Input array size [S1, unofficial].
+ - `iters`: Number of prefix sum iterations, calculated as $\lceil \log_2 N \rceil$ [S1, unofficial].
+-- `local_group_size`: Thread block size, typically 256 [S1, unofficial].
+ - `numGroups`: Number of compute shader workgroups, calculated as $\lceil N / 256 \rceil$ [S1, unofficial].
++- `local_group_size`: Thread block size, fixed at 256x1x1 [S1, unofficial].
+ 
+ ### Pseudocode
+ ```python
+-def parallel_prefix_sum_orchestration(input_array, N):
+-    n_p2 = 1 << (N - 1).bit_length() if N > 0 else 1
+-    ping = [0.0] * n_p2
+-    pong = [0.0] * n_p2
+-    for i in range(N):
+-        ping[i] = input_array[i]
++def parallel_prefix_sum_orchestration(src, N):
++    # Initialize ping-pong buffers
++    ping = list(src)
++    pong = [0] * N
+     iters = (N - 1).bit_length() if N > 0 else 0
+-    num_groups = (N + 255) // 256
+-
++    
+     for t in range(iters + 1):
+         stride = 1 << t
+-        for idx in range(num_groups * 256):
+-            if idx >= N:
+-                continue
+-            if t % 2 == 0:
++        # Simulate compute shader dispatch for each thread [G]
++        for idx in range(N):
++            if t % 2 == 0: # Even timestep: read from ping, write to pong
+                 if idx < stride:
+                     pong[idx] = ping[idx]
+                 else:
+                     pong[idx] = ping[idx] + ping[idx - stride]
+-            else:
++            else: # Odd timestep: read from pong, write to ping
+                 if idx < stride:
+                     ping[idx] = pong[idx]
+@@ -65,12 +62,13 @@
+         # GPU barrier synchronization [G]
+         ping, pong = pong, ping
+-
+-    final_buffer = ping if iters % 2 == 0 else pong
+-    total_sum = final_buffer[N - 1]
+-    return final_buffer, total_sum
++        
++    # Determine active buffer after loop
++    active = ping if iters % 2 == 0 else pong
++    total_sum = active[N - 1]
++    return active, total_sum
+ ```
+ 
+ ### Edge Cases and Pitfalls
+-- **Power of Two Padding:** Input must be padded to the next power of two to ensure the tree structure is complete [S2, unofficial].
++- **Power of Two Padding:** Input may need padding to the next power of two to ensure the tree structure is complete [S2, unofficial].
+ - **Barrier Ordering:** Barrier ordering must strictly match the ping-pong swap direction to avoid GPU read/write conflicts [S1, unofficial].
+ - **Inefficient Power Calculation:** Using a naive loop for power calculation instead of bit shifting is inefficient for large exponents [S1, unofficial].
+@@ -108,13 +106,13 @@
+ 
+ ## Operating characteristics
+-- **Time and Memory Complexity:** Not given in the sources. [S2, unofficial]
+-- **Measured Performance:** Not given in the sources. [S2, unofficial]
++- **Time and Memory Complexity:** Not given in the sources.
++- **Measured Performance:** Not given in the sources.
+ - **Strengths:** Work-efficient tree-based reduction and race-condition avoidance via ping-pong buffers [S1, unofficial][S2, unofficial].
+ - **Limitations:** Requires power-of-two padding (potential memory waste), complex synchronization logic in tree-based approaches, and careful barrier management in ping-pong strategies [S1, unofficial][S2, unofficial].
+-- **When to Use:** When stream compaction or hierarchical indexing is required in parallel computing pipelines. [S2, unofficial]
+-- **When Not to Use:** For small datasets where the overhead of parallel orchestration outweighs the benefits, or when a simple sequential scan is sufficient. [S2, unofficial]
++- **When to Use:** When stream compaction or hierarchical indexing is required in parallel computing pipelines [S2, unofficial].
++- **When Not to Use:** Not given in the sources.
+ 
+ ## Background
+-The parallel prefix sum is a fundamental primitive in parallel computing, with origins in the Blelloch scan algorithm [S2, unofficial]. It has been widely adopted in GPU programming for tasks such as stream compaction, histogram computation, and sorting [S2, unofficial][S4, unofficial].
++The parallel prefix sum is a fundamental primitive in parallel computing [G]. It has been widely adopted in GPU programming for tasks such as stream compaction [S2, unofficial].
+ 
+ ## Sources

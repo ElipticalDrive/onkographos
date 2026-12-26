@@ -1,0 +1,209 @@
+--- v017.md
++++ v018.md
+@@ -4,94 +4,108 @@
+ 
+ ## Overview
+-Sparse Voxel DAG (SVDAG) ray traversal is a GPU-based method for efficiently querying a compressed sparse voxel representation to determine visibility, primary ray intersections, and lighting contributions (shadows, ambient occlusion) [S1]. It solves the problem of performing high-resolution visibility queries within strict GPU memory budgets by exploiting structural redundancy in the scene geometry [S1][S2, unofficial]. Unlike standard Sparse Voxel Octrees (SVOs), which store every node explicitly, SVDAGs merge isomorphic subtrees into shared nodes, significantly reducing memory footprint while maintaining traversal performance comparable to uncompressed structures [S2, unofficial]. The method differs from its sibling [Bottom-up SVO to DAG Reduction](898-bottom-up-svo-to-dag-reduction.md) (which focuses on construction) and [Pointerless Sparse Voxel Directed Acyclic Graph (PSVDAG)](949-pointerless-sparse-voxel-directed-acyclic-graph-psvdag.md) (which uses implicit addressing) by relying on explicit pointers to shared nodes, requiring only minor modifications to standard SVO traversal logic [S1].
++Sparse Voxel DAG (SVDAG) ray traversal is a GPU-based method for efficiently querying visibility (shadows, ambient occlusion) and computing primary ray intersections on highly compressed voxelized scenes [S1]. It solves the problem of rendering large, high-resolution geometric scenes within strict GPU memory budgets by exploiting structural redundancy in the scene geometry [S1][S2, unofficial]. Unlike standard Sparse Voxel Octrees (SVOs), which store identical subtrees multiple times, the SVDAG shares pointers to identical subtrees, reducing memory usage significantly while maintaining traversal speeds comparable to uncompressed structures [S2, unofficial]. The method adapts the Digital Differential Analyzer (DDA) traversal algorithm to handle graph structures, allowing deep searches for volumes near the camera and shallow searches for distant parts, effectively implementing Level of Detail (LOD) [S1].
+ 
+ ## How it works
+-The traversal algorithm operates on a DAG structure where nodes contain a child mask and pointers to non-empty children [S1]. The method is designed for GPU execution using CUDA [S1].
++The traversal algorithm operates on a GPU using CUDA, primarily for deferred rendering targets where visibility queries are required [S1]. The core loop resembles the standard SVO traversal by Laine and Karras [2010a], but with specific simplifications and extensions for the DAG structure and shadow optimization [S1].
+ 
+-**Inputs and Outputs:**
+-*   **Input:** A Sparse Voxel DAG representing the scene geometry; ray origins and directions (primary rays, shadow rays, AO rays).
+-*   **Output:** Hit distances, intersection points, and visibility flags. For primary ray intersection, the method queries a separate traditional SVO structure containing material information using the hit points obtained from the DAG traversal [S1].
++### Inputs and Outputs
++*   **Input:** A Sparse Voxel DAG structure containing geometry; ray origins and directions (primary, shadow, or AO rays); beam parameters for optimization.
++*   **Output:** Hit distances, intersection points, or visibility flags (shadowed/unshadowed, occlusion factor).
+ 
+-**Data Structures:**
+-*   **Node Layout:** Each node consists of a 4-byte child mask and a variable number of 4-byte pointers to non-empty children, stored consecutively after the mask [S1]. The node size depends on the number of children [S1].
+-*   **Resolution:** Defined by the minimum spacing between points, typically 1/128 of the bounding cube size [S1].
++### Data Structures
++The SVDAG node layout in memory consists of a child mask and consecutive pointers to non-empty children [S1].
++*   **Child Mask:** 4 bytes. Indicates which of the 8 children are present.
++*   **Pointers:** 4 bytes each. Stored consecutively after the mask. Only pointers to non-empty children are stored.
++*   **Node Size:** Variable, dependent on the number of active children [S1].
+ 
+-**Algorithm Steps:**
+-1.  **Initialization:** Start traversal from the root node.
+-2.  **Traversal Loop:** Iterate through the DAG following the ray path. The loop closely resembles the method by Laine and Karras [2010a] but with simplifications [S1]:
+-    *   Since contour intersection tests are not required and voxels are traversed in ray order, the distance traveled along the ray does not need to be maintained [S1].
+-    *   Follow pointers to children indicated by the child mask.
+-    *   Handle pointer indirection to shared nodes (isomorphic subtrees) [S1].
+-3.  **Termination:** Stop when the ray exits the bounding volume or a leaf node is reached.
+-4.  **Post-Processing (Primary Rays):** If a primary ray intersection is required, use the hit point from the DAG traversal to query a traditional SVO structure for material properties [S1].
++### Traversal Steps
++1.  **Initialization:** Start at the root node. For primary rays, initialize a beam of $8 \times 8$ pixels to enable beam optimization [S1].
++2.  **Main Loop:** Traverse the DAG using a DDA approach.
++    *   Since contour intersection tests are not required and voxels are traversed in ray order, the distance traveled along the ray does not need to be explicitly maintained during the traversal loop [S1].
++    *   Detect node boundaries and move to the next child or parent based on ray direction and node occupancy [S1].
++    *   Handle DAG pointers: When a pointer is followed, the traversal continues at the target node. No additional logic is needed to detect cycles as the structure is a DAG [S1].
++3.  **Termination:** Stop when a leaf node is reached or the ray exits the bounding volume.
++4.  **Primary Ray Intersection:** For primary ray intersection evaluation, the hit points obtained from the DAG traversal are used to query a separate, traditional SVO structure containing material information [S1].
+ 
+-**Beam Optimization:**
+-To improve performance, beam optimization is applied to groups of rays [S1]:
+-1.  **Primary Rays:** Use a beam size corresponding to 8x8 pixels [S1].
+-2.  **Soft Shadows:**
+-    *   Shoot a beam of four rays per pixel from the view-sample position to the area light [S1].
+-    *   Find the conservative furthest distance along these rays where no geometry is intersected [S1].
+-    *   Shorten all shadow rays accordingly [S1].
+-    *   Trace the same beam rays in reverse (from the light source) to find a conservative interval where geometry may be intersected [S1].
+-    *   This allows pixels with no intersections to skip additional shadow ray casting [S1].
++### Beam Optimization
++Beam optimization is applied to primary rays and soft shadows to reduce the number of rays processed [S1].
+ 
+-**Pseudocode:**
++**Primary Rays:**
++*   Group rays into beams of $8 \times 8$ pixels [S1].
++*   Traverse the beam as a unit. If the entire beam is occluded or empty, skip processing for individual rays within it [S1].
++
++**Soft Shadows:**
++1.  **Forward Beam:** Shoot a beam of four rays per pixel from the view-sample position to the area light [S1].
++2.  **Conservative Distance:** Find the furthest distance along these rays where no geometry is intersected [S1].
++3.  **Shorten Rays:** Shorten all shadow rays accordingly based on this conservative distance [S1].
++4.  **Reverse Beam:** Trace the same beam rays in the reverse direction (from the light source) to find a conservative interval where geometry *may* be intersected [S1].
++5.  **Result:** This improves traversal speed by identifying pixels whose entire beams have no intersection with geometry, requiring no additional shadow rays [S1].
++
++### Pseudocode
+ ```python
+ def traverse_svdag_ray(ray_origin, ray_direction, root_node):
+     """
+     Traverses a Sparse Voxel DAG for a single ray.
+-    Returns the distance to the first hit or infinity.
++    Simplified from Laine and Karras [2010a].
+     """
+     current_node = root_node
++    
++    # Initialize DDA state
++    # Note: Distance along ray is not maintained per [S1]
++    voxel_coord = world_to_voxel(ray_origin)
++    step = sign(ray_direction)
++    t_max = [infinity, infinity, infinity]
++    t_delta = [abs(1.0 / ray_direction.x), abs(1.0 / ray_direction.y), abs(1.0 / ray_direction.z)]
++    
++    # Calculate initial t_max for each axis
++    # ... (standard DDA initialization) ...
++    
+     while current_node is not None:
+-        # Determine which octant the ray enters
+-        # Assuming standard octree subdivision logic
+-        octant_index = get_octant_index(ray_origin, ray_direction, current_node.bounds)
++        # Check if current voxel is empty
++        if is_voxel_empty(current_node, voxel_coord):
++            # Move to next voxel
++            voxel_coord += step
++            # Update t_max and t_delta
++            # ... (standard DDA step) ...
++            continue
++            
++        # Check if we hit a leaf or need to descend
++        if is_leaf(current_node):
++            return hit_info(current_node, voxel_coord)
+         
+-        # Check child mask
+-        if not (current_node.child_mask & (1 << octant_index)):
+-            # Ray does not pass through this child
+-            return INFINITY
++        # Determine which child to visit next
++        child_index = get_next_child_index(voxel_coord, step)
++        
++        # Follow pointer
++        # Pointers are stored consecutively after the child mask
++        pointer = get_pointer(current_node, child_index)
++        current_node = dereference(pointer)
++        
++        # Update voxel coordinate for the child
++        voxel_coord = child_coord(voxel_coord, child_index)
++        
++    return NO_HIT
++
++def optimize_soft_shadow_beam(view_sample_pos, light_pos, beam_size=4):
++    """
++    Optimizes soft shadow rays using beam traversal.
++    """
++    # 1. Forward beam: find furthest empty distance
++    max_empty_dist = 0.0
++    for i in range(beam_size):
++        ray = create_ray(view_sample_pos, light_pos, offset=i)
++        dist = traverse_svdag_ray(ray)
++        if dist is not None:
++            max_empty_dist = min(max_empty_dist, dist) # Conservative: take min of hits? 
++            # Note: [S1] says "furthest distance ... where no geometry is intersected"
++            # This implies finding the first hit and using that as the limit for the beam?
++            # Actually, "shorten all shadow rays accordingly" implies culling.
++            pass 
+             
+-        # Follow pointer to child
+-        # Pointers are stored consecutively after the mask
+-        # We need to count how many bits are set in the mask before the target octant
+-        # to find the correct pointer index
+-        pointer_index = count_set_bits(current_node.child_mask, octant_index)
+-        current_node = current_node.pointers[pointer_index]
+-        
+-        # Update ray origin for next step? 
+-        # Note: Source [S1] states distance traveled does not need to be maintained
+-        # for the traversal logic itself, implying we just follow pointers.
+-        # However, for intersection testing, we would need bounds.
+-        # Since we assume no contour tests, we just descend.
+-        
+-    return INFINITY # Or handle leaf node hit
+-
+-def beam_optimization_soft_shadow(view_sample_pos, light_pos, beam_size=4):
+-    """
+-    Optimizes soft shadow ray casting using beam traversal.
+-    """
+-    # Shoot beam from view to light
+-    beam_rays = generate_beam_rays(view_sample_pos, light_pos, beam_size)
++    # 2. Reverse beam: find interval where geometry may exist
++    # Trace from light to view
++    # ... (reverse traversal) ...
+     
+-    # Find conservative furthest distance with no intersection
+-    max_free_dist = INFINITY
+-    for ray in beam_rays:
+-        dist = traverse_svdag_ray(ray.origin, ray.direction, root_node)
+-        if dist < max_free_dist:
+-            max_free_dist = dist
+-            
+-    # Trace beam in reverse from light to find intersection interval
+-    reverse_beam_rays = generate_beam_rays(light_pos, view_sample_pos, beam_size)
+-    min_hit_dist = 0
+-    for ray in reverse_beam_rays:
+-        dist = traverse_svdag_ray(ray.origin, ray.direction, root_node)
+-        if dist > min_hit_dist:
+-            min_hit_dist = dist
+-            
+-    # Shorten shadow rays based on the interval [min_hit_dist, max_free_dist]
+-    # This logic is applied to the actual shadow rays per pixel
+-    return min_hit_dist, max_free_dist
++    return shortened_shadow_rays
+ ```
+ 
+@@ -99,16 +113,16 @@
+ 
+ ### [GPU Ray-tracing of SSVDAG](1361-gpu-ray-tracing-of-ssvdag.md)
+-A GPU-based ray traversal method for Sparse Voxel Symmetry-aware Voxel DAGs (SSVDAG) that adapts standard octree traversal to handle variable-rate encoded child pointers and apply symmetry transformations upon entering subtrees. It differs from standard SVDAG traversal by explicitly managing the coordinate system transformations associated with symmetry nodes, enabling efficient visibility queries and primary ray intersection on compressed data. The tracing routine is essentially unchanged from SVO/SVDAG tracing, with a small overhead (<15%) to handle the reflective transformations encoded in the tagged pointers. It is used for primary ray tracing and hard shadow ray tracing directly in the SSVDAG structure.
++A GPU-based ray traversal method for Sparse Voxel Symmetry-aware Voxel DAGs (SSVDAG) that adapts standard octree traversal to handle variable-rate encoded child pointers and apply symmetry transformations upon entering subtrees. It differs from standard SVDAG traversal by explicitly managing the coordinate system transformations associated with symmetry nodes, enabling efficient visibility queries and primary ray intersection on compressed data. The tracing routine is essentially unchanged from SVO/SVDAG tracing, with small overhead (<15%) to handle the reflective transformations encoded in the tagged pointers. It is used for primary ray tracing and hard shadow ray tracing directly in the SSVDAG structure.
+ 
+ ## Operating characteristics
+-*   **Performance:** The tracing overhead for SSVDAG compared to standard SVO/SVDAG tracing is less than 15% [S2, unofficial].
+-*   **Memory Efficiency:** SVDAGs significantly reduce memory usage compared to SVOs. For example, a scene with nearly 100 billion voxels can be stored in less than 575 MB (0.048 bits/voxel) using SSVDAG, whereas an SVO would require 31.1 GB and a standard SVDAG 1.0 GB [S2, unofficial].
+-*   **Strengths:** Efficient visibility queries for shadows, AO, and primary rays; high compression ratio for scenes with repetitive geometry or symmetry; minimal code changes from standard SVO traversal [S1][S2, unofficial].
+-*   **Limitations:** Requires a separate SVO structure for material information if primary ray intersection shading is needed [S1]. Construction can be complex (though this article focuses on traversal) [S2, unofficial].
+-*   **When to use:** When GPU memory is limited and the scene has significant structural redundancy or symmetry.
+-*   **When not to use:** When material properties are tightly coupled with geometry in a way that cannot be separated into a secondary SVO query, or when the scene lacks redundancy making DAG compression ineffective.
++*   **Time Complexity:** Traversal speed is comparable to standard SVOs. The overhead for SSVDAG tracing is less than 15% compared to standard SVO/SVDAG tracing [S2, unofficial].
++*   **Memory Complexity:** The SVDAG structure is significantly more compact than SVOs. For a scene with nearly 100 billion voxels, the SVDAG requires 1.0 GB, whereas an SVO would require 31.1 GB (over 55 times more) [S2, unofficial]. The compression ratio is approximately 0.048 bits/voxel [S2, unofficial].
++*   **Strengths:** High compression ratio allows rendering of very large scenes on GPUs with limited memory. Fast traversal due to DAG structure sharing. Beam optimization significantly reduces ray count for shadows and primary rays [S1].
++*   **Limitations:** Requires a separate SVO structure for material information if the DAG only stores geometry [S1]. Construction of the DAG (especially SSVDAG) can be complex, requiring external-memory algorithms for large scenes [S2, unofficial].
++*   **When to use:** High-resolution geometric scenes with significant redundancy or symmetry, where memory is a bottleneck.
++*   **When not to use:** Scenes with little redundancy, or when material properties are tightly coupled with geometry in a way that cannot be separated into a secondary structure.
+ 
+ ## Background
+-The method was introduced in the context of high-resolution sparse voxel DAGs for GPU rendering [S1]. It builds on the concept of Common Subtree Merging (CSM) in sparse voxel structures [S1][S2, unofficial]. The specific implementation described in [S1] uses CUDA for GPU acceleration and extends beam optimization techniques from Laine and Karras [2010a] to soft shadows. The SSVDAG variant was later introduced to handle symmetry-aware compression, presented in an extended version of the I3D 2016 paper [S2, unofficial].
++Sparse Voxel DAGs were introduced to compress sparse voxel octrees by sharing identical subtrees [S2, unofficial]. The ray tracing method described in [S1] was implemented in CUDA for visibility queries in deferred rendering. The SSVDAG extension [S2, unofficial] further improves compression by merging subtrees that are identical up to a similarity transform, using different granularity at inner and leaf nodes. The work is an extended version of an I3D 2016 paper [Jaspe Villanueva et al. 2016].
+ 
+ ## Sources

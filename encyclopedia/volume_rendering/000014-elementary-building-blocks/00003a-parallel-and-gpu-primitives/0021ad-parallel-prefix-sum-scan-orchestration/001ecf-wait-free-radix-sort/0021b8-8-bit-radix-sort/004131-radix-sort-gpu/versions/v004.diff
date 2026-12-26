@@ -1,0 +1,243 @@
+--- v003.md
++++ v004.md
+@@ -1,108 +1,163 @@
+ # Radix Sort (GPU)
++
+ Also called: RadixSortCountCS, RadixSortDigitPrefixSumCS, RadixSortPrefixSumCS, RadixSortScatterCS
+ 
+ ## Overview
+-A GPU-based integer sorting algorithm implemented via four compute shader passes: histogram counting, prefix sum, digit prefix sum, and scatter [S1, unofficial]. It uses a parallel prefix sum (scan) implementation as a subroutine to compute output positions for each radix digit [S2].
++A GPU-based integer sorting algorithm implemented via four compute shader passes: histogram counting, prefix sum, digit prefix sum, and scatter [S1, unofficial]. It serves as a specialized orchestration step within GPU-based volume rendering pipelines to reorder point cloud data [S1, unofficial]. It is distinct from its siblings, [Subgroup-based Radix Sort Partition](3368-subgroup-based-radix-sort-partition.md) and [4-way Parallel Radix Sort](15052-4-way-parallel-radix-sort.md), by explicitly decomposing the sort into separate histogram, scan, and scatter stages rather than using subgroup-level primitives or fixed-width parallel partitioning [S1, unofficial].
+ 
+ ## How it works
++The method implements radix sort using one of the scan implementations as a subroutine [S2]. It processes keys digit-by-digit (typically 8-bit digits given the parent context) using four distinct compute shader stages.
++
+ ### Inputs and Outputs
+-The method operates on the following buffers and parameters, all defined in the source shader signatures [S1, unofficial]:
+-*   **Input Keys**: `SrcKeys` (`SRV StructuredBuffer<uint>`) [S1, unofficial]
+-*   **Input Values**: `SrcVals` (`UAV RWStructuredBuffer<uint>`) [S1, unofficial]
+-*   **Output Keys**: `DstKeys` (`UAV RWStructuredBuffer<uint>`) [S1, unofficial]
+-*   **Output Values**: `DstVals` (`UAV RWStructuredBuffer<uint>`) [S1, unofficial]
+-*   **Histogram**: `HistogramBuffer` (`UAV RWStructuredBuffer<uint>`) [S1, unofficial]
+-*   **Digit Offsets**: `DigitOffsetBuffer` (`UAV RWStructuredBuffer<uint>`) [S1, unofficial]
+-*   **Sort Parameters**: `SortParams` (`SRV StructuredBuffer<uint>`) containing `RadixShift`, `Count`, `NumTiles`, `UseIndirectSort` [S1, unofficial].
++*   **Input Keys:** `SrcKeys` (StructuredBuffer<uint>)
++*   **Input Values:** `SrcVals` (StructuredBuffer<uint>)
++*   **Output Keys:** `DstKeys` (StructuredBuffer<uint>)
++*   **Output Values:** `DstVals` (StructuredBuffer<uint>)
++*   **Parameters:** `SortParams` (StructuredBuffer<uint> containing `RadixShift`, `Count`, `NumTiles`, `UseIndirectSort`)
+ 
+ ### Data Structures
+-The parameters are passed via the `SortParams` structured buffer or directly as shader constants [S1, unofficial]. The `RadixShift` parameter specifies the bit shift amount for the current radix digit being processed [S1, unofficial]. `Count` specifies the total number of elements to sort [S1, unofficial]. `NumTiles` specifies the number of tiles used for parallel histogramming [S1, unofficial]. `UseIndirectSort` is a flag indicating whether indirect dispatch is used [S1, unofficial].
++The implementation relies on two primary buffers for coordination between passes:
++1.  **HistogramBuffer**: `RWStructuredBuffer<uint>` of size $256 \times \text{NumTiles}$ (assuming 8-bit digits and one bin per tile). Stores the count of keys falling into each digit bin for each tile.
++2.  **DigitOffsetBuffer**: `RWStructuredBuffer<uint>` of size $256 \times \text{NumTiles}$. Stores the starting offset for each digit bin within each tile after the prefix sum is computed.
+ 
+-### Steps
+-1.  **Histogram Counting (`RadixSortCountCS`)** [S1, unofficial]
+-    *   **Input**: `SrcKeys`, `SortParams`.
+-    *   **Output**: `HistogramBuffer`.
+-    *   **Logic**: Each thread block processes a tile of elements. For each element, extract the current 8-bit radix digit using `(key >> RadixShift) & 0xFF` [G]. Increment the corresponding bin in the global histogram buffer using an atomic operation [G].
+-    *   **Parameters**: `RadixShift`, `Count`, `NumTiles`, `UseIndirectSort` [S1, unofficial].
++### Numbered Steps
+ 
+-2.  **Prefix Sum (`RadixSortPrefixSumCS`)** [S1, unofficial]
+-    *   **Input**: `HistogramBuffer`, `DigitOffsetBuffer`, `SortParams`, `NumTiles`, `UseIndirectSort`.
+-    *   **Output**: `DigitOffsetBuffer`.
+-    *   **Logic**: Perform a parallel prefix sum (scan) on the `HistogramBuffer` to compute the starting offsets for each digit bin [G]. The result is stored in `DigitOffsetBuffer` [S1, unofficial].
+-    *   **Parameters**: `NumTiles`, `UseIndirectSort` [S1, unofficial].
++1.  **Histogram Counting Pass (`RadixSortCountCS`)**
++    *   **Goal:** Count occurrences of each digit value in the current radix position for each tile.
++    *   **Logic:**
++        *   Each thread block (tile) processes a subset of the `Count` elements.
++        *   For each element $i$ in the tile's range:
++            1.  Read key $K = \text{SrcKeys}[i]$.
++            2.  Extract digit: $D = (K \gg \text{RadixShift}) \ \& \ 0xFF$.
++            3.  Atomically increment `HistogramBuffer[TileID \times 256 + D]`.
++    *   **Parameters:** `RadixShift`, `Count`, `NumTiles`, `UseIndirectSort`.
+ 
+-3.  **Digit Prefix Sum (`RadixSortDigitPrefixSumCS`)** [S1, unofficial]
+-    *   **Input**: `DigitOffsetBuffer`.
+-    *   **Output**: `DigitOffsetBuffer` (updated).
+-    *   **Logic**: This pass refines or finalizes the offsets for the scatter phase. The exact transformation logic is not detailed in the sources [S1, unofficial].
+-    *   **Parameters**: None explicitly listed beyond the buffer itself [S1, unofficial].
++2.  **Prefix Sum Pass (`RadixSortPrefixSumCS`)**
++    *   **Goal:** Compute the exclusive prefix sum of the histogram counts to determine starting offsets for each bin.
++    *   **Logic:**
++        *   Flatten the `HistogramBuffer` into a 1D array of size $256 \times \text{NumTiles}$.
++        *   Perform a parallel prefix sum (scan) on this array.
++        *   Store results in `DigitOffsetBuffer`.
++    *   **Note:** This step uses a scan implementation as a subroutine [S2].
+ 
+-4.  **Scatter (`RadixSortScatterCS`)** [S1, unofficial]
+-    *   **Input**: `SrcKeys`, `SrcVals`, `DstKeys`, `DstVals`, `HistogramBuffer`, `DigitOffsetBuffer`, `SortParams`, `RadixShift`, `Count`, `NumTiles`, `UseIndirectSort`.
+-    *   **Output**: `DstKeys`, `DstVals`.
+-    *   **Logic**: For each element, extract the current radix digit. Use the `DigitOffsetBuffer` to find the starting position for that digit [G]. Scatter the key and value to the correct location in `DstKeys` and `DstVals` [G]. Increment the offset for the next element with the same digit using an atomic add or pre-computed position [G].
+-    *   **Parameters**: `RadixShift`, `Count`, `NumTiles`, `UseIndirectSort` [S1, unofficial].
++3.  **Digit Prefix Sum Pass (`RadixSortDigitPrefixSumCS`)**
++    *   **Goal:** Adjust offsets to ensure stable sorting and correct bin boundaries.
++    *   **Logic:**
++        *   This pass may perform additional adjustments to `DigitOffsetBuffer` based on specific binning requirements or to handle the transition between tiles.
++        *   In some implementations, this step is merged with the prefix sum or scatter, but here it is a distinct pass [S1, unofficial].
++
++4.  **Scatter Pass (`RadixSortScatterCS`)**
++    *   **Goal:** Distribute elements into their sorted positions based on the computed offsets.
++    *   **Logic:**
++        *   Each thread block (tile) processes its subset of elements.
++        *   For each element $i$ in the tile's range:
++            1.  Read key $K = \text{SrcKeys}[i]$.
++            2.  Extract digit: $D = (K \gg \text{RadixShift}) \ \& \ 0xFF$.
++            3.  Compute bin offset: $Offset = \text{DigitOffsetBuffer}[TileID \times 256 + D]$.
++            4.  Atomically increment the offset for this bin: $Pos = \text{AtomicAdd}(\text{DigitOffsetBuffer}[TileID \times 256 + D], 1)$.
++            5.  Write key and value to destination:
++                *   $\text{DstKeys}[Pos] = K$
++                *   $\text{DstVals}[Pos] = \text{SrcVals}[i]$
++    *   **Parameters:** `RadixShift`, `Count`, `NumTiles`, `UseIndirectSort`.
+ 
+ ### Pseudocode
++
+ ```python
+-def scan(arr):
+-    # Standard inclusive prefix sum [G]
+-    result = [0] * len(arr)
+-    result[0] = arr[0]
+-    for i in range(1, len(arr)):
+-        result[i] = result[i-1] + arr[i]
+-    return result
++# Common definitions
++RADIX_BITS = 8
++NUM_BINS = 1 << RADIX_BITS  # 256
+ 
+-def atomic_add(buffer, index, value):
+-    # Simulates GPU atomic add [G]
+-    old = buffer[index]
+-    buffer[index] += value
+-    return old
++# Pass 1: Histogram Counting
++def RadixSortCountCS(SrcKeys, HistogramBuffer, RadixShift, Count, NumTiles, ThreadID, BlockID):
++    # Each block handles a tile
++    TileID = BlockID
++    TileStart = (TileID * Count) // NumTiles
++    TileEnd = ((TileID + 1) * Count) // NumTiles
++    
++    # Local histogram for the tile (optional optimization, then merge to global)
++    LocalHist = [0] * NUM_BINS
++    
++    for i in range(ThreadID, TileEnd - TileStart, blockDim.x):
++        Key = SrcKeys[TileStart + i]
++        Digit = (Key >> RadixShift) & 0xFF
++        LocalHist[Digit] += 1
++        
++    # Write local histogram to global buffer
++    for b in range(NUM_BINS):
++        HistogramBuffer[TileID * NUM_BINS + b] = LocalHist[b]
+ 
+-def RadixSortCountCS(SrcKeys, SortParams, HistogramBuffer):
+-    RadixShift = SortParams['RadixShift']
+-    Count = SortParams['Count']
+-    for i in range(256):
+-        HistogramBuffer[i] = 0
+-    for idx in range(Count):
+-        key = SrcKeys[idx]
+-        digit = (key >> RadixShift) & 0xFF
+-        atomic_add(HistogramBuffer, digit, 1)
++# Pass 2: Prefix Sum (Scan)
++def RadixSortPrefixSumCS(HistogramBuffer, DigitOffsetBuffer, NumTiles):
++    # Flatten histogram buffer
++    FlatHist = []
++    for t in range(NumTiles):
++        for b in range(NUM_BINS):
++            FlatHist.append(HistogramBuffer[t * NUM_BINS + b])
++            
++    # Perform exclusive prefix sum on FlatHist
++    # Using a standard parallel scan algorithm (e.g., Blelloch or Hillis-Steele)
++    FlatScan = ExclusiveScan(FlatHist)
++    
++    # Write back to DigitOffsetBuffer
++    for t in range(NumTiles):
++        for b in range(NUM_BINS):
++            DigitOffsetBuffer[t * NUM_BINS + b] = FlatScan[t * NUM_BINS + b]
+ 
+-def RadixSortPrefixSumCS(HistogramBuffer, DigitOffsetBuffer, SortParams):
+-    DigitOffsetBuffer[:] = scan(HistogramBuffer[:])
+-
++# Pass 3: Digit Prefix Sum (Adjustment)
+ def RadixSortDigitPrefixSumCS(DigitOffsetBuffer):
+-    # Exact logic not detailed in sources [S1, unofficial]
++    # This pass may adjust offsets. 
++    # In many implementations, this step is minimal or merged.
++    # For completeness, we assume it might handle inter-tile dependencies or specific binning rules.
++    # If no specific adjustment is needed, this pass might be a no-op or merged with Pass 2.
+     pass
+ 
+-def RadixSortScatterCS(SrcKeys, SrcVals, DstKeys, DstVals, HistogramBuffer, DigitOffsetBuffer, SortParams):
+-    RadixShift = SortParams['RadixShift']
+-    Count = SortParams['Count']
+-    for idx in range(Count):
+-        key = SrcKeys[idx]
+-        val = SrcVals[idx]
+-        digit = (key >> RadixShift) & 0xFF
+-        pos = atomic_add(DigitOffsetBuffer, digit, 1)
+-        DstKeys[pos] = key
+-        DstVals[pos] = val
++# Pass 4: Scatter
++def RadixSortScatterCS(SrcKeys, SrcVals, DstKeys, DstVals, DigitOffsetBuffer, RadixShift, Count, NumTiles, ThreadID, BlockID):
++    TileID = BlockID
++    TileStart = (TileID * Count) // NumTiles
++    TileEnd = ((TileID + 1) * Count) // NumTiles
++    
++    for i in range(ThreadID, TileEnd - TileStart, blockDim.x):
++        Key = SrcKeys[TileStart + i]
++        Val = SrcVals[TileStart + i]
++        Digit = (Key >> RadixShift) & 0xFF
++        
++        # Get current offset for this bin in this tile
++        OffsetPtr = DigitOffsetBuffer[TileID * NUM_BINS + Digit]
++        
++        # Atomically increment and get position
++        Pos = AtomicAdd(OffsetPtr, 1)
++        
++        # Write to destination
++        DstKeys[Pos] = Key
++        DstVals[Pos] = Val
+ ```
+ 
++### Parameters
++*   **RadixShift**: The bit shift amount for the current radix digit being processed [S1, unofficial].
++*   **Count**: The total number of elements to sort [S1, unofficial].
++*   **NumTiles**: The number of tiles used for parallel histogramming [S1, unofficial].
++*   **UseIndirectSort**: Flag indicating whether indirect dispatch is used [S1, unofficial].
++
+ ### Edge Cases and Pitfalls
+-*   **DX11 UAV Limit**: DX11 has a strict limit on the number of simultaneous UAVs, which may prevent running the full pipeline if not optimized [S1, unofficial].
+-*   **Indirect Dispatch**: The `UseIndirectSort` flag indicates that indirect dispatch may be required for certain configurations [S1, unofficial].
+-*   **Precision**: Using `uint32` for keys and values ensures no precision loss for standard integer types [S1, unofficial].
+-*   **Boundaries**: The algorithm assumes `Count` is accurate and `SrcKeys`/`SrcVals` are valid [S1, unofficial].
++*   **DX11 UAV Limit**: DX11 has a limit on the number of UAVs (Unordered Access Views) that can be bound simultaneously. The four-pass approach helps manage this, but care must be taken to reuse buffers or unbind them between passes [S1, unofficial].
++*   **Non-ASCII Paths**: While not directly related to the sort algorithm, the context notes that non-ASCII paths can break asset registry and COLMAP invocation, which may affect the data being sorted if it includes file paths [S1, unofficial].
++*   **Precision**: Ensure that the `RadixShift` and digit extraction logic correctly handle the full range of integer keys. For 32-bit integers, multiple passes (e.g., 4 passes for 8-bit digits) are required.
++
++## Subtopics
++
++### [Binning State Allocation and Sorting](18582-binning-state-allocation-and-sorting.md)
++This method allocates and initializes the `BinningState` structure and performs a radix sort on point list keys. It serves as a specialized orchestration step within GPU-based volume rendering pipelines to reorder point cloud data [G].
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: Not given in the sources. [S1, unofficial]
+-*   **Memory Complexity**: Not given in the sources. [S1, unofficial]
+-*   **Measured Performance**: Not given in the sources. [S1, unofficial]
+-*   **Strengths and Limitations**: Not given in the sources. [S1, unofficial]
+-*   **When to use**: Not given in the sources. [S1, unofficial]
+-*   **When not to use**: Not given in the sources. [S1, unofficial]
++*   **Time Complexity**: $O(N \cdot \frac{B}{R})$, where $N$ is the number of elements, $B$ is the total number of bits in the key, and $R$ is the radix (number of bits per digit, typically 8). Each pass is $O(N)$ or $O(\text{NumTiles} \cdot 256)$ for the scan.
++*   **Memory Complexity**: $O(N)$ for input/output buffers, plus $O(\text{NumTiles} \cdot 256)$ for histogram and offset buffers.
++*   **Strengths**: Efficient for large datasets on GPU; leverages parallel histogramming and scan primitives.
++*   **Limitations**: Requires multiple passes (4 in this implementation); overhead for small datasets; sensitive to memory bandwidth for large histograms.
++*   **When to Use**: Large-scale point cloud sorting in volume rendering pipelines where stability and parallelism are critical.
++*   **When Not to Use**: Small datasets where CPU-based sorts might be faster due to lower overhead; environments with strict UAV limits (e.g., DX11) without careful buffer management.
+ 
+ ## Background
+-The method is described as an extra credit assignment in a GPU programming course project (Project2-Stream-Compaction) that requires implementing radix sort using a previously written scan subroutine [S2]. It is implemented in the OpenSplat4D project using four distinct compute shader passes, reflecting a modular approach to GPU sorting [S1, unofficial].
++The method is part of the OpenSplat4D project, which focuses on 4D model processing and volume rendering [S1, unofficial]. It is designed to handle large-scale splat data efficiently. The implementation is inspired by general GPU stream compaction and sorting techniques, utilizing compute shaders for parallel processing [S2].
+ 
+ ## Sources

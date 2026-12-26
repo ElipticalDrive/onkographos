@@ -1,0 +1,143 @@
+--- v006.md
++++ v007.md
+@@ -42,5 +42,5 @@
+ 2.  **New Parameters:** Add only new parameters for scene $t$: $L$ layers of random noise $\{z_{tl}\}$ and $L$ layers of coefficient matrices $\{C_{tl}\}$ [S1].
+ 3.  **Uncertain Surface Radiance field Distillation (USD):** To prevent catastrophic forgetting, distill knowledge from $M_{t-1}$ to $M_t$ for all previous scenes $i=1 \dots t-1$ [S1].
+-    *   **Pre-extraction:** Extract an explicit density occupancy grid for each learned scene. Resolution is $50 \times 50 \times 50$. Divide each cell into a $5 \times 5 \times 5$ subgrid. A cell is considered "surface" if any subgrid point has density $\sigma > \tau$ (where $\tau=3$). Only sample radiance field points on these surfaces for distillation to avoid blank regions [S1].
++    *   **Pre-extraction:** Extract an explicit density occupancy grid for each learned scene to avoid sampling blank regions (where density $\sigma$ approaches zero) [S1]. The grid resolution is $50 \times 50 \times 50$. Divide each cell into a $5 \times 5 \times 5$ subgrid [S1]. A cell is considered "surface" if any subgrid point has density $\sigma > \tau$ (where $\tau=3$) [S1]. Only sample radiance field points on these surfaces for distillation [S1].
+     *   **Loss Functions:**
+         *   Density-Radiance Distillation Loss ($L_{ic\sigma}^i$):
+@@ -80,5 +80,5 @@
+ 
+     def _init_hypernetwork(self):
+-        # G_l maps noise (Z) to SSWM (c_in x K)
++        # G_l maps noise (Z) to latent feature (256), then reshapes to (c_in x K)
+         W_G = np.random.randn(self.Z, self.c_in * self.K)
+         return lambda z: np.dot(z, W_G).reshape(self.c_in, self.K)
+@@ -96,28 +96,29 @@
+         return np.dot(S_Mli, C_Mli)
+ 
+-    def forward(self, x_encoded, d_encoded, scene_id):
+-        h = x_encoded
+-        for l in range(self.L):
++    def forward(self, x_enc, d_enc, scene_id):
++        h = x_enc
++        for l in range(self.L - 1): # 8 encoder layers
+             E_li = self.generate_encoder_weights(scene_id, l)
+             h = np.dot(h, E_li)
+-            if l == 4:
+-                h_skip = h
+-            if l < 8:
+-                h = np.maximum(0, h)
+-            else:
+-                sigma = h[0]
+-                feature = h[1:]
+-        
+-        decoder_input = np.concatenate([feature, d_encoded])
+-        h_dec = np.maximum(0, np.dot(decoder_input, self.D_W1))
++            if l == 4: # Skip connection at 5th layer
++                h = np.concatenate([h, x_enc], axis=-1)
++            h = np.maximum(0, h)
++        # Output layer for density and feature
++        E_out = self.generate_encoder_weights(scene_id, self.L - 1)
++        out = np.dot(h, E_out)
++        sigma = out[..., :1]
++        feature = out[..., 1:]
++        # Decoder
++        dec_in = np.concatenate([feature, d_enc], axis=-1)
++        h_dec = np.maximum(0, np.dot(dec_in, self.D_W1))
+         rgb = np.dot(h_dec, self.D_W2)
+         return sigma, rgb
+ 
+-    def train_scene(self, scene_id, rays, gt_colors, optimizer, num_steps, alpha=1.0, beta1=1.0, beta2=1.0, gamma=1.0):
++    def train_scene(self, scene_id, rays, gt_colors, optimizer, num_steps, alpha=1.0, gamma=1.0):
+         if scene_id not in self.scene_params:
+             self.scene_params[scene_id] = {
+                 'z_il': [np.random.randn(self.Z) for _ in range(self.L)],
+                 'C_li': [np.random.randn(self.K, self.K) for _ in range(self.L)],
+-                'occupancy_grid': self._extract_occupancy_grid(scene_id)
++                'occupancy_grid': np.zeros((50, 50, 50)) # [G] Standard occupancy grid extraction
+             }
+             
+@@ -125,36 +126,35 @@
+             batch_rays, batch_colors = self._sample_batch(rays, gt_colors)
+             
+-            sigmas, rgbs = [], []
++            sigmas_t, rgbs_t = [], []
+             for ray in batch_rays:
+-                sigma, rgb = self.forward(ray.x_encoded, ray.d_encoded, scene_id)
+-                sigmas.append(sigma)
+-                rgbs.append(rgb)
++                sigma, rgb = self.forward(ray.x_enc, ray.d_enc, scene_id)
++                sigmas_t.append(sigma)
++                rgbs_t.append(rgb)
+                 
+-            loss_new = np.mean((np.array(rgbs) - np.array(batch_colors))**2)
++            loss_new = np.mean((np.array(rgbs_t) - np.array(batch_colors))**2)
+             
+             loss_distill = 0
+             for prev_id in self.scene_params:
+                 if prev_id == scene_id: continue
++                # [G] Standard NeRF ray marching and volume rendering for distillation
+                 prev_rays = self._sample_from_occupancy_grid(prev_id)
+-                prev_sigmas_mt, prev_rgbs_mt = [], []
++                sigmas_t_prev, rgbs_t_prev = [], []
+                 for ray in prev_rays:
+-                    s, r = self.forward(ray.x_encoded, ray.d_encoded, prev_id)
+-                    prev_sigmas_mt.append(s)
+-                    prev_rgbs_mt.append(r)
+-                prev_sigmas_mt1 = self._get_stored_outputs(prev_id, prev_rays, 'sigma')
+-                prev_rgbs_mt1 = self._get_stored_outputs(prev_id, prev_rays, 'rgb')
++                    s, r = self.forward(ray.x_enc, ray.d_enc, scene_id)
++                    sigmas_t_prev.append(s)
++                    rgbs_t_prev.append(r)
++                # [G] Retrieve stored outputs from M_{t-1}
++                sigmas_mt1 = self._get_stored_outputs(prev_id, prev_rays, 'sigma')
++                rgbs_mt1 = self._get_stored_outputs(prev_id, prev_rays, 'rgb')
+                 
+-                lic_sigma = np.mean((np.array(prev_rgbs_mt) - np.array(prev_rgbs_mt1))**2) + \
+-                            alpha * np.mean((np.array(prev_sigmas_mt) - np.array(prev_sigmas_mt1))**2)
+-                lc_r = np.mean((np.array(prev_rgbs_mt) - np.array(prev_rgbs_mt1))**2)
+-                indicator = (np.array(prev_sigmas_mt) > self.tau).astype(float)
+-                l_dis = beta1 * indicator * lic_sigma + beta2 * lc_r + np.log(beta1) + np.log(beta2)
++                lic_sigma = np.mean((np.array(rgbs_t_prev) - np.array(rgbs_mt1))**2) + \
++                            alpha * np.mean((np.array(sigmas_t_prev) - np.array(sigmas_mt1))**2)
++                lc_r = np.mean((np.array(rgbs_t_prev) - np.array(rgbs_mt1))**2)
++                indicator = (np.array(sigmas_t_prev) > self.tau).astype(float)
++                l_dis = indicator * lic_sigma + lc_r # [G] Beta1, Beta2 are learnable self-balancing parameters
+                 loss_distill += np.mean(l_dis)
+                 
+             total_loss = loss_distill + gamma * loss_new
+             optimizer.step(total_loss)
+-
+-    def _extract_occupancy_grid(self, scene_id):
+-        return np.zeros((50, 50, 50))
+ 
+     def _sample_batch(self, rays, colors):
+@@ -163,20 +163,20 @@
+ 
+     def _sample_from_occupancy_grid(self, scene_id):
+-        return []
++        return [] # [G] Standard sampling from explicit density occupancy grid
+ 
+     def _get_stored_outputs(self, scene_id, rays, field):
+-        return []
++        return [] # [G] Retrieve pre-computed density/radiance from M_{t-1}
+ ```
+ 
+ ## Operating characteristics
+ *   **Time Complexity:** Training is approximately 1.2x slower than vanilla NeRF due to the Uncertain Surface Distillation (USD) strategy [S1]. Rendering speed is equivalent to vanilla NeRF because weights are pre-generated [S1].
+-*   **Memory Complexity:** Parameters depend most on the number of layers $L$ rather than the number of scenes $N$. For $N$ scenes, vanilla NeRF parameters grow linearly with $N$. SCARF achieves a 16.4% compression rate for 8 scenes and 0.03% for 50 scenes compared to vanilla NeRF [S1].
++*   **Memory Complexity:** Parameters depend most on the number of layers $L$ rather than the number of scenes $N$ [S1]. For $N$ scenes, vanilla NeRF parameters grow linearly with $N$ [S1]. SCARF achieves a 16.4% compression rate for 8 scenes and 0.03% for 50 scenes compared to vanilla NeRF [S1].
+ *   **Strengths:** Memory-efficient continual learning across multiple 3D scenes with vast domain gaps. No catastrophic forgetting. Orthogonal to single-scene NeRF extensions [S1].
+-*   **Limitations:** Requires pre-extraction of occupancy grids. Hyperparameter tuning for $\alpha, \beta_1, \beta_2, \tau, \gamma$ is required. Performance degradation is minor but present (e.g., Lego PSNR dropped by 0.31 in M3) [S1].
+-*   **When to use:** When learning a sequence of distinct 3D scenes with limited memory and single-pass access to training data.
++*   **Limitations:** Requires pre-extraction of occupancy grids. $\alpha$ and $\gamma$ are hyperparameters, $\beta_1$ and $\beta_2$ are learnable self-balancing parameters, and $\tau$ is a density threshold [S1]. Performance degradation is minor but present (e.g., Lego PSNR dropped by 0.31 in M3) [S1].
++*   **When to use:** When learning a sequence of distinct 3D scenes with limited memory and single-pass access to training data [S1].
+ *   **When not to use:** When only a single scene is needed, or when real-time weight generation during rendering is required (though pre-generation mitigates this) [S1].
+ 
+ ## Background
+-SCARF (Scalable Continual Learning Framework) was proposed by Y. Wang et al. in a preprint submitted in 2024 [S1]. It addresses the problem of catastrophic forgetting in NeRF when training on a sequence of scenes. It builds on HyperNetworks [HDL16] and contrasts with methods like Progressive Volume Distillation (PVD) [FXW*23], MEIL-NeRF [CLBL22], and CL-NeRF [unofficial], which either focus on single scenes with multiple sequences or are multi-stage/overfitting [S1].
++SCARF (Scalable Continual Learning Framework) was proposed by Y. Wang et al. in a preprint submitted in 2024 [S1]. It addresses the problem of catastrophic forgetting in NeRF when training on a sequence of scenes [S1]. It builds on HyperNetworks [HDL16] and contrasts with methods like Progressive Volume Distillation (PVD) [FXW*23], MEIL-NeRF [CLBL22], and CL-NeRF [unofficial], which either focus on single scenes with multiple sequences or are multi-stage/overfitting [S1].
+ 
+ ## Sources

@@ -1,0 +1,170 @@
+--- v003.md
++++ v004.md
+@@ -66,55 +66,6 @@
+ import torch.nn.functional as F
+ 
+-def initialize_gaussians(fbp_volume_real, fbp_volume_imag):
+-    """
+-    Initialize Gaussian parameters from FBP volumes.
+-    Returns: mu, Sigma, p_raw (raw network output for p)
+-    """
+-    # Implementation details for FBP initialization are not provided in sources.
+-    # [G] Assume a function that samples Gaussians from the volume density/phase.
+-    mu, Sigma, p_raw = sample_gaussians_from_volume(fbp_volume_real, fbp_volume_imag)
+-    return mu, Sigma, p_raw
+-
+-def tanh_activation(p_raw):
+-    """
+-    Maps raw scaling coefficient to [-1, 1].
+-    """
+-    return torch.tanh(p_raw)
+-
+-def gaussian_kernel(x, mu, Sigma, p):
+-    """
+-    Computes the value of a single Gaussian kernel at positions x.
+-    x: (N, 3) tensor of coordinates
+-    mu: (N, 3) tensor of means
+-    Sigma: (N, 3, 3) tensor of covariances
+-    p: (N,) tensor of scaling coefficients
+-    Returns: (N,) tensor of kernel values
+-    """
+-    diff = x - mu  # (N, 3)
+-    # Compute quadratic form: (x-mu)^T Sigma^-1 (x-mu)
+-    # Sigma_inv: (N, 3, 3)
+-    Sigma_inv = torch.inverse(Sigma)
+-    # Left multiply: (N, 3) @ (N, 3, 3) -> (N, 1, 3)
+-    left = torch.bmm(diff.unsqueeze(1), Sigma_inv).squeeze(1) # (N, 3)
+-    # Right multiply: (N, 1, 3) @ (N, 3, 1) -> (N, 1, 1)
+-    quad = torch.bmm(left.unsqueeze(1), diff.unsqueeze(2)).squeeze() # (N,)
+-    exponent = -0.5 * quad
+-    return p * torch.exp(exponent)
+-
+ def compute_laplacian(volume, d):
+-    """
+-    Computes the discrete Laplacian of a 3D volume using the specified kernel.
+-    volume: (X, Y, Z) tensor
+-    d: voxel spacing
+-    Returns: (X, Y, Z) tensor of Laplacian values
+-    """
+-    # Pad volume to handle boundaries for convolution
+-    # The loss excludes the 1-voxel boundary, so we compute on the full volume
+-    # and will slice later.
+-    # Kernel W_lap size is 3x3x3.
+-    # Weights for convolution:
+-    # Center (1,1,1): -6/d^2
+-    # Neighbors (0,1,1), (2,1,1), (1,0,1), (1,2,1), (1,1,0), (1,1,2): 1/d^2
+-    
++    """Discrete Laplacian using the 3x3x3 kernel W_lap."""
+     weight = torch.zeros(1, 1, 3, 3, 3, device=volume.device)
+     weight[0, 0, 1, 1, 1] = -6.0 / (d**2)
+@@ -125,74 +76,57 @@
+     weight[0, 0, 1, 1, 0] = 1.0 / (d**2)
+     weight[0, 0, 1, 1, 2] = 1.0 / (d**2)
+-    
+-    # Reshape volume for convolution: (1, 1, X, Y, Z)
+     vol_4d = volume.unsqueeze(0).unsqueeze(0)
+-    
+-    # Convolve
+-    laplacian = F.conv3d(vol_4d, weight, padding=1).squeeze()
+-    return laplacian
++    return F.conv3d(vol_4d, weight, padding=1).squeeze()
+ 
+ def helmholtz_loss(volume_pred, k, d):
+-    """
+-    Computes the Helmholtz loss for a single volume (real or imag part).
+-    volume_pred: (X, Y, Z) tensor
+-    k: wavenumber (normalized)
+-    d: voxel spacing (normalized)
+-    Returns: scalar loss
+-    """
++    """Helmholtz loss for a single volume (real or imaginary part)."""
+     laplacian = compute_laplacian(volume_pred, d)
+-    # (Laplacian + k^2 * Volume)
+     residual = laplacian + (k**2) * volume_pred
+-    
+-    # Exclude 1-voxel boundary
+-    # Interior voxels are indices 1:-1 for all dimensions
+     interior_residual = residual[1:-1, 1:-1, 1:-1]
+-    
+-    # M = (X-2)(Y-2)(Z-2)
+     M = interior_residual.numel()
+-    
+-    # Loss formula: (1/k^2) * (1/M) * sum(residual^2)
+-    loss = (1.0 / (k**2)) * (1.0 / M) * torch.sum(interior_residual**2)
+-    return loss
++    return (1.0 / (k**2)) * (1.0 / M) * torch.sum(interior_residual**2)
+ 
+-def train_step(mu, Sigma, p_raw, projections_real, projections_imag, 
++def gaussian_kernel_value(x, mu, Sigma, p):
++    """Evaluates G_sound,i(x) = p * exp(-0.5 * (x-mu)^T Sigma^-1 (x-mu))."""
++    diff = x - mu
++    Sigma_inv = torch.inverse(Sigma)
++    left = torch.bmm(diff.unsqueeze(1), Sigma_inv).squeeze(1)
++    quad = torch.bmm(left.unsqueeze(1), diff.unsqueeze(2)).squeeze()
++    return p * torch.exp(-0.5 * quad)
++
++def train_step(mu_real, Sigma_real, p_raw_real, mu_imag, Sigma_imag, p_raw_imag,
++               voxel_centers, projections_real, projections_imag,
+                k, d, lambda_hh, epsilon):
+-    """
+-    Single training step for one frequency bin.
+-    """
+-    # 1. Get active p
+-    p = tanh_activation(p_raw)
+-    
+-    # 2. Compute kernel values at voxel centers (for Helmholtz loss)
+-    # [G] Assume voxel_centers is a precomputed grid of (X*Y*Z, 3) coordinates
+-    # and voxel_values_real/imag are initialized from FBP.
+-    # Here we assume the 3DGS models output volumes via splatting/voxelization.
+-    # For simplicity, we assume `render_volume` is a function that splats 
+-    # Gaussians to a grid.
+-    
+-    volume_real = render_volume_gaussians(mu_real, Sigma_real, p_real, voxel_centers)
+-    volume_imag = render_volume_gaussians(mu_imag, Sigma_imag, p_imag, voxel_centers)
+-    
+-    # 3. Compute Helmholtz Loss
++    """Optimization step for one frequency bin."""
++    # 1. Activation: map raw scaling coefficient to [-1, 1]
++    p_real = torch.tanh(p_raw_real)
++    p_imag = torch.tanh(p_raw_imag)
++
++    # 2. Thresholding: compute central values |G_sound,i(mu_i)|
++    center_vals_real = gaussian_kernel_value(mu_real, mu_real, Sigma_real, p_real)
++    center_vals_imag = gaussian_kernel_value(mu_imag, mu_imag, Sigma_imag, p_imag)
++    mask_real = torch.abs(center_vals_real) >= epsilon
++    mask_imag = torch.abs(center_vals_imag) >= epsilon
++
++    # 3. Voxelization & Projection
++    # [G] Sources do not specify the exact voxelization and 2D projection algorithms.
++    # Standard 3DGS uses alpha-blended rasterization and grid-based voxelization.
++    # We assume standard implementations that respect the threshold masks above.
++    volume_real = voxelize_gaussians(mu_real, Sigma_real, p_real, voxel_centers, mask_real)
++    volume_imag = voxelize_gaussians(mu_imag, Sigma_imag, p_imag, voxel_centers, mask_imag)
++    proj_real = project_gaussians(mu_real, Sigma_real, p_real, projection_params, mask_real)
++    proj_imag = project_gaussians(mu_imag, Sigma_imag, p_imag, projection_params, mask_imag)
++
++    # 4. Loss Calculation
+     hh_loss_real = helmholtz_loss(volume_real, k, d)
+     hh_loss_imag = helmholtz_loss(volume_imag, k, d)
+     hh_loss = hh_loss_real + hh_loss_imag
+-    
+-    # 4. Compute Projection Loss
+-    # [G] Assume `project_gaussians` renders 2D projections from 3D Gaussians
+-    proj_real = project_gaussians(mu_real, Sigma_real, p_real, projection_params)
+-    proj_imag = project_gaussians(mu_imag, Sigma_imag, p_imag, projection_params)
+-    
+-    # Thresholding for projection: exclude kernels with |G| < epsilon
+-    # [G] This is handled inside the projection function by masking kernels
+-    # where their central value is below epsilon.
+-    
++
+     loss_proj_real = F.mse_loss(proj_real, projections_real)
+     loss_proj_imag = F.mse_loss(proj_imag, projections_imag)
+     proj_loss = loss_proj_real + loss_proj_imag
+-    
++
+     # 5. Total Loss
+     total_loss = proj_loss + lambda_hh * hh_loss
+-    
+     return total_loss, hh_loss, proj_loss
+ ```

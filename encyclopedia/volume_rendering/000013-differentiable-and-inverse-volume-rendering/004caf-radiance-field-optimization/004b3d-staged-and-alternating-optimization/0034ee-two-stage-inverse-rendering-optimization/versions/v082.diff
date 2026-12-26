@@ -1,0 +1,104 @@
+--- v081.md
++++ v082.md
+@@ -18,5 +18,5 @@
+ Generate initial geometry using Structure-from-Motion (SfM) and Multi-View Stereo (MVS) [S1]. Set initial environment map channels to $(0.5, 0.5, 0.5)$ [S1].
+ 
+-**Step 2: Stage 1 (Geometry Optimization)**
++**Step 2: Stage 1 (Geometry Optimization)** [S1, S2]
+ Optimize geometry using an approximate differentiable renderer (Soft Rasterizer for meshes [S1] or Gaussian Splatting for Gaussians [S2]).
+ *   **Active Parameters:** $\theta_p$ (mesh) [S1] or $\{\mu, \Sigma, c, \alpha, n\}$ (Gaussians) [S2].
+@@ -33,5 +33,5 @@
+ *   **Parameters:** 30,000 iterations [S2]. Image downsampling factor: 4 [S1].
+ 
+-**Step 3: Stage 2 (Reflectance Optimization)**
++**Step 3: Stage 2 (Reflectance Optimization)** [S1, S2]
+ Optimize material and lighting using a physically-based differentiable renderer (Mitsuba 2 for meshes [S1], OptiX for Gaussians [S2]).
+ *   **Active Parameters:** $\theta_d, \theta_s$ (mesh) [S1] or $\rho, r, L_{env}$ (Gaussians) [S2].
+@@ -47,25 +47,21 @@
+ **Pseudocode:**
+ ```python
+-def two_stage_inverse_rendering(scene_params, target_images, camera_params, masks=None):
++def two_stage_inverse_rendering(geometry, material_params, env_map, target_images, target_sil, masks=None, sigma1=1.0, sigma2=1.0):
+     # Stage 1: Geometry Optimization
+-    geometry = scene_params.geometry
+-    env_map = [0.5, 0.5, 0.5]  # [S1]
+     optimizer_geo = AdamOptimizer([geometry.vertices], lr=0.0001)  # [S1]
+-    
+     for step in range(30000):  # [S2]
+         sil_image = render_silhouette(geometry, camera_params)
+-        
+-        L_sil = 1.0 - sum(target_images * sil_image) / sum(target_images + sil_image)  # [S1]
+-        L_lap = norm(geometry.vertices @ compute_laplacian_matrix(geometry.faces))  # [S1]
+-        L_normal = mean(1.0 - sum(geometry.normals[adj_pairs] * geometry.normals[adj_pairs], dim=1))  # [S1]
+-        L_edge = sum(norm(geometry.vertices[geometry.faces[:, 1]] - geometry.vertices[geometry.faces[:, 0]], dim=1))  # [S1]
+-        
+-        if masks is not None:  # [S2]
++        # L_sil = 1 - (I_sil * I_sil_gt) / (I_sil + I_sil_gt)
++        L_sil = 1.0 - (target_sil * sil_image).sum() / (target_sil + sil_image).sum()
++        L_lap = torch.norm(compute_laplacian_matrix(geometry.faces) @ geometry.vertices, 2)
++        L_normal = (1.0 - (geometry.normals[adj_pairs] * geometry.normals[adj_pairs]).sum(dim=1)).sum()
++        edges = geometry.vertices[geometry.faces[:, 1]] - geometry.vertices[geometry.faces[:, 0]]
++        L_edge = edges.norm(dim=1).sum()
++        if masks is not None:
+             alpha_rendered = render_opacity(geometry, camera_params)
+-            L_mask = mean(abs(alpha_rendered - masks))
++            L_mask = (alpha_rendered - masks).abs().sum()
+             loss = L_sil + L_lap + L_normal + L_edge + 0.1 * L_mask  # [S2]
+         else:
+             loss = L_sil + L_lap + L_normal + L_edge  # [S1]
+-            
+         optimizer_geo.zero_grad()
+         loss.backward()
+@@ -74,20 +70,13 @@
+     # Stage 2: Reflectance Optimization
+     geometry.requires_grad_(False)  # [S1, S2]
+-    material_params = scene_params.material
+     optimizer_mat = AdamOptimizer([material_params, env_map], lr=0.0001)  # [S1]
+-    
+     for step in range(400):  # [S1, S2]
+-        rendered_image = render_pbr(geometry, material_params, env_map, camera_params, 
+-                                    spp=4, bounce_depth=3, downsample=4)  # [S1]
+-        
+-        L_rgb = mean(abs(rendered_image - target_images))  # [S1]
+-        R_material = compute_material_regularization(material_params)  # [S1]
+-        
++        rendered_image = render_pbr(geometry, material_params, env_map, camera_params, spp=4, bounce_depth=3, downsample=4)  # [S1]
++        L_rgb = (rendered_image - target_images).abs().mean()  # [S1]
++        R_material = compute_material_regularization(material_params.specular, material_params.diffuse, sigma1, sigma2)  # [S1]
+         loss = L_rgb + 0.01 * R_material  # [S1]
+-        
+         optimizer_mat.zero_grad()
+         loss.backward()
+         optimizer_mat.step()
+-        
+     return geometry, material_params, env_map
+ 
+@@ -109,10 +98,15 @@
+     return geometry.physically_based_renderer(material_params, env_map, camera_params, spp, bounce_depth, downsample)
+ 
+-def compute_material_regularization(material_params):
+-    # R(θ_r) = Σ_p (θ_s[p] - Σ_q θ_s[q]k_{p,q}/Σ_q k_{p,q})^2 + Σ_p (θ_d[p] - θ_d[q])^2 / (2σ_2^2) [S1]
+-    p, q = material_params.vertex_indices
+-    k_pq = exp(-norm(p - q, dim=1)**2 / (2 * sigma1**2))
+-    return sum((material_params.specular - (k_pq * material_params.specular).sum(dim=1) / k_pq.sum(dim=1))**2) + \
+-           sum((material_params.diffuse - material_params.diffuse_neighbors)**2 / (2 * sigma2**2))
++def compute_material_regularization(specular, diffuse, sigma1, sigma2):
++    # R(θr) = Σp (θs[p] - Σq θs[q]kp,q / Σq kp,q)^2 + Σp (θd[p] - θd[q])^2 / (2σ2^2) [S1]
++    p_coords = specular.vertex_positions
++    q_coords = diffuse.vertex_positions
++    dist_sq = torch.cdist(p_coords, q_coords, p=2)**2
++    k_pq = torch.exp(-dist_sq / (2 * sigma1**2))
++    weighted_spec = (k_pq * specular.values).sum(dim=1) / k_pq.sum(dim=1)
++    term1 = (specular.values - weighted_spec)**2
++    diff_sq = (diffuse.values.unsqueeze(1) - diffuse.values.unsqueeze(0))**2
++    term2 = diff_sq.sum() / (2 * sigma2**2)
++    return (term1 + term2).sum()
+ ```
+ 
+@@ -124,5 +118,5 @@
+ 
+ ## Background
+-Originating from [S1] (IJCAI-23), this method addresses the difficulty of jointly optimizing geometry and reflectance in unstructured scenes. It builds on [Staged and Alternating Optimization](12945-staged-and-alternating-optimization.md) principles by separating the optimization into a fast, approximate geometry pass and a slow, accurate reflectance pass. It differs from [Multi-Stage Albedo Optimization](16049-multi-stage-albedo-optimization.md) by optimizing geometry first, whereas the latter focuses on material stages.
++Originating from [S1] (IJCAI-23), this method addresses the difficulty of jointly optimizing geometry and reflectance in unstructured scenes. It builds on [Staged and Alternating Optimization](12945-staged-and-alternating-optimization.md) principles by separating the optimization into a fast, approximate geometry pass and a slow, accurate reflectance pass [S1].
+ 
+ ## Sources

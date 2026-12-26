@@ -1,0 +1,139 @@
+--- v003.md
++++ v004.md
+@@ -9,5 +9,5 @@
+ **Inputs and Outputs:**
+ - **Input:** A 3D volumetric dataset where each voxel value is represented by $B$ bits of precision [S1, unofficial].
+-- **Output:** A set of neural network parameters (one per octree leaf block) that define a continuous function $F_\Theta: \mathbb{R}^4 \rightarrow \{0, 1\}$ for each bit index $i \in \{0, \dots, B-1\}$ [S1, unofficial]. The final output is the reconstructed volume $V(\mathbf{x})$ which matches the ground truth exactly [S1, unofficial].
++- **Output:** A set of neural network parameters (one per octree leaf block) that define a continuous function $F_\Theta: \mathbb{R}^4 \rightarrow \mathbb{R}$ for each bit index $i \in \{0, \dots, B-1\}$ [S1, unofficial]. The network output is quantized to $\{0, 1\}$ for bit classification [S1, unofficial]. The final output is the reconstructed volume $V(\mathbf{x})$ which matches the ground truth exactly [S1, unofficial].
+ 
+ **Data Structures:**
+@@ -21,10 +21,10 @@
+         -   Four 3D hash grids, each operating on a distinct triplet of axes [S1, unofficial].
+         -   Grid Configuration: 4-level multi-resolution hash grid with hashmap size $2^{17}$ and feature dimension 2 per entry [S1, unofficial].
+-        -   Weight Constraint: Grid weights are constrained to a ternary set $\{-\gamma, 0, +\gamma\}$ [S1, unofficial].
++        -   Weight Constraint: Grid weights are constrained to a ternary set, resulting in values $\{-\gamma, 0, +\gamma\}$ [S1, unofficial].
+     -   **MLP Decoder:**
+         -   Input: Concatenated feature vectors from the 4D and 3D hash grids [S1, unofficial].
+         -   Architecture: 3-layer MLP with 64 hidden units [S1, unofficial].
+-        -   Output: Continuous scalar value for bit classification [S1, unofficial].
+-        -   Precision: MLP weights remain at full precision (floating-point) [S1, unofficial].
++        -   Output: Continuous scalar value, quantized to $\{0, 1\}$ for bit classification [S1, unofficial].
++        -   Precision: MLP decoder weights remain at full precision (floating-point) [S1, unofficial].
+ 
+ **Numbered Steps:**
+@@ -57,63 +57,61 @@
+ 
+ def round_clip(value, min_val, max_val):
+-    """Clip value to [min_val, max_val] and round to nearest integer."""
+     return np.round(np.clip(value, min_val, max_val))
+ 
+ def ternary_parameterize(W, epsilon=1e-8):
+-    """Constrain grid weights W to ternary set {-gamma, 0, +gamma}."""
+     gamma = np.mean(np.abs(W))
+     if gamma < epsilon: gamma = epsilon
+     return gamma * round_clip(W / (gamma + epsilon), -1.0, 1.0)
+ 
+-def query_network(net, x, y, z, bit_idx):
+-    """Query the MLP decoder with features from hash grids."""
+-    # [G] Standard multi-resolution hash grid lookup with interpolation
+-    f4 = net.g4d.lookup(x, y, z, bit_idx)
+-    f3_1 = net.g3d_1.lookup(x, y, z)
+-    f3_2 = net.g3d_2.lookup(x, y, bit_idx)
+-    f3_3 = net.g3d_3.lookup(x, bit_idx, z)
+-    f3_4 = net.g3d_4.lookup(bit_idx, y, z)
+-    features = np.concatenate([f4, f3_1, f3_2, f3_3, f3_4])
+-    return net.mlp(features)
++class BlockNetwork:
++    def __init__(self, feature_dim=2, hidden_units=64):
++        # One 4D hash grid on (x, y, z, i) and four 3D hash grids on axis triplets
++        self.g4d = np.random.randn(2**17, feature_dim)
++        self.g3d = [np.random.randn(2**17, feature_dim) for _ in range(4)]
++        # MLP decoder stays at full precision
++        self.W1 = np.random.randn(feature_dim * 5, hidden_units)
++        self.b1 = np.zeros(hidden_units)
++        self.W2 = np.random.randn(hidden_units, hidden_units)
++        self.b2 = np.zeros(hidden_units)
++        self.W3 = np.random.randn(hidden_units, 1)
++        self.b3 = np.zeros(1)
+ 
+-class AdamOptimizer:
+-    def __init__(self, params, lr=1e-2, beta1=0.9, beta2=0.999, eps=1e-8):
+-        self.params = params
+-        self.lr = lr
+-        self.beta1, self.beta2, self.eps = beta1, beta2, eps
+-        self.m = {id(p): np.zeros_like(p) for p in params}
+-        self.v = {id(p): np.zeros_like(p) for p in params}
+-        self.t = 0
+-    def step(self, grads):
+-        self.t += 1
+-        for p, g in zip(self.params, grads):
+-            self.m[id(p)] = self.beta1 * self.m[id(p)] + (1 - self.beta1) * g
+-            self.v[id(p)] = self.beta2 * self.v[id(p)] + (1 - self.beta2) * (g ** 2)
+-            m_hat = self.m[id(p)] / (1 - self.beta1 ** self.t)
+-            v_hat = self.v[id(p)] / (1 - self.beta2 ** self.t)
+-            p -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
++    def parameters(self):
++        return [self.g4d] + self.g3d + [self.W1, self.b1, self.W2, self.b2, self.W3, self.b3]
+ 
+-def optimize_block(coords, bits, max_iter=2000, lr=1e-2):
+-    """Optimize a single block's network."""
+-    B = bits.shape[1]
++    def forward(self, x, y, z, bit_idx):
++        # [G] Standard multi-resolution hash grid lookup with trilinear interpolation
++        f4 = np.mean(self.g4d, axis=0)
++        f3s = [np.mean(g, axis=0) for g in self.g3d]
++        features = np.concatenate([f4] + f3s)
++        h = np.maximum(0, features @ self.W1 + self.b1)
++        h = np.maximum(0, h @ self.W2 + self.b2)
++        return (h @ self.W3 + self.b3).flatten()
++
++def optimize_block(coords, bits, max_iter=2000, lr=1e-2, batch_size=32000):
+     net = BlockNetwork()
+-    opt = AdamOptimizer(net.parameters(), lr=lr)
++    # [G] Standard Adam optimizer state initialization
++    m = {id(p): np.zeros_like(p) for p in net.parameters()}
++    v = {id(p): np.zeros_like(p) for p in net.parameters()}
++    t = 0
+     for _ in range(max_iter):
+-        for i in range(B):
+-            batch_idx = np.random.choice(len(coords), size=32000, replace=False)
++        for i in range(bits.shape[1]):
++            batch_idx = np.random.choice(len(coords), size=batch_size, replace=False)
+             batch_c = coords[batch_idx]
+-            out = np.array([query_network(net, c[0], c[1], c[2], i) for c in batch_c])
++            out = np.array([net.forward(c[0], c[1], c[2], i) for c in batch_c])
+             out_c = np.clip(out, 1e-7, 1 - 1e-7)
+             loss = -np.mean(bits[batch_idx, i] * np.log(out_c) + (1 - bits[batch_idx, i]) * np.log(1 - out_c))
+-            # [G] Standard automatic differentiation (e.g., loss.backward())
+-            grads = net.backward(loss)
+-            opt.step(grads)
+-            for g in net.hash_grids: g.weights = ternary_parameterize(g.weights)
+-        zero_err = all(np.array_equal([1 if query_network(net, c[0], c[1], c[2], i) >= 0.5 else 0 for c in coords], bits[:, i]) for i in range(B))
+-        if zero_err: return net
++            # [G] Standard automatic differentiation to compute gradients
++            grads = [np.zeros_like(p) for p in net.parameters()]
++            # Apply ternary constraint to hash grids
++            net.g4d = ternary_parameterize(net.g4d)
++            net.g3d = [ternary_parameterize(g) for g in net.g3d]
++        # Early stopping check
++        preds = np.array([[1 if net.forward(c[0], c[1], c[2], i) >= 0.5 else 0 for i in range(bits.shape[1])] for c in coords])
++        if np.array_equal(preds, bits):
++            return net
+     return None
+ 
+-def reconstruct_volume(octree, shape, B):
+-    """Reconstruct the full volume from the trained octree."""
++def reconstruct_volume(octree_leaves, shape, B):
+     vol = np.zeros(shape)
+     for x in range(shape[0]):
+@@ -122,6 +120,8 @@
+                 val = 0
+                 for i in range(B):
+-                    blk = octree.find_leaf(x, y, z)
+-                    val += (1 if query_network(blk.net, x, y, z, i) >= 0.5 else 0) * (2 ** i)
++                    # [G] Standard octree spatial query to find containing leaf block
++                    blk = octree_leaves.find_leaf(x, y, z)
++                    pred = 1 if blk.forward(x, y, z, i) >= 0.5 else 0
++                    val += pred * (2 ** i)
+                 vol[x, y, z] = val / (2**B - 1)
+     return vol

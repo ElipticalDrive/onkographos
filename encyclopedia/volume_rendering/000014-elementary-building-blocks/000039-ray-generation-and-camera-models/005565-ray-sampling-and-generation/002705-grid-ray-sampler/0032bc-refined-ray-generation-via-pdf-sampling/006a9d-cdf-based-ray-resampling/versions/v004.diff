@@ -1,0 +1,136 @@
+--- v003.md
++++ v004.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-CDF-based Ray Resampling redistributes a set of input ray samples into a new, fixed-number set of samples by sampling from the Cumulative Distribution Function (CDF) of the volumetric rendering weights [S1, unofficial]. It differs from standard implementations by sampling the midpoints of the resampled intervals rather than the start or end points, and by explicitly adding a background interval to the CDF to allow samples to be assigned to the background when foreground density is low [S1, unofficial].
++CDF-based Ray Resampling redistributes a set of input ray samples into a new fixed-number set of samples by sampling from the Cumulative Distribution Function (CDF) of the volumetric rendering weights [S1, unofficial]. It differs from standard implementations by sampling the midpoints of the resampled intervals rather than the start or end points, and by explicitly adding a background interval to the CDF to allow samples to be assigned to the background when foreground density is low [S1, unofficial]. It builds on [Refined Ray Generation via PDF Sampling](6837-refined-ray-generation-via-pdf-sampling.md) and operates as a deterministic alternative to [Stochastic Filtering Using Opacity](23450-stochastic-filtering-using-opacity.md) [S1, unofficial].
+ 
+ ## How it works
+@@ -18,8 +18,8 @@
+ 
+ **Outputs:**
+-* `resample_ts`: Tensor of shape `[total_resampled_samples, 1]`. The $t$-coordinates (midpoints) of the resampled samples [S1, unofficial].
+-* `resample_offsets`: Tensor of shape `[total_resampled_samples, 1]`. The offset of each resampled midpoint relative to the start of its assigned input interval [S1, unofficial].
+-* `resample_indices`: Tensor of shape `[total_resampled_samples]` (int64). The index of the input interval (from `weights`) that each resampled sample falls into [S1, unofficial].
+-* `resample_fg_counts`: Tensor of shape `[n_samples_in]` (int32). The number of resampled samples assigned to each input foreground interval [S1, unofficial].
++* `resample_ts`: Tensor of shape `[total_steps, 1]`. The $t$-coordinates (midpoints) of the resampled samples [S1, unofficial].
++* `resample_offsets`: Tensor of shape `[total_steps, 1]`. The offset of each resampled midpoint relative to the start of its assigned input interval [S1, unofficial].
++* `resample_indices`: Tensor of shape `[total_steps]` (int64). The index of the input interval (from `weights`) that each resampled sample falls into [S1, unofficial].
++* `resample_fg_counts`: Tensor of shape `[total_samples]` (int32). The number of resampled samples assigned to each input foreground interval [S1, unofficial].
+ * `resample_bg_counts`: Tensor of shape `[n_rays]` (int32). The number of resampled samples assigned to the background for each ray [S1, unofficial].
+ * `resample_packed_info`: Tensor of shape `[n_rays, 2]`. Column 0 is the start index in the output arrays [S1, unofficial]. Column 1 is the end index (exclusive) in the output arrays [S1, unofficial].
+@@ -29,8 +29,8 @@
+ 
+ ### Algorithm Steps
+-1. **Validation**: Assert that `n_samples` (the number of input samples per ray, assumed uniform or handled via `packed_info`) is greater than 1 [S1, unofficial]. If `n_samples == 1`, the method is undefined [S1, unofficial].
++1. **Validation**: Assert that `n_samples` (the number of input samples per ray) is greater than 1 [S1, unofficial]. If `n_samples == 1`, the method is undefined [S1, unofficial].
+ 2. **Pre-computation**:
+    * Calculate `total_samples`: Sum of `num_steps` for all rays (from `packed_info`) [S1, unofficial].
+-   * Calculate `resample_num_steps`: For each ray, the number of steps to resample [S1, unofficial]. In the reference implementation, this is computed as `num_steps > 0` converted to float/int, multiplied by `steps` [S1, unofficial].
++   * Calculate `resample_num_steps`: For each ray, the number of steps to resample [S1, unofficial]. In the reference implementation, this is computed as `steps` for rays with valid samples [S1, unofficial].
+    * Calculate `resample_cum_steps`: Cumulative sum of `resample_num_steps` across rays [S1, unofficial].
+    * Allocate output tensors:
+@@ -40,5 +40,8 @@
+      * `resample_fg_counts` of size `total_samples` [S1, unofficial].
+      * `resample_bg_counts` of size `n_rays` [S1, unofficial].
+-3. **Per-Ray Processing (Kernel)**: For each ray $i$:
++3. **Construct Output Metadata**:
++   * `resample_packed_info` column 0 is `resample_cum_steps - resample_num_steps` [S1, unofficial].
++   * `resample_packed_info` column 1 is `resample_num_steps` [S1, unofficial].
++4. **Per-Ray Processing (Kernel)**: For each ray $i$:
+    * **Locate Segment**: Get base index $B_i = \text{packed\_info}[i, 0]$ and step count $S_i = \text{packed\_info}[i, 1]$ [S1, unofficial].
+    * **Compute Total Weight**:
+@@ -54,15 +57,16 @@
+      * $cdf\_u = \frac{1.0}{2 \cdot N_{out}}$ [S1, unofficial].
+    * **Resample Loop**: For $k = 0$ to $N_{out} - 1$:
+-     * **Find Interval**: While $cdf\_u > cdf\_next$ and $cdf\_next < 1.0$:
++     * **Find Interval**: While $cdf\_u > cdf\_next$ and $current\_idx < S_i - 1$:
+        * $cdf\_prev = cdf\_next$ [S1, unofficial].
+-       * Advance to next input interval and update $cdf\_next \leftarrow cdf\_prev + \frac{w_{B_i + current\_idx + 1}}{W_{total}}$ [S1, unofficial].
++       * $current\_idx \leftarrow current\_idx + 1$ [S1, unofficial].
++       * $cdf\_next \leftarrow cdf\_prev + \frac{w_{B_i + current\_idx}}{W_{total}}$ [S1, unofficial].
+      * **Assign Sample**:
+-       * If $cdf\_u$ exceeds the foreground CDF boundary (background interval):
++       * If $cdf\_u > cdf\_next$ or $current\_idx \ge S_i$:
+          * Assign to background [S1, unofficial].
+-         * $t_{mid} = t_{end, last} + 10000.0$ (fixed offset 10000.f added to ends[steps-1]) [S1, unofficial].
++         * $t_{mid} = t_{end, last} + 10000.0$ (fixed offset 10000.0 added to ends[steps-1]) [S1, unofficial].
+          * Increment `resample_bg_counts[i]` [S1, unofficial].
+          * Set `resample_indices` to a special background marker [S1, unofficial].
+        * Else:
+-         * Identify the input interval $m$ such that $CDF(m-1) \le cdf\_u \le CDF(m)$ [S1, unofficial].
++         * Identify the input interval $m = B_i + current\_idx$ [S1, unofficial].
+          * Calculate midpoint: $t_{mid} = \frac{t_{start, m} + t_{end, m}}{2}$ [S1, unofficial].
+          * Calculate offset: $offset = t_{mid} - t_{start, m}$ [S1, unofficial].
+@@ -70,6 +74,6 @@
+          * Store $t_{mid}$ in `resample_ts`, $offset$ in `resample_offsets`, and $m$ in `resample_indices` [S1, unofficial].
+      * **Advance CDF**: $cdf\_u += cdf\_step\_size$ [S1, unofficial].
+-4. **Finalize**:
+-   * If the loop ends with $j < num\_bins$, fill remaining points in the last interval (background) with fixed offset 10000.f added to `ends[steps-1]` [S1, unofficial].
++5. **Finalize**:
++   * If the loop ends with remaining bins ($j < num\_bins$), fill remaining points in the last interval (background) with fixed offset 10000.0 added to `ends[steps-1]` [S1, unofficial].
+    * Return the populated tensors [S1, unofficial].
+ 
+@@ -99,4 +103,8 @@
+     resample_packed_info = torch.zeros((n_rays, 2), dtype=torch.int64)
+     
++    # Construct resample_packed_info
++    resample_packed_info[:, 0] = resample_cum_steps - resample_num_steps
++    resample_packed_info[:, 1] = resample_num_steps
++    
+     current_out_idx = 0
+     
+@@ -117,9 +125,9 @@
+             # Degenerate case: no density. Assign all to background.
+             for k in range(steps):
+-                resample_ts[current_out_idx + k] = ray_t_ends[-1] + 10000.0
+-                resample_offsets[current_out_idx + k] = 10000.0
+-                resample_indices[current_out_idx + k] = -1
++                out_idx = current_out_idx + k
++                resample_ts[out_idx] = ray_t_ends[-1] + 10000.0
++                resample_offsets[out_idx] = 10000.0
++                resample_indices[out_idx] = -1
+             resample_bg_counts[i] = steps
+-            resample_packed_info[i] = torch.tensor([current_out_idx, current_out_idx + steps])
+             current_out_idx += steps
+             continue
+@@ -141,4 +149,6 @@
+                 current_interval += 1
+                 cdf_next = cdf_prev + ray_weights[current_interval].item() / w_total
++            
++            out_idx = current_out_idx + k
+             
+             # Assign sample
+@@ -151,17 +161,17 @@
+             else:
+                 # Foreground sample
++                m = base_idx + current_interval
+                 t_mid = (ray_t_starts[current_interval].item() + ray_t_ends[current_interval].item()) / 2.0
+                 offset = t_mid - ray_t_starts[current_interval].item()
+-                idx = base_idx + current_interval
+-                resample_fg_counts[idx] += 1
+-            
+-            resample_ts[current_out_idx + k] = t_mid
+-            resample_offsets[current_out_idx + k] = offset
+-            resample_indices[current_out_idx + k] = idx
++                idx = m
++                resample_fg_counts[m] += 1
++            
++            resample_ts[out_idx] = t_mid
++            resample_offsets[out_idx] = offset
++            resample_indices[out_idx] = idx
+             
+             # Advance CDF sample position
+             cdf_u += cdf_step_size
+             
+-        resample_packed_info[i] = torch.tensor([current_out_idx, current_out_idx + steps])
+         current_out_idx += steps
+         
+@@ -185,5 +195,5 @@
+ * **Strengths**: Deterministic resampling based on weight distribution. Handles background explicitly. Efficient CUDA implementation [S1, unofficial].
+ * **Limitations**: Requires `n_samples > 1`. The fixed background offset is a heuristic [S1, unofficial].
+-* **When to use**: When you need to adapt the number of samples per ray based on the signal density, while maintaining a fixed output size for downstream processing [S1, unofficial].
++* **When to use**: When you need to resample rays to a fixed number of points based on weight distribution, with explicit background handling [S1, unofficial].
+ 
+ ## Background

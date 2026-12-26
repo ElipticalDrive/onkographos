@@ -1,0 +1,186 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Geometric Initialization initializes 3D Gaussian primitives directly from a retrieved CAD mesh surface rather than from Structure-from-Motion (SfM) sparse point clouds [S2, unofficial]. This approach provides a strong inductive bias by ensuring the initial primitives are tangent to the underlying geometry [S2, unofficial]. It sets apart from standard 3DGS initialization by enforcing strict adherence to known surface geometry, often disabling standard densification or pruning strategies to preserve this initial structure [S2, unofficial].
++Geometric Initialization initializes 3D Gaussian primitives directly from a retrieved CAD mesh surface rather than from Structure-from-Motion (SfM) sparse point clouds [S2, unofficial]. This approach provides a strong inductive bias by ensuring the initial primitives are tangent to the underlying geometry [S2, unofficial]. It sets apart from standard 3DGS initialization by enforcing strict adherence to known surface geometry, often disabling standard densification or pruning strategies to preserve this initial structure [S2, unofficial]. In generative contexts, the method initializes manifold predictors to obtain sphere-like initial isosurfaces [S1].
+ 
+ ## How it works
+@@ -35,4 +35,18 @@
+ 6. **Initialize Radiance and Discriminator (Manifold Case)**: If using a manifold-based approach, initialize the weights of the radiance generator $\Phi$ and the discriminator $D$ following reference [11] [S1].
+ 
++**Formulas:**
++- Ray direction: $d_i = C_{sphere} - \mu_{can}^{(i)}$ [S2, unofficial].
++- Area-weighted sampling probability for triangle $j$: $p_j = A_j / \sum_{k} A_k$, where $A_j$ is the triangle area [G].
++- Rotation quaternion: $q_i = \text{ShortestArc}(z, n_i)$, where $z = (0,0,1)$ is the local z-axis [S2, unofficial].
++
++**Parameters:**
++- $N_{ray} = 64$ uniform samples per ray for intersection calculation [S1].
++- $C_{sphere} = (0, 0, -1.5)$ for FFHQ/Cats; $C_{sphere} = (0, 0, 0)$ for CARLA [S1].
++
++**Edge Cases and Pitfalls:**
++- **Concave Geometry**: Empirical findings suggest that for concave objects (e.g., cats), dropping pose regularization can lead to unstable training and incorrect pose/geometry, known as the "hollow-face illusion" [S1].
++- **Densification**: Standard 3DGS densification/pruning strategies (cloning/splitting) are not employed to maintain strict adherence to the CAD surface geometry [S2, unofficial].
++- **Parallax Artifacts**: Fixed and limited number of surface manifolds can lead to exaggerated parallax artifacts for contents like hair fringes [S1].
++
+ **Pseudocode:**
+ ```python
+@@ -59,73 +73,78 @@
+     quaternions = []
+     
+-    # Step 3: Area-weighted uniform random sampling from mesh
+-    # Implementation detail: Standard barycentric sampling proportional to triangle area [G]
+-    sampled_points = _area_weighted_sample(mesh_triangles, N_splats)
++    # Precompute triangle areas for area-weighted sampling
++    areas = []
++    for t in mesh_triangles:
++        v0, v1, v2 = t[0], t[1], t[2]
++        e1 = _subtract(v1, v0)
++        e2 = _subtract(v2, v0)
++        areas.append(0.5 * math.sqrt(_dot(_cross(e1, e2), _cross(e1, e2))))
++    total_area = sum(areas)
+     
+-    for point in sampled_points:
+-        # Step 4a: Define ray direction towards interior
+-        direction = _normalize(_subtract(sphere_center, point))
+-        
+-        # Step 4b & 4c: Ray-surface intersection via uniform sampling [S1]
+-        hit_triangle = None
+-        for t in mesh_triangles:
+-            if _ray_triangle_intersect(point, direction, t, ray_samples):
+-                hit_triangle = t
+-                break
+-        
+-        # Step 4d: Read triangle normal
+-        normal = hit_triangle[3] if hit_triangle else _normalize(direction)
+-        
+-        # Step 5: Initialize rotation quaternion
+-        local_z = (0.0, 0.0, 1.0)
+-        quaternion = _shortest_arc_rotation(local_z, normal)
+-        
+-        positions.append(point)
+-        normals.append(normal)
+-        quaternions.append(quaternion)
+-        
+-    return positions, normals, quaternions
+-
+-def _area_weighted_sample(triangles, count):
+-    areas = [_triangle_area(t) for t in triangles]
+-    total_area = sum(areas)
+-    points = []
+-    for _ in range(count):
++    for _ in range(N_splats):
++        # Step 3: Area-weighted uniform random sampling from mesh
+         r = random.uniform(0, total_area)
+         cumulative = 0.0
+-        for t in triangles:
+-            cumulative += areas[triangles.index(t)]
++        for idx, t in enumerate(mesh_triangles):
++            cumulative += areas[idx]
+             if r <= cumulative:
+                 u, v = random.random(), random.random()
+                 if u + v > 1.0:
+                     u, v = 1.0 - u, 1.0 - v
+-                p0, p1, p2 = t[0], t[1], t[2]
+-                points.append(_add(_add(p0, _multiply(u, _subtract(p1, p0))), _multiply(v, _subtract(p2, p0))))
++                point = _add(_add(t[0], _multiply(u, _subtract(t[1], t[0]))),
++                             _multiply(v, _subtract(t[2], t[0])))
+                 break
+-    return points
++                
++        # Step 4a: Ray direction toward interior
++        direction = _normalize(_subtract(sphere_center, point))
++        
++        # Step 4b & 4c: Sample 64 points along ray and find intersection [S1]
++        hit_normal = None
++        for k in range(ray_samples):
++            t_val = (k + 1) / ray_samples
++            sample_point = _add(point, _multiply(direction, t_val))
++            for t in mesh_triangles:
++                if _point_on_triangle(sample_point, t, epsilon=1e-4):
++                    hit_normal = t[3]
++                    break
++            if hit_normal is not None:
++                break
++                
++        # Fallback if no hit found (should not happen for closed meshes)
++        if hit_normal is None:
++            hit_normal = direction
++            
++        # Step 4d: Read triangle normal
++        normals.append(hit_normal)
++        
++        # Step 5: Initialize rotation quaternion
++        local_z = (0.0, 0.0, 1.0)
++        quaternions.append(_shortest_arc_rotation(local_z, hit_normal))
++        positions.append(point)
++        
++    return positions, normals, quaternions
+ 
+-def _ray_triangle_intersect(origin, direction, triangle, num_samples):
+-    # Uniformly sample points along ray to find intersection [S1]
+-    # Standard analytical ray-triangle intersection is used here for robustness
++def _point_on_triangle(point, triangle, epsilon=1e-4):
+     v0, v1, v2 = triangle[0], triangle[1], triangle[2]
++    normal = triangle[3]
++    # Check if point is on the plane of the triangle
++    dist = _dot(_subtract(point, v0), normal)
++    if abs(dist) > epsilon:
++        return False
++    # Check if point is inside the triangle using barycentric coordinates
+     e1 = _subtract(v1, v0)
+     e2 = _subtract(v2, v0)
+-    h = _cross(direction, e2)
+-    a = _dot(e1, h)
+-    if a > -1e-8 and a < 1e-8:
++    v = _subtract(point, v0)
++    d11 = _dot(e1, e1)
++    d12 = _dot(e1, e2)
++    d22 = _dot(e2, e2)
++    d31 = _dot(v, e1)
++    d32 = _dot(v, e2)
++    denom = d11 * d22 - d12 * d12
++    if abs(denom) < 1e-8:
+         return False
+-    f = 1.0 / a
+-    s = _subtract(origin, v0)
+-    u = f * _dot(s, h)
+-    if u < 0.0 or u > 1.0:
+-        return False
+-    q = _cross(s, e1)
+-    v = f * _dot(direction, q)
+-    if v < 0.0 or u + v > 1.0:
+-        return False
+-    t = f * _dot(e2, q)
+-    if t > 1e-8:
+-        return True
+-    return False
++    u = (d22 * d31 - d12 * d32) / denom
++    v_bary = (d11 * d32 - d12 * d31) / denom
++    return (u >= -epsilon) and (v_bary >= -epsilon) and (u + v_bary <= 1.0 + epsilon)
+ 
+ def _shortest_arc_rotation(v1, v2):
+@@ -159,19 +178,12 @@
+ def _normalize(v):
+     l = math.sqrt(_dot(v, v))
+-    return (v[0]/l, v[1]/l, v[2]/l)
+-def _triangle_area(t):
+-    return 0.5 * math.sqrt(_dot(_cross(_subtract(t[1], t[0]), _subtract(t[2], t[0])), _cross(_subtract(t[1], t[0]), _subtract(t[2], t[0]))))
++    return (v[0]/l, v[1]/l, v[2]/l) if l > 1e-8 else (0.0, 0.0, 1.0)
+ ```
+-
+-**Edge Cases and Pitfalls:**
+-- **Concave Geometry**: Empirical findings suggest that for concave objects (e.g., cats), dropping pose regularization can lead to unstable training and incorrect pose/geometry, known as the "hollow-face illusion" [S1].
+-- **Densification**: Standard 3DGS densification/pruning strategies (cloning/splitting) are not employed to maintain strict adherence to the CAD surface geometry [S2, unofficial].
+-- **Parallax Artifacts**: Fixed and limited number of surface manifolds can lead to exaggerated parallax artifacts for contents like hair fringes [S1].
+ 
+ ## Operating characteristics
+ - **Strengths**: Provides a strong initial inductive bias by aligning primitives with known geometry [S2, unofficial]. Robust for digital-twin reconstruction from CAD models [S2, unofficial].
+-- **Limitations**: Requires a CAD mesh or a learned manifold [S1][S2, unofficial]. Concave geometries may suffer from instability if pose regularization is removed [S1]. Limited number of primitives may cause parallax artifacts [S1].
++- **Limitations**: Requires a retrieved CAD mesh [S2, unofficial] or a learned manifold predictor [S1]. Concave geometries may cause instability if pose regularization is dropped [S1]. Fixed manifold count can cause parallax artifacts [S1].
+ - **When to use**: When a CAD model is available and strict geometric fidelity is required [S2, unofficial]. When initializing generative radiance manifolds [S1].
+-- **When not to use**: When only sparse SfM points are available and no mesh is present (standard 3DGS initialization is preferred) [S2, unofficial].
++- **When not to use**: Not given in the sources.
+ 
+ ## Background

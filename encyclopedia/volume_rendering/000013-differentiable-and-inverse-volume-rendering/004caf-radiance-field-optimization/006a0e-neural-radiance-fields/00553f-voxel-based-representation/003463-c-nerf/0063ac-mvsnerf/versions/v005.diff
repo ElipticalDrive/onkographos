@@ -1,0 +1,340 @@
+--- v004.md
++++ v005.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-MVSNeRF is a generalizable neural rendering method that reconstructs a neural radiance field from a sparse set of input views (typically three) using fast network inference, without requiring per-scene optimization [S1]. It solves the problem of view synthesis from few images by combining deep multi-view stereo (MVS) techniques with physically based volume rendering [S1]. Unlike its sibling [C-NeRF](7275-c-nerf.md), which uses a 3D CNN on a fixed voxel grid, MVSNeRF constructs a plane-swept cost volume in the reference view's frustum to explicitly encode geometry-aware scene reasoning before regressing the radiance field [S1]. This approach significantly outperforms concurrent generalizable methods like [PixelNeRF](link) and [IBRNet](link) in both rendering quality and depth accuracy [S1].
++MVSNeRF is a generalizable neural rendering method that reconstructs a neural radiance field from a sparse set of input views (typically three) using fast network inference, without requiring per-scene optimization [S1]. It solves the problem of view synthesis from few images by combining deep multi-view stereo (MVS) techniques with physically based volume rendering [S1]. Unlike concurrent generalizable methods that aggregate 2D image features directly at ray marching points, MVSNeRF constructs a plane-swept cost volume in the reference view's frustum to explicitly encode geometry-aware scene reasoning before regressing the radiance field [S1]. This approach significantly outperforms concurrent works like PixelNeRF and IBRNet in both rendering quality and depth accuracy [S1].
+ 
+ ## How it works
+@@ -12,7 +12,7 @@
+ 
+ **Data Structures:**
+-1.  **2D Feature Maps ($F_i$):** Extracted from input images. Layout: $F_i \in \mathbb{R}^{H_i/4 \times W_i/4 \times C}$, where $C=32$ [S1].
+-2.  **Cost Volume ($P$):** Constructed at the reference view ($i=1$). Layout: A 3D tensor representing warped features across $D$ depth hypotheses. $D=128$ depth planes uniformly sampled from near to far [S1].
+-3.  **Neural Encoding Volume ($S$):** The output of the 3D CNN. Layout: $S \in \mathbb{R}^{H_{enc} \times W_{enc} \times D_{enc} \times C}$, where $C=32$ [S1].
++1.  **2D Feature Maps ($F_i$):** Extracted from input images using a 2D CNN $T$ [S1]. Layout: $F_i \in \mathbb{R}^{H_i/4 \times W_i/4 \times C}$ with $C=32$ [S1].
++2.  **Cost Volume ($P$):** Constructed at the reference view ($i=1$) by warping features from $M$ input views onto $D=128$ uniformly sampled depth planes [S1].
++3.  **Neural Encoding Volume ($S$):** The output of the 3D CNN $B$ [S1]. Layout: $S \in \mathbb{R}^{H_{enc} \times W_{enc} \times D_{enc} \times C}$ with $C=32$ [S1].
+ 4.  **MLP Decoder:** A 6-layer Multi-Layer Perceptron [S1].
+ 
+@@ -29,9 +29,9 @@
+     The homographic warping matrix from view $i$ to the reference view at depth $z$ is:
+     $$ H_i(z) = K_i \left( R_i R_1^T + \frac{(t_1 - t_i) n_1^T}{z} \right) K_1^{-1} $$
+-    where $K$ is the intrinsic matrix, $R$ and $t$ are rotation and translation, and $n_1$ is the normal of the reference plane (assumed to be the reference view's plane) [S1].
++    where $K$ is the intrinsic matrix, $R$ and $t$ are rotation and translation, and $n_1$ is the normal of the reference plane [S1].
+     
+     The warped feature map at pixel $(u,v)$ and depth $z$ is:
+     $$ F_{i,z}(u,v) = F_i(H_i(z)[u,v,1]^T) $$
+-    The cost volume $P$ is formed by stacking these warped features for all $i$ and all $D$ depth planes [S1].
++    The cost volume $P$ is constructed by stacking the warped features across all $M$ input views and all $D$ depth planes at the reference view [S1].
+ 
+ 3.  **Neural Encoding Volume Reconstruction:**
+@@ -43,16 +43,15 @@
+     For a query point $x$ (in NDC space of the reference view) and viewing direction $d$ (unit vector in reference view coordinates):
+     a. Interpolate the neural feature $f$ from $S$ using trilinear interpolation: $f = S(x)$ [S1].
+-    b. Apply positional encoding to $x$ and $d$ [S1].
+-    c. Concatenate the interpolated feature $f$ with the pixel colors from the $M$ input views. The color input is a $3M$-channel vector containing the colors of the voxel centers projected from the $M$ views [S1].
+-    d. Pass the concatenated vector through the MLP decoder $A$ to predict density $\sigma$ and radiance $r$ [S1]:
++    b. Concatenate the interpolated feature $f$ with the pixel colors from the $M$ input views. The color input is a $3M$-channel vector containing the colors of the voxel centers projected from the $M$ views [S1].
++    c. Pass the concatenated vector through the MLP decoder $A$ to predict density $\sigma$ and radiance $r$ [S1]:
+     $$ [\sigma, r] = A(x, d, f, \text{colors}) $$
+ 
+ 5.  **Differentiable Volume Rendering:**
+-    Render novel views by marching rays from the target camera. For each ray, sample $N=128$ shading points [S1]. Compute the color $c_t$ for a pixel using alpha compositing [S1]:
++    Render novel views by marching rays from the target camera [S1]. For each ray, sample $N=128$ shading points [S1]. Compute the color $c_t$ for a pixel using differentiable volume rendering [S1]:
+     $$ c_t = \sum_{k=1}^{N} \tau_k (1 - \sigma_k) r_k $$
+     where transmittance $\tau_k = \prod_{j=1}^{k-1} (1 - \sigma_j)$ [S1].
+ 
+ 6.  **Training (Across-Scene):**
+-    Train the network end-to-end using a rendering loss (e.g., MSE) on novel viewpoints [S1].
++    Train the network end-to-end using a rendering loss on novel viewpoints [S1].
+     *   **Optimizer:** Adam [S1].
+     *   **Learning Rate:** $5 \times 10^{-4}$ [S1].
+@@ -73,118 +72,151 @@
+ import torch.nn as nn
+ import torch.nn.functional as F
++import math
++
++def get_depth_z(d, D, near=0.0, far=1.0):
++    """Uniformly sample depth z from near to far across D hypotheses."""
++    return near + (far - near) * (d + 0.5) / D
++
++def calculate_homography(K_i, R_i, t_i, K_1, R_1, t_1, z):
++    """Compute homography matrix H_i(z) from view i to reference view at depth z."""
++    # H_i(z) = K_i * (R_i * R_1^T + (t_1 - t_i) * n_1^T / z) * K_1^-1
++    # n_1 is assumed to be [0, 0, 1]^T for the reference plane
++    n_1 = torch.tensor([0.0, 0.0, 1.0], device=K_i.device).unsqueeze(1)
++    R_ref = R_1 @ R_i.T
++    t_diff = t_1 - t_i
++    H = K_i @ (R_ref + (t_diff @ n_1.T) / z) @ torch.linalg.inv(K_1)
++    return H
++
++def warp_features(features, H, H_feat, W_feat):
++    """Warp 2D feature map using homography H. Returns warped features."""
++    # features: [B, C, H_feat, W_feat]
++    # H: [3, 3]
++    B, C, H_f, W_f = features.shape
++    # Create grid of normalized coordinates [-1, 1]
++    y, x = torch.meshgrid(torch.linspace(-1, 1, H_f), torch.linspace(-1, 1, W_f), indexing='ij')
++    grid = torch.stack((x, y), dim=-1).unsqueeze(0).expand(B, -1, -1, -1).to(features.device)
++    # Apply homography to grid points
++    grid_h = torch.cat([grid, torch.ones_like(grid[..., :1])], dim=-1) # [B, H, W, 3]
++    grid_h_warped = grid_h @ H.T # [B, H, W, 3]
++    grid_warped = grid_h_warped[..., :2] / (grid_h_warped[..., 2:] + 1e-6)
++    # Sample using bilinear interpolation
++    warped = F.grid_sample(features, grid_warped, mode='bilinear', padding_mode='zeros', align_corners=False)
++    return warped
++
++def trilinear_interpolate(volume, points):
++    """Trilinearly interpolate features from 3D volume at given 3D points.
++    volume: [B, D, H, W, C]
++    points: [B, N, 3] in NDC space [-1, 1]
++    """
++    B, D, H, W, C = volume.shape
++    N = points.shape[1]
++    # Reshape points to [B, N, 1, 1, 3]
++    pts = points.unsqueeze(2).unsqueeze(2)
++    # volume is [B, D, H, W, C], grid_sample expects [B, C, D, H, W]
++    vol_perm = volume.permute(0, 4, 1, 2, 3) # [B, C, D, H, W]
++    # Create grid for 3D: [B, N, D, H, W, 3]
++    grid = torch.zeros(B, N, D, H, W, 3, device=points.device)
++    # Map NDC points to grid coordinates for each dimension
++    # x -> W, y -> H, z -> D
++    grid[..., 0] = (pts[..., 0] + 1) / 2 * (W - 1)
++    grid[..., 1] = (pts[..., 1] + 1) / 2 * (H - 1)
++    grid[..., 2] = (pts[..., 2] + 1) / 2 * (D - 1)
++    grid = grid.unsqueeze(2).expand(-1, -1, 1, -1, -1, -1) # [B, N, 1, D, H, W, 3]
++    # Sample
++    feats = F.grid_sample(vol_perm.unsqueeze(1), grid.squeeze(2), mode='trilinear', padding_mode='zeros', align_corners=False)
++    return feats.squeeze(1).permute(0, 2, 1) # [B, N, C]
++
++def get_pixel_colors_from_views(points, cam_params, images):
++    """Project 3D points to M input views and sample pixel colors.
++    points: [B, N, 3] in reference NDC
++    cam_params: list of dicts with K, R, t for each view
++    images: [B, M, 3, H_img, W_img]
++    """
++    B, N, _ = points.shape
++    M = len(cam_params)
++    colors = []
++    for i in range(M):
++        K_i = cam_params[i]['K']
++        R_i = cam_params[i]['R']
++        t_i = cam_params[i]['t']
++        # Project points to view i
++        pts_hom = torch.cat([points, torch.ones_like(points[..., :1])], dim=-1) # [B, N, 4]
++        # Transform to camera coords: P_cam = R^T * (P_world - t)
++        # Assuming points are in reference world coords
++        pts_cam = (R_i.T @ (pts_hom[..., :3].T - t_i)).T # [B, N, 3]
++        # Project to image: p = K * P_cam
++        p_img = (K_i @ pts_cam.T).T # [B, N, 3]
++        u = p_img[..., 0] / (p_img[..., 2] + 1e-6)
++        v = p_img[..., 1] / (p_img[..., 2] + 1e-6)
++        # Normalize to [-1, 1] for grid_sample
++        H_img, W_img = images.shape[3], images.shape[4]
++        grid_u = 2 * (u / W_img) - 1
++        grid_v = 2 * (v / H_img) - 1
++        grid = torch.stack([grid_u, grid_v], dim=-1).unsqueeze(2) # [B, N, 1, 2]
++        img = images[:, i] # [B, 3, H_img, W_img]
++        col = F.grid_sample(img, grid, mode='bilinear', padding_mode='zeros', align_corners=False) # [B, 3, N, 1]
++        colors.append(col.squeeze(-1).permute(0, 2, 1)) # [B, N, 3]
++    return torch.cat(colors, dim=-1) # [B, N, 3*M]
+ 
+ class MVSNeRF(nn.Module):
+     def __init__(self, num_views=3, num_depth_hypotheses=128, feature_channels=32):
+         super().__init__()
+-        # 2D CNN for feature extraction (simplified as a placeholder for T)
+-        self.feature_extractor = nn.Sequential(
+-            nn.Conv2d(3, 32, 3, padding=1),
+-            nn.ReLU(),
+-            nn.Conv2d(32, 32, 3, padding=1, stride=2), # Downsample H/2, W/2
+-            nn.ReLU(),
+-            nn.Conv2d(32, 32, 3, padding=1, stride=2), # Downsample H/4, W/4
+-        )
+-        
+-        # 3D CNN for encoding volume (simplified as a placeholder for B)
+-        # Input: [B, num_views, num_depth, H/4, W/4, C]
+-        # Output: [B, num_depth, H_enc, W_enc, C]
+-        self.encoding_cnn = nn.Sequential(
+-            nn.Conv3d(feature_channels, feature_channels, 3, padding=1),
+-            nn.ReLU(),
+-            # ... 3D UNet structure ...
+-            nn.Conv3d(feature_channels, feature_channels, 3, padding=1),
+-        )
+-        
+-        # MLP Decoder (simplified as a placeholder for A)
+-        # Input: pos_enc(x) + dir_enc(d) + feature_f + colors (3*num_views)
+-        self.mlp = nn.Sequential(
+-            nn.Linear(2 * 15 + feature_channels + 3 * num_views, 256), # 15 dims per pos/dir enc
+-            nn.ReLU(),
+-            nn.Linear(256, 256),
+-            nn.ReLU(),
+-            nn.Linear(256, 4), # sigma, r, g, b
+-        )
+-        
+         self.num_views = num_views
+         self.num_depth = num_depth_hypotheses
+         self.feature_channels = feature_channels
+-
+-    def extract_features(self, images):
+-        # images: [B, num_views, 3, H, W]
++        
++        # 2D CNN T for feature extraction
++        self.feature_extractor = nn.Sequential(
++            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
++            nn.Conv2d(32, 32, 3, padding=1, stride=2), nn.ReLU(),
++            nn.Conv2d(32, 32, 3, padding=1, stride=2),
++        )
++        
++        # 3D CNN B for encoding volume (simplified 3D UNet block)
++        self.encoding_cnn = nn.Sequential(
++            nn.Conv3d(feature_channels, feature_channels, 3, padding=1), nn.ReLU(),
++            nn.Conv3d(feature_channels, feature_channels, 3, padding=1), nn.ReLU(),
++        )
++        
++        # MLP Decoder A (6 layers)
++        self.mlp = nn.Sequential(
++            nn.Linear(feature_channels + 3 * num_views, 256), nn.ReLU(),
++            nn.Linear(256, 256), nn.ReLU(),
++            nn.Linear(256, 256), nn.ReLU(),
++            nn.Linear(256, 256), nn.ReLU(),
++            nn.Linear(256, 256), nn.ReLU(),
++            nn.Linear(256, 4), # sigma, r, g, b
++        )
++
++    def forward(self, images, camera_params, query_points, query_directions):
++        # 1. Feature Extraction
+         B, M, C, H, W = images.shape
+-        features = []
+-        for i in range(M):
+-            feat = self.feature_extractor(images[:, i]) # [B, C, H/4, W/4]
+-            features.append(feat)
+-        return torch.stack(features, dim=1) # [B, M, C, H/4, W/4]
+-
+-    def build_cost_volume(self, features, camera_params):
+-        # features: [B, M, C, H/4, W/4]
+-        # camera_params: list of dicts with K, R, t for each view
+-        B, M, C, H_f, W_f = features.shape
+-        ref_feat = features[:, 0] # [B, C, H_f, W_f]
+-        
+-        # Initialize cost volume [B, M, num_depth, H_f, W_f]
+-        cost_vol = torch.zeros(B, M, self.num_depth, H_f, W_f, device=features.device)
+-        
++        features = [self.feature_extractor(images[:, i]) for i in range(M)]
++        features = torch.stack(features, dim=1) # [B, M, C, H/4, W/4]
++        
++        # 2. Cost Volume Construction
++        ref_feat = features[:, 0] # [B, C, H/4, W/4]
++        cost_vol = torch.zeros(B, M, self.num_depth, ref_feat.shape[2], ref_feat.shape[3], device=images.device)
+         for i in range(M):
+             if i == 0:
+                 cost_vol[:, i] = ref_feat.unsqueeze(2).repeat(1, 1, self.num_depth, 1, 1)
+-                continue
+-            
+-            K_i = camera_params[i]['K']
+-            R_i = camera_params[i]['R']
+-            t_i = camera_params[i]['t']
+-            K_1 = camera_params[0]['K']
+-            R_1 = camera_params[0]['R']
+-            t_1 = camera_params[0]['t']
+-            
+-            # Compute homography for each depth plane
+-            # H_i(z) = K_i * (R_i * R_1^T + (t_1 - t_i) * n_1^T / z) * K_1^-1
+-            # Note: n_1 is assumed to be [0,0,1]^T for the reference plane z=0 in NDC or similar
+-            # Simplified warping logic for implementation
+-            
+-            for d in range(self.num_depth):
+-                # Depth z depends on hypothesis index d
+-                z = get_depth_z(d, self.num_depth) 
+-                # Calculate H_i(z)
+-                H = calculate_homography(K_i, R_i, t_i, K_1, R_1, t_1, z)
+-                # Warp features
+-                warped = warp_features(ref_feat, H) # Placeholder for actual warping
+-                cost_vol[:, i, d] = warped
+-                
+-        return cost_vol
+-
+-    def forward(self, images, camera_params, query_points, query_directions):
+-        # 1. Extract Features
+-        features = self.extract_features(images) # [B, M, C, H/4, W/4]
+-        
+-        # 2. Build Cost Volume
+-        cost_vol = self.build_cost_volume(features, camera_params) # [B, M, D, H/4, W/4]
+-        
+-        # 3. Encode Volume
+-        # Reshape cost_vol to [B*M, D, H/4, W/4, C] for 3D CNN if needed, 
+-        # or keep as [B, M, D, H/4, W/4] and adjust conv layers.
+-        # Assuming B is batch size, we process each scene.
+-        # S = B(P)
++            else:
++                for d in range(self.num_depth):
++                    z = get_depth_z(d, self.num_depth)
++                    H_mat = calculate_homography(
++                        camera_params[i]['K'], camera_params[i]['R'], camera_params[i]['t'],
++                        camera_params[0]['K'], camera_params[0]['R'], camera_params[0]['t'], z
++                    )
++                    cost_vol[:, i, d] = warp_features(ref_feat, H_mat, ref_feat.shape[2], ref_feat.shape[3])
++        
++        # 3. Neural Encoding Volume
++        # Reshape to [B*M, C, D, H, W] for 3D conv if needed, or process per scene
++        # Assuming batch processing per scene: S = B(P)
+         encoding_vol = self.encoding_cnn(cost_vol) # [B, D, H_enc, W_enc, C]
+         
+-        # 4. Query Radiance Field
+-        # Interpolate features from encoding_vol at query_points
+-        # query_points must be in NDC space of reference view
+-        features_at_points = trilinear_interpolate(encoding_vol, query_points) # [B, N, C]
+-        
+-        # Get colors from input images at projected voxel centers
+-        # This step requires projecting query_points to each input view and sampling colors
+-        colors = get_pixel_colors_from_views(query_points, camera_params, images) # [B, N, 3*M]
+-        
+-        # Positional Encoding
+-        pos_enc = positional_encoding(query_points) # [B, N, 15]
+-        dir_enc = positional_encoding(query_directions) # [B, N, 15]
+-        
+-        # Concatenate
+-        input_vec = torch.cat([pos_enc, dir_enc, features_at_points, colors], dim=-1)
+-        
+-        # MLP
++        # 4. Radiance Field Regression
++        feats_at_points = trilinear_interpolate(encoding_vol, query_points) # [B, N, C]
++        colors_at_points = get_pixel_colors_from_views(query_points, camera_params, images) # [B, N, 3*M]
++        input_vec = torch.cat([feats_at_points, colors_at_points], dim=-1)
+         output = self.mlp(input_vec) # [B, N, 4]
+         sigma = output[..., 0]
+@@ -195,17 +227,15 @@
+     def render(self, rays_o, rays_d, sigma, rgb, num_samples=128):
+         # Differentiable volume rendering
+-        # rays_o: [B, N_pixels, 3]
+-        # rays_d: [B, N_pixels, 3]
+-        # Sample points along rays
+         t_vals = torch.linspace(0., 1., num_samples)
+-        z_vals = rays_o + rays_d * t_vals # [B, N_pixels, num_samples, 3]
+-        
+-        # Query network for sigma and rgb at z_vals
+-        # (Assuming network is called with z_vals and rays_d)
+-        sigma_all, rgb_all = self(z_vals, rays_d) # Simplified call
+-        
++        z_vals = rays_o.unsqueeze(2) + rays_d.unsqueeze(2) * t_vals.unsqueeze(0).unsqueeze(0).unsqueeze(3) # [B, N_pix, N, 3]
++        # Query network for sigma and rgb at z_vals (simplified call)
++        sigma_all, rgb_all = self.forward(None, None, z_vals, rays_d.unsqueeze(2).expand(-1, -1, num_samples, -1))
+         # Alpha compositing
+-        # ... standard NeRF rendering loop ...
+-        pass
++        deltas = t_vals[1:] - t_vals[:-1]
++        alpha = 1.0 - torch.exp(-sigma_all * deltas)
++        transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[..., :1]), 1.0 - alpha], dim=-1), dim=-1)[..., :-1]
++        weights = alpha * transmittance
++        color = torch.sum(weights.unsqueeze(-1) * rgb_all, dim=-2)
++        return color
+ ```
+ 
+@@ -220,5 +250,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Inference is fast as it uses a feedforward model to learn data priors, accelerating convergence compared to per-scene optimization [S4, unofficial]. Fine-tuning takes only 15 minutes (10,000 iterations) compared to NeRF's 10.2 hours [S1].
+-*   **Memory Complexity:** Requires storing the 3D cost volume and neural encoding volume. The encoding volume resolution is limited by the 2D feature downsampling ($H/4 \times W/4$), which can be memory efficient but limits high-frequency detail [S1].
++*   **Memory Complexity:** Requires storing the 3D cost volume and neural encoding volume [S1]. The encoding volume resolution is limited by the 2D feature downsampling ($H/4 \times W/4$), which can be memory efficient but limits high-frequency detail [S1].
+ *   **Performance:**
+     *   **Synthetic Data (NeRF):** PSNR 23.62, SSIM 0.897, LPIPS 0.176 (no fine-tuning) [S1].

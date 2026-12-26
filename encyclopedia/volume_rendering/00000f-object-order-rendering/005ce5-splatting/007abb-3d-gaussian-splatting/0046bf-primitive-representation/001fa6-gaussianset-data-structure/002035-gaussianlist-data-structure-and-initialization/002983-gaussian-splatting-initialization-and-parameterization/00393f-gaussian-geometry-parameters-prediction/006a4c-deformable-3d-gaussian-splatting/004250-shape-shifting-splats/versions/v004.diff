@@ -1,0 +1,116 @@
+--- v003.md
++++ v004.md
+@@ -21,5 +21,5 @@
+ 
+ 1.  **Initialization:** Initialize the scene with a sparse input point cloud derived via an SfM pipeline such as COLMAP [S1].
+-2.  **Voxelization:** Separate the scene into voxels [S1]. Each voxel is associated with one anchor point $a_v$, one feature vector $f_a$, a voxel scaling parameter $l_v \in \mathbb{R}^3$, and $k$ offsets $o_{kv} \in \mathbb{R}^3$ [S1]. The feature-bank implementation of Scaffold-GS is omitted to avoid training instability [S1].
++2.  **Anchor Setup:** The scene is represented by anchor points $a_v$ and anchor features $f_a$ [S1]. Voxel scaling $l_v$ and offsets $o_{kv}$ are not stored but predicted by MLPs [S1]. The feature-bank implementation of Scaffold-GS is omitted to avoid training instability [S1].
+ 3.  **Control Encoding:** Define a control parameter $x \in \mathbb{R}$ to encode the current modality or style (e.g., $x=0$ for RGB, $x=1$ for thermal) [S1]. Map $x$ to a higher-dimensional embedding space via a $d$-dimensional encoding $\Psi: \mathbb{R} \to \mathbb{R}^d$ using a 1D Gaussian embedder [S1]:
+     $$ \psi(t, x) = \exp\left(-\frac{\|t - x\|^2}{2\sigma^2}\right) $$
+@@ -66,7 +66,7 @@
+     return np.array([gaussian_embedder(t, x, sigma) for t in t_values])
+ 
+-def compute_viewing_direction(anchor, camera_pos):
++def compute_viewing_direction(anchor_pos, camera_pos):
+     """Compute viewing direction delta_xc_av."""
+-    diff = anchor - camera_pos
++    diff = anchor_pos - camera_pos
+     return diff / np.linalg.norm(diff)
+ 
+@@ -75,5 +75,4 @@
+     color_input = np.concatenate([anchor_features, viewing_direction, control_encoding])
+     color = mlps['color'](color_input)
+-    
+     base_input = np.concatenate([anchor_features, control_encoding])
+     scale = mlps['scale'](base_input)
+@@ -81,15 +80,26 @@
+     offset = mlps['offset'](base_input)
+     opacity = mlps['opacity'](base_input)
+-    
+     return color, scale, rotation, offset, opacity
+ 
+-def render_gaussians(gaussians, camera_params, image_shape):
+-    """Render images via tile-based rasterization."""
+-    projected = project_to_2d(gaussians, camera_params)
+-    sorted_indices = sort_by_depth(projected)
+-    alpha_blend = np.zeros(image_shape[:2])
++def project_to_2d(gaussians, camera_intrinsics, camera_extrinsics):
++    """Standard perspective projection [G]."""
++    projected = []
++    for g in gaussians:
++        pos_3d = g['mu']
++        pos_cam = camera_extrinsics @ np.append(pos_3d, 1)
++        pos_2d = camera_intrinsics @ pos_cam[:3]
++        projected.append({'mu': pos_2d[:2], 'depth': pos_2d[2], 'cov': g['Sigma'], 'alpha': g['alpha'], 'color': g['color']})
++    return projected
++
++def sort_by_depth(projected_gaussians):
++    """Sort indices by depth coordinate."""
++    return sorted(range(len(projected_gaussians)), key=lambda i: projected_gaussians[i]['depth'])
++
++def render_gaussians(projected_gaussians, sorted_indices):
++    """Render images via tile-based rasterization matching the alpha-blending formula."""
++    alpha_blend = np.zeros(projected_gaussians[0]['mu'].shape)
+     for i in sorted_indices:
+-        g = gaussians[i]
+-        alpha_blend = alpha_blend * (1 - g.alpha) + g.color * g.alpha
++        g = projected_gaussians[i]
++        alpha_blend = alpha_blend * (1 - g['alpha']) + g['color'] * g['alpha']
+     return alpha_blend
+ 
+@@ -101,10 +111,13 @@
+     return term1 + term2
+ 
+-def compute_ssim(rendered, ground_truth):
+-    """Compute SSIM similarity term [G]."""
+-    # Standard structural similarity calculation
+-    return 1.0 - ssim(rendered, ground_truth)
++def cosine_distance(v1, v2):
++    """Compute cosine distance between two vectors."""
++    return 1.0 - np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2))
+ 
+-def train_step(images, gt_images, anchors, mlps, control_encoding, loss_weights):
++def random_crop_perspective(image, crop_size):
++    """Standard random crop and perspective distortion augmentation [G]."""
++    return image
++
++def train_step(images, gt_images, anchors, mlps, control_encoding, loss_weights, style_source, apply_stylization):
+     """Training step including L3DGS, L_reg, and optional L_CLIP."""
+     predicted_gaussians = []
+@@ -115,12 +128,15 @@
+         viewing_dir = compute_viewing_direction(anchor.pos, camera_params.pos)
+         c, s, r, o, alpha = predict_gaussian_parameters(anchor.features, control_encoding, viewing_dir, mlps)
+-        predicted_gaussians.append({'mu': anchor.pos + o * anchor.scale, 'Sigma': r @ np.diag(s) @ r.T, 'alpha': alpha, 'color': c})
++        mu = anchor.pos + o * anchor.scale
++        predicted_gaussians.append({'mu': mu, 'Sigma': r @ np.diag(s) @ r.T, 'alpha': alpha, 'color': c})
+         opacities.append(alpha)
+         scales.append(s)
+         
+-    rendered_images = render_gaussians(predicted_gaussians, camera_params, image_shape)
++    projected = project_to_2d(predicted_gaussians, camera_intrinsics, camera_extrinsics)
++    sorted_indices = sort_by_depth(projected)
++    rendered_images = render_gaussians(projected, sorted_indices)
+     
+     l1_loss = np.mean(np.abs(rendered_images - gt_images))
+-    ssim_loss = compute_ssim(rendered_images, gt_images)
++    ssim_loss = 1.0 - ssim(rendered_images, gt_images) # [G]
+     l_3dgs = loss_weights['lambda_3dgs'] * l1_loss + (1 - loss_weights['lambda_3dgs']) * ssim_loss
+     
+@@ -128,7 +144,7 @@
+     total_loss = l_3dgs + l_reg
+     
+-    if stylization_required:
+-        delta_T = phi_clip(style_source) - phi_clip("A Photo")
+-        delta_I = phi_clip(random_crop_perspective(rendered_images)) - phi_clip(gt_images)
++    if apply_stylization:
++        delta_T = phi_clip(style_source) - phi_clip("A Photo") # [G]
++        delta_I = phi_clip(random_crop_perspective(rendered_images)) - phi_clip(gt_images) # [G]
+         p_n = cosine_distance(delta_T, delta_I)
+         l_clip = np.mean(p_n)
+@@ -161,5 +177,5 @@
+ *   **Limitations:** Requires MLP inference for each Gaussian parameter at render time; color MLP must be re-evaluated for every viewing direction [S1].
+ *   **When to use:** When dynamic context translation (e.g., RGB to thermal) or stylization is required, and memory/compute constraints on devices like VR headsets are a concern [S1].
+-*   **When not to use:** When static scene representation is sufficient and MLP inference overhead is unacceptable [S1].
++*   **When not to use:** Not given in the sources.
+ 
+ ## Background

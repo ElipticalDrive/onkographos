@@ -1,0 +1,272 @@
+--- v035.md
++++ v036.md
+@@ -7,153 +7,180 @@
+ 
+ ## How it works
+-Training configuration establishes the environment and parameters for the optimization loop. It involves initializing the model, setting up the optimizer and scheduler, defining batch sampling strategies, and configuring loss weights and regularization terms.
++The method configures the training environment, including random seed fixing, data loading, log directory creation, and checkpoint reloading logic [S6]. It solves the problem of reproducibly managing the state required to train neural radiance fields or implicit surface representations by standardizing how models, optimizers, and datasets are loaded and how gradients are applied [S5][S6]. It differs from [Learning Rate Scheduling](2701-learning-rate-scheduling.md) and [Mixed Precision Training](2766-mixed-precision-training.md) by focusing on the structural orchestration of the training state rather than numerical precision or adaptive step sizing [G].
+ 
+ ### Inputs and Outputs
+-*   **Inputs:** Training dataset (images, poses, intrinsics), model architecture definition, hyperparameter configuration file (learning rates, batch sizes, iterations, loss weights).
+-*   **Outputs:** Trained model parameters (weights, biases, grid values, latent codes) and optimizer states.
+-
+-### Data Structures and Layouts
+-The configuration is typically stored as a structured object or dictionary containing:
+-*   `optimizer`: Type (e.g., Adam, RMSProp) and parameters (learning rate, betas, eps, weight decay).
+-*   `scheduler`: Type (e.g., LambdaLR, StepLR) and decay rules.
+-*   `batch`: Number of rays or pixels per iteration.
+-*   `iterations`: Total number of training steps.
+-*   `loss_weights`: Dictionary mapping loss terms (e.g., photometric, Eikonal, sparsity) to scalar weights.
+-*   `sampling`: Parameters for ray sampling (e.g., number of points per ray, stratified sampling flags).
+-*   `regularization`: Flags and parameters for techniques like weight decay, noise injection, or frequency masking.
++- **Inputs**: Training images (resolution $H \times W$), camera poses (extrinsics/intrinsics), scene bounds (e.g., $[-bound, bound]^3$), and architectural hyperparameters (e.g., MLP layers, grid resolutions).
++- **Outputs**: Trained model parameters (weights, biases, grid values), optimizer states, and optionally checkpoints for resume training [S1].
++
++### Data Structures
++- **Optimizer State**: Maintains first and second moment estimates for each parameter group. For Adam, this includes `exp_avg` and `exp_avg_sq` tensors matching the shape of the model parameters [S9].
++- **Training Batch**: A collection of rays or pixels sampled from training images. For example, a batch may consist of $2^{16}$ pixels sampled from all training images [S9], or 8,192 rays [S4].
++- **Grid/Field Structures**: Voxel grids or hash tables storing density and color features. Resolutions may be upsampled dynamically (e.g., from 128 to 300 cubed) [S20, unofficial].
+ 
+ ### Numbered Steps
+-1.  **Initialization:** Initialize model parameters. For MLPs, follow standard initialization (e.g., [S18]). For grid-based methods (e.g., TensoRF, Instant-NGP), initialize voxel grids or hash tables [S20, unofficial].
+-2.  **Optimizer Setup:** Create the optimizer instance with specified learning rates for different parameter groups (e.g., separate LR for grids vs. MLPs) [S4][S12].
+-3.  **Scheduler Setup:** Configure the learning rate scheduler (e.g., exponential decay, cosine annealing) [S9][S16].
+-4.  **Batch Sampling:** For each iteration, sample a batch of rays from training images. Strategies vary: random pixel sampling [S9], row-based sampling [S10], or specific splits (surface/near/uniform) [S1].
+-5.  **Forward Pass:** Render the batch using the current model state via ray marching [S20, unofficial].
+-6.  **Loss Computation:** Calculate the total loss using configured weights [S8].
+-7.  **Backward Pass:** Compute gradients. Apply any custom gradient modifications (e.g., gradient replacement for screen-space gradients) [S8].
+-8.  **Update:** Step the optimizer. Update the learning rate if the scheduler requires it.
+-9.  **Periodic Actions:** Perform periodic tasks such as densification, pruning, upsampling, or checkpointing based on iteration counts [S8][S19][S20, unofficial].
++1. **Initialization**:
++   - Set random seed for reproducibility [S20, unofficial].
++   - Initialize model parameters. For SDF networks, initialize with MetaAvatar [78] and set learning rate to $10^{-6}$ [S3]. For other models, use standard initialization (e.g., Sitzmann et al. [32]) [S18].
++   - Initialize optimizer (e.g., Adam with $\beta_1=0.9, \beta_2=0.99, \epsilon=10^{-15}$) [S9].
++   - Initialize learning rate scheduler (e.g., LambdaLR) [S20, unofficial].
++2. **Data Sampling**:
++   - Sample rays or pixels for the current batch. Strategies include:
++     - Random pixel sampling from training images [S9].
++     - Hierarchical sampling: coarse stage with 64 points, fine stage with 128 points [S6].
++     - Point distribution: 2:2:1 split of surface, near, and uniform samples [S1].
++     - View sampling: Randomly choose 64 rows from each image and 2 pixels from each row [S10].
++3. **Forward Pass**:
++   - Query the neural field (MLP, voxel grid, or hash table) with sampled points to obtain density ($\sigma$) and color ($c$).
++   - Perform ray marching and integration to render images [S1].
++4. **Loss Computation**:
++   - Compute photometric loss (e.g., L2 loss) between rendered and ground-truth images [S8].
++   - Add auxiliary losses (e.g., SSIM, Eikonal, normal consistency) with specified weights [S16].
++   - Example: $L = L_{L2} + 0.2 \times L_{SSIM}$ [S8].
++5. **Backward Pass and Update**:
++   - Compute gradients via backpropagation.
++   - Update parameters using the optimizer [S1].
++   - Apply learning rate decay as per schedule [S20, unofficial].
++6. **Periodic Updates**:
++   - Update grid resolutions (upsample) at specified iterations (e.g., every 40k iterations) [S19].
++   - Perform densification and pruning (e.g., every 300 iterations) [S8].
++   - Save checkpoints at specified intervals [S20, unofficial].
+ 
+ ### Formulas
+-*   **Loss Function:** The total loss is a weighted sum of components. For example, [S8] uses $L = L_{L2} + 0.2 \cdot L_{SSIM}$. [S16] uses $L = \lambda_{pm} L_{pm} + \lambda_{mask} L_{mask} + \lambda_{eik} L_{eik} + \lambda_{norm} L_{norm} + \lambda_{sp} L_{sp} + \lambda_{opaque} L_{opaque}$.
+-*   **Learning Rate Decay:** [S20, unofficial] uses a Lambda scheduler: $lr(iter) = lr_{init} \cdot 0.1^{\min(iter / iters, 1)}$.
+-*   **Dynamic Frequency Masking:** [S22, unofficial] calculates mask values $\alpha_i(t, T, L)$ for the $i$-th bit of a tensor component of length $L$, at current iteration $t$ and total iterations $T$:
+-    $$
+-    \alpha_i(t, T, L) = 
+-    \begin{cases} 
+-    1 & \text{if } i \le \lfloor \frac{t \cdot L}{T} \rfloor \\
+-    \frac{t \cdot L}{T} - \lfloor \frac{t \cdot L}{T} \rfloor & \text{if } \lfloor \frac{t \cdot L}{T} \rfloor < i \le \lfloor \frac{t \cdot L}{T} \rfloor + 3 \\
+-    0 & \text{if } i > \lfloor \frac{t \cdot L}{T} \rfloor + 6
+-    \end{cases}
+-    $$
+-    If $t \ge T$, $\alpha_i = 1$.
+-
+-### Parameters with Typical Values
+-*   **Optimizer:** Adam is most common. $\beta_1=0.9$, $\beta_2=0.99$ or $0.999$, $\epsilon=10^{-15}$ [S9][S10][S20, unofficial].
+-*   **Learning Rate:** Varies by component. Grids: $0.1$ [S4] or $10^{-2}$ [S20, unofficial]. MLPs: $10^{-3}$ [S4] or $10^{-4}$ [S7]. Latent codes: $10^{-4}$ [S3].
+-*   **Batch Size:** Rays per batch: $2048$ [S3], $4096$ [S20, unofficial], $8192$ [S4], $25000$ [S19]. Pixels: $2^{16}$ [S9].
+-*   **Iterations:** $10,000$ [S17], $20,000$ [S14], $30,000$ [S20, unofficial], $200,000$ [S10][S19].
+-*   **Loss Weights:** Photometric: $1$ [S4]. Eikonal: $0.1$ [S16]. Sparsity: $0.1$ [S16].
++- **Learning Rate Decay (LambdaLR)**:
++  $$ lr(iter) = lr_{init} \times 0.1^{\min(\frac{iter}{iters}, 1)} $$
++  where $iter$ is the current iteration, $iters$ is the total iterations, and $lr_{init}$ is the initial learning rate [S20, unofficial].
++- **Dynamic Frequency Masking (FreeNeRF)**:
++  $$ \alpha_i(t, T, L) = \begin{cases} 1 & \text{if } i \le \lfloor \frac{t \cdot L}{T} \rfloor \\ \frac{t \cdot L}{T} - \lfloor \frac{t \cdot L}{T} \rfloor & \text{if } \lfloor \frac{t \cdot L}{T} \rfloor < i \le \lfloor \frac{t \cdot L}{T} \rfloor + 3 \\ 0 & \text{if } i > \lfloor \frac{t \cdot L}{T} \rfloor + 6 \end{cases} $$
++  where $t$ is current iteration, $T$ is total iterations, $L$ is tensor component length, and $\alpha_i$ is the $i$-th bit value of the mask [S22, unofficial].
++- **Point Sampling Shift**:
++  $$ p' = p + p_{shift} \cdot \delta(\cdot) \cdot \frac{d}{\|d\|_2} $$
++  where $p_{shift} \sim U[0, 1]$, $\delta(\cdot)$ is the sampling step size (half voxel size), and $d$ is the ray viewing direction [S4].
++
++### Parameters
++- **Optimizer**: Adam [S1][S9][S10]. Hyperparameters: $\beta_1=0.9, \beta_2=0.99$ [S9], $\beta_2=0.999$ [S10]. Epsilon: $10^{-15}$ [S9].
++- **Learning Rate**:
++  - General: $10^{-3}$ [S17], $5 \times 10^{-4}$ [S10], $10^{-4}$ [S7].
++  - SDF Network: $10^{-6}$ [S3].
++  - Voxel Grids: $0.1$ [S4].
++  - Shallow MLP: $10^{-3}$ [S4].
++  - Camera Pose: $5 \times 10^{-4}$ [S19].
++- **Batch Size**:
++  - Pixels: $2^{16}$ [S9].
++  - Rays: 8,192 [S4], 4,096 [S15], 25,000 [S19].
++  - Instances: 4 [S3].
++- **Iterations**:
++  - General: 25,000 [S9], 30,000 [S20, unofficial], 200,000 [S10].
++  - Coarse/Fine: 10k/20k [S4].
++  - Epochs: 250 [S3], 500 [S18].
++- **Regularization**:
++  - Weight Decay: $0.1$ for hash grids [S9], $0.05$ for latent codes [S3], $2 \times 10^{-5}$ [S18].
++  - Noise: Gaussian noise $\sigma=0.1$ added to SDF input [S3].
++- **Sampling**:
++  - Points per ray: 64 (coarse), 128 (fine) [S6].
++  - Step size: Half voxel size [S4].
++  - Surface points: 16 near, 16 far for intersecting rays; 64 for non-intersecting [S3].
+ 
+ ### Edge Cases and Pitfalls
+-*   **Optical Flow Errors:** Inaccurate optical flow estimation can cause errors in multi-sampling strategies. Mitigation: disable multi-sampling in later training phases [S10].
+-*   **Complex Scenes:** Intricate details and hidden angles (e.g., 'Drums' scene) can lead to artifacts. Dynamic frequency masking helps but may not fully resolve complex geometry [S22, unofficial].
+-*   **Unbounded Scenes:** For complex unbounded scenes, disable Eikonal regularizer to improve convergence [S25].
+-*   **Pruning Thresholds:** Blocks with residual L2 norm below $10^{-4}$ should be removed to prevent noise accumulation [S18].
+-*   **Density Noise:** Gaussian noise for density is applied during training but must be removed during finetuning to avoid blurring [S6].
++- **Inaccurate Optical Flow**: Can cause errors in later training phases; handled by disabling multi-sampling and using vanilla sampling [S10].
++- **Complex Unbounded Scenes**: Eikonal regularizer should be disabled to improve convergence [S25].
++- **Fine Scale Pruning**: Blocks with residual L2 norm below $10^{-4}$ are removed [S18].
++- **Drums Scene Artifacts**: Intricate details and hidden angles can lead to peculiar artifacts in few-shot settings [S22, unofficial].
++- **Gaussian Noise**: Applied during training but removed during finetuning [S6].
+ 
+ ## Subtopics
+ 
+ ### [Training Loop Setup](1522-training-loop-setup.md)
+-Executes a single training iteration (forward pass, loss, update) and manages the training environment (seed, data loading, checkpoints). Solves reproducibility and state management. Differs from [Learning Rate Scheduling](2701-learning-rate-scheduling.md) and [Mixed Precision Training](2766-mixed-precision-training.md) by focusing on structural orchestration [G].
++Executes a single training iteration, including forward pass, loss computation, and optimizer update. It also sets up the training environment, including random seed fixing, data loading, log directory creation, and checkpoint reloading logic. It solves the problem of reproducibly managing the training state by standardizing how models, optimizers, and datasets are loaded and how gradients are applied. It differs from [Learning Rate Scheduling](2701-learning-rate-scheduling.md) and [Mixed Precision Training](2766-mixed-precision-training.md) by focusing on the structural orchestration of the training state rather than numerical precision or adaptive step sizing [G].
+ 
+ ### [Learning Rate Scheduling](2701-learning-rate-scheduling.md)
+-Adapts step size during training to stabilize convergence and accelerate detail refinement. Focuses on temporal decay/modulation of learning rate magnitudes, unlike [Training Schedule](3154-training-schedule.md) which manages loss terms.
++Adapts the step size of optimization parameters during training to stabilize convergence and accelerate detail refinement. Unlike [Training Schedule](3154-training-schedule.md), which manages the activation of loss terms and structural changes, this method focuses on the temporal decay or modulation of the learning rate magnitudes.
+ 
+ ### [Randomized Background Colors](2736-randomized-background-colors.md)
+-Replaces fixed background color with random samples during compositing to solve semi-transparent background artifacts. Forces the model to model background geometry explicitly.
++Replaces the fixed background color with a random sample from a uniform distribution during the compositing step. This method solves the problem of semi-transparent background artifacts and primitives that fail to cover regions matching the background color, thereby encouraging the model to reconstruct a fully opaque scene background. It is distinct from fixed-background approaches by forcing the neural field to explicitly model the background geometry rather than relying on a known constant.
+ 
+ ### [Mixed Precision Training](2766-mixed-precision-training.md)
+-Accelerates optimization on CUDA by using FP16 for forward/backward passes and FP32 for master weights. Reduces memory bandwidth and leverages tensor cores.
++Accelerates NeRF optimization on CUDA devices by performing forward and backward passes in FP16 while maintaining master weights in FP32 to preserve numerical stability. It distinguishes itself from sibling methods by reducing memory bandwidth usage and leveraging tensor cores, whereas [Adam Optimisation with Adaptive Scaling](3093-adam-optimisation-with-adaptive-scaling.md) focuses on gradient adaptation and [Regularization and Priors](6281-regularization-and-priors.md) enforces scene constraints [G].
+ 
+ ### [Adam Optimisation with Adaptive Scaling](3093-adam-optimisation-with-adaptive-scaling.md)
+-Gradient-based optimizer combining Momentum and RMSProp. Adapts learning rate per parameter based on gradient history. Distinguishes itself from SGD by adaptive scaling and from AdamW by lack of weight decay in its base form.
++A gradient-based optimization algorithm used to update scene parameters in differentiable volume rendering and radiance field training. It solves the problem of slow or unstable convergence in high-dimensional, noisy optimization landscapes by combining the benefits of Momentum and RMSProp, adapting the learning rate for each parameter based on the history of its gradients. It sets itself apart from standard Stochastic Gradient Descent (SGD) by using adaptive learning rates that scale with the ratio of the first moment to the square root of the second moment, ensuring steady convergence even with noisy Monte Carlo gradients. Unlike siblings such as [AdamW Optimizer](9579-adamw-optimizer.md) which applies weight decay, standard Adam focuses purely on moment-based adaptive scaling, though it is often extended with specific scaling factors for different parameter types (e.g., position vs. amplitude) in Gaussian Splatting contexts.
+ 
+ ### [Checkpoint Loading and Resume Training](3118-checkpoint-loading-and-resume-training.md)
+-Restores model state from disk to continue optimization or evaluate. Ensures deterministic continuation.
++Restores a model's internal state from disk to continue optimization from a previous point or to evaluate a trained model. It addresses long training durations and potential interruptions by reloading model parameters, optimizer states, and auxiliary states exactly as they were, ensuring deterministic continuation of the training loop.
+ 
+ ### [View Sampler](3864-view-sampler.md)
+-Abstract base class for sampling context and target views. Determines which images are used in each step, enabling random or geometry-aware selection.
++An abstract base class that defines the interface for sampling context and target views during training or inference. It determines which input images (context) and which novel views (target) are used in each optimization step, enabling strategies that range from random sampling to geometry-aware selection.
+ 
+ ### [Method-Specific Training Configurations](6267-method-specific-training-configurations.md)
+-Defines precise hyperparameters for specific NeRF variants to stabilize gradient-based minimization. Addresses sensitivity to initialization and memory constraints [G].
++Defines the precise hyperparameters, architectural choices, and optimization strategies required to train a Neural Radiance Field $\mathcal{M}_\theta$ from multi-view images [G]. This family addresses the sensitivity of differentiable volume rendering to initialization, sampling density, and memory constraints, which can lead to artifacts such as floaters, view-dependent flickering, or slow convergence if not properly tuned. It sets apart from generic optimization procedures by providing specific configurations tailored to different datasets and architectural variants to stabilize gradient-based minimization [G].
+ 
+ ### [Regularization and Priors](6281-regularization-and-priors.md)
+-Imposes constraints to resolve ambiguities (scale, geometry) in inverse rendering. Modifies loss landscape or outputs to enforce consistency, unlike optimization trajectory methods [G].
++Augments the primary photometric reconstruction loss with auxiliary terms or modify sampling distributions to resolve inverse rendering ambiguities such as scale ambiguity, geometric inconsistency, and sparse-view artifacts [G]. This family stabilizes training by focusing on the structural and statistical properties of the learned field, distinguishing it from optimization loop configurations that target convergence speed [G].
+ 
+ ### [Warm-start Encoding](8751-warm-start-encoding.md)
+-Initializes network weights for each frame with converged weights from the previous frame. Solves flickering in animated sparse volumes and reduces encoding time.
++Accelerates the training of neural volume representations for animated sparse volumes by initializing the network weights for each frame with the converged weights from the previous frame. It solves the problem of flickering artifacts caused by weight discontinuities in high-frequency details (e.g., thin smoke layers) when using naive cold-start training, while simultaneously reducing encoding time by a factor of 1.5–2.5 compared to independent frame training. Unlike standard cold-start methods, it leverages temporal coherency to preserve smooth transitions across frames.
+ 
+ ### [Training Setup and Baselines](13740-training-setup-and-baselines.md)
+-Defines training configurations and baseline methods for NeRF optimization. Establishes performance upper bounds and adapts generative protocols [G].
++Defines the training configurations and baseline methods for optimizing Neural Radiance Fields (NeRF) and related volumetric representations [G]. It establishes performance upper bounds (e.g., NeRF-GT), adapts generative protocols (StyleGAN2), and implements specific architectural optimizations (Nerfstudio, NLR) to solve the problem of differentiable volume rendering optimization [G]. It differs from sibling articles by focusing on the specific hyperparameters, data pipelines, and baseline architectures rather than the general loop structure, scheduling, or loss functions [G].
+ 
+ ### [Anchor-Based RPN Configuration](13809-anchor-based-rpn-configuration.md)
+-Configures Region Proposal Network for object detection within NeRFs. Defines 3D bounding box anchors and sampling strategy for loss computation.
++Configures the Region Proposal Network (RPN) for object detection within NeRFs by defining a structured set of 3D bounding box anchors and a sampling strategy for loss computation. It differs from anchor-free variants by explicitly generating proposals from a predefined grid of aspect ratios and scales, requiring a positive/negative sampling ratio to balance the optimization signal.
+ 
+ ### [NeRF Training Loss Functions](17782-nerf-training-loss-functions.md)
+-Defines the objective to minimize discrepancy between rendered and ground-truth images. Extends photometric consistency to semantic, instance, or temporal constraints.
++Defines the objective used to optimize the parameters of a Neural Radiance Field during the training loop. The primary goal is to minimize the discrepancy between the volume-rendered images synthesized by the network and the ground-truth input images. While standard formulations rely exclusively on photometric consistency, these variants extend the objective to include semantic, instance, or temporal constraints to handle dynamic scenes, sparse views, or multi-task learning, distinguishing them from the base [Training Configuration](2332-training-configuration.md) setup.
+ 
+ ### [Monte Carlo Re-localization](17785-monte-carlo-re-localization.md)
+-Handles outlier camera poses using particle-based optimization. Isolates outlier poses and samples candidates based on SNR from color loss.
++A strategy for handling outlier camera poses by employing a particle-based optimization method to find better initializations during the training phase of neural radiance fields. It specifically addresses mirror-symmetry ambiguities and other intractable cases where standard geometry constraints fail. Unlike standard pose optimization which updates all poses jointly, this method isolates outlier poses, samples candidate poses (particles) around a coarse scene axis, and selects the best candidate based on a signal-to-noise ratio (SNR) derived from color loss.
+ 
+ ### [Rate-Constrained Quantization](18171-rate-constrained-quantization.md)
+-Compresses NeRF by applying structured quantization to Tensor Train decomposed weights. Uses global codebook and sequential fine-tuning.
++A model compression technique for Neural Radiance Fields (NeRF) that reduces memory footprint and transmission bitrate by applying structured quantization to Tensor Train (TT) decomposed weights. It distinguishes itself from standard quantization by using a global codebook for non-uniform clustering of core weights and a sequential fine-tuning strategy to mitigate error accumulation across layers.
+ 
+ ### [Model Architecture and Representation](19510-model-architecture-and-representation.md)
+-Defines neural network structures and data representations for 3D scenes. Solves mapping continuous coordinates to physical properties [G].
++Defines the neural network structures and data representations used to encode 3D scenes for differentiable volume rendering [G]. It solves the problem of mapping continuous 3D coordinates to physical properties (density, color, attenuation) required for ray marching [G]. Unlike standard NeRF which uses a dense MLP for all properties, this family includes methods that condition on input images [PixelNeRF](7471-pixelnerf.md), model physical X-ray absorption [Attenuation Field](9639-attenuation-field.md), or use tensor decompositions for efficiency [TensoRF Training Configuration](18549-tensorf-training-configuration.md) [G].
+ 
+ ### [Distributed NeRF Optimization](21751-distributed-nerf-optimization.md)
+-Enables multiple robots to jointly reconstruct a global NeRF using C-ADMM. Enforces agreement on global parameters while optimizing local poses.
++Distributed NeRF Optimization (Di-NeRF) is a collaborative learning framework that enables multiple robots to jointly reconstruct a global Neural Radiance Field (NeRF) and refine their relative camera poses without sharing raw sensor data. It uses Consensus Alternating Direction Method of Multipliers (C-ADMM) to enforce agreement on global network parameters across agents, while local pose ($T_{ig}$) and depth distortion parameters ($\psi^i$) are optimized jointly within each agent's local subproblem.
+ 
+ ### [Domain-Specific and Advanced Configurations](21917-domain-specific-and-advanced-configurations.md)
+-Tailors training configurations to specific domains (dynamic humans, PBR, HDR). Introduces domain-specific constraints and physics-based loss terms [G].
++Encompasses training configurations tailored to specific domains (e.g., dynamic humans [21746-h-nerf-training-configuration.md], inverse rendering with PBR [21723-pbr-nerf-joint-optimization.md]) or advanced optimization techniques (e.g., HDR supervision, personalization, and object detection) that deviate from standard NeRF training. It addresses problems such as computational bottlenecks in parametric model warping [21746-h-nerf-training-configuration.md], the need for physically based material estimation [21723-pbr-nerf-joint-optimization.md], and the requirement for high-dynamic-range lighting realism. It sets itself apart from standard [Training Configuration](2332-training-configuration.md) by introducing domain-specific constraints, physics-based loss terms, and specialized data handling strategies [G].
+ 
+ ### [Camera and Pose Optimization](21918-camera-and-pose-optimization.md)
+-Jointly optimizes camera poses alongside NeRF parameters. Treats camera parameters as differentiable variables updated via gradient descent.
++This family of methods jointly optimizes camera poses (extrinsics and intrinsics) alongside the neural radiance field (NeRF) parameters during training, bypassing the need for Structure-from-Motion (SfM) preprocessing for forward-facing scenes. It distinguishes itself from prior approaches by treating camera parameters as differentiable variables updated via gradient descent alongside the scene representation.
+ 
+ ### [Geometric Data Augmentation for NeRF](23991-geometric-data-augmentation-for-nerf.md)
+-Enriches training dataset by synthesizing novel views from perturbed poses and supervising via geometric warping. Reduces over-fitting in few-shot settings.
++Geometric Data Augmentation (GeoAug) is a training-time data augmentation method for Neural Radiance Fields (NeRF) that enriches the training dataset by synthesizing novel views from perturbed camera poses and supervising them via geometric warping constraints. Unlike methods that rely on explicit depth sensors or sparse depth supervision (e.g., DSNeRF), GeoAug provides implicit, dense depth supervision by enforcing photometric consistency between a rendered novel view and a nearby ground-truth training view. This approach reduces over-fitting in few-shot settings by introducing additional geometric regularizers without requiring external depth data.
+ 
+ ### [NeRF-MIR](24440-nerf-mir.md)
+-Reconstructs 3D scenes from masked images. Integrates self-training with dynamically weighted loss and ray-emitting strategy based on patch entropy.
++NeRF-MIR is the first method designed to reconstruct 3D scenes from masked images, specifically targeting the restoration of scenes corrupted by interferers such as snow, rain, clutter, and pedestrians. It sets itself apart from standard NeRF training by integrating a self-training approach that progressively restores masked regions using a dynamically weighted loss and a ray-emitting strategy based on patch-based image entropy. Unlike standard NeRF which assumes clean input, NeRF-MIR actively mitigates the interference of invalid pixels while leveraging unmasked context to hallucinate plausible geometry and texture for masked areas.
+ 
+ ### [Progressively Iterative Restoration (PIRE)](24443-progressively-iterative-restoration-pire.md)
+-Restores masked/corrupted regions by iteratively refining the model using its own predictions. Leverages multi-view consistency.
++Progressively Iterative Restoration (PIRE) is a self-training-like optimization procedure designed to restore masked or corrupted regions in Neural Radiance Fields (NeRF) by iteratively refining the model using its own predictions. It solves the problem of incomplete scene reconstruction in the presence of missing data by leveraging multi-view consistency to predict unlabeled patches, allowing masked regions to converge to high-quality restoration status. Unlike standard NeRF training which ignores masked areas, PIRE progressively fills these gaps by using rendering results from previous stages as initial values for subsequent stages, distinguishing it from methods that rely solely on static masks or transductive learning with unlabeled data.
+ 
+ ### [Patch-Based Entropy for Ray Emitting](24447-patch-based-entropy-for-ray-emitting.md)
+-Assigns more rays to high-entropy patches to improve texture extraction and avoid wasting rays on masked regions.
+-
+-### Dynamic Frequency Masking
+-A technique to mask tensor components (density or appearance feature) based on training iteration to enhance high-frequency details in later stages and mitigate overfitting [S22, unofficial]. It calculates mask values using integer and fractional parts for smooth transition if $t < T$, and returns ones if $t \ge T$ [S22, unofficial]. Introduced in FreeNeRF [4] and used in Few TensoRF [S22, unofficial]. Pitfall: Struggles with intricate details and hidden angles in complex scenes like 'Drums' [S22, unofficial].
+-
+-### Batch Size Configuration for Past Rays
+-Evaluates performance across different ratios of past task rays ($m_p$) to current task rays ($m_c$) [S23]. On Tanks and Temples/Barn with $m_c=4096$, $m_p=m_c/2$ yields PSNR 22.14 / MS-SSIM 0.836 [S23]. Performance increases with $m_p$ but computational efficiency decreases; $m_p = m_c/2$ is the optimal trade-off [S23].
+-
+-### Particle Removal and Re-sampling
+-A training procedure that alternately removes and re-samples particles to manage particle count and convergence [S24]. The count of re-sampled particles gradually decreases to zero as the model converges (e.g., after 10K steps on D-NeRF) [S24].
+-
+-### SDFRaster Training Configuration
+-Densification every 500 iterations from 2,000 to 16,000. Pruning every 500 iterations from 4,000 to 15,000. For TnT dataset, increase mesh loss weight by 5x [S25]. Trained for 18,000 iterations per dataset. DTU on single RTX 4090 (~98 mins/scene), TnT/Mip-NeRF 360 on single L40 (~6 hours/scene) [S25]. Pitfall: Disable Eikonal regularizer for complex unbounded scenes like TnT [S25].
++Patch-Based Entropy for Ray Emitting (PERE) is a ray emission strategy that assigns more rays to image patches with intricate textures (high entropy) and fewer to smooth backgrounds, to avoid wasting rays on masked regions and improve texture extraction.
++
++#### Dynamic Frequency Masking
++A technique to mask tensor components (density or appearance feature) based on training iteration to enhance high-frequency details in later training stages and mitigate overfitting [S22, unofficial]. It calculates mask values based on current iteration $t$ and total iterations $T$. If $t < T$, compute mask using integer and fractional parts for smooth transition. If $t \ge T$, return tensor of ones [S22, unofficial]. The mask value $\alpha_i(t, T, L)$ is defined as:
++$$ \alpha_i (t, T, L) = \begin{cases} 1 & \text{if } i \le \lfloor \frac{t \cdot L}{T} \rfloor \\ \frac{t \cdot L}{T} - \lfloor \frac{t \cdot L}{T} \rfloor & \text{if } \lfloor \frac{t \cdot L}{T} \rfloor < i \le \lfloor \frac{t \cdot L}{T} \rfloor + 3 \\ 0 & \text{if } i > \lfloor \frac{t \cdot L}{T} \rfloor + 6 \end{cases} $$
++where $L$ is the length of the tensor component [S22, unofficial]. Unlike fixed masking, this method provides a smooth transition via integer and fractional parts during training ($t < T$), and disables masking (ones) after training completes ($t \ge T$) [S22, unofficial]. Introduced in FreeNeRF [4] and used in Few TensoRF [S22, unofficial]. In the 'Drums' scene of Synthesis NeRF, the model struggles with intricate details and hidden angles, leading to peculiar artifacts [S22, unofficial].
++
++#### Batch Size Configuration for Past Rays
++Evaluates performance across different ratios of $m_p$ to $m_c$ (e.g., $m_c/4$, $m_c/2$, $m_c$) [S23]. On Tanks and Temples/Barn with $m_c=4096$, $m_p=m_c/2$ yields PSNR 22.14 / MS-SSIM 0.836 [S23]. Performance generally increases with $m_p$, but computational efficiency decreases. $m_p = m_c/2$ is chosen as the optimal trade-off [S23].
++
++#### Particle Removal and Re-sampling
++A training procedure that alternately removes and re-samples particles to manage particle count and convergence behavior [S24]. During training, particles are removed and re-sampled in equal numbers. The count of re-sampled particles gradually decreases to zero as the model converges (e.g., after 10K training steps on the D-NeRF dataset) [S24].
++
++#### SDFRaster Training Configuration
++Densification occurs every 500 iterations from iteration 2,000 to 16,000. Pruning occurs every 500 iterations from iteration 4,000 to 15,000. For TnT dataset, increase mesh loss weight by 5x for better surface reconstruction [S25]. Implementation is in PyTorch with SlangD shaders on top of Radiance Meshes codebase [S25]. Training iterations: 18,000 iterations per dataset [S25]. Hardware: DTU experiments on single NVIDIA RTX 4090; TnT and Mip-NeRF 360 on single NVIDIA L40 [S25]. For complex unbounded scenes like TnT, disable the Eikonal regularizer to improve convergence [S25]. Average training time: ~98 minutes per DTU scene and ~6 hours per TnT scene [S25].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training time varies significantly by method and hardware. Typical ranges from 1.5 hours [S17] to 1.5 days [S3] per scene. Distributed methods scale with number of agents [S1].
+-*   **Memory Complexity:** Depends on representation. Grid-based methods (e.g., TensoRF, Instant-NGP) have memory proportional to grid resolution [S20, unofficial]. MLP-based methods have memory proportional to network size [S6]. Quantization techniques reduce memory footprint [S1].
+-*   **Measured Performance:** On DTU, methods achieve PSNR > 20 dB [S2]. On Tanks and Temples, MS-SSIM > 0.8 [S23].
+-*   **Scaling:** Coarse-to-fine strategies (upsampling voxel resolutions) improve quality but increase training time [S19]. Progressive LOD training benefits complex shapes [S1].
+-*   **Strengths:** Configurable to balance speed and quality. Supports various regularization techniques to handle specific artifacts.
+-*   **Limitations:** Sensitive to hyperparameter choices. Poor configuration leads to floaters, flickering, or slow convergence [S1][S8].
+-*   **When to Use:** Standard NeRF training requires careful tuning of learning rates, batch sizes, and loss weights. Domain-specific applications (dynamic scenes, sparse views) require specialized configurations [S1][S21].
++- **Time Complexity**: Training time varies significantly by method and dataset. For example, 25,000 iterations with a batch size of $2^{16}$ pixels takes a few hours to one day on 4 × 24 GB A5000 GPUs [S11]. 200,000 iterations on a single NVIDIA 4090 GPU takes approximately 1.5 days for some methods [S3].
++- **Memory Complexity**: Memory usage depends on the representation. For instance, 10.5 GB GPU memory usage is reported for one method on a single RTX 2080 Ti GPU [S13].
++- **Scaling**: Coarse-to-fine strategies and dynamic upsampling (e.g., every 40k iterations) help manage memory and improve detail [S19].
++- **Strengths**: Configurable hyperparameters allow adaptation to various datasets (synthetic, real-world, sparse view) and hardware constraints.
++- **Limitations**: Sensitivity to initialization and hyperparameter tuning can lead to artifacts (floaters, flickering) if not properly configured [S1][S8].
++- **When to Use**: Standard for training NeRFs and related volumetric representations. Specific configurations are needed for dynamic scenes, sparse views, or domain-specific applications.
+ 
+ ## Background
+-Training configuration for NeRF and related methods originated with the original NeRF paper [37] (not cited in sources, but implied by context of optimization). Subsequent works introduced specific configurations for different architectures (e.g., grid-based [S4][S20, unofficial], MLP-based [S6], hybrid [S16]). The field has evolved to include specialized configurations for dynamic scenes [S18][S24], sparse views [S22, unofficial], and distributed optimization [S1].
++Originated with the introduction of Neural Radiance Fields (NeRF) by Mildenhall et al. [2020], training configuration has evolved to address challenges in convergence speed, memory efficiency, and robustness. Early methods used simple Adam optimization with fixed learning rates [S1]. Subsequent works introduced adaptive learning rate scheduling [S20, unofficial], mixed precision training [S1], and advanced sampling strategies [S4]. The field has seen a proliferation of method-specific configurations to handle diverse scenarios such as few-shot learning [S22, unofficial], dynamic scenes [S18], and masked images [S1].
+ 
+ ## Sources

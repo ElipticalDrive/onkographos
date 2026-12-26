@@ -1,0 +1,135 @@
+--- v008.md
++++ v009.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Radiometric Self-Calibration compensates for sensory differences between cameras and photometric errors during radiance-field reconstruction by optimizing per-camera gain, bias, and background parameters [S1, S2, S3]. It ensures that identical radiance values are converted to consistent pixel values across different sensors, correcting for intensity mismatches [S3]. The method optimizes exposure and sensor bias during reconstruction to correct photometric errors [S2].
++Radiometric Self-Calibration optimizes per-camera gain, bias, and background parameters during radiance-field reconstruction to compensate for sensory differences and photometric errors between cameras [S1, S2, S3]. It ensures that identical radiance values are converted to consistent pixel values across different sensors, correcting for intensity mismatches [S3]. The method distinguishes itself from purely geometric calibration by jointly optimizing photometric parameters alongside the radiance field [S2, S3].
+ 
+ ## How it works
+@@ -19,9 +19,9 @@
+ 2.  **Pre-computation (Optional):** If using a color calibration network as described in [S1], fit the model on an additional sequence containing all camera views and fix these parameters for subsequent steps [S1].
+ 3.  **Optimization Loop:** For each iteration:
+-    a. Randomly sample a batch of $128 \times 128$ pixels from the training images [S3].
++    a. Randomly sample a batch of 16 images, each containing $128 \times 128$ pixels [S3].
+     b. For each pixel $\mathbf{p}$ in camera $k$:
+         i. Raymarch through the radiance field to obtain volume color $I_{\text{rgb}}(\mathbf{p})$ and opacity $I_\alpha(\mathbf{p})$ [S3].
+         ii. Apply radiometric correction to the volume color: $C_{\text{corr}} = g_k I_{\text{rgb}}(\mathbf{p}) + b_k$ [S3].
+-        iii. Merge with the background image: $\widehat{I}_{\text{rgb}}(\mathbf{p}) = (1 - I_\alpha(\mathbf{p})) I_{\text{rgb}}^{(\text{bg})}(\mathbf{p}) + C_{\text{corr}}$ [S3].
++        iii. Merge with the background image: $\widehat{I}_{\text{rgb}}(\mathbf{p}) = (1 - I_\alpha(\mathbf{p})) I_{\text{rgb}}^{(\text{bg})}(\mathbf{p}) + \left( g_k I_{\text{rgb}}(\mathbf{p}) + b_k \right)$ [S3].
+     c. Compute the loss between $\widehat{I}_{\text{rgb}}(\mathbf{p})$ and the ground truth $I_{\text{rgb}}^{(k)}(\mathbf{p})$ (e.g., MSE) [S3].
+     d. Backpropagate to update the radiance field weights, gains $g_k$, biases $b_k$, and background images $I_{\text{rgb}}^{(\text{bg})}$ [S3].
+@@ -30,37 +30,62 @@
+ **Pseudocode:**
+ ```python
++import random
++import torch
++
++class Adam:
++    def __init__(self, params, lr):
++        self.params = params
++        self.lr = lr
++        self.m = {p: torch.zeros_like(p) for p in params}
++        self.v = {p: torch.zeros_like(p) for p in params}
++        self.t = 0
++    def step(self):
++        self.t += 1
++        beta1, beta2, eps = 0.9, 0.999, 1e-8
++        for p in self.params:
++            if p.grad is None: continue
++            g = p.grad
++            self.m[p] = beta1 * self.m[p] + (1 - beta1) * g
++            self.v[p] = beta2 * self.v[p] + (1 - beta2) * g**2
++            m_hat = self.m[p] / (1 - beta1**self.t)
++            v_hat = self.v[p] / (1 - beta2**self.t)
++            p.data -= self.lr * m_hat / (torch.sqrt(v_hat) + eps)
++            p.grad.zero_()
++
+ def radiometric_self_calibration(cameras, poses, radiance_field, gt_images, iterations=500000):
+     # Initialize parameters
+-    gains = {k: 1.0 for k in cameras}
+-    biases = {k: 0.0 for k in cameras}
+-    bg_images = {k: np.zeros_like(gt_images[k]) for k in cameras}
++    gains = {k: torch.tensor(1.0, requires_grad=True) for k in cameras}
++    biases = {k: torch.tensor(0.0, requires_grad=True) for k in cameras}
++    bg_images = {k: torch.zeros_like(gt_images[k], requires_grad=True) for k in cameras}
+     
+-    optimizer = Adam([radiance_field.parameters(), gains, biases, bg_images], lr=1e-4)
+-    bg_optimizer = Adam(bg_images, lr=1e-1)
+-    gain_bias_optimizer = Adam([gains, biases], lr=1e-3)
++    # Learning rates
++    lr_field = 1e-4
++    lr_bg = 1e-1
++    lr_gain_bias = 1e-3
++    
++    optimizer_field = Adam(radiance_field.parameters(), lr_field)
++    optimizer_bg = Adam(list(bg_images.values()), lr_bg)
++    optimizer_gain_bias = Adam(list(gains.values()) + list(biases.values()), lr_gain_bias)
+     
+     for step in range(iterations):
+-        # Sample batch of pixels
+-        batch_pixels = sample_random_pixels(gt_images, batch_size=16)
+-        
+-        for pixel in batch_pixels:
+-            k = pixel.camera_id
+-            p = pixel.coords
+-            
+-            # Raymarch
+-            I_rgb, I_alpha = radiance_field.raymarch(poses[k], p)
+-            
+-            # Radiometric correction & background merge
+-            C_corr = gains[k] * I_rgb + biases[k]
+-            I_hat = (1 - I_alpha) * bg_images[k][p] + C_corr
+-            
+-            # Loss & Backprop
+-            loss = mse(I_hat, gt_images[k][p])
+-            loss.backward()
+-            
+-        optimizer.step()
+-        bg_optimizer.step()
+-        gain_bias_optimizer.step()
+-        optimizer.zero_grad()
++        # Sample batch of 16 images
++        batch_k = random.sample(cameras, 16)
++        for k in batch_k:
++            # Sample 128x128 pixels from image k
++            pixel_indices = random.sample(range(128*128), 128*128)
++            for p_idx in pixel_indices:
++                p = idx_to_pixel(p_idx)
++                # Raymarch
++                I_rgb, I_alpha = radiance_field.raymarch(poses[k], p)
++                # Radiometric correction & background merge
++                C_corr = gains[k] * I_rgb + biases[k]
++                I_hat = (1 - I_alpha) * bg_images[k][p] + C_corr
++                # Loss & Backprop
++                loss = torch.mean((I_hat - gt_images[k][p])**2)
++                loss.backward()
++                
++        optimizer_field.step()
++        optimizer_bg.step()
++        optimizer_gain_bias.step()
+ ```
+ 
+@@ -78,9 +103,10 @@
+ *   **Learning Rate for Background Images:** $10^{-1}$ [S3].
+ *   **Learning Rate for Gain and Bias:** $10^{-3}$ [S3].
+-*   **Batch Size:** 16 pixels (randomly sampled) [S3].
++*   **Batch Size:** 16 images (each with $128 \times 128$ sampled pixels) [S3].
+ *   **Iterations:** Approximately 500,000, depending on dataset size [S3].
+ 
+ **Edge Cases and Pitfalls:**
+ *   **Static Backgrounds:** The background merging variant assumes $I_{\text{rgb}}^{(\text{bg})}$ is constant across views; non-static backgrounds will cause reconstruction artifacts [S3].
++*   **Precision:** Raymarching step sizes are computed in normalized voxel space $[-1, 1]^3$ to ensure the end of the ray corresponds to the expected saturation point at network initialization [S3].
+ 
+ ## Subtopics
+@@ -104,8 +130,8 @@
+ *   **Strengths:** Corrects hardware-specific photometric inconsistencies, improving visual quality and quantitative metrics (PSNR, SSIM) [S1, S3].
+ *   **Limitations:** Assumes static backgrounds for the background merging variant [S3].
+-*   **When to Use:** When training data comes from multiple cameras with different sensors or when auto-exposure causes inconsistent lighting across views [S1, S3].
++*   **When to Use:** When training data comes from multiple cameras with different sensors or calibration errors cause intensity mismatches [S1, S3].
+ 
+ ## Background
+-Radiometric self-calibration originated in the context of multi-view stereo and radiance field reconstruction to address the lack of color calibration between cameras [S3]. It was introduced in "Neural Volumes: Learning Dynamic Renderable Volumes from Images" (2019) to handle intensity differences between cameras [S3]. Later works extended it to dynamic scenes [S1] and tomography [S2], incorporating exposure correction and response curve optimization.
++Radiometric self-calibration was introduced in "Neural Volumes: Learning Dynamic Renderable Volumes from Images" (2019) to handle intensity differences between cameras in a multi-view system [S3]. Later works extended it to dynamic scenes [S1] and tomography [S2], incorporating exposure correction and response curve optimization.
+ 
+ ## Sources

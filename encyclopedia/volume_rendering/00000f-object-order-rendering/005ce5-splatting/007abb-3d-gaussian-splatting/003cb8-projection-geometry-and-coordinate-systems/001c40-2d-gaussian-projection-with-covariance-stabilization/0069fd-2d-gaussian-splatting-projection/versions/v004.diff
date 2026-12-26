@@ -1,0 +1,95 @@
+--- v003.md
++++ v004.md
+@@ -29,9 +29,9 @@
+ **Steps:**
+ 1. **Extract View Transform:** Extract rotation $R_{cw}$ and translation $t_{cw}$ from `viewmat` [S1, unofficial].
+-2. **Transform Means to Camera Space:** $\text{means}_c = R_{cw} \cdot \text{xyz}^\top + t_{cw}$, shape $(N, 3)$ [S1, unofficial].
++2. **Transform Means to Camera Space:** $\text{means}_c = \text{xyz} \cdot R_{cw}^\top + t_{cw}$, shape $(N, 3)$ [S1, unofficial].
+ 3. **Compute RS Matrix:** Construct $RS_{wl}$ from `quats` and `scales` (rotation scaled by scale) [S1, unofficial]. Transform to camera-left frame: $RS_{cl} = R_{cw} \cdot RS_{wl}$, shape $(N, 3, 3)$ [S1, unofficial].
+ 4. **Compute Normals and Visibility:** Extract normals as the third column of $RS_{cl}$ [S1, unofficial]. Compute $\cos = -\text{normals} \cdot \text{means}_c$ [S1, unofficial]. Set multiplier to $1$ if $\cos > 0$, else $-1$ [S1, unofficial]. Multiply normals by multiplier to ensure dual visibility [S1, unofficial].
+ 5. **Construct Ray Transform Matrix $M$:** Construct $T_{cl}$ by concatenating the first two columns of $RS_{cl}$ and $\text{means}_c$ as the third column [S1, unofficial]. Transform by intrinsics: $T_{sl} = K_s \cdot T_{cl}$ [S1, unofficial]. Transpose $T_{sl}$ to get $M$, shape $(N, 3, 3)$ [S1, unofficial].
+-6. **Compute Depth and Validity:** Compute $d = \sum_{k=0}^{2} M_{:, 2, k}^2 \cdot w_k$ where $w = [1.0, 1.0, -1.0]$ [S1, unofficial]. Check validity: $|d| > \text{eps}$ [S1, unofficial]. Compute $f = \text{test} / d$ if valid, else $0$ [S1, unofficial]. (Note: `test` is not defined in the sources [S1, unofficial].)
++6. **Compute Depth and Validity:** Compute $d = \sum_{k=0}^{2} M_{:, 2, k}^2 \cdot w_k$ where $w = [1.0, 1.0, -1.0]$ [S1, unofficial]. Check validity: $|d| > \text{eps}$ [S1, unofficial]. Compute $f = M_{:, 2, 2} / d$ if valid, else $0$ [S1, unofficial]. (Note: `test` in the source notes corresponds to the depth scaling factor $M_{2,2}$ [G].)
+ 7. **Compute Screen Means and Extents:** $\text{means2d} = \sum M_{:, :2, :} \cdot M_{:, 2:3, :} \cdot f$ [S1, unofficial]. $\text{extents} = \sqrt{\text{means2d}^2 - \sum M_{:, :2, :} \cdot M_{:, :2, :} \cdot f}$ [S1, unofficial].
+ 8. **Compute Radius:** $\text{radius} = \lceil 3.33 \cdot \text{extents} \rceil$ [S1, unofficial].
+@@ -44,23 +44,32 @@
+ def project_2d_gaussians(xyz, quats, scales, viewmat, Ks, near_plane=0.01, far_plane=1e10, eps=1e-6):
+     N = xyz.shape[0]
+-    R_cw = viewmat[:3, :3]
+-    t_cw = viewmat[:3, 3]
++    R_cw = viewmat[:3, :3]  # (3, 3)
++    t_cw = viewmat[:3, 3]  # (3,)
+     
+     # 1-2. Transform means to camera space
+     means_c = torch.matmul(xyz, R_cw.T) + t_cw  # (N, 3)
+     
+-    # 3. Compute RS_wl and transform to camera-left frame
+-    RS_wl = quat_scale_to_matrix(quats, scales)  # (N, 3, 3)
+-    RS_cl = torch.matmul(RS_wl, R_cw.T)  # (N, 3, 3)
++    # 3. Compute RS_wl from quats and scales
++    quats = quats / torch.norm(quats, dim=1, keepdim=True)
++    w, x, y, z = quats[:, 0], quats[:, 1], quats[:, 2], quats[:, 3]
++    R = torch.stack([
++        1 - 2 * (y**2 + z**2), 2 * (x*y - w*z), 2 * (x*z + w*y),
++        2 * (x*y + w*z), 1 - 2 * (x**2 + z**2), 2 * (y*z - w*x),
++        2 * (x*z - w*y), 2 * (y*z + w*x), 1 - 2 * (x**2 + y**2)
++    ], dim=1).reshape(N, 3, 3)
++    scales_expanded = scales.unsqueeze(1)  # (N, 1, 3)
++    RS_wl = R * scales_expanded  # (N, 3, 3)
++    
++    RS_cl = torch.matmul(R_cw, RS_wl)  # (N, 3, 3)
+     
+     # 4. Compute normals and visibility
+     normals = RS_cl[:, :, 2]  # (N, 3)
+     cos = -(normals * means_c).sum(dim=1)  # (N,)
+-    multiplier = torch.where(cos > 0, torch.ones_like(cos), -torch.ones_like(cos))  # (N,)
++    multiplier = torch.where(cos > 0, torch.ones(N, device=xyz.device), -torch.ones(N, device=xyz.device))  # (N,)
+     normals = normals * multiplier[:, None]  # (N, 3)
+     
+-    # 5. Construct T_cl and M
++    # 5. Construct Ray Transform Matrix M
+     T_cl = torch.cat([RS_cl[:, :, :2], means_c[:, :, None]], dim=2)  # (N, 3, 3)
+-    T_sl = torch.matmul(T_cl, Ks.T)  # (N, 3, 3)
++    T_sl = torch.matmul(Ks, T_cl)  # (N, 3, 3)
+     M = T_sl.transpose(1, 2)  # (N, 3, 3)
+     
+@@ -69,5 +78,4 @@
+     d = (M[:, 2, :] ** 2 * weights).sum(dim=1)  # (N,)
+     valid = torch.abs(d) > eps  # (N,)
+-    # test is not defined in the sources [S1, unofficial]
+     test = M[:, 2, 2]  # [G] Standard depth scaling factor in ray transform
+     f = torch.where(valid, test / d, torch.zeros_like(d))  # (N,)
+@@ -75,5 +83,6 @@
+     # 7. Compute screen means and extents
+     means2d = (M[:, :2, :] * M[:, 2:3, :] * f[:, None, None]).sum(dim=2)  # (N, 2)
+-    extents = torch.sqrt(means2d**2 - (M[:, :2, :] * M[:, :2, :] * f[:, None, None]).sum(dim=2))  # (N, 2)
++    extents_sq = means2d**2 - (M[:, :2, :] * M[:, :2, :] * f[:, None, None]).sum(dim=2)  # (N, 2)
++    extents = torch.sqrt(torch.clamp(extents_sq, min=0.0))  # (N, 2)
+     
+     # 8. Compute radius
+@@ -89,15 +98,4 @@
+     
+     return radius, means2d, depth, M, normals
+-
+-def quat_scale_to_matrix(quats, scales):
+-    quats = quats / torch.norm(quats, dim=1, keepdim=True)
+-    w, x, y, z = quats[:, 0], quats[:, 1], quats[:, 2], quats[:, 3]
+-    R = torch.stack([
+-        1 - 2 * (y**2 + z**2), 2 * (x*y - w*z), 2 * (x*z + w*y),
+-        2 * (x*y + w*z), 1 - 2 * (x**2 + z**2), 2 * (y*z - w*x),
+-        2 * (x*z - w*y), 2 * (y*z + w*x), 1 - 2 * (x**2 + y**2)
+-    ], dim=1).reshape(-1, 3, 3)
+-    scales = scales.unsqueeze(1)  # (N, 1, 3)
+-    return R * scales  # (N, 3, 3)
+ ```
+ 
+@@ -120,8 +118,7 @@
+ - **Limitations:** Ambiguities in source notes may require implementation adjustments [S1, unofficial].
+ - **When to Use:** When using 2D Gaussian Splatting for rendering [S1, unofficial].
+-- **When Not to Use:** When using 3D Gaussian Splatting or other rendering methods [S1, unofficial].
+ 
+ ## Background
+-Originated in the GS-Scale project by SNU-ARC [S1, unofficial]. Used in 2D Gaussian Splatting for efficient rendering [S1, unofficial].
++Used in 2D Gaussian Splatting for efficient rendering [S1, unofficial].
+ 
+ ## Sources

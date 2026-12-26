@@ -1,0 +1,162 @@
+--- v015.md
++++ v016.md
+@@ -8,15 +8,15 @@
+ ## How it works
+ **Inputs and Outputs:**
+-- **Input:** Residual image $E_{i-1}$ from previous stage $i-1$; current stage index $i$.
+-- **Output:** Refined Gaussian increments $\Delta \hat{G}_i$ used as the regression target for the predictor at stage $i$.
++- **Input:** Residual image $E_{i-1}$ from previous stage $i-1$; current stage index $i$ [S1, unofficial].
++- **Output:** Refined Gaussian increments $\Delta \hat{G}_i$ used as the regression target for the predictor at stage $i$ [S1, unofficial].
+ 
+ **Data Structures:**
+-- **Gaussian Set:** A collection of Gaussian primitives. Each primitive contains parameters for position, scale, rotation, opacity, and color.
+-- **Residual Image:** An image representing the difference between the target and the accumulated rendering of previous stages.
+-- **Predictor:** A neural network (e.g., DINOv3-based) that maps $E_{i-1}$ to predicted increments $\Delta G_i$.
++- **Gaussian Set:** A collection of Gaussian primitives. Each primitive contains parameters for position, scale, rotation, opacity, and color [G].
++- **Residual Image:** An image representing the difference between the target and the accumulated rendering of previous stages [G].
++- **Predictor:** A neural network (e.g., DINOv3-based) that maps $E_{i-1}$ to predicted increments $\Delta G_i$ [S1, unofficial].
+ 
+ **Parameters:**
+-- $K_i$: Number of optimization steps for local refinement at stage $i$.
+-- $\eta$: Learning rate for the local optimization.
++- $K_i$: Number of optimization steps for local refinement at stage $i$ [S1, unofficial].
++- $\eta$: Learning rate for the local optimization [S1, unofficial].
+ - $\lambda_i$: Weight for the Gaussian-space regression loss at stage $i$. Set uniformly across stages [S1, unofficial].
+ - Distillation Loss Coefficient: Multiplied by 100 to match the gradient scale of Gaussian parameter regression [S1, unofficial].
+@@ -26,10 +26,10 @@
+ 
+ **Steps:**
+-1. **Predict:** The residual predictor produces additional Gaussians $\Delta \hat{G}_i$ from $E_{i-1}$. Stage Control selects the effective subset $\Delta G_i$ [S1, unofficial].
++1. **Predict:** The residual predictor produces additional Gaussians $\Delta \hat{G}_i$ from $E_{i-1}$, and Stage Control selects the effective subset $\Delta G_i$ [S1, unofficial].
+ 2. **Optimize (Init):** Create a detached trainable copy of the predicted increments: $\Delta \hat{G}_i^{(0)} = \text{copy}(\Delta G_i)$ [S1, unofficial].
+ 3. **Optimize (Update):** Update the copy for $K_i$ steps using residual rendering loss:
+    $$ \Delta \hat{G}_i^{(t+1)} = \Delta \hat{G}_i^{(t)} - \eta \nabla L_{render}^{(i)}(R(\Delta \hat{G}_i^{(t)}), E_{i-1}) $$
+    where $t = 0, \dots, K_i-1$, and $L_{render}^{(i)}$ is the residual rendering objective [S1, unofficial].
+-   - Note: The SSIM component of $L_{render}$ is evaluated on the accumulated rendering $R(G_{i-1} \cup \Delta \hat{G}_i^{(t)})$ against the target $I_{gt}$, as the residual $E_{i-1}$ may contain negative values [S1, unofficial].
++   - The SSIM component of $L_{render}$ is evaluated on the accumulated rendering $R(G_{i-1} \cup \Delta \hat{G}_i^{(t)})$ against the target $I_{gt}$, since the residual $E_{i-1}$ may contain negative values [S1, unofficial].
+    - Previous-stage Gaussians are kept fixed so that gradients flow only to $\Delta \hat{G}_i^{(t)}$ [S1, unofficial].
+ 4. **Distill Target:** After $K_i$ steps, obtain the refined increments: $\Delta \hat{G}_i = \Delta \hat{G}_i^{(K_i)}$ [S1, unofficial]. Detach this result to use as a fixed target [S1, unofficial].
+@@ -44,86 +44,59 @@
+ ```python
+ def pod_pretraining_step(predictor, gaussians_prev, residual_image, target_image, config):
+-    """
+-    Performs one step of POD pretraining for a specific stage.
+-    
+-    Args:
+-        predictor: Neural network predicting Gaussian increments from residual image.
+-        gaussians_prev: Accumulated Gaussians from previous stages (fixed).
+-        residual_image: Residual image E_{i-1}.
+-        target_image: Ground truth image I_gt.
+-        config: Configuration containing K_i, eta, lambda_i, etc.
+-        
+-    Returns:
+-        loss: The aggregated POD loss.
+-    """
+     # Step 1: Predict
+-    # predictor takes residual_image and outputs predicted increments Delta G_i
+     delta_G_pred = predictor(residual_image)
+-    
++    delta_G_pred = apply_stage_control_mask(delta_G_pred)
++
+     # Step 2: Optimize (Init)
+-    # Create a detached trainable copy of the predicted increments
+-    # detach() ensures gradients do not flow back to the predictor during optimization
+     delta_G_copy = delta_G_pred.detach().clone()
+     delta_G_copy.requires_grad = True
+-    
++
+     # Step 3: Optimize (Update)
+-    # Perform K_i steps of local optimization
+     for t in range(config.K_i):
+-        # Render the accumulated Gaussians (prev + current copy)
+-        # R(G_{i-1} U Delta_G_copy)
+-        rendered = render_accumulated(gaussians_prev, delta_G_copy)
+-        
+-        # Compute residual rendering loss
+-        # L_render = 0.7 * L1 + 0.3 * (1 - SSIM)
+-        # Note: SSIM is computed on the accumulated rendering against target_image
+-        loss_render = compute_rendering_loss(rendered, target_image)
+-        
+-        # Compute gradients with respect to the copy
++        rendered = differentiable_rasterize(gaussians_prev + delta_G_copy)
++        l1_term = mean(abs(rendered - target_image))
++        ssim_term = 1.0 - compute_ssim(rendered, target_image)
++        loss_render = 0.7 * l1_term + 0.3 * ssim_term
++
+         loss_render.backward()
+-        
+-        # Update the copy
+-        # Delta_G_copy^{(t+1)} = Delta_G_copy^{(t)} - eta * grad
+-        with torch.no_grad():
++
++        with no_grad_context():
+             delta_G_copy -= config.eta * delta_G_copy.grad
+-            delta_G_copy.grad.zero_()
+-            
++            delta_G_copy.grad = zeros_like(delta_G_copy.grad)
++
+     # Step 4: Distill Target
+-    # The refined increments are the result after K_i steps
+     delta_G_refined = delta_G_copy.detach()
+-    
++
+     # Step 5: Distill Loss
+-    # Compute Gaussian-space regression loss between predicted and refined
+-    # L_gaussian = L1 or L2 between parameters of delta_G_pred and delta_G_refined
+-    loss_gaussian = compute_gaussian_loss(delta_G_pred, delta_G_refined)
+-    
++    loss_gaussian = mean(abs(delta_G_pred - delta_G_refined))
++
+     # Step 6: Aggregate Loss
+-    # Multiply by lambda_i (uniformly set across stages)
+-    # In practice, multiply by 100 to match gradient scale of Gaussian parameter regression
+-    total_loss = config.lambda_i * 100 * loss_gaussian
+-    
++    total_loss = config.lambda_i * 100.0 * loss_gaussian
+     return total_loss
+ 
+-def render_accumulated(gaussians_prev, gaussians_current):
+-    """
+-    Renders the union of previous stage Gaussians and current stage Gaussians.
+-    """
+-    all_gaussians = gaussians_prev + gaussians_current
+-    return rasterize(all_gaussians)
++def differentiable_rasterize(gaussians):
++    # Standard differentiable rasterization of Gaussian primitives
++    return rasterize_gaussian_primitives(gaussians)
+ 
+-def compute_rendering_loss(rendered, target):
+-    """
+-    Computes the residual rendering loss.
+-    L_render = 0.7 * L1 + 0.3 * (1 - SSIM)
+-    """
+-    l1_loss = torch.mean(torch.abs(rendered - target))
+-    ssim_loss = 1 - ssim(rendered, target)
+-    return 0.7 * l1_loss + 0.3 * ssim_loss
++def compute_ssim(img1, img2):
++    # Standard structural similarity index computation
++    return standard_ssim_metric(img1, img2)
+ 
+-def compute_gaussian_loss(pred, refined):
+-    """
+-    Computes the Gaussian-space regression loss.
+-    """
+-    return torch.mean(torch.abs(pred - refined))
++def apply_stage_control_mask(gaussians):
++    # Applies stage-specific mask to select effective increments
++    return gaussians * stage_control_mask
++
++def no_grad_context():
++    # Context manager to disable gradient tracking
++    pass
++
++def zeros_like(tensor):
++    return tensor * 0.0
+ ```
++
++**Edge Cases and Pitfalls:**
++- Residual images may contain negative values, requiring accumulated rendering against the ground truth for SSIM evaluation rather than direct residual comparison [S1, unofficial].
++- Direct image-space supervision is under-constrained and can collapse to degenerate solutions due to non-unique inverse mapping; POD mitigates this by providing a better-conditioned regression target [S1, unofficial].
++- Precision in gradient accumulation must be maintained during the short-horizon optimization to prevent error amplification across stages [S1, unofficial].
+ 
+ ## Subtopics

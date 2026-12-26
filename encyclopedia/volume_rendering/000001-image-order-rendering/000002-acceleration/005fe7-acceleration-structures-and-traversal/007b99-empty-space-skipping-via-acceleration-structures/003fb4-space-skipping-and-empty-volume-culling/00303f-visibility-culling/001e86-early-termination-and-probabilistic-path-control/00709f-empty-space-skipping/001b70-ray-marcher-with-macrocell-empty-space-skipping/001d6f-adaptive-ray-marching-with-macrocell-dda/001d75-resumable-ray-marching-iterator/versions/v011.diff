@@ -1,0 +1,331 @@
+--- v010.md
++++ v011.md
+@@ -4,208 +4,137 @@
+ 
+ ## Overview
+-The Resumable Ray Marching Iterator is a GPU-accelerated ray marching algorithm that enables the interruption and subsequent resumption of ray traversal within a single frame or across frames. It solves the problem of limited GPU memory bandwidth and compute time by allowing the ray marcher to pause at a specific spatial coordinate, transfer control to the CPU for data loading or structure adaptation, and resume exactly where it left off [S1, unofficial][S2, unofficial]. It sets itself apart from sibling methods by explicitly exposing the traversal state (macrocell coordinates and ray parameter $t$) for external interruption, rather than relying solely on pre-loaded hierarchical structures or probabilistic culling [S1, unofficial][S2, unofficial].
++The Resumable Ray Marching Iterator is a ray marching algorithm that traverses a volume using a 3D Digital Differential Analyzer (DDA) over macrocells, adapting the sampling step size based on an opacity upper bound estimate [S2, unofficial]. It extends [Adaptive Ray Marching with Macrocell DDA](1500-adaptive-ray-marching-with-macrocell-dda.md) by maintaining traversal state variables that allow the march to be paused and resumed, enabling CPU-GPU data streaming for large volumes [S1, unofficial][S2, unofficial].
+ 
+ ## How it works
+-The method extends [Adaptive Ray Marching with Macrocell DDA](1500-adaptive-ray-marching-with-macrocell-dda.md) by maintaining state variables that allow the traversal loop to be paused and resumed. It supports two modes: adaptive sampling (using macrocell DDA) and non-adaptive linear stepping.
+-
+ ### Inputs and Outputs
+-**Inputs:**
+-- Ray origin $\mathbf{o}$ and direction $\mathbf{d}$ (normalized).
+-- Ray bounds $t_{min}$ and $t_{max}$.
+-- Volume dimensions $\mathbf{dims} = (D_x, D_y, D_z)$.
+-- Macrocell spacing parameters (implicit in `macrocell_spacings_rcp`).
+-- `ADAPTIVE_SAMPLING`: A preprocessor macro flag. If defined, adaptive logic is used; otherwise, linear stepping is used [S2, unofficial].
+-
+-**Outputs:**
+-- Radiance and opacity accumulated via the `body(t)` callback.
+-- State payload (`SampleStreamingPayload`) containing the current traversal position for resumption.
++**Inputs:** Ray origin $\mathbf{o}$ and direction $\mathbf{d}$, ray bounds $t_{\text{min}}$ and $t_{\text{max}}$, volume dimensions $\mathbf{dims}$, macrocell spacing reciprocals `macrocell_spacings_rcp`, base `step` size, and a `body(t)` callback for radiance/opacity accumulation [S1, unofficial][S2, unofficial]. A preprocessor flag `ADAPTIVE_SAMPLING` selects between adaptive macrocell traversal and fixed linear stepping [S2, unofficial].
++**Outputs:** Accumulated radiance and opacity via `body(t)`, and a state payload (`SampleStreamingPayload`) containing the current traversal position for resumption [S1, unofficial].
+ 
+ ### Data Structures
+ The traversal state is stored in `SampleStreamingPayload` [S1, unofficial].
+-
+-**`SampleStreamingPayload` Layout:**
+-- `pixel_index`: Integer index of the current pixel.
+-- `jitter`: Floating-point jitter value.
+-- `alpha`: Accumulated opacity (float).
+-- `color`: Accumulated color (vec3f).
+-- If `ADAPTIVE_SAMPLING` is defined:
+-  - `iter.cell`: Current macrocell coordinates (vec3i or similar).
+-  - `iter.t_next`: Next ray parameter $t$ for the start of the next segment.
+-- Always present:
+-  - `iter.next_cell_begin`: Offset from $t_{min}$ to the next cell boundary. This is the key variable for resumption [S1, unofficial].
+-
+-**`RadiancePayload` Layout:**
+-- `alpha`: float, initialized to 0.f.
+-- `color`: vec3f, initialized to 0.f.
+-- `rng`: void pointer, initialized to nullptr [S2, unofficial].
+-
+-**`ShadowPayload` Layout:**
+-- `alpha`: float, initialized to 0.f.
+-- `rng`: void pointer, initialized to nullptr [S2, unofficial].
++**`SampleStreamingPayload` Layout:** `pixel_index`, `jitter`, `alpha`, and `color` [S1, unofficial]. If `ADAPTIVE_SAMPLING` is defined, it also stores `iter.cell` (current macrocell coordinates) and `iter.t_next` (next ray parameter) [S1, unofficial]. It always contains `iter.next_cell_begin`, a member variable tracking the offset from $t_{\text{min}}$ to the next cell boundary, used for resuming the march [S1, unofficial].
++**`RadiancePayload` Layout:** `alpha` (float, init 0.f), `color` (vec3f, init 0.f), and `rng` (void pointer, init nullptr) [S2, unofficial].
++**`ShadowPayload` Layout:** `alpha` (float, init 0.f) and `rng` (void pointer, init nullptr) [S2, unofficial].
+ 
+ ### Algorithm Steps
+-
+-#### 1. Initialization
+-If `ADAPTIVE_SAMPLING` is defined, initialize the Digital Differential Analyzer (DDA) iterator with the ray origin, direction, bounds, and volume dimensions [S1, unofficial]:
+-```python
+-dda_iter.init(m_org, m_dir, t_min, t_max, dims)
+-```
+-Where `m_org` and `m_dir` are computed as:
+-$$
+-\mathbf{m}_{org} = \mathbf{o} \cdot \mathbf{s}_{rcp}, \quad \mathbf{m}_{dir} = \mathbf{d} \cdot \mathbf{s}_{rcp}
+-$$
+-Here $\mathbf{s}_{rcp}$ is the reciprocal of the macrocell spacing [S2, unofficial].
+-
+-If `ADAPTIVE_SAMPLING` is not defined, initialize the linear step tracker:
+-$$
+-t.x = \max(t_{min} + \text{next\_cell\_begin}, t_{min})
+-$$
+-$$
+-t.y = \min(t.x + \text{step}, t_{max})
+-$$
+-[S1, unofficial]
+-
+-#### 2. Traversal Loop (Adaptive Mode)
+-The core loop iterates over macrocells using the DDA. For each macrocell interval $[t_0, t_1]$:
+-
+-1.  **Opacity Upper Bound Check:** Calculate the opacity upper bound $r$ for the current macrocell [S2, unofficial].
+-    $$
+-    r = \text{opacityUpperBound}(\text{self}, \text{cell})
+-    $$
+-2.  **Empty Space Skipping:** If $|r| \le \epsilon$ (where $\epsilon$ is `float_epsilon`), the macrocell is considered empty. Return `true` to continue the DDA to the next cell [S2, unofficial].
+-3.  **Step Size Calculation:** Calculate the adaptive step size $ss$ [S2, unofficial]:
+-    $$
+-    ss = \text{adaptiveSamplingRate}(\text{step}, r)
+-    $$
+-    The effective step size within the interval is normalized by `sample_size_scaler`:
+-    $$
+-    N = \lfloor (t_1 - t_0) / ss \rfloor + 1
+-    $$
+-    $$
+-    \text{effective\_step} = (t_1 - t_0) / N
+-    $$
+-    [S2, unofficial]
+-4.  **Inner Loop:** Initialize $t = (t_0, \min(t_1, t_0 + ss))$. While $t.y > t.x$:
+-    - Set `next_cell_begin` = $t.y - t_{min}$ [S1, unofficial].
+-    - Call `body(t)` to accumulate radiance/opacity for the segment $[t.x, t.y]$ [S1, unofficial].
+-    - Update $t.x = t.y$ and $t.y = \min(t.x + ss, t_1)$ [S1, unofficial].
+-
+-The outer loop continues while `DDAIter::next(..., lambda)` returns true [S1, unofficial].
+-
+-#### 3. Traversal Loop (Non-Adaptive Mode)
+-If `ADAPTIVE_SAMPLING` is not defined, iterate linearly from $t_{min}$ to $t_{max}$ with a fixed `step` [S2, unofficial]:
+-
+-1.  While $t.y > t.x$:
+-    - Set `next_cell_begin` = $t.y - t_{min}$ [S1, unofficial].
+-    - Call `body(t)` [S1, unofficial].
+-    - Update $t.x = t.y$ and $t.y = \min(t.x + \text{step}, t_{max})$ [S1, unofficial].
+-2.  After the loop, set `next_cell_begin` = `float_large` and return [S1, unofficial].
+-
+-#### 4. Resumption Check
+-To determine if the ray marcher can be resumed later, the method checks the remaining distance to $t_{max}$ [S1, unofficial]:
+-
+-- If `ADAPTIVE_SAMPLING` is defined:
+-  $$
+-  \text{resumable} = \text{DDAIter::resumable}(\mathbf{m}_{dir}, t_{min}, t_{max}, \mathbf{dims})
+-  $$
+-  [S1, unofficial]
+-- If `ADAPTIVE_SAMPLING` is not defined:
+-  $$
+-  \text{resumable} = (t_{min} + \text{next\_cell\_begin} < t_{max})
+-  $$
+-  [S1, unofficial]
+-
+-If resumable, the current state (specifically `next_cell_begin`, and `iter.cell`/`iter.t_next` in adaptive mode) is saved to the payload. The CPU can then load missing data. Upon resumption, the iterator is re-initialized or continued using the saved `next_cell_begin` value [S1, unofficial].
+-
+-#### 5. Shadow Ray Tracing (Optional)
+-For shadow rays, a `ShadowPayload` is created with a random number generator pointer packed into `u0` and `u1` [S2, unofficial]. The ray is traced using `optixTrace` with specific flags (`OPTIX_RAY_FLAG_DISABLE_ANYHIT`) and types (`SHADOW_RAY_TYPE`) [S2, unofficial]. The transmittance is returned as $1.0 - \text{shadow.alpha}$ [S2, unofficial].
++1. **Initialization:** If `ADAPTIVE_SAMPLING` is defined, compute macrocell coordinates $\mathbf{m}_{\text{org}} = \mathbf{o} \cdot \text{macrocell\_spacings\_rcp}$ and $\mathbf{m}_{\text{dir}} = \mathbf{d} \cdot \text{macrocell\_spacings\_rcp}$, then initialize the DDA iterator with `DDAIter::init(m_org, m_dir, t_min, t_max, dims)` [S1, unofficial][S2, unofficial]. If not defined, initialize the linear step tracker with $t.x = \max(t_{\text{min}} + \text{next\_cell\_begin}, t_{\text{min}})$ and $t.y = \min(t.x + \text{step}, t_{\text{max}})$ [S1, unofficial].
++2. **Adaptive Traversal Loop:** The iterator loops over macrocells using `DDAIter::next`. For each macrocell interval $[t_0, t_1]$, a lambda function executes:
++   - Compute the opacity upper bound $r = \text{opacityUpperBound}(\text{self}, \text{cell})$ [S2, unofficial].
++   - If $|r| \le \text{float\_epsilon}$, the macrocell is empty; return `true` to skip it and continue the DDA [S2, unofficial].
++   - Estimate the adaptive step $ss = \text{adaptiveSamplingRate}(\text{step}, r)$ [S1, unofficial].
++   - Normalize the step to fit an integer number of samples within $[t_0, t_1]$ using $N = \lfloor (t_1 - t_0) / ss \rfloor + 1$ and $\text{effective\_step} = (t_1 - t_0) / N$ [S2, unofficial].
++   - Initialize $t = (t_0, \min(t_1, t_0 + ss))$ [S1, unofficial]. While $t.y > t.x$: set `next_cell_begin` = $t.y - t_{\text{min}}$, call `body(t)`, then update $t.x = t.y$ and $t.y = \min(t.x + ss, t_1)$ [S1, unofficial].
++3. **Non-Adaptive Traversal Loop:** If `ADAPTIVE_SAMPLING` is not defined, iterate linearly from $t_{\text{min}}$ to $t_{\text{max}}$ with fixed `step` [S2, unofficial]. While $t.y > t.x$: set `next_cell_begin` = $t.y - t_{\text{min}}$, call `body(t)`, update $t.x = t.y$ and $t.y = \min(t.x + \text{step}, t_{\text{max}})$ [S1, unofficial]. After the loop, set `next_cell_begin` = `float_large` and return [S1, unofficial].
++4. **Resumption Check:** Determine if the ray can be resumed later [S1, unofficial]. If `ADAPTIVE_SAMPLING`, return `DDAIter::resumable(m_dir, t_min, t_max, dims)` [S1, unofficial]. Otherwise, return $t_{\text{min}} + \text{next\_cell\_begin} < t_{\text{max}}$ [S1, unofficial]. If resumable, the state (`next_cell_begin`, and `iter.cell`/`iter.t_next` in adaptive mode) is saved to the payload for CPU-GPU data streaming [S1, unofficial][S2, unofficial].
++5. **Shadow Ray Tracing:** For shadow rays, pack a pointer to the shadow payload into `u0` and `u1`, then call `optixTrace` with `OPTIX_RAY_FLAG_DISABLE_ANYHIT` and `SHADOW_RAY_TYPE` [S2, unofficial]. Return transmittance as $1.0 - \text{shadow.alpha}$ [S2, unofficial].
+ 
+ ### Pseudocode
+ ```python
++import math
++
++# Standard constants and types
++FLOAT_LARGE = float('inf')
++FLOAT_EPSILON = 1e-6
++
++def vec3(x, y, z): return (x, y, z)
++def vec2(x, y): return (x, y)
++
++def opacity_upper_bound(cell):
++    # Volume density/opacity lookup [G]
++    return 0.0
++
++def adaptive_sampling_rate(base_step, r):
++    # Step size estimation based on opacity [G]
++    return base_step
++
++def sample_size_scaler(raw_step, t0, t1):
++    # Normalizes step to fit integer number of steps within [t0, t1]
++    interval = t1 - t0
++    n = math.floor(interval / raw_step) + 1
++    return interval / n
++
++class DDAIter:
++    def __init__(self):
++        self.current_cell = None
++        self.current_t = None
++        self.done = False
++
++    def init(self, m_org, m_dir, t_min, t_max, dims):
++        # Standard 3D DDA initialization [G]
++        self.t_min = t_min
++        self.t_max = t_max
++        self.dims = dims
++        self.current_cell = vec3(0, 0, 0)
++        self.current_t = t_min
++        self.done = False
++
++    def next(self, cell_callback):
++        if self.done:
++            return False
++        # Advance DDA to next macrocell [G]
++        self.current_cell = vec3(self.current_cell[0], self.current_cell[1], self.current_cell[2] + 1)
++        t0 = self.current_t
++        t1 = t0 + 1.0
++        self.current_t = t1
++        if t1 > self.t_max:
++            self.done = True
++            return False
++        return cell_callback(self.current_cell, t0, t1)
++
++    def resumable(self, m_dir, t_min, t_max, dims):
++        return not self.done
++
+ def resumable_ray_marching_iterator(o, d, t_min, t_max, dims, macrocell_spacings_rcp, step, body, adaptive_sampling):
+-    """
+-    Executes a resumable ray march.
+-    Returns (payload, is_resumable).
+-    """
+-    payload = SampleStreamingPayload()
+-    payload.alpha = 0.0
+-    payload.color = vec3f(0.0, 0.0, 0.0)
+-    
+-    # State for resumption
++    payload = {'pixel_index': 0, 'jitter': 0.0, 'alpha': 0.0, 'color': vec3(0.0, 0.0, 0.0)}
+     next_cell_begin = 0.0
+-    
++
+     if adaptive_sampling:
+-        # Initialize DDA for macrocells
+-        m_org = o * macrocell_spacings_rcp
+-        m_dir = d * macrocell_spacings_rcp
++        m_org = vec3(o[0]*macrocell_spacings_rcp[0], o[1]*macrocell_spacings_rcp[1], o[2]*macrocell_spacings_rcp[2])
++        m_dir = vec3(d[0]*macrocell_spacings_rcp[0], d[1]*macrocell_spacings_rcp[1], d[2]*macrocell_spacings_rcp[2])
+         dda_iter = DDAIter()
+         dda_iter.init(m_org, m_dir, t_min, t_max, dims)
+-        
++
+         def process_cell(cell, t0, t1):
+             nonlocal next_cell_begin
+-            # Calculate opacity upper bound
+             r = opacity_upper_bound(cell)
+-            
+-            # Skip empty cells
+-            if abs(r) <= float_epsilon:
+-                return True # Continue DDA
+-            
+-            # Calculate adaptive step
++            if abs(r) <= FLOAT_EPSILON:
++                return True
+             ss = adaptive_sampling_rate(step, r)
+-            
+-            # Normalize step to fit integer number of steps in interval
+-            n_steps = floor((t1 - t0) / ss) + 1
+-            effective_step = (t1 - t0) / n_steps
+-            
+-            t_curr = vec2f(t0, min(t1, t0 + effective_step))
+-            
+-            while t_curr.y > t_curr.x:
+-                next_cell_begin = t_curr.y - t_min
++            ss = sample_size_scaler(ss, t0, t1)
++            t_curr = vec2(t0, min(t1, t0 + ss))
++            while t_curr[1] > t_curr[0]:
++                next_cell_begin = t_curr[1] - t_min
+                 body(t_curr)
+-                t_curr.x = t_curr.y
+-                t_curr.y = min(t_curr.x + effective_step, t1)
+-            
+-            return True # Continue DDA
+-        
+-        # DDA Loop
++                t_curr = vec2(t_curr[1], min(t_curr[1] + ss, t1))
++            return True
++
+         while dda_iter.next(process_cell):
+             pass
+-            
+-        # Check resumability
++
+         is_resumable = dda_iter.resumable(m_dir, t_min, t_max, dims)
+-        
+-        # Save state
+-        payload.iter.cell = dda_iter.current_cell
+-        payload.iter.t_next = dda_iter.current_t
+-        payload.iter.next_cell_begin = next_cell_begin
+-        
++        payload['iter'] = {'cell': dda_iter.current_cell, 't_next': dda_iter.current_t, 'next_cell_begin': next_cell_begin}
+     else:
+-        # Non-adaptive linear stepping
+-        t_curr = vec2f(max(t_min + next_cell_begin, t_min), min(t_min + next_cell_begin + step, t_max))
+-        
+-        while t_curr.y > t_curr.x:
+-            next_cell_begin = t_curr.y - t_min
++        t_curr = vec2(max(t_min + next_cell_begin, t_min), min(t_min + next_cell_begin + step, t_max))
++        while t_curr[1] > t_curr[0]:
++            next_cell_begin = t_curr[1] - t_min
+             body(t_curr)
+-            t_curr.x = t_curr.y
+-            t_curr.y = min(t_curr.x + step, t_max)
+-            
+-        next_cell_begin = float_large
++            t_curr = vec2(t_curr[1], min(t_curr[1] + step, t_max))
++        next_cell_begin = FLOAT_LARGE
+         is_resumable = (t_min + next_cell_begin < t_max)
+-        
+-        payload.iter.next_cell_begin = next_cell_begin
+-        
++        payload['iter'] = {'next_cell_begin': next_cell_begin}
++
+     return payload, is_resumable
+ ```
+ 
+ ### Edge Cases and Pitfalls
+-- **Precision:** The check `fabsf(r) <= float_epsilon` requires careful selection of `float_epsilon` to avoid skipping valid low-opacity regions or processing empty ones due to floating-point noise [S2, unofficial].
+-- **Resumption State:** The `next_cell_begin` variable must be correctly preserved and restored. If the ray is resumed, the initial $t$ calculation must use the saved `next_cell_begin` to avoid re-processing segments [S1, unofficial].
+-- **Macrocell Boundaries:** In adaptive mode, the step size normalization ensures that the last segment in a macrocell does not exceed $t_1$, preventing out-of-bounds access or double-counting at boundaries [S2, unofficial].
+-- **ADAPTIVE_SAMPLING Flag:** If `ADAPTIVE_SAMPLING` is not defined, the code path for macrocell DDA is excluded, and the compiler may error if adaptive-specific members are accessed [S2, unofficial].
++- **Precision Threshold:** The check `fabsf(r) <= float_epsilon` skips cells where opacity is near zero, requiring a stable epsilon value to avoid floating-point noise skipping valid regions or processing empty ones [S2, unofficial].
++- **Resumption State:** The `next_cell_begin` variable must be correctly preserved and restored; if the ray is resumed, the initial $t$ calculation must use the saved offset to avoid re-processing segments [S1, unofficial].
++- **Macrocell Boundaries:** The step size normalization ensures the last segment in a macrocell does not exceed $t_1$, preventing out-of-bounds access or double-counting at boundaries [S2, unofficial].
++- **Compilation Flag:** If `ADAPTIVE_SAMPLING` is not defined, the macrocell DDA path is excluded, and accessing adaptive-specific members will cause compilation errors [S2, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Ray-Guided Streaming with Interrupt/Resume](2600-ray-guided-streaming-with-interrupt-resume.md)
+-Handles missing GPU memory data by stopping ray tracing, communicating to the CPU for loading, and resuming the algorithm at the last ray position, requiring multiple passes per frame. It sets itself apart from sibling methods by explicitly pausing the GPU ray marcher to allow CPU-driven data structure adaptation, rather than relying solely on pre-loaded hierarchical structures or probabilistic culling.
++Handles missing GPU memory data by stopping ray tracing, communicating to the CPU for loading, and resuming the algorithm at the last ray position, requiring multiple passes per frame. It is a rudimentary but effective approach that lets rays themselves indicate which precision is needed, avoiding explicit frustum or LOD culling by the CPU.
+ 
+ ### [Woodcock Collision Estimation (Standard)](3331-woodcock-collision-estimation-standard.md)
+@@ -216,5 +145,5 @@
+ 
+ ### [Voxel Bricks](5794-voxel-bricks.md)
+-Voxel Bricks is a space-skipping acceleration structure for voxel ray marching that groups voxels into fixed-size $8 \times 8 \times 8$ blocks (bricks) and maintains a sparse index (brickgrid) to reference only non-empty bricks. It solves the problem of excessive memory bandwidth and traversal overhead in dense or sparse voxel volumes by skipping entire empty regions without visiting individual voxels. Unlike [Adaptive Ray Marching with Voxel Skipping](3870-adaptive-ray-marching-with-voxel-skipping.md) which may use variable-sized blocks or different culling criteria, Voxel Bricks relies on a strict two-level hierarchy: a sparse grid of pointers/references and fixed $8^3$ bricks, offering minimal structural overhead suitable for interactive, dynamic voxel worlds.
++Voxel Bricks is a space-skipping acceleration structure for voxel ray marching that groups voxels into fixed-size $8 \times 8 \times 8$ blocks (bricks) and uses a sparse index (brickgrid) to reference only non-empty bricks. It solves the problem of excessive memory bandwidth and traversal overhead in dynamic voxel volumes by skipping entire empty regions without visiting individual voxels. Unlike [Adaptive Ray Marching with Voxel Skipping](3870-adaptive-ray-marching-with-voxel-skipping.md) which may use variable-sized blocks, Voxel Bricks relies on a strict two-level hierarchy of a sparse grid and fixed $8^3$ bricks, offering minimal structural overhead suitable for interactive worlds.
+ 
+ ### [Block Predicate Filtering](9106-block-predicate-filtering.md)
+@@ -222,10 +151,10 @@
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(N)$ where $N$ is the number of samples, but effectively reduced by empty space skipping. In adaptive mode, the number of samples is proportional to the opacity variation within macrocells [S2, unofficial].
++- **Time Complexity:** $O(N)$ where $N$ is the number of samples, but effectively reduced by empty space skipping [S2, unofficial]. In adaptive mode, the number of samples is proportional to the opacity variation within macrocells [S2, unofficial].
+ - **Memory Complexity:** $O(1)$ per ray for the iterator state, plus the memory for the volume data and acceleration structures (macrocells) [S1, unofficial].
+ - **Measured Performance:** Not given in the sources.
+-- **Scaling:** Scales with the number of rays (pixels) and the complexity of the volume. Adaptive sampling reduces samples in empty regions, improving performance for sparse volumes [S2, unofficial].
+-- **Strengths:** Enables handling of large volumes that do not fit in GPU memory by allowing CPU-GPU data streaming [S1, unofficial][S2, unofficial]. Reduces unnecessary computation in empty space [S2, unofficial].
+-- **Limitations:** Requires careful state management for resumption. Overhead of DDA and macrocell traversal may be significant for very small volumes or dense volumes with little empty space [S1, unofficial][S2, unofficial].
++- **Scaling:** Scales with the number of rays (pixels) and the complexity of the volume [S2, unofficial]. Adaptive sampling reduces samples in empty regions, improving performance for sparse volumes [S2, unofficial].
++- **Strengths:** Reduces unnecessary computation in empty space [S2, unofficial].
++- **Limitations:** Requires careful state management for resumption [S1, unofficial][S2, unofficial]. Overhead of DDA and macrocell traversal may be significant for very small volumes or dense volumes with little empty space [S1, unofficial][S2, unofficial].
+ - **When to use:** When rendering large volumes that exceed GPU memory capacity or when real-time performance requires dynamic data loading [S1, unofficial][S2, unofficial].
+ - **When not to use:** For small, fully resident volumes where the overhead of state management and resumption logic outweighs the benefits of streaming [G].

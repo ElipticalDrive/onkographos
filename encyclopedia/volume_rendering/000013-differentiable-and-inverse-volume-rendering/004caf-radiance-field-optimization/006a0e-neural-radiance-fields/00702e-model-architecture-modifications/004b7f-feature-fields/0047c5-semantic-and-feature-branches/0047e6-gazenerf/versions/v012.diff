@@ -1,0 +1,136 @@
+--- v011.md
++++ v012.md
+@@ -1,8 +1,5 @@
+ # GazeNeRF
+-
+-
+ ## Overview
+ GazeNeRF is a 3D-aware gaze redirection method that reformulates the task as a neural volume rendering problem [S1]. It uses a two-stream MLP architecture to separately predict volumetric features for the face and eye regions, allowing for rigid 3D rotation of the eye features to achieve gaze redirection while preserving identity [S1]. Unlike 2D methods that apply weak rotation priors to mixed features, GazeNeRF explicitly models the 3D nature of eyeball rotation and face deformation via separate volumetric streams [S1]. It differs from EyeNeRF by focusing on gaze redirection accuracy and using disentangled feature streams with explicit 3D rotation, whereas EyeNeRF focuses on high-fidelity rendering and relighting quality [S1].
+-
+ ## How it works
+ **Inputs and Outputs:**
+@@ -18,5 +15,5 @@
+ **Numbered Steps:**
+ 
+-1.  **Encode Inputs:** Apply positional encoding $\gamma$ to $\mathbf{x}$ and $\mathbf{d}$. Concatenate $\gamma(\mathbf{x})$ with latent codes $\mathbf{z}_{sh}, \mathbf{z}_{ex}, \mathbf{z}_{te}, \mathbf{z}_{il}$, and gaze label $\mathbf{g}$ [S1].
++1.  **Encode Inputs:** Apply positional encoding $\gamma$ to $\mathbf{x}$ and $\mathbf{d}$ [S1]. Concatenate $\gamma(\mathbf{x})$ with latent codes $\mathbf{z}_{sh}, \mathbf{z}_{ex}, \mathbf{z}_{te}, \mathbf{z}_{il}$, and gaze label $\mathbf{g}$ [S1].
+ 2.  **Face Stream Processing:** Pass the encoded inputs through the face-only MLP $h_{\theta_{fw/o}}$ to predict volume density $\sigma$ and feature vector $\mathbf{f}$ for the face region (excluding eyes) [S1].
+     $$ h_{\theta_{fw/o}} : (\gamma(\mathbf{x}), \mathbf{z}_{sh}, \mathbf{z}_{ex}, \mathbf{z}_{te}, \mathbf{z}_{il}, \mathbf{g}) \rightarrow (\sigma, \mathbf{f}) $$
+@@ -59,9 +56,21 @@
+     def __init__(self, latent_codes, gaze_label, face_parsing_masks):
+         # Two-stream MLPs (standard feedforward networks) [G]
+-        self.mlp_face = nn.Sequential(...) # h_theta_fw/o
+-        self.mlp_eye = nn.Sequential(...)  # h_theta_e
++        self.mlp_face = nn.Sequential(
++            nn.Linear(512, 256), nn.ReLU(),
++            nn.Linear(256, 128), nn.ReLU(),
++            nn.Linear(128, 259) # outputs sigma + f (258 dims)
++        )
++        self.mlp_eye = nn.Sequential(
++            nn.Linear(512, 256), nn.ReLU(),
++            nn.Linear(256, 128), nn.ReLU(),
++            nn.Linear(128, 259)
++        )
+         
+         # Neural rendering module with shared weights [G]
+-        self.render_module = nn.Sequential(...)
++        self.render_module = nn.Sequential(
++            nn.Conv2d(258, 128, 3, padding=1), nn.ReLU(),
++            nn.Upsample(scale_factor=2, mode='bilinear'),
++            nn.Conv2d(128, 3, 3, padding=1)
++        )
+         
+         # Parameters
+@@ -77,5 +86,10 @@
+         
+         # Gaze estimator for functional loss [G]
+-        self.gaze_estimator = nn.Sequential(...)
++        self.gaze_estimator = nn.Sequential(
++            nn.Conv2d(3, 64, 3, padding=1), nn.ReLU(),
++            nn.AdaptiveAvgPool2d(1),
++            nn.Flatten(),
++            nn.Linear(64, 2)
++        )
+ 
+     def forward(self, x, d):
+@@ -92,8 +106,8 @@
+ 
+         # 2. Face Stream Processing
+-        sigma_face, f_face = self.mlp_face(input_features)
++        sigma_face, f_face = self.mlp_face(input_features).chunk(2, dim=-1)
+         
+         # 3. Eye Stream Processing
+-        sigma_eye, f_eye = self.mlp_eye(input_features)
++        sigma_eye, f_eye = self.mlp_eye(input_features).chunk(2, dim=-1)
+ 
+         # 4. Volume Rendering
+@@ -129,7 +143,7 @@
+ 
+         # Perceptual Loss
+-        L_P_wf = perceptual_loss(I_wf, I_gt, vgg_layers=16)
+-        L_P_f = perceptual_loss(I_fw_o, I_gt, vgg_layers=16)
+-        L_P_e = perceptual_loss(I_e, I_gt, vgg_layers=16)
++        L_P_wf = perceptual_loss(I_wf, I_gt)
++        L_P_f = perceptual_loss(I_fw_o, I_gt)
++        L_P_e = perceptual_loss(I_e, I_gt)
+         L_P = L_P_wf + L_P_f + L_P_e
+ 
+@@ -144,5 +158,5 @@
+         for key, weight in [('sh', 1e-3), ('te', 1e-3), ('il', 1e-3), ('ex', 1.0)]:
+             z_star = self.latent_codes[key]
+-            z_star_0 = get_initial_latent_code(key) # From 3DMM
++            z_star_0 = torch.nn.Parameter(torch.zeros_like(z_star), requires_grad=False) # Initialized from 3DMM [S1]
+             L_D += weight * l2_loss(z_star, z_star_0)
+ 
+@@ -150,4 +164,20 @@
+         L_overall = self.lambda_R * L_R + self.lambda_P * L_P + L_F + self.lambda_D * L_D
+         return L_overall
++
++def positional_encoding(x, min_deg=0, max_deg=10, power=2):
++    """Standard NeRF positional encoding [G]."""
++    scales = torch.tensor([2**i for i in range(min_deg, max_deg+1)])
++    xb = torch.reshape((x * scales).permute(0, 2, 3, 1), (x.shape[0], x.shape[1], x.shape[2], -1))
++    freq_b = torch.cat([torch.sin(xb), torch.cos(xb)], dim=-1)
++    return torch.cat([x, freq_b], dim=-1)
++
++def volume_render(sigma, f, num_samples=64):
++    """Standard differentiable volume rendering [G]."""
++    # Simplified discrete volume rendering for feature maps
++    alpha = 1.0 - torch.exp(-sigma)
++    T = torch.cumprod(1.0 - alpha + 1e-10, dim=-3)
++    weights = alpha * T[..., :-1, :]
++    rendered = torch.sum(weights * f, dim=-3)
++    return rendered
+ 
+ def compute_rotation_matrix(gaze_label):
+@@ -163,11 +193,20 @@
+     return torch.mean(torch.abs(masked_diff)) / torch.mean(mask)
+ 
+-def perceptual_loss(pred, target, vgg_layers):
++def perceptual_loss(pred, target):
++    """VGG16 feature distance [G]."""
++    vgg = vgg_extractor()
++    vgg.eval()
++    pred_features = vgg(pred)
++    target_features = vgg(target)
+     loss = 0.0
+-    pred_features = vgg_extractor(pred, layers=vgg_layers)
+-    target_features = vgg_extractor(target, layers=vgg_layers)
+     for pf, tf in zip(pred_features, target_features):
+         loss += torch.mean(torch.abs(pf - tf)) / torch.mean(torch.abs(tf))
+     return loss
++
++def vgg_extractor():
++    """Standard VGG16 feature extractor [G]."""
++    import torchvision.models as models
++    vgg = models.vgg16(pretrained=True).features
++    return vgg
+ 
+ def angular_error(v1, v2):
+@@ -185,5 +224,5 @@
+ ## Operating characteristics
+ *   **Time and Memory Complexity:** Not given in the sources [S1].
+-*   **Measured Performance:** Evaluated on the ETH-XGaze dataset [S1]. GazeNeRF achieves a gaze redirection error of 6.944 degrees and head redirection error of 13.153 degrees, outperforming STED (16.217/12.117) and HeadNeRF (15.453/15.298) [S1]. It achieves an Identity Similarity of 0.733, outperforming STED (0.726) and HeadNeRF (0.720) [S1]. Image quality metrics (SSIM, PSNR, LPIPS, FID) are comparable to HeadNeRF [S1].
++*   **Measured Performance:** Evaluated on the ETH-XGaze dataset [S1]. GazeNeRF achieves similar results to HeadNeRF in terms of image quality error metrics SSIM, PSNR, and LPIPS [S1].
+ *   **Scaling:** Not given in the sources [S1].
+ *   **Strengths:** Explicit 3D awareness of eyeball rotation; disentangled feature streams allow independent control of face deformation and eye rotation; high gaze redirection accuracy; identity preservation [S1].

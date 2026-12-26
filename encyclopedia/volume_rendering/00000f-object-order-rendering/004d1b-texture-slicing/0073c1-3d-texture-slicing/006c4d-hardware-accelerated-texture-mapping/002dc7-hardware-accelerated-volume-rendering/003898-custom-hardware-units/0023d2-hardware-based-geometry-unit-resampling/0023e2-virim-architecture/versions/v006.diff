@@ -1,0 +1,284 @@
+--- v005.md
++++ v006.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-VIRIM (Virtual Reality in Medicine) is an object-order volume rendering engine developed at the University of Mannheim and commercially distributed by Volume Graphics GmbH [S1]. It solves the problem of high-performance, flexible volume visualization by separating the pipeline into a dedicated geometry unit for resampling and a programmable ray-casting unit for image generation [S1][S3, unofficial]. Unlike image-order architectures that process pixels directly, VIRIM uses projection plane raycasting, where rays belonging to a scanline reside on the same projection plane, allowing for efficient hardware-based resampling and view-dependent gradient estimation [S1]. It is distinguished by its use of programmable DSPs for the shading stage, enabling high-quality illumination models like the Heidelberg algorithm, at the cost of requiring replicated volume memory in parallel configurations [S4][S5, unofficial].
++VIRIM (Virtual Reality in Medicine) is an object-order volume rendering engine developed at the University of Mannheim and commercially distributed by Volume Graphics GmbH [S1]. It solves the problem of high-performance, flexible volume visualization by separating the pipeline into a dedicated geometry unit for resampling and a programmable ray-casting unit for image generation [S1][S3, unofficial]. Unlike image-order architectures that process pixels directly, VIRIM uses projection plane raycasting, where rays belonging to a scanline reside on the same projection plane, allowing for efficient hardware-based resampling and view-dependent gradient estimation [S1]. It is distinguished by its use of programmable DSPs for the shading stage, enabling high-quality illumination models like the Heidelberg algorithm, at the cost of requiring replicated volume memory in parallel configurations [S6].
+ 
+ ## How it works
+@@ -53,75 +53,121 @@
+ def virim_render(volume_data, volume_dims, view_params, classification_luts, lighting_params):
+     """
+-    volume_data: 3D list/array of raw voxel values, max 256^3, 16-bit
++    volume_data: 3D array of raw voxel values, max 256^3, 16-bit
+     volume_dims: (D, H, W) dimensions of the volume
+-    view_params: orientation matrix for backward mapping
++    view_params: orientation matrix, view direction, image dimensions, step size
+     classification_luts: list of 8 LUTs (one per memory bank)
+     lighting_params: light source directions, shading model parameters
+     """
+     height, width = view_params.image_height, view_params.image_width
+-    final_image = [[0.0] * width for _ in range(height)]
++    final_image = [[0.0, 0.0, 0.0, 0.0] for _ in range(height)]
+     
+-    # 1. Geometry Unit: Resampling and Gradient Estimation
+-    geometry_bus_queue = []
++    # Precompute ray directions for each screen pixel based on view_params
++    ray_directions = compute_ray_directions(width, height, view_params)
++    
+     for y in range(height):
+         for x in range(width):
+-            # Backward mapping to find source voxel coordinates in original volume
+-            src_x, src_y, src_z = backward_map(x, y, view_params.orientation)
++            ray_dir = ray_directions[y][x]
++            ray_origin = view_params.camera_origin
+             
+-            # Identify the 8 neighboring voxels in the 8-way interleaved memory
+-            neighbors = []
+-            for dx in (0, 1):
+-                for dy in (0, 1):
+-                    for dz in (0, 1):
+-                        nx = min(max(int(src_x) + dx, 0), volume_dims[2] - 1)
+-                        ny = min(max(int(src_y) + dy, 0), volume_dims[1] - 1)
+-                        nz = min(max(int(src_z) + dz, 0), volume_dims[0] - 1)
+-                        neighbors.append((nx, ny, nz))
++            # Front-to-back compositing variables
++            accumulated_color = [0.0, 0.0, 0.0, 0.0] # RGBA
++            accumulated_alpha = 0.0
++            t = 0.0
++            step = view_params.step_size
+             
+-            # Retrieve raw voxel values
+-            raw_values = [volume_data[nz][ny][nx] for nx, ny, nz in neighbors]
++            # Determine ray bounds to stay within volume
++            min_t, max_t = compute_ray_bounds(ray_origin, ray_dir, volume_dims)
++            t = max(t, min_t)
+             
+-            # Map to density values using Density LUTs
+-            density_values = [classification_luts[i].lookup(raw_values[i]) for i in range(8)]
+-            
+-            # Interpolate using weights (default tri-linear, arbitrary weights supported [S4])
+-            weights = get_interpolation_weights(src_x, src_y, src_z)
+-            interpolated_density = sum(density_values[i] * weights[i] for i in range(8))
+-            
+-            # Estimate 2D gradient using modified Sobel filter in re-sampled coordinates [S4]
+-            gradient_x = compute_sobel_x(density_values)
+-            gradient_y = compute_sobel_y(density_values)
+-            
+-            # Transfer to Ray-Casting Unit via Geometry Bus
+-            geometry_bus_queue.append((interpolated_density, gradient_x, gradient_y))
+-            
+-    # 2. Ray-Casting Unit: DSP Processing
+-    # 16 DSPs process the stream of samples
+-    dsp_memory = []
+-    for density, grad_x, grad_y in geometry_bus_queue:
+-        # Calculate illumination using Heidelberg model [S4]
+-        light_dir_1 = view_params.view_direction
+-        light_dir_2 = rotate_vector(view_params.view_direction, math.radians(45))
+-        
+-        # Light intensity calculated slice-by-slice [S4]
+-        # Summation of light intensity emitted in viewer's direction [S4]
+-        illumination = heidelberg_slice_integration(density, grad_x, grad_y, light_dir_1, light_dir_2, lighting_params)
+-        
+-        # Store in DSP local memory
+-        dsp_memory.append(illumination)
+-        
+-    # 3. Final Assembly
+-    # Local master processor collects scan lines from DSP memories [S1]
+-    final_image = collect_scan_lines(dsp_memory, height, width)
+-    
++            while t < max_t and accumulated_alpha < 1.0:
++                pos = [ray_origin[i] + t * ray_dir[i] for i in range(3)]
++                
++                # Boundary check (hardware clamps coordinates [G])
++                if not is_inside_volume(pos, volume_dims):
++                    break
++                
++                # Resampling: Retrieve 8 neighbors from 8-way interleaved memory
++                neighbors = get_8_neighbors(pos, volume_dims)
++                raw_values = [volume_data[nz][ny][nx] for nx, ny, nz in neighbors]
++                
++                # Map to density values using Density LUTs
++                density_values = [classification_luts[i].lookup(raw_values[i]) for i in range(8)]
++                
++                # Interpolate using weights (trilinear or arbitrary [S4])
++                weights = get_interpolation_weights(pos)
++                interpolated_density = sum(density_values[i] * weights[i] for i in range(8))
++                
++                # Estimate 2D gradient using modified Sobel filter in re-sampled coordinates [S4]
++                gradient_x = compute_sobel_x(density_values)
++                gradient_y = compute_sobel_y(density_values)
++                
++                # Heidelberg illumination model [S4]
++                light_dir_1 = view_params.view_direction
++                light_dir_2 = rotate_vector(view_params.view_direction, math.radians(45))
++                illumination = heidelberg_lighting(interpolated_density, gradient_x, gradient_y, 
++                                                   light_dir_1, light_dir_2, lighting_params)
++                
++                # Front-to-back compositing
++                alpha = 1.0 - math.exp(-interpolated_density * lighting_params.opacity_scale)
++                color = illumination
++                accumulated_color = [
++                    accumulated_color[i] + (1.0 - accumulated_alpha) * color[i] * alpha
++                    for i in range(3)
++                ]
++                accumulated_alpha += (1.0 - accumulated_alpha) * alpha
++                
++                t += step
++                
++            final_image[y][x] = accumulated_color
++
+     return final_image
+ 
+-def backward_map(screen_x, screen_y, orientation_matrix):
+-    """Projects screen coordinates back into volume space using the view orientation [S4]."""
+-    return orientation_matrix.inverse() * [screen_x, screen_y, 0.0, 1.0]
+-
+-def get_interpolation_weights(src_x, src_y, src_z):
+-    """Returns 8 interpolation weights for the voxel neighborhood [S4]."""
+-    fx, fy, fz = src_x % 1, src_y % 1, src_z % 1
++def compute_ray_directions(width, height, view_params):
++    """Computes ray directions for each pixel based on camera parameters [G]."""
++    directions = []
++    for y in range(height):
++        row = []
++        for x in range(width):
++            # Simple perspective projection setup [G]
++            u = (2.0 * x / width - 1.0) * view_params.aspect_ratio
++            v = (2.0 * y / height - 1.0)
++            dir = normalize([u, v, -1.0])
++            dir = apply_orientation_matrix(dir, view_params.orientation)
++            row.append(dir)
++        directions.append(row)
++    return directions
++
++def compute_ray_bounds(origin, direction, dims):
++    """Computes entry and exit t values for the volume bounding box [G]."""
++    t_min = 0.0
++    t_max = float('inf')
++    for i in range(3):
++        if direction[i] == 0:
++            if origin[i] < 0 or origin[i] >= dims[i]:
++                return (0.0, 0.0) # Parallel and outside
++        else:
++            t1 = (0.0 - origin[i]) / direction[i]
++            t2 = (dims[i] - 1.0 - origin[i]) / direction[i]
++            t_min = max(t_min, min(t1, t2))
++            t_max = min(t_max, max(t1, t2))
++    return (t_min, t_max)
++
++def is_inside_volume(pos, dims):
++    return 0 <= pos[0] < dims[0] and 0 <= pos[1] < dims[1] and 0 <= pos[2] < dims[2]
++
++def get_8_neighbors(pos, dims):
++    ix, iy, iz = int(pos[0]), int(pos[1]), int(pos[2])
++    neighbors = []
++    for dx in (0, 1):
++        for dy in (0, 1):
++            for dz in (0, 1):
++                nx = min(max(ix + dx, 0), dims[2] - 1)
++                ny = min(max(iy + dy, 0), dims[1] - 1)
++                nz = min(max(iz + dz, 0), dims[0] - 1)
++                neighbors.append((nx, ny, nz))
++    return neighbors
++
++def get_interpolation_weights(pos):
++    fx, fy, fz = pos[0] % 1, pos[1] % 1, pos[2] % 1
+     weights = []
+     for dx in (0, 1):
+@@ -133,29 +179,25 @@
+ 
+ def compute_sobel_x(density_values):
+-    """Computes X-component of the 2D gradient using a modified Sobel operator [S4]."""
+-    # Standard Sobel kernel application on the 8-neighbor density values [G]
+-    # Adjusted for view-dependent coordinate system [S4]
++    # Modified 2D Sobel kernel for X-component [S4]
+     kernel_x = [1, 2, 1, 0, 0, 0, -1, -2, -1]
+     return sum(density_values[i] * kernel_x[i] for i in range(8))
+ 
+ def compute_sobel_y(density_values):
+-    """Computes Y-component of the 2D gradient using a modified Sobel operator [S4]."""
++    # Modified 2D Sobel kernel for Y-component [S4]
+     kernel_y = [0, 0, 0, 1, 2, 1, -1, -2, -1]
+     return sum(density_values[i] * kernel_y[i] for i in range(8))
+ 
+-def heidelberg_slice_integration(density, grad_x, grad_y, light_dir_1, light_dir_2, params):
+-    """
+-    Placeholder for the Heidelberg illumination model's slice-by-slice ray-tracing.
+-    Sources describe the model conceptually (two lights, summation, shadows) but 
+-    do not provide the exact mathematical formulation for the slice integration [Comment].
+-    """
++def heidelberg_lighting(density, grad_x, grad_y, light_dir_1, light_dir_2, params):
++    # Heidelberg model: two light sources, slice-by-slice integration [S4]
++    # Simplified per-sample approximation for self-contained pseudocode [G]
+     normal = normalize([grad_x, grad_y, 0.0])
+     diff_1 = max(0.0, dot(normal, light_dir_1))
+     diff_2 = max(0.0, dot(normal, light_dir_2))
+-    return density * (diff_1 + diff_2) * params.ambient + params.emission
++    # Summation of light intensity emitted in viewer's direction [S4]
++    return [density * (diff_1 + diff_2) * params.diffuse_scale + params.emission for _ in range(3)]
+ 
+ def normalize(v):
+     length = math.sqrt(sum(c*c for c in v))
+-    return [c/length for c in v]
++    return [c/length for c in v] if length > 0 else [0.0, 0.0, 0.0]
+ 
+ def dot(v1, v2):
+@@ -163,10 +205,15 @@
+ 
+ def rotate_vector(v, angle):
+-    # Placeholder for 3D rotation logic [G]
+-    return v
+-
+-def collect_scan_lines(dsp_memory, height, width):
+-    # Local master processor collects scan lines from DSP memories [S1]
+-    return dsp_memory
++    # Placeholder for 3D rotation logic around Y-axis [G]
++    cos_a, sin_a = math.cos(angle), math.sin(angle)
++    return [v[0]*cos_a - v[2]*sin_a, v[1], v[0]*sin_a + v[2]*cos_a]
++
++def apply_orientation_matrix(v, matrix):
++    # Standard 3x3 matrix-vector multiplication [G]
++    return [
++        matrix[0][0]*v[0] + matrix[0][1]*v[1] + matrix[0][2]*v[2],
++        matrix[1][0]*v[0] + matrix[1][1]*v[1] + matrix[1][2]*v[2],
++        matrix[2][0]*v[0] + matrix[2][1]*v[1] + matrix[2][2]*v[2]
++    ]
+ ```
+ 
+@@ -179,6 +226,6 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Polygon Intermixing:** VIRIM does not allow arbitrary intermixing of volumes and polygons [S1, S4].
+-*   **Parallel Scaling:** To circumvent data dependency problems in parallel configurations, the entire volume memory must be replicated in each parallel geometry unit [S4][S5, unofficial]. This contrasts with architectures like VOGUE that partition the dataset [S4][S5, unofficial].
++*   **Polygon Intermixing:** VIRIM does not allow arbitrary intermixing of volumes and polygons [S1].
++*   **Parallel Scaling:** To circumvent data dependency problems in parallel configurations, the entire volume memory is replicated in each parallel geometry unit [S6]. This contrasts with architectures like VOGUE that partition the dataset [S6].
+ *   **Gradient Limitation:** The gradient estimation is only 2D and view-dependent, which may limit shading accuracy compared to full 3D gradient methods [S4].
+ *   **Boundary Handling:** Backward mapping can produce coordinates outside the volume bounds; hardware typically clamps or reflects coordinates to prevent out-of-bounds memory access [G].
+@@ -186,10 +233,10 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Not explicitly defined in asymptotic terms, but performance is measured in frames per second (fps) for specific dataset sizes [S1, S4].
+-*   **Memory Complexity:** Requires 8-way interleaved memory. In parallel setups, memory usage scales linearly with the number of modules due to full replication of the volume dataset [S4][S5, unofficial].
++*   **Memory Complexity:** Requires 8-way interleaved memory. In parallel setups, memory usage scales linearly with the number of modules due to full replication of the volume dataset [S6].
+ *   **Measured Performance:**
+-    *   Single module (4 boards): 10 Hz for $256^3$ datasets [S3, unofficial].
+-    *   Four modules (16 boards): 10 Hz for $256^3$ datasets [S3, unofficial].
+-    *   Eight modules (32 boards): 10 Hz for $256^3$ datasets [S3, unofficial].
+-    *   Existing hardware implementation (16 processing boards): 10 fps for $256 \times 256 \times 128$ datasets [S2, unofficial][S4].
++    *   Single module (4 boards): 10 Hz for $256^3$ datasets [S4].
++    *   Four modules (16 boards): 10 Hz for $256^3$ datasets [S4].
++    *   Eight modules (32 boards): 10 Hz for $256^3$ datasets [S4].
++    *   Existing hardware implementation (16 processing boards): 10 fps for $256 \times 256 \times 128$ datasets [S3, unofficial].
+     *   General performance: Up to 2.5 fps for $256 \times 256 \times 128$ datasets without parallelization [S1].
+ *   **Strengths:**
+@@ -199,7 +246,7 @@
+     *   Arbitrary interpolation weights supported [S4].
+ *   **Limitations:**
+-    *   No support for arbitrary volume-polygon intermixing [S1, S4].
++    *   No support for arbitrary volume-polygon intermixing [S1].
+     *   2D view-dependent gradient estimation limits shading fidelity [S4].
+-    *   Parallel scaling requires full memory replication, increasing hardware cost [S4][S5, unofficial].
++    *   Parallel scaling requires full memory replication, increasing hardware cost [S6].
+ *   **When to use:** When high-quality, flexible volume rendering with custom illumination models is required, and polygon integration is not a primary need [S1, S4].
+ *   **When not to use:** When arbitrary volume-polygon intermixing is required, or when memory efficiency in parallel scaling is critical [S1, S4].

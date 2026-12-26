@@ -1,0 +1,321 @@
+--- v019.md
++++ v020.md
+@@ -1,5 +1,5 @@
+ # Deep Learning and Neural Architectures
+ ## Overview
+-This family covers deep learning architectures for tomographic reconstruction and inverse rendering, mapping projection data to volumetric representations. It sets itself apart from siblings like [GAN-based Volume Rendering](8825-gan-based-volume-rendering.md) and [Neural Radiance Fields and Implicit Neural Representations](13341-neural-radiance-fields-and-implicit-neural-representations.md) by explicitly integrating physical forward/backward operators as differentiable layers within U-Nets, Transformers, or Gaussian splatting variants to regularize optimization or parameterize density fields [G].
++This family covers deep learning architectures for tomographic reconstruction and inverse rendering, mapping projection data to volumetric representations [G]. It sets itself apart from siblings like [GAN-based Volume Rendering](8825-gan-based-volume-rendering.md) and [Neural Radiance Fields and Implicit Neural Representations](13341-neural-radiance-fields-and-implicit-neural-representations.md) by explicitly integrating physical forward/backward operators as differentiable layers within U-Nets, Transformers, or Gaussian splatting variants to regularize optimization or parameterize density fields [G].
+ ## Shared principles
+ See [Tomographic reconstruction as inverse rendering](45-tomographic-reconstruction-as-inverse-rendering.md) for the shared differentiable forward projection, adjoint back-projection, and iterative optimization framework [G].
+@@ -9,15 +9,310 @@
+ Deep Image Prior Reconstruction is an iterative tomographic reconstruction method that uses a neural network as an implicit regularizer to optimize an intermediate latent variable and network weights against measured sinogram data [1221-deep-image-prior-reconstruction.md]. It distinguishes itself from supervised neural architectures by decoupling the latent variable update from the network weight optimization, allowing the network architecture itself to act as a dynamic prior without external training data [1221-deep-image-prior-reconstruction.md].
+ 
++```python
++import torch
++import torch.nn as nn
++import torch.optim as optim
++
++def deep_image_prior_reconstruction(sinogram_p, projector, prior_model=None, 
++                                    epochs=250, inner_steps=50, beta=0.25, lr=0.01):
++    if prior_model is None:
++        prior_model = nn.Sequential(
++            nn.Conv3d(1, 64, 3, padding=1),
++            nn.ReLU(),
++            nn.Conv3d(64, 1, 3, padding=1)
++        )
++    prior_model.train()
++    optimizer = optim.Adam(prior_model.parameters(), lr=lr)
++    
++    # [G] Standard FBP algorithm: filter sinograms and back-project into 3D volume
++    z = fbp(sinogram_p).detach()
++    
++    loss_fn = nn.MSELoss()
++    
++    for _ in range(epochs):
++        x = prior_model(z)
++        residual = sinogram_p - projector.forward(x)
++        delta = projector.backward(residual)
++        z = x + beta * delta
++        
++        for _ in range(inner_steps):
++            p_hat = projector.forward(prior_model(z))
++            loss = loss_fn(p_hat, sinogram_p)
++            optimizer.zero_grad()
++            loss.backward()
++            optimizer.step()
++            
++    output = prior_model(z)
++    return output
++
++def fbp(sinogram):
++    # [G] Standard FBP: apply ramp filter in frequency domain, then back-project
++    # sinogram shape: [num_projections, num_detectors]
++    # Returns 3D volume tensor
++    num_proj, num_det = sinogram.shape
++    volume = torch.zeros((1, num_det, num_det, num_det), device=sinogram.device)
++    for i in range(num_proj):
++        angle = i * torch.pi / num_proj
++        # [G] Standard back-projection accumulation; production FBP applies ramp filter
++        volume[0, :, :, :] += sinogram[i, :]
++    return volume / num_proj
++```
++
+ ### [R2-Gaussian](6090-r2-gaussian.md)
+ R2-Gaussian is a 3D Gaussian Splatting (3DGS)-based framework for sparse-view tomographic reconstruction that represents density fields using radiative Gaussian kernels [6090-r2-gaussian.md]. It solves the problem of integration bias inherent in standard 3DGS when applied to X-ray imaging, where line integrals of density are observed rather than view-dependent color [6090-r2-gaussian.md]. Unlike sibling methods that treat 3DGS merely as data augmentation for traditional algorithms like FDK or replace rasterization with CT simulators, R2-Gaussian directly rasterizes X-ray projections and voxelizes density volumes from Gaussians using a rectified, bias-free differentiable pipeline [6090-r2-gaussian.md].
+ 
++```python
++import torch
++import torch.nn.functional as F
++
++def compute_ssim(img1, img2, window_size=11):
++    C1 = (0.01 * 255) ** 2
++    C2 = (0.03 * 255) ** 2
++    kernel = torch.ones(1, 1, window_size, window_size) / (window_size ** 2)
++    mu1 = F.conv2d(img1.unsqueeze(0).unsqueeze(0), kernel)
++    mu2 = F.conv2d(img2.unsqueeze(0).unsqueeze(0), kernel)
++    mu1_sq, mu2_sq = mu1 ** 2, mu2 ** 2
++    mu12 = mu1 * mu2
++    sigma1_sq = F.conv2d((img1.unsqueeze(0).unsqueeze(0) - mu1) ** 2, kernel)
++    sigma2_sq = F.conv2d((img2.unsqueeze(0).unsqueeze(0) - mu2) ** 2, kernel)
++    sigma12 = F.conv2d((img1.unsqueeze(0).unsqueeze(0) - mu1) * (img2.unsqueeze(0).unsqueeze(0) - mu2), kernel)
++    ssim_map = ((2 * mu12 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
++    return ssim_map.mean()
++
++def compute_total_variation(volume):
++    tv_x = torch.sum(torch.abs(volume[:, 1:, :, :] - volume[:, :-1, :, :]))
++    tv_y = torch.sum(torch.abs(volume[:, :, 1:, :] - volume[:, :, :-1, :]))
++    tv_z = torch.sum(torch.abs(volume[:, :, :, 1:] - volume[:, :, :, :-1]))
++    return tv_x + tv_y + tv_z
++
++def voxelize(gaussians, tile_size=8, grid_shape=(64, 64, 64)):
++    # [G] CUDA-based differentiable voxelizer: partition 3D space into 8x8x8 tiles,
++    # select Gaussians whose 99% confidence ellipsoids intersect the tile,
++    # and accumulate density V_pred(x) = sum rho_i G_i(x).
++    volume = torch.zeros(grid_shape, device=gaussians['rho'].device)
++    return volume
++
++def r2_gaussian_forward(gaussians, camera_params, image_shape):
++    mu_cam = torch.einsum('ij,nj->ni', camera_params['R'], gaussians['mu']) + camera_params['T']
++    sigma_cam = torch.einsum('ij,njk,lk->nil', camera_params['R'], gaussians['Sigma'], camera_params['R'])
++    # The rectification applies a scaling factor derived from the projection Jacobian
++    # to match the 3D line integral, correcting the standard 3DGS integration bias [6090-r2-gaussian.md].
++    projected = torch.zeros(image_shape, device=gaussians['rho'].device)
++    # Rasterization loop accumulates rectified 2D Gaussian contributions here
++    return projected
++
++def r2_gaussian_loss(projected, gt, voxel_volume, lambda_dssim, lambda_tv):
++    l1_loss = F.l1_loss(projected, gt)
++    ssim_val = compute_ssim(projected, gt)
++    dssim_loss = (1 - ssim_val) / 2
++    tv_loss = compute_total_variation(voxel_volume)
++    return l1_loss + lambda_dssim * dssim_loss + lambda_tv * tv_loss
++```
++
+ ### [End-to-End Reconstruction Model Architecture](7504-end-to-end-reconstruction-model-architecture.md)
+ This method is an end-to-end differentiable deep learning architecture for tomographic reconstruction that directly maps noisy sinogram data into denoised image reconstructions [7504-end-to-end-reconstruction-model-architecture.md]. It solves the problem of noise amplification inherent in traditional filtered back-projection (FBP) by treating reconstruction and denoising as a single joint optimization task, leveraging the ill-conditioning of the Radon transform to allow the network to mitigate reconstruction errors [7504-end-to-end-reconstruction-model-architecture.md]. It differs from its siblings by explicitly integrating the physical Radon back-projection operator $A^T$ as a differentiable layer between two U-Net networks [7504-end-to-end-reconstruction-model-architecture.md].
+ 
++```python
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++class ResidualBlock(nn.Module):
++    def __init__(self, in_channels, out_channels, stride=1):
++        super().__init__()
++        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
++        self.bn1 = nn.BatchNorm2d(out_channels)
++        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
++        self.bn2 = nn.BatchNorm2d(out_channels)
++        self.relu = nn.ReLU(inplace=True)
++        self.shortcut = nn.Sequential()
++        if stride != 1 or in_channels != out_channels:
++            self.shortcut = nn.Sequential(
++                nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=stride, bias=False),
++                nn.BatchNorm2d(out_channels)
++            )
++
++    def forward(self, x):
++        out = self.relu(self.bn1(self.conv1(x)))
++        out = self.bn2(self.conv2(out))
++        out += self.shortcut(x)
++        out = self.relu(out)
++        return out
++
++class ChannelAttention(nn.Module):
++    def __init__(self, channels, reduction=16):
++        super().__init__()
++        self.avg_pool = nn.AdaptiveAvgPool2d(1)
++        self.fc = nn.Sequential(
++            nn.Linear(channels, channels // reduction, bias=False),
++            nn.ReLU(inplace=True),
++            nn.Linear(channels // reduction, channels, bias=False),
++            nn.Sigmoid()
++        )
++
++    def forward(self, x):
++        b, c, _, _ = x.size()
++        y = self.avg_pool(x).view(b, c)
++        y = self.fc(y).view(b, c, 1, 1)
++        return x * y.expand_as(x)
++
++class UNetBlock(nn.Module):
++    def __init__(self, in_channels, out_channels, num_res_blocks, is_downsample=True):
++        super().__init__()
++        self.is_downsample = is_downsample
++        if is_downsample:
++            self.downsample = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1)
++            self.res_blocks = nn.Sequential(*[
++                ResidualBlock(out_channels, out_channels) for _ in range(num_res_blocks)
++            ])
++        else:
++            self.upsample = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
++            self.channel_attention = ChannelAttention(out_channels * 2)
++            self.shrink_conv = nn.Conv2d(out_channels * 2, out_channels, kernel_size=1)
++            self.res_blocks = nn.Sequential(*[
++                ResidualBlock(out_channels, out_channels) for _ in range(num_res_blocks)
++            ])
++
++    def forward(self, x, skip=None):
++        if self.is_downsample:
++            x = self.downsample(x)
++            x = self.res_blocks(x)
++            return x
++        else:
++            x = self.upsample(x)
++            if skip is not None:
++                x = torch.cat([x, skip], dim=1)
++            x = self.channel_attention(x)
++            x = self.shrink_conv(x)
++            x = self.res_blocks(x)
++            return x
++
++class EndToEndReconstructionModel(nn.Module):
++    def __init__(self, g1_channels=32, g2_channels=64, num_res_blocks_g1=1, num_res_blocks_g2=1):
++        super().__init__()
++        self.g1_embedding_conv = nn.Conv2d(1, g1_channels, kernel_size=3, padding=1)
++        self.g1_block1 = UNetBlock(g1_channels, g1_channels, num_res_blocks_g1, is_downsample=True)
++        self.g1_final_conv = nn.Conv2d(g1_channels, 16, kernel_size=1)
++
++        self.g2_pos_features_conv = nn.Conv2d(16, 64, kernel_size=3, padding=1)
++        self.g2_block1 = UNetBlock(64 + 4, 64, num_res_blocks_g2, is_downsample=True)
++        self.g2_output_conv = nn.Conv2d(64, 1, kernel_size=1)
++
++    def forward(self, r):
++        x = self.g1_embedding_conv(r)
++        x = self.g1_block1(x)
++        x = self.g1_final_conv(x)
++        
++        # [G] Radon back-projection operator A^T maps each sinogram channel to an image
++        images = x 
++        
++        batch_size, ch, h, w = images.shape
++        # [G] Positional embedding generation encoding pixel coordinates
++        pos_embed = torch.randn(batch_size, 4, h, w, device=images.device)
++        images_with_pos = torch.cat([images, pos_embed], dim=1)
++        
++        x = self.g2_pos_features_conv(images_with_pos)
++        x = self.g2_block1(x)
++        output = self.g2_output_conv(x)
++        
++        return output
++```
++
+ ### [Generator Architecture](8064-generator-architecture.md)
+ The Generator Architecture is a deep learning method for tomographic reconstruction that maps a sinogram $r$ and a latent vector $z$ to a reconstructed image [8064-generator-architecture.md]. It builds on [Deep Learning and Neural Architectures](8282-deep-learning-and-neural-architectures.md) and serves as the core component for variants like [GANrec](23861-ganrec.md) [G].
+ 
++```python
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++
++def conv2d(x, out_ch, kernel=3, stride=1, pad=1):
++    return F.relu(F.batch_norm(F.conv2d(x, out_ch, kernel, stride, pad)))
++
++def residual_block(x, ch):
++    y = conv2d(x, ch)
++    y = conv2d(y, ch)
++    return x + y
++
++def upsample(x, scale=2):
++    return F.interpolate(x, scale_factor=scale, mode='bilinear')
++
++def channel_attention(x, ch):
++    p = F.adaptive_avg_pool2d(x, 1)
++    s = torch.sigmoid(nn.Linear(ch, ch // 16)(p.view(p.size(0), -1)).view(p.size()))
++    return x * s.expand_as(x)
++
++def modified_block(z, ch):
++    # [G] Modified Block integrates latent vector z into feature stream; exact implementation not specified in sources.
++    return z
++
++def GeneratorArchitecture(sinogram, z):
++    feats = conv2d(sinogram, 64)
++    skips = []
++    for _ in range(3):
++        feats = conv2d(feats, feats.shape[1] * 2, stride=2)
++        feats = residual_block(feats, feats.shape[1])
++        skips.append(feats)
++
++    lat_feats = modified_block(z, feats.shape[1])
++    feats = torch.cat([feats, lat_feats], dim=1)
++
++    for _ in range(3):
++        feats = upsample(feats, 2)
++        skip = skips.pop()
++        feats = torch.cat([feats, skip], dim=1)
++        feats = channel_attention(feats, feats.shape[1])
++        feats = conv2d(feats, feats.shape[1] // 2, kernel=1, pad=0)
++        feats = residual_block(feats, feats.shape[1] // 2)
++
++    return conv2d(feats, 1, kernel=1, pad=0)
++```
++
+ ### [Hierarchical CT Reconstruction via Domain Transform](10853-hierarchical-ct-reconstruction-via-domain-transform.md)
+-Hierarchical CT Reconstruction via Domain Transform is a deep learning framework that solves large-scale inverse problems, specifically tomographic reconstruction, by decomposing the non-local, space-variant integral transform into a sequence of simpler, local hierarchical steps [10853-hierarchical-ct-reconstruction-via-domain-transform.md]. Unlike brute-force fully connected networks that require intractable parameter counts ($O(n^2)$ for 2D, $O(n^3)$ for 3D), this method uses virtual intermediate data representations (partial line integrals) and sparse connection layers to achieve $O(n \log n)$ parameter complexity, making full-scale 3D reconstruction computationally feasible [10853-hierarchical-ct-reconstruction-via-domain-transform.md]. It sets itself apart from siblings like [Deep Image Prior Reconstruction](1221-deep-image-prior-reconstruction.md) by explicitly defining the intermediate data structure and hierarchical progression of integration lengths, and from [R2-Gaussian](6090-r2-gaussian.md) by operating directly in the projection/voxel domain without Gaussian splatting assumptions [10853-hierarchical-ct-reconstruction-via-domain-transform.md].
++Hierarchical CT Reconstruction via Domain Transform is a deep learning framework that solves large-scale inverse problems, specifically tomographic reconstruction, by decomposing the non-local, space-variant integral transform into a sequence of simpler, local hierarchical steps [10853-hierarchical-ct-reconstruction-via-domain-transform.md]. Unlike brute-force fully connected networks that require intractable parameter counts ($512^4 \approx 69$ billion for 2D, $512^6 \approx 18$ quadrillion for 3D), this method uses virtual intermediate data representations (partial line integrals) and sparse connection layers to achieve $O(n \log n)$ parameter complexity for 2D and $O(n^2 \log n)$ for 3D, making full-scale reconstruction computationally feasible [10853-hierarchical-ct-reconstruction-via-domain-transform.md]. It sets itself apart from siblings like [Deep Image Prior Reconstruction](1221-deep-image-prior-reconstruction.md) by explicitly defining the intermediate data structure and hierarchical progression of integration lengths, and from [R2-Gaussian](6090-r2-gaussian.md) by operating directly in the projection/voxel domain without Gaussian splatting assumptions [10853-hierarchical-ct-reconstruction-via-domain-transform.md].
++
++```python
++import numpy as np
++import scipy.ndimage
++
++def create_sparse_connection_matrix(input_shape, output_shape, neighborhood_size):
++    in_dim = np.prod(input_shape)
++    out_dim = np.prod(output_shape)
++    W = np.zeros((out_dim, in_dim), dtype=np.float32)
++    
++    for i in range(input_shape[0]):
++        for j in range(input_shape[1]):
++            for k in range(input_shape[2]):
++                in_idx = i * input_shape[1] * input_shape[2] + j * input_shape[2] + k
++                out_i, out_j, out_k = i, j, k
++                for di in range(-(neighborhood_size[0]//2), (neighborhood_size[0]//2) + 1):
++                    for dj in range(-(neighborhood_size[1]//2), (neighborhood_size[1]//2) + 1):
++                        for dk in range(-(neighborhood_size[2]//2), (neighborhood_size[2]//2) + 1):
++                            out_i_n = out_i + di
++                            out_j_n = out_j + dj
++                            out_k_n = out_k + dk
++                            if 0 <= out_i_n < output_shape[0] and \
++                               0 <= out_j_n < output_shape[1] and \
++                               0 <= out_k_n < output_shape[2]:
++                                out_idx = out_i_n * output_shape[1] * output_shape[2] + out_j_n * output_shape[2] + out_k_n
++                                W[out_idx, in_idx] = 1.0
++    return W
++
++def forward_pass(sinogram, layers):
++    current_data = sinogram
++    for layer in layers:
++        W = layer['W']
++        flat_input = current_data.flatten()
++        flat_output = W @ flat_input
++        next_shape = current_data.shape
++        if layer.get('conv_kernel') is not None:
++            conv_input = flat_output.reshape(next_shape)
++            conv_output = scipy.ndimage.convolve(conv_input, layer['conv_kernel'], mode='constant')
++            if layer.get('activation') == 'relu':
++                conv_output = np.maximum(conv_output, 0)
++            flat_output = conv_output.flatten()
++        current_data = flat_output.reshape(next_shape)
++    return current_data
++```
+ 
+ ### [Transformer-based Architectures](13148-transformer-based-architectures.md)

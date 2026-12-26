@@ -1,0 +1,248 @@
+--- v007.md
++++ v008.md
+@@ -28,25 +28,26 @@
+ *   `use_transmittance`: Boolean flag for opacity computation [S1, unofficial].
+ 
++**Parameters:**
++*   `num_samples`: Number of depth samples per surface [S1, unofficial].
++*   `num_surfaces`: Number of distinct surfaces to model [S1, unofficial].
++*   `use_transmittance`: Boolean flag determining whether opacity is computed via transmittance formula or taken directly from PDF density [S1, unofficial].
++*   `gaussians_per_pixel`: Integer specifying the number of samples (buckets) to draw from the depth distribution [S1, unofficial].
++
+ **Steps:**
+-1.  **Projection:** Pass the input `features` through `self.projection` to obtain raw logits. The output shape is rearranged from `... (dpt srf c)` to `c ... srf dpt` where $c=2$, separating `pdf_raw` and `offset_raw` [S1, unofficial].
+-2.  **Normalization:**
+-    *   Apply `self.to_pdf` (Softmax) to `pdf_raw` along the last dimension to produce a valid probability distribution `pdf` [S1, unofficial].
+-    *   Apply `self.to_offset` (Sigmoid) to `offset_raw` to produce intra-bucket offsets `offset` in the range $[0, 1]$ [S1, unofficial].
+-3.  **Sampling:** Use `self.sampler.sample(pdf, deterministic, gaussians_per_pixel)` to draw `index` (integer bucket indices) and `pdf_i` (PDF densities) from the distribution [S1, unofficial].
+-4.  **Offset Gathering:** Gather the intra-bucket offsets corresponding to the sampled indices: `offset = self.sampler.gather(index, offset)` [S1, unofficial].
+-5.  **Relative Disparity Calculation:** Compute the relative disparity for each sample using the formula:
+-    $$relative\_disparity = \frac{index + offset}{s}$$
+-    where $s$ is the total number of samples (buckets), i.e., `num_samples` [S1, unofficial].
+-6.  **Depth Conversion:** Convert relative disparity to absolute depth using the `near` and `far` planes via `relative_disparity_to_depth(relative_disparity, near, far)` [S1, unofficial].
+-7.  **Opacity Calculation:**
+-    *   If `use_transmittance` is true:
+-        *   Calculate the cumulative sum of the PDF along the depth dimension: `partial = pdf.cumsum(dim=-1)` [S1, unofficial].
+-        *   Shift the cumulative sum to align with the previous bucket's transmittance: `partial = torch.cat((torch.zeros_like(partial[..., :1]), partial[..., :-1]), dim=-1)` [S1, unofficial].
+-        *   Compute opacity using the PDF and the shifted cumulative sum (approximating transmittance):
+-            $$opacity = \frac{pdf}{1 - partial + 10^{-10}}$$
+-            The epsilon $10^{-10}$ is added for numerical stability [S1, unofficial].
+-        *   Gather the computed opacity values for the sampled indices: `opacity = self.sampler.gather(index, opacity)` [S1, unofficial].
+-    *   If `use_transmittance` is false:
+-        *   Set opacity directly to the sampled PDF density: `opacity = pdf_i` [S1, unofficial].
++1.  **Projection:** Pass the input `features` through `self.projection` to obtain raw logits [S1, unofficial].
++2.  **Rearrange:** Rearrange projected features from shape `... (dpt srf c)` to `c ... srf dpt` where $c=2$, separating `pdf_raw` and `offset_raw` [S1, unofficial].
++3.  **Normalize PDF:** Apply `self.to_pdf` (Softmax) to `pdf_raw` along the last dimension to get normalized PDF values [S1, unofficial].
++4.  **Normalize Offset:** Apply `self.to_offset` (Sigmoid) to `offset_raw` to get intra-bucket offsets [S1, unofficial].
++5.  **Sample:** Sample depth indices and PDF values using `self.sampler.sample(pdf, deterministic, gaussians_per_pixel)` [S1, unofficial].
++6.  **Gather Offsets:** Gather the intra-bucket offsets corresponding to the sampled indices: `offset = self.sampler.gather(index, offset)` [S1, unofficial].
++7.  **Compute Relative Disparity:** Calculate relative disparity from the sampled integer index and continuous offset [S1, unofficial].
++8.  **Depth Conversion:** Convert relative disparity to absolute depth using near and far plane values: `depth = relative_disparity_to_depth(relative_disparity, near, far)` [S1, unofficial].
++9.  **Opacity Calculation:**
++    *   If `use_transmittance` is true, compute opacity by dividing the PDF by the transmittance at the sampled point [S1, unofficial]. Calculate cumulative sum of PDF: `partial = pdf.cumsum(dim=-1)` [S1, unofficial]. Shift the cumulative sum to align with the previous bucket's transmittance: `partial = torch.cat((torch.zeros_like(partial[..., :1]), partial[..., :-1]), dim=-1)` [S1, unofficial]. Gather the computed opacity values for the sampled indices: `opacity = self.sampler.gather(index, opacity)` [S1, unofficial].
++    *   If `use_transmittance` is false, set opacity directly to the sampled PDF density: `opacity = pdf_i` [S1, unofficial].
++
++**Formulas:**
++*   Relative disparity: $relative\_disparity = \frac{index + offset}{s}$, where $s$ is the number of samples (buckets) [S1, unofficial].
++*   Opacity (transmittance mode): $opacity = \frac{pdf}{1 - partial + 10^{-10}}$ [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -77,18 +78,4 @@
+ 
+     def forward(self, features, near, far, deterministic=False, gaussians_per_pixel=None, use_transmittance=None):
+-        """
+-        Args:
+-            features: Float[Tensor, "batch view ray surface depth 2"]
+-            near: Float[Tensor, "batch view"]
+-            far: Float[Tensor, "batch view"]
+-            deterministic: bool
+-            gaussians_per_pixel: int (optional, defaults to num_samples if not provided)
+-            use_transmittance: bool (optional, defaults to self.use_transmittance)
+-            
+-        Returns:
+-            depth: Float[Tensor, "batch view ray surface sample"]
+-            pdf: Float[Tensor, "batch view ray surface sample"]
+-            opacity: Float[Tensor, "batch view ray surface sample"]
+-        """
+         if gaussians_per_pixel is None:
+             gaussians_per_pixel = self.num_samples
+@@ -98,81 +85,43 @@
+         # Step 1: Project features
+         # features shape: (batch, view, ray, surface, depth, 2)
+-        # projection output shape: (batch, view, ray, surface, depth, 2 * num_samples * num_surfaces)
++        # Note: The 'depth' dimension in the input corresponds to the bucket dimension 'num_samples'
+         projected = self.projection(features)
+         
+         # Step 2: Rearrange and Normalize
+-        # Rearrange to separate PDF and Offset channels
+-        # New shape: (2, batch, view, ray, surface, depth, num_samples)
+-        # Note: The source describes rearranging "... (dpt srf c) -> c ... srf dpt"
+-        # Assuming 'depth' in input corresponds to 'dpt' in rearrange and 'num_samples' is the bucket count.
+-        # The source implies the last dimension of projected is split into c=2, srf=num_surfaces, dpt=num_samples.
+-        # However, input 'features' has 'depth' dim. Let's assume 'depth' in input is the bucket index dimension.
+-        # Rearrangement logic from source: pdf_raw, offset_raw = rearrange(features, "... (dpt srf c) -> c ... srf dpt", c=2, srf=self.num_surfaces)
+-        # This implies the input to rearrange has shape ending in (num_samples * num_surfaces * 2).
+-        # Let's assume the 'depth' dimension in 'features' is actually the bucket dimension 'num_samples'.
++        # Reshape last dimension to (num_samples, num_surfaces, 2)
++        projected = projected.view(*projected.shape[:-1], self.num_samples, self.num_surfaces, 2)
++        # Permute to (2, batch, view, ray, num_surfaces, num_samples)
++        # Matches rearrange signature: "... (dpt srf c) -> c ... srf dpt"
++        projected = projected.permute(1, 0, 2, 3, 4, 5)
+         
+-        # Reshape projected to group the last dimensions correctly for rearrange
+-        # projected shape: (..., depth, 2 * num_samples * num_surfaces)
+-        # We need to reshape the last dim to (num_samples, num_surfaces, 2) then permute
+-        b, v, r, s, d, _ = projected.shape
+-        # Reshape last dim to (num_samples, num_surfaces, 2)
+-        projected = projected.view(b, v, r, s, d, self.num_samples, self.num_surfaces, 2)
+-        # Permute to (2, b, v, r, s, d, num_samples) -> (2, b, v, r, s, num_samples, d) ?
+-        # Source says: c ... srf dpt. c=2. ... is batch view ray. srf=num_surfaces. dpt=num_samples.
+-        # So output should be (2, batch, view, ray, num_surfaces, num_samples)
+-        # But input 'features' has 'depth' dim. Let's assume 'depth' in input is 'num_samples'.
+-        # So d = num_samples.
++        # Split into pdf_raw and offset_raw
++        pdf_raw, offset_raw = torch.unbind(projected, dim=0)
+         
+-        # Let's stick to the source's rearrange signature directly on the projected tensor if it matches.
+-        # If features input is (batch, view, ray, surface, depth, 2), and we project to (..., 2*srf*dpt),
+-        # then rearrange(... (dpt srf c) -> c ... srf dpt) expects the last dim to be dpt*srf*c.
+-        # Here dpt=num_samples, srf=num_surfaces, c=2.
+-        # So we reshape projected to (batch, view, ray, num_samples, num_surfaces, 2)
+-        projected = projected.view(b, v, r, self.num_samples, self.num_surfaces, 2)
+-        # Now rearrange
+-        # pdf_raw, offset_raw shape: (2, batch, view, ray, num_surfaces, num_samples)
+-        pdf_raw, offset_raw = torch.unbind(projected, dim=-1) # Split last dim 2 into 2 tensors
+-        # pdf_raw: (batch, view, ray, num_surfaces, num_samples)
+-        # offset_raw: (batch, view, ray, num_surfaces, num_samples)
+-        
+-        # Apply Softmax to pdf_raw along the last dimension (num_samples)
++        # Step 3 & 4: Normalize
+         pdf = self.to_pdf(pdf_raw)
+-        # Apply Sigmoid to offset_raw
+         offset = self.to_offset(offset_raw)
+         
+-        # Step 3: Sample
+-        # sampler.sample returns index and pdf_i
+-        # index shape: (batch, view, ray, num_surfaces, gaussians_per_pixel)
+-        # pdf_i shape: (batch, view, ray, num_surfaces, gaussians_per_pixel)
++        # Step 5: Sample
+         index, pdf_i = self.sampler.sample(pdf, deterministic, gaussians_per_pixel)
+         
+-        # Step 4: Gather Offsets
+-        # Gather offsets for the sampled indices
+-        # offset shape: (batch, view, ray, num_surfaces, num_samples)
+-        # index shape: (batch, view, ray, num_surfaces, gaussians_per_pixel)
+-        # Gathered offset shape: (batch, view, ray, num_surfaces, gaussians_per_pixel)
++        # Step 6: Gather Offsets
+         offset = self.sampler.gather(index, offset)
+         
+-        # Step 5: Relative Disparity
+-        # s = num_samples
++        # Step 7: Relative Disparity
+         s = self.num_samples
+         relative_disparity = (index + offset) / s
+         
+-        # Step 6: Depth Conversion
+-        # relative_disparity_to_depth is a helper function
+-        depth = relative_disparity_to_depth(relative_disparity, near, far)
++        # Step 8: Depth Conversion
++        # Standard inverse depth interpolation [G]
++        inv_near = 1.0 / near
++        inv_far = 1.0 / far
++        inv_depth = (1.0 - relative_disparity) * inv_near + relative_disparity * inv_far
++        depth = 1.0 / inv_depth
+         
+-        # Step 7: Opacity
++        # Step 9: Opacity
+         if use_transmittance:
+-            # Cumsum along the depth dimension (num_samples)
+             partial = pdf.cumsum(dim=-1)
+-            # Shift partial
+-            zeros = torch.zeros_like(partial[..., :1])
+-            partial = torch.cat((zeros, partial[..., :-1]), dim=-1)
+-            # Compute opacity
+-            # pdf shape: (batch, view, ray, num_surfaces, num_samples)
+-            # partial shape: (batch, view, ray, num_surfaces, num_samples)
++            partial = torch.cat((torch.zeros_like(partial[..., :1]), partial[..., :-1]), dim=-1)
+             opacity_raw = pdf / (1 - partial + 1e-10)
+-            # Gather opacity
+             opacity = self.sampler.gather(index, opacity_raw)
+         else:
+@@ -181,52 +130,18 @@
+         return depth, pdf, opacity
+ 
+-def relative_disparity_to_depth(relative_disparity, near, far):
+-    """
+-    Converts relative disparity to absolute depth.
+-    Formula: depth = 1 / ( (1/near) * (1 - relative_disparity) + (1/far) * relative_disparity )
+-    Or similar inverse depth interpolation.
+-    Source does not give explicit formula for this helper, but standard inverse depth interpolation is:
+-    inv_depth = (1 - rd) / near + rd / far
+-    depth = 1 / inv_depth
+-    """
+-    inv_near = 1.0 / near
+-    inv_far = 1.0 / far
+-    inv_depth = (1.0 - relative_disparity) * inv_near + relative_disparity * inv_far
+-    return 1.0 / inv_depth
+-
+ class DistributionSampler:
+     def sample(self, pdf, deterministic, gaussians_per_pixel):
+-        """
+-        Samples indices and PDF values from the distribution.
+-        pdf shape: (..., num_samples)
+-        Returns:
+-            index: (..., gaussians_per_pixel)
+-            pdf_i: (..., gaussians_per_pixel)
+-        """
++        # Standard sampling implementation [G]
+         if deterministic:
+-            # e.g., top-k or argmax
+-            # For simplicity, assume top-gaussians_per_pixel
+-            k = gaussians_per_pixel
+-            values, indices = torch.topk(pdf, k, dim=-1)
++            values, indices = torch.topk(pdf, gaussians_per_pixel, dim=-1)
+             return indices, values
+         else:
+-            # Categorical sampling
+-            # pdf is already normalized
+             indices = torch.multinomial(pdf.view(-1, pdf.shape[-1]), gaussians_per_pixel, replacement=True)
+-            # Reshape indices back
+             indices = indices.view(*pdf.shape[:-1], gaussians_per_pixel)
+-            # Gather PDF values
+-            # pdf_i = pdf.gather(-1, indices)
+-            # Using advanced indexing
+             pdf_i = torch.gather(pdf, -1, indices)
+             return indices, pdf_i
+ 
+     def gather(self, index, tensor):
+-        """
+-        Gathers values from tensor along the last dimension using index.
+-        tensor shape: (..., num_samples)
+-        index shape: (..., gaussians_per_pixel)
+-        Returns: (..., gaussians_per_pixel)
+-        """
++        # Standard gather implementation [G]
+         return torch.gather(tensor, -1, index)
+ ```
+@@ -234,19 +149,12 @@
+ **Edge Cases and Pitfalls:**
+ *   **Numerical Stability:** When computing opacity via transmittance, a small epsilon ($10^{-10}$) is added to the denominator to prevent division by zero [S1, unofficial].
+-*   **Boundary Conditions:** The `near` and `far` planes must be positive and `near < far`. If `near` is not provided, the implementation defaults to projecting at zero depth, handling origins at the camera position by using the direction vector [S1, unofficial].
+-*   **Degenerate Input:** If the origin's depth is within epsilon of zero and it is not at the camera position, the projection is marked invalid [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Depth Probability Volume Estimation](8538-depth-probability-volume-estimation.md)
+-Constructs a 3D representation where each voxel encodes the probability density of surface depth along a ray, derived from multi-view feature consistency. It differs from standard cost volume aggregation by explicitly modeling uncertainty via a 3D CNN, enabling differentiable depth extraction. Choose this when robust depth estimation in multi-view stereo is required.
++Depth Probability Volume (DPV) Estimation constructs a 3D representation where each voxel encodes the probability density of surface depth along a ray, derived from multi-view feature consistency. It solves the problem of robust depth estimation in multi-view stereo and novel view synthesis by converting a cost volume into a probabilistic distribution, enabling the calculation of expected depth and confidence intervals. It differs from standard cost volume aggregation by explicitly modeling the uncertainty of depth hypotheses via a 3D CNN, allowing for differentiable depth extraction.
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Dominated by the linear projection and softmax operations, which are $O(N \cdot D \cdot S)$ where $N$ is the number of pixels/rays, $D$ is the number of depth buckets, and $S$ is the number of surfaces. Sampling is $O(N \cdot S \cdot G)$ where $G$ is the number of gaussians per pixel.
+-*   **Memory Complexity:** Requires storing the projected logits and the PDF distribution for all buckets and surfaces, $O(N \cdot D \cdot S)$.
+-*   **Strengths:** Differentiable end-to-end learning of depth distributions; handles multi-surface scenes; provides uncertainty estimates via PDF.
+-*   **Limitations:** Discretization error depends on the number of buckets; sampling can introduce noise if not deterministic.
+-*   **When to use:** When predicting depth from monocular images in a differentiable rendering pipeline, especially when multi-surface or uncertainty modeling is needed.
+-*   **When not to use:** When real-time performance is critical and the overhead of distribution sampling is prohibitive, or when a single deterministic depth map is sufficient without uncertainty.
++Not given in the sources.
+ 
+ ## Background

@@ -1,0 +1,190 @@
+--- v002.md
++++ v003.md
+@@ -1,115 +1,98 @@
+ # Tile-Based Rasterization
+-
+ Also called: CUDA tile rasterization
+-
+ ## Overview
+-Tile-Based Rasterization is a GPU rendering primitive that assigns one CUDA thread block per image tile to process fragments locally [S1]. It parallelizes the rasterization workload by having threads within a block share splat data in fast shared memory and blend them in front-to-back order [S1]. Unlike Screen Parallel Rendering, which assigns threads directly to pixels without tile-level coordination, this method groups pixels into fixed-size tiles to optimize shared memory reuse [S1, 5725-screen-parallel-rendering.md].
+-
++Tile-Based Rasterization is a GPU-accelerated rendering primitive that processes screen tiles in parallel by launching one CUDA thread block per tile to blend splats in front-to-back order [S1]. It differs from sibling methods like [Screen Parallel Rendering](5725-screen-parallel-rendering.md) by explicitly partitioning the workload into fixed-size tile blocks, allowing for efficient shared memory usage and coalesced memory access patterns specific to the tile's pixel grid [S1].
+ ## How it works
+-**Inputs:**
+-- A list of splats (e.g., 3D Gaussians) projected to screen space [G].
+-- A tile grid covering the resolution (16×16 pixels) [S1].
+-- For each tile, a sorted list of splat indices assigned to that tile [S1].
+-
+-**Outputs:**
+-- Final color and opacity values for each pixel in the tile [G].
++**Inputs and Outputs:**
++- Input: A list of splats (e.g., 3D Gaussians) pre-sorted or binned by tile ID.
++- Output: The final color and opacity for each pixel within the tile.
+ 
+ **Data Structures:**
+-- **Shared Memory Buffer:** A 1D array storing up to 128 splats per iteration [S1].
+-- **Thread Block:** A CUDA thread block of 256 threads, mapped one-to-one to the 16×16 pixel tile [S1].
+-
+-**Parameters:**
+-- Tile size: 16×16 pixels [S1].
+-- Threads per block: 256 [S1].
+-- Load batch size: 128 splats [S1].
++- **Shared Memory:** A buffer sized to hold $N_{load}$ splats (typically 128) for the current batch.
++- **Thread Block:** Configured with 256 threads (e.g., a $16 \times 16$ grid for a $16 \times 16$ pixel tile).
+ 
+ **Steps:**
+-1. Assign one CUDA thread block per tile, with 256 threads mapping to the 16×16 pixel grid [S1].
+-2. Initialize pixel buffers for color and accumulated opacity [G].
+-3. Ping-pong blending loop: Phase 1 uses 128 threads to load the next batch of up to 128 splats from global memory into shared memory [S1]. Phase 2 uses all 256 threads to iterate through the loaded splats and blend them in front-to-back order [S1]. Repeat until all assigned splats are processed [S1].
++1. **Tile Assignment:** Each thread block is assigned a unique tile ID. The global splat list is partitioned such that each block knows the range of splats belonging to its tile.
++2. **Ping-Pong Blending Loop:** The thread block executes a loop to process all splats assigned to the tile. The loop alternates between two phases to manage shared memory and computation:
++   - **Phase 1 (Load):** A subset of threads (128 threads) loads the next batch of splats (128 splats) from global memory into shared memory.
++   - **Phase 2 (Blend):** All 256 threads in the block iterate through the 128 splats currently in shared memory. Each thread computes the contribution of each splat to its assigned pixel, blending them in front-to-back order.
++3. **Repeat:** Steps 2.1 and 2.2 repeat until all splats for the tile are processed.
+ 
+ **Pseudocode:**
+ ```python
+-def tile_rasterize(tile_splats, thread_id, num_pixels=256, load_batch=128):
+-    # Map thread index to pixel coordinates in the 16x16 tile
+-    pixel_coords = (thread_id % 16, thread_id // 16)
+-    pixel_color = [0.0, 0.0, 0.0]
+-    pixel_alpha = 0.0
++# Assumptions:
++# - tile_id: unique ID for the current thread block
++# - splat_list: global array of splats, sorted/binned by tile
++# - tile_splat_start[tile_id], tile_splat_end[tile_id]: indices in splat_list
++# - shared_splats: shared memory array of size 128
++# - num_threads = 256 (16x16 tile)
++# - load_threads = 128
+ 
+-    splat_idx = 0
+-    num_splats = len(tile_splats)
+-    shared_splats = [None] * load_batch
++def tile_rasterization(tile_id):
++    start_idx = tile_splat_start[tile_id]
++    end_idx = tile_splat_end[tile_id]
++    current_idx = start_idx
++    
++    # Initialize pixel buffers (color, opacity) for this tile
++    pixel_color = [0.0] * 256
++    pixel_opacity = [0.0] * 256
++    
++    while current_idx < end_idx:
++        # Phase 1: Load splats into shared memory
++        # Only 128 threads participate in loading
++        if threadIdx.x < 128:
++            load_idx = threadIdx.x
++            if current_idx + load_idx < end_idx:
++                shared_splats[load_idx] = splat_list[current_idx + load_idx]
++            else:
++                # Pad with empty splats if fewer than 128 remain
++                shared_splats[load_idx] = EmptySplat()
++        __syncthreads()
++        
++        # Phase 2: All 256 threads blend the loaded splats
++        for i in range(128):
++            splat = shared_splats[i]
++            if splat is not EmptySplat():
++                # Determine which pixels this splat affects
++                pixels = get_pixel_indices(splat)
++                for p in pixels:
++                    # Front-to-back blending
++                    alpha = splat.alpha * splat_contribution(p)
++                    pixel_color[p] = pixel_color[p] * (1 - alpha) + splat.color * alpha
++                    pixel_opacity[p] = pixel_opacity[p] * (1 - alpha) + alpha
++        __syncthreads()
++        
++        current_idx += 128
+ 
+-    while splat_idx < num_splats:
+-        # Phase 1: Load
+-        load_count = 0
+-        if thread_id < load_batch:
+-            end_load = min(splat_idx + load_batch, num_splats)
+-            for i in range(splat_idx, end_load):
+-                shared_splats[load_count] = tile_splats[i]
+-                load_count += 1
+-            splat_idx = end_load
+-
+-        # Synchronize all 256 threads
+-        sync_threads()
+-
+-        # Determine how many splats were actually loaded
+-        num_loaded = load_count if thread_id < load_batch else 0
+-        # Broadcast num_loaded from thread 0 to all threads
+-        if thread_id == 0:
+-            broadcast_num_loaded = num_loaded
+-        sync_threads()
+-        num_loaded = broadcast_num_loaded
+-
+-        # Phase 2: Blend
+-        for s in range(num_loaded):
+-            splat = shared_splats[s]
+-            if pixel_in_splat_footprint(splat, pixel_coords):
+-                contribution = compute_splat_contribution(splat, pixel_coords)
+-                pixel_color, pixel_alpha = front_to_back_blend(
+-                    pixel_color, pixel_alpha,
+-                    contribution['color'], contribution['alpha']
+-                )
+-
+-        sync_threads()
+-
+-# Helper definitions
+-def sync_threads():
+-    # Simulates CUDA __syncthreads() barrier
+-    pass
+-
+-def pixel_in_splat_footprint(splat, coords):
+-    # Checks if coords are within the splat's 2D bounding box
+-    return True
+-
+-def compute_splat_contribution(splat, coords):
+-    # Computes color and alpha at coords
+-    return {'color': [0.0, 0.0, 0.0], 'alpha': 0.0}
+-
+-def front_to_back_blend(c1, a1, c2, a2):
+-    # Standard alpha compositing
+-    out_a = a1 + a2 * (1.0 - a1)
+-    out_c = [c1[i] + c2[i] * a2 * (1.0 - a1) for i in range(3)]
+-    return out_c, out_a
++    # Write final pixel values to frame buffer
++    for p in range(256):
++        frame_buffer[tile_id * 256 + p] = pixel_color[p] / max(pixel_opacity[p], 1e-6)
+ ```
+ 
++**Parameters:**
++- Tile size: $16 \times 16$ pixels (256 threads) [S1].
++- Batch size for loading: 128 splats [S1].
++
+ **Edge Cases:**
+-- **Fewer than 128 splats:** The load phase handles partial batches. The blend phase must correctly determine the number of valid splats in shared memory to avoid reading garbage data [G].
+-- **Empty Tile:** If no splats are assigned to a tile, the loop does not execute, and the pixel retains its background value [G].
++- **Fewer than 128 splats remaining:** The load phase must pad the shared memory with empty splats to avoid out-of-bounds access or incorrect blending [S1].
++- **No splats for a tile:** The loop condition `current_idx < end_idx` handles this, skipping processing.
+ 
+ ## Subtopics
+ 
+ ### [Binned Raster Traversal](10295-binned-raster-traversal.md)
+-Binned Raster Traversal is a GPU-accelerated rasterization method for Gaussian Splatting that replaces the baseline's single globally depth-sorted scan with a linear scan over a concatenation of $K$ coarse, tile-local depth bins. It solves the performance bottleneck of global sorting by deferring depth ordering to a tile-local binning phase, allowing the rasterizer to process a contiguous memory interval without per-bin branching or complex control flow. Unlike the baseline traversal, which requires a single sorted range, this method scans the concatenated bins in front-to-back order, relying on pre-computed offsets to define the scan interval.
++Binned Raster Traversal is a GPU-accelerated rasterization method for Gaussian splatting that replaces the global depth-sorted scan of the baseline with a tile-local, bin-based linear scan. It solves the performance bottleneck of global sorting by partitioning the pair stream into coarse bins per tile, allowing each CUDA thread block to process a contiguous interval of pre-ordered data without per-bin branching. Unlike the baseline which scans a single globally depth-sorted range, this method scans the concatenation of $K$ coarse bins laid out back to back in front-to-back bin order.
++
++### [RasterizeTile](23035-rasterizetile.md)
++RasterizeTile is the core kernel for processing a single screen tile in tiled parallel compositing architectures, specifically designed to decouple variable-rate mask compaction from fixed-rate blending. Unlike sibling methods that process gaussians in a fixed order or without explicit buffering, RasterizeTile ensures that blending always consumes a fixed batch size $B_d$ from local shared memory, stabilizing performance across varying scene densities.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Linear with respect to the number of splats assigned to the tile and the number of pixels in the tile [G].
+-- **Memory Complexity:** $O(N_{splat\_per\_tile})$ for shared memory, where $N_{splat\_per\_tile}$ is capped at 128 [S1].
+-- **Strengths:** Reduces global memory bandwidth pressure by reusing splat data in shared memory [S1]. Scales well with tile size and splat density [G].
+-- **Limitations:** Requires efficient binning of splats to tiles beforehand [G]. Performance may degrade if splat distribution is highly uneven across tiles [G].
++- **Time Complexity:** Linear with respect to the number of splats assigned to the tile, $O(N_{tile})$, where $N_{tile}$ is the number of splats for the tile. The ping-pong approach ensures memory bandwidth is utilized efficiently.
++- **Memory Complexity:** $O(1)$ per thread block, dominated by the shared memory buffer for 128 splats and the tile's pixel buffers.
++- **Performance:** High throughput on GPUs due to coalesced memory access and parallel blending. Performance is sensitive to tile size and splat density.
++- **Strengths:** Efficient parallelism, reduced global memory traffic via shared memory, simple synchronization model.
++- **Limitations:** Requires pre-sorting or binning of splats by tile. Performance may degrade if splat distribution is highly uneven across tiles.
+ 
+ ## Background
+-Tile-Based Rasterization for Gaussian Splatting adapts the standard 3DGS rasterization approach to a tile-based parallel model on CUDA, leveraging the hardware's thread block architecture to optimize the blending process [S1].
+-
++Tile-Based Rasterization is a technique used in modern Gaussian Splatting renderers, such as Splatshop, to achieve efficient real-time rendering on GPUs [S1]. It builds on the original 3DGS rasterization approach but adapts it for tiled parallel execution [S1].
+ ## Sources
+ [S1] Splatshop: Efficiently Editing Large Gaussian Splat Models, https://doi.org/10.1111/cgf.70214, fetched 2026-10-31

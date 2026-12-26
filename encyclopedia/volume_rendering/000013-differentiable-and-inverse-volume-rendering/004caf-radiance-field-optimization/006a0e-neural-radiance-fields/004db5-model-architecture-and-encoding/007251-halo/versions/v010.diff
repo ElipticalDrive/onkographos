@@ -1,0 +1,404 @@
+--- v009.md
++++ v010.md
+@@ -7,21 +7,21 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Sparse set of input images (e.g., 8 views), camera poses, intrinsic parameters.
+-*   **Outputs:** Rendered RGB images for novel viewpoints.
++*   **Inputs:** Sparse set of input images (e.g., 8 views), camera poses, intrinsic parameters [S2, unofficial].
++*   **Outputs:** Rendered RGB images for novel viewpoints [S2, unofficial].
+ 
+ **Data Structures:**
+-1.  **Lo-NeRF:** A standard NeRF MLP using low-frequency positional encoding.
+-2.  **Fray (Ray-based field):** A lightweight MLP mapping ray origins $o$ and directions $d$ to depth values. Input: $(o, d) \in \mathbb{R}^6$ (4 degrees of freedom).
+-3.  **Hi-NeRF:** A standard NeRF MLP using high-frequency positional encoding (default $L=10$).
++1.  **Lo-NeRF:** A standard NeRF MLP trained with low-frequency positional encoding [S2, unofficial].
++2.  **Fray (Ray-based field):** A lightweight MLP mapping ray origins $o$ and directions $d$ to depth values, with 6D input but 4 degrees of freedom [S2, unofficial].
++3.  **Hi-NeRF:** A standard NeRF MLP trained with high-frequency positional encoding (default $L=10$) [S2, unofficial].
+ 
+ **Positional Encoding:**
+ The positional encoding function $\gamma(p)$ for a scalar $p$ is:
+ $$ \gamma(p) = (\sin(2^0 \pi p), \cos(2^0 \pi p), \dots, \sin(2^{L-1} \pi p), \cos(2^{L-1} \pi p)) $$
+-where $L$ is the maximum frequency [S2, unofficial].
++where $L$ is a frequency hyperparameter [S2, unofficial].
+ 
+ **Algorithm Steps:**
+ 
+ 1.  **Frequency Tuning for Lo-NeRF:**
+-    *   Render $N$ pairs of images $(I_{ia}, I_{ib})$ with small baseline differences using a random initial NeRF.
++    *   Render $N$ pairs of images $(I_{ia}, I_{ib})$ with small baseline differences using a random initial NeRF [S2, unofficial].
+     *   Compute the frequency domain difference $\sigma$:
+         $$ \sigma = \frac{1}{N} \sum_{i=1}^N \| F(I_{ia}) - F(I_{ib}) \| $$
+@@ -31,14 +31,14 @@
+ 
+ 2.  **Ray-based Field Training (Fray):**
+-    *   Freeze Lo-NeRF.
+-    *   Randomly initialize Fray.
+-    *   Sample random rays $r=(o,d)$ where $o$ is on a predefined sphere and $d$ is a unit vector.
++    *   Freeze Lo-NeRF [S2, unofficial].
++    *   Randomly initialize Fray [S2, unofficial].
++    *   Sample random rays $r=(o,d)$ where $o$ is on a predefined sphere and $d$ is a unit vector [S2, unofficial].
+     *   Compute ground-truth depth $D(r; F_{point})$ for these rays by sampling points along the ray and accumulating density from the frozen Lo-NeRF [S2, unofficial].
+     *   Optimize Fray to predict this depth using the loss:
+         $$ L_{ray} = \sum_{r=(o,d)} \| F_{ray}(o, d) - D(r; F_{point}) \|_2^2 $$
+-    *   Note: Blurry edges in Fray are acceptable as it only provides rough geometry [S2, unofficial].
++    *   Blurry edges in Fray are acceptable as it only provides rough geometry for regularization [S2, unofficial].
+ 
+ 3.  **Hi-NeRF Training:**
+-    *   Freeze Lo-NeRF and Fray.
++    *   Freeze Lo-NeRF and Fray [S2, unofficial].
+     *   Randomly initialize Hi-NeRF with default high frequency $L_{Hi}=10$ [S2, unofficial].
+     *   Sample points along rays according to the depth predicted by Fray (following the DONeRF strategy) [S2, unofficial].
+@@ -60,196 +60,151 @@
+ import torch.nn as nn
+ import torch.nn.functional as F
+-import numpy as np
+-
+-def positional_encoding(p, L):
+-    """
+-    Standard positional encoding.
+-    p: scalar or tensor of shape (..., 1)
+-    L: max frequency
+-    Returns: tensor of shape (..., 2*L)
+-    """
+-    freq_bands = 2.0 ** torch.arange(L, device=p.device).float() * np.pi
+-    # p shape: (..., 1), freq_bands shape: (L,)
+-    # Output shape: (..., L, 2) -> reshape to (..., 2*L)
+-    encoded = torch.cat([torch.sin(p * freq_bands), torch.cos(p * freq_bands)], dim=-1)
+-    return encoded
+-
+-def render_neRF(neRF_model, ray_origins, ray_directions, num_samples, L):
+-    """
+-    Standard volume rendering.
+-    """
+-    # Sample points along ray
++
++class PositionalEncoding(nn.Module):
++    def __init__(self, L):
++        super().__init__()
++        self.L = L
++        self.freq_bands = 2.0 ** torch.arange(L) * torch.pi
++    def forward(self, p):
++        # p: (..., 1)
++        return torch.cat([torch.sin(p * self.freq_bands), torch.cos(p * self.freq_bands)], dim=-1)
++
++class NeRFMLP(nn.Module):
++    def __init__(self, in_dim, hidden_dim=192):
++        super().__init__()
++        self.layers = nn.ModuleList([nn.Linear(in_dim, hidden_dim)] + [nn.Linear(hidden_dim, hidden_dim) for _ in range(3)] + [nn.Linear(hidden_dim, 4)])
++    def forward(self, x):
++        for i, layer in enumerate(self.layers):
++            x = layer(x)
++            if i < len(self.layers) - 1:
++                x = F.relu(x)
++        return x
++
++class RayBasedFieldMLP(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.net = nn.Sequential(nn.Linear(6, 128), nn.ReLU(), nn.Linear(128, 1))
++    def forward(self, o, d):
++        return self.net(torch.cat([o, d], dim=-1))
++
++def volume_render(sigma, color, t_samples):
++    deltas = t_samples[:, 1:] - t_samples[:, :-1]
++    deltas = torch.cat([deltas, torch.full_like(deltas[:, :1], 1e10)], dim=-1)
++    alpha = 1.0 - torch.exp(-sigma * deltas)
++    T = torch.cumprod(torch.exp(-sigma * deltas), dim=1)
++    T = torch.cat([torch.ones_like(T[:, :1]), T[:, :-1]], dim=1)
++    weights = T * alpha
++    rendered_color = torch.sum(weights.unsqueeze(-1) * color, dim=1)
++    return rendered_color, weights
++
++def compute_accumulated_occupancy(sigma, deltas):
++    T = torch.cumprod(torch.exp(-sigma * deltas), dim=0)
++    alpha = 1.0 - torch.exp(-sigma * deltas)
++    term = T * alpha
++    return torch.prod(term)
++
++def compute_depth_from_nerf(nerf_model, pe, ray_origins, ray_directions, num_samples):
+     t_vals = torch.linspace(0., 1., num_samples, device=ray_origins.device)
+-    t_samples = t_vals  # Stratified sampling can be added here
+-    points = ray_origins.unsqueeze(1) + ray_directions.unsqueeze(1) * t_samples.unsqueeze(2)
+-    
+-    # Encode points
+-    # Assuming points shape: (num_rays, num_samples, 3)
+-    # We need to encode x and d separately if using standard NeRF, 
+-    # but for simplicity in this snippet, we assume a unified model or separate calls.
+-    # For HALO, Hi-NeRF uses L=10, Lo-NeRF uses tuned L.
+-    
+-    # Placeholder for actual NeRF forward pass returning sigma and color
+-    # sigma, color = neRF_model(points, ray_directions, L)
+-    # return sigma, color
+-
+-def compute_accumulated_occupancy(sigma, delta):
+-    """
+-    Computes accumulated occupancy for a ray.
+-    sigma: (num_samples,)
+-    delta: (num_samples,)
+-    Returns: scalar occupancy value
+-    """
+-    # alpha = 1 - exp(-sigma * delta)
+-    # T = prod(1 - alpha)
+-    # occupancy = T * alpha ? 
+-    # The formula in source is: acc(r) = prod_{k=1}^K exp(-sum_{k0=1}^{k-1} sigma_k0 delta_k0) * (1 - exp(-sigma_k delta_k))
+-    # This is actually the contribution of each sample to the final color, 
+-    # but the source uses it as "accumulated occupancy" for empty space regularization.
+-    # Let's implement exactly as source formula.
+-    
+-    # cumulative sum of sigma * delta
+-    # exp(-cumsum) gives transmittance T_k
+-    # (1 - exp(-sigma*delta)) gives alpha_k
+-    # contribution = T_k * alpha_k
+-    
+-    # However, the source defines acc(r) as the sum of these contributions? 
+-    # No, the formula shows a product term multiplied by a term. 
+-    # Actually, the standard rendering equation is sum(T_k * alpha_k * c_k).
+-    # The source formula for acc(r) seems to be the weight for the empty space loss.
+-    # Let's look at the formula again:
+-    # acc(r) = prod_{k=1}^K [ exp(-sum_{k0=1}^{k-1} sigma_k0 delta_k0) * (1 - exp(-sigma_k delta_k)) ]
+-    # This looks like a product of weights, which is unusual. 
+-    # Wait, the source text says: "denote the accumulated occupancy for the Lo-NeRF and Hi-NeRF as accLo and accHi respectively, then the empty space regularization loss is sum_{r: accLo(r)<tau} accHi(r)".
+-    # And the formula is: acc(r) = prod_{k=1}^K e^{-sum_{k0=1}^{k-1} sigma_k0 delta_k0} (1 - e^{-sigma_k delta_k})
+-    # This formula is mathematically equivalent to the probability that the ray terminates at or after sample k? 
+-    # No, standard transmittance T_k = exp(-sum_{j=1}^{k-1} sigma_j delta_j).
+-    # The term (1 - exp(-sigma_k delta_k)) is alpha_k.
+-    # So the term inside the product is T_k * alpha_k.
+-    # The product of (T_k * alpha_k) over all k? That would be very small.
+-    # Let's re-read carefully.
+-    # "acc(r) = prod_{k=1}^K e^{-sum_{k0=1}^{k-1} sigma_k0 delta_k0} (1 - e^{-sigma_k delta_k})"
+-    # This might be a typo in the source or a specific definition. 
+-    # However, the loss is sum(accHi(r)). If accHi is small, it penalizes empty space?
+-    # If space is empty, sigma is 0. Then T_k = 1, alpha_k = 0. Product is 0.
+-    # If space is dense, sigma is large. T_k drops fast.
+-    # The source says: "Since accumulated occupancy values are all larger than 0, simply summing all the values up can effectively regularize the occupancy of all points on the ray to be 0."
+-    # This implies acc(r) should be high when there is geometry?
+-    # If sigma > 0, alpha > 0. T > 0.
+-    # Let's stick to the formula provided in the source notes and text.
+-    
+-    # Implementation of the specific formula from source:
+-    # term_k = exp(-sum_{j<k} sigma_j delta_j) * (1 - exp(-sigma_k delta_k))
+-    # acc = prod_k term_k
+-    
+-    # Compute cumulative sum of sigma * delta
+-    sigma_delta = sigma * delta
+-    cum_sum = torch.cumsum(sigma_delta, dim=0)
+-    
+-    # T_k = exp(-cum_sum_{k-1})
+-    # For k=0, cum_sum is 0, T_0 = 1.
+-    # We need T for each k. T_k = exp(-cum_sum[k-1]) if k>0 else 1.
+-    
+-    # Shift cum_sum to get previous sums
+-    prev_cum_sum = torch.cat([torch.zeros_like(sigma_delta[:1]), cum_sum[:-1]])
+-    T = torch.exp(-prev_cum_sum)
+-    
+-    alpha = 1.0 - torch.exp(-sigma_delta)
+-    
+-    term = T * alpha
+-    acc = torch.prod(term)
+-    
+-    return acc
+-
+-def halot_training_loop():
+-    """
+-    Pseudocode for HALO training stages.
+-    """
+-    # Stage 1: Frequency Tuning and Lo-NeRF Training
+-    # 1. Render N pairs with small baseline using random init NeRF
+-    # 2. Compute sigma = mean(||F(I_ia) - F(I_ib)||)
+-    # 3. Reduce L until sigma < 25
+-    L_lo = tune_frequency(threshold=25)
+-    
+-    # Train Lo-NeRF with L_lo
+-    lo_nerf = train_nerf(L=L_lo, loss='rec')
+-    
++    points = ray_origins.unsqueeze(1) + ray_directions.unsqueeze(1) * t_vals.unsqueeze(2)
++    x_enc = pe(points)
++    sigma = nerf_model(x_enc)[:, :, 0]
++    deltas = t_vals[1:] - t_vals[:-1]
++    deltas = torch.cat([deltas, torch.tensor([1e10], device=t_vals.device)])
++    alpha = 1.0 - torch.exp(-sigma * deltas)
++    T = torch.cumprod(torch.exp(-sigma * deltas), dim=1)
++    T = torch.cat([torch.ones_like(T[:, :1]), T[:, :-1]], dim=1)
++    weights = T * alpha
++    return torch.sum(weights * t_vals, dim=1)
++
++def halot_training_loop(dataset, num_fray_steps=1000, num_hi_steps=10000, lambda_empty=0.1):
++    # Stage 1: Frequency Tuning
++    L = 10
++    threshold = 25
++    while True:
++        pe = PositionalEncoding(L)
++        nerf = NeRFMLP(in_dim=pe.freq_bands.shape[0] * 3)
++        # Render N pairs with small baseline offset
++        sigma_freq = 0.0
++        for _ in range(10):
++            rays_a, rays_b = dataset.get_small_baseline_pairs()
++            pts_a = rays_a.origins.unsqueeze(1) + rays_a.dirs.unsqueeze(1) * torch.linspace(0., 1., 128).unsqueeze(0).unsqueeze(2)
++            pts_b = rays_b.origins.unsqueeze(1) + rays_b.dirs.unsqueeze(1) * torch.linspace(0., 1., 128).unsqueeze(0).unsqueeze(2)
++            enc_a, enc_b = pe(pts_a), pe(pts_b)
++            out_a, out_b = nerf(enc_a), nerf(enc_b)
++            sigma_a, color_a = out_a[:, :, 0], out_a[:, :, 1:]
++            sigma_b, color_b = out_b[:, :, 0], out_b[:, :, 1:]
++            t_a, t_b = torch.linspace(0., 1., 128), torch.linspace(0., 1., 128)
++            _, w_a = volume_render(sigma_a, color_a, t_a)
++            _, w_b = volume_render(sigma_b, color_b, t_b)
++            img_a, img_b = torch.sum(w_a.unsqueeze(-1) * color_a, dim=1), torch.sum(w_b.unsqueeze(-1) * color_b, dim=1)
++            sigma_freq += torch.mean(torch.abs(torch.fft.fft(img_a) - torch.fft.fft(img_b)))
++        sigma_freq /= 10
++        if sigma_freq <= threshold:
++            break
++        L -= 1
++    lo_pe = PositionalEncoding(L)
++    lo_nerf = NeRFMLP(in_dim=lo_pe.freq_bands.shape[0] * 3)
++    optimizer_lo = torch.optim.Adam(lo_nerf.parameters(), lr=1e-4)
++    for _ in range(5000):
++        rays = dataset.get_training_rays()
++        points = rays.origins.unsqueeze(1) + rays.dirs.unsqueeze(1) * torch.linspace(0., 1., 128).unsqueeze(0).unsqueeze(2)
++        x_enc = lo_pe(points)
++        out = lo_nerf(x_enc)
++        sigma, color = out[:, :, 0], out[:, :, 1:]
++        rendered, _ = volume_render(sigma, color, torch.linspace(0., 1., 128))
++        loss = F.mse_loss(rendered, rays.gt_color)
++        loss.backward()
++        optimizer_lo.step()
++        optimizer_lo.zero_grad()
++
+     # Stage 2: Ray-based Field Training
+-    # Freeze Lo-NeRF
+     lo_nerf.eval()
+-    
+-    # Init Fray
+     fray = RayBasedFieldMLP()
+-    
+-    # Sample random rays (o on sphere, d unit vector)
+-    rays = sample_random_rays()
+-    
+-    # Compute depth from Lo-NeRF
+-    depths = []
+-    for r in rays:
+-        # Sample points, get sigma from Lo-NeRF
+-        # Compute depth D(r; F_point)
+-        d = compute_depth_from_nerf(r, lo_nerf)
+-        depths.append(d)
+-        
+-    # Optimize Fray
++    optimizer_fray = torch.optim.Adam(fray.parameters(), lr=1e-3)
+     for _ in range(num_fray_steps):
+-        ray_origins, ray_dirs = rays
+-        pred_depths = fray(ray_origins, ray_dirs)
+-        loss_ray = mse(pred_depths, depths)
++        # Sample random rays on sphere
++        theta = torch.rand(1024) * 2 * torch.pi
++        phi = torch.rand(1024) * torch.pi
++        origins = torch.stack([torch.sin(phi)*torch.cos(theta), torch.sin(phi)*torch.sin(theta), torch.cos(phi)], dim=1)
++        dirs = torch.stack([torch.rand(1024), torch.rand(1024), torch.rand(1024)], dim=1)
++        dirs = dirs / dirs.norm(dim=1, keepdim=True)
++        pred_depths = fray(origins, dirs)
++        gt_depths = compute_depth_from_nerf(lo_nerf, lo_pe, origins, dirs, num_samples=128)
++        loss_ray = F.mse_loss(pred_depths, gt_depths)
+         loss_ray.backward()
+         optimizer_fray.step()
+-        
++        optimizer_fray.zero_grad()
++
+     # Stage 3: Hi-NeRF Training
+-    # Freeze Lo-NeRF and Fray
+     lo_nerf.eval()
+     fray.eval()
+-    
+-    # Init Hi-NeRF with L=10
+-    hi_nerf = HiNeRFMLP(L=10)
+-    
+-    # Sample points using Fray depth (DONeRF strategy)
+-    # For each training ray:
+-    #   pred_d = fray(o, d)
+-    #   Sample points around pred_d
+-    
++    hi_pe = PositionalEncoding(10)
++    hi_nerf = NeRFMLP(in_dim=hi_pe.freq_bands.shape[0] * 3)
++    optimizer_hi = torch.optim.Adam(hi_nerf.parameters(), lr=5e-4)
+     for _ in range(num_hi_steps):
+-        # Get training rays
+-        rays = get_training_rays()
+-        
+-        # Predict depth from Fray
+-        pred_depths = fray(rays.origins, rays.directions)
+-        
+-        # Sample points based on pred_depths
+-        points, deltas = sample_points_around_depth(rays, pred_depths)
+-        
+-        # Get sigma and color from Hi-NeRF
+-        # Note: Hi-NeRF uses L=10
+-        sigma, color = hi_nerf(points, rays.directions, L=10)
+-        
+-        # Render color
+-        rendered_color = volume_render(points, sigma, color, deltas)
+-        
+-        # Compute L_rec
+-        loss_rec = mse(rendered_color, ground_truth_color)
+-        
+-        # Compute L_empty
+-        # Compute accLo for these rays using Lo-NeRF
+-        # Sample points along same rays (or full range) for Lo-NeRF
+-        lo_sigma, _ = lo_nerf(points, rays.directions, L=L_lo)
++        rays = dataset.get_training_rays()
++        pred_depths = fray(rays.origins, rays.dirs)
++        # Sample points around predicted depth (DONeRF strategy)
++        bandwidth = 0.1
++        t_center = pred_depths.unsqueeze(1)
++        t_samples = t_center + (torch.rand_like(t_center) - 0.5) * bandwidth
++        points = rays.origins.unsqueeze(1) + rays.dirs.unsqueeze(1) * t_samples
++        x_enc = hi_pe(points)
++        out = hi_nerf(x_enc)
++        sigma, color = out[:, :, 0], out[:, :, 1:]
++        rendered, weights = volume_render(sigma, color, t_samples.squeeze(1))
++        loss_rec = F.mse_loss(rendered, rays.gt_color)
++
++        # Empty space loss
++        lo_sigma = lo_nerf(lo_pe(points))[:, :, 0]
++        deltas = t_samples[:, :, 1] - t_samples[:, :, 0]
+         acc_lo = compute_accumulated_occupancy(lo_sigma, deltas)
+-        
+-        # Compute accHi for these rays
+         acc_hi = compute_accumulated_occupancy(sigma, deltas)
+-        
+-        # Mask for empty space
+         empty_mask = acc_lo < 0.01
+-        
+-        # Loss
+-        loss_empty = sum(acc_hi[empty_mask])
+-        
+-        loss = loss_rec + lambda_param * loss_empty
++        loss_empty = torch.sum(acc_hi[empty_mask])
++        loss = loss_rec + lambda_empty * loss_empty
+         loss.backward()
+         optimizer_hi.step()
++        optimizer_hi.zero_grad()
+ ```
+ 
+@@ -259,5 +214,5 @@
+ *   **Hi-NeRF Frequency ($L$):** 10 (default) [S2, unofficial].
+ *   **Lo-NeRF Frequency ($L$):** Tuned dynamically, typically lower than 10 [S2, unofficial].
+-*   **$\lambda$:** Balancing parameter for $L_{empty}$ (value not specified in sources) [S2, unofficial].
++*   **$\lambda$:** Balancing parameter for $L_{empty}$ (value not specified in the sources) [S2, unofficial].
+ 
+ **Edge Cases and Pitfalls:**
+@@ -268,12 +223,12 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training time is higher than baseline few-shot methods like DietNeRF due to the multi-stage process. On dynamic scenes (D-NeRF dataset), HALO took 0.67 GPU/h compared to 0.17 GPU/h for TiNeuVox-S and DietNeRF [S2, unofficial].
+-*   **Memory Complexity:** Requires storing three models: Lo-NeRF, Fray, and Hi-NeRF. Fray is lightweight.
++*   **Time Complexity:** Training time is higher than baseline few-shot methods like DietNeRF due to the multi-stage process [S2, unofficial]. On dynamic scenes (D-NeRF dataset), HALO took 0.67 GPU/h compared to 0.17 GPU/h for TiNeuVox-S and DietNeRF [S2, unofficial].
++*   **Memory Complexity:** Requires storing three models: Lo-NeRF, Fray, and Hi-NeRF [S2, unofficial].
+ *   **Performance:** On Realistic Synthetic scenes (8 views), HALO achieved PSNR 23.269, SSIM 0.863, LPIPS 0.152, comparable to DietNeRF but with better lighting consistency [S2, unofficial]. On dynamic scenes, HALO achieved PSNR 25.687, SSIM 0.914, LPIPS 0.116, outperforming RegNeRF, DietNeRF, and TiNeuVox-S [S2, unofficial].
+-*   **Strengths:** No need for semantic supervision (unlike DietNeRF); no need for pre-trained priors; effective for few-shot and dynamic scenes; handles extrapolation better due to low-frequency regularization.
+-*   **Limitations:** Higher training time; requires careful tuning of the low-frequency parameter; sensitive to the choice of $\lambda$ (not specified).
++*   **Strengths:** No need for semantic supervision (unlike DietNeRF); no need for pre-trained priors; effective for few-shot and dynamic scenes; handles extrapolation better due to low-frequency regularization [S2, unofficial].
++*   **Limitations:** Higher training time; requires careful tuning of the low-frequency parameter; sensitive to the choice of $\lambda$ (not specified) [S2, unofficial].
+ 
+ ## Background
+-HALO (Harnessing Low-frequency Neural Fields) was proposed in the paper "Harnessing Low-Frequency Neural Fields for Few-Shot View Synthesis" [S2, unofficial]. It addresses the limitations of standard NeRF in few-shot settings by leveraging the different interpolation and extrapolation properties of low- and high-frequency representations. The method was evaluated on static scenes (Stanford Light Field Archive, LLFF) and dynamic scenes (D-NeRF) [S2, unofficial]. It is distinct from the hand modeling method also named HALO [S1], which is an implicit hand model based on bone input.
++HALO (Harnessing Low-frequency Neural Fields) was proposed in the paper "Harnessing Low-Frequency Neural Fields for Few-Shot View Synthesis" [S2, unofficial]. It addresses the limitations of standard NeRF in few-shot settings by leveraging the different interpolation and extrapolation properties of low- and high-frequency representations [S2, unofficial]. The method was evaluated on static scenes (Stanford Light Field Archive, LLFF) and dynamic scenes (D-NeRF) [S2, unofficial]. It is distinct from the hand modeling method also named HALO [S1], which is an implicit hand model based on bone input.
+ 
+ ## Sources

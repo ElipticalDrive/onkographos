@@ -1,0 +1,155 @@
+--- v003.md
++++ v004.md
+@@ -1,4 +1,3 @@
+ # SDF Prb Reparam Integrator
+-
+ 
+ ## Overview
+@@ -7,6 +6,6 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Scene description containing an SDF field, camera parameters, random number generator state, and scene parameters $\theta$ (e.g., SDF coefficients) [S1, unofficial].
+-*   **Outputs:** Primal radiance image $L$ and gradient images $\nabla_\theta L$ (forward or backward) [S1, unofficial].
++*   **Inputs:** Scene description containing an SDF field and scene parameters $\theta$ [S1, unofficial].
++*   **Outputs:** Primal radiance image $L$ and gradient images $\nabla_\theta L$ [S1, unofficial].
+ 
+ **Data Structures and Parameters:**
+@@ -42,11 +41,11 @@
+ 3. If `warp_field` is not None: Update `reparam_max_depth` to `max_reparam_depth` if `>= 0`, else $100,000$ [S1, unofficial]. Set `shade_gradient_max_depth` equal to `reparam_max_depth` [S1, unofficial].
+ 4. If reparameterization requires `DRJIT_STRUCT`, start a loop named 'Path Replay Backpropagation' [S1, unofficial].
+-5. **Sphere Tracing Step:** Evaluate SDF value $s = \text{SDF}(p)$ and gradient $g = \nabla \text{SDF}(p)$ [S1, unofficial]. Compute silhouette weight $w_{sil}$:
+-   $$ w_{sil} = \frac{1}{(10^{-7} + |s| + \text{SIL\_WEIGHT\_OFFSET} \cdot (n \cdot d)^2)^3} $$
++5. **Sphere Tracing Step:** Evaluate SDF value $s = \text{SDF}(p)$ and gradient $g = \nabla \text{SDF}(p)$ [S1, unofficial]. Compute silhouette weight $w_{\text{sil}}$:
++   $$ w_{\text{sil}} = \frac{1}{(10^{-7} + |s| + \text{SIL\_WEIGHT\_OFFSET} \cdot (n \cdot d)^2)^3} $$
+    where $n = g / \|g\|$, $d$ is the ray direction, and $\text{SIL\_WEIGHT\_OFFSET} = 0.05$ [S1, unofficial].
+ 6. Compute segment length and update integrals for warp position estimation using the trapezoid rule:
+-   $$ W_{int} \leftarrow W_{int} + 0.5 \cdot \Delta t \cdot (w_{prev} + w_{sil}) $$
+-   $$ T_{warp} \leftarrow T_{warp} + 0.5 \cdot \Delta t \cdot (t_{prev} \cdot w_{prev} + t \cdot w_{sil}) $$
+-   where $\Delta t$ is the segment length [S1, unofficial].
++   $$ W_{\text{int}} \leftarrow W_{\text{int}} + 0.5 \cdot \text{segment\_length} \cdot (w_{\text{prev}} + w_{\text{sil}}) $$
++   $$ T_{\text{warp}} \leftarrow T_{\text{warp}} + 0.5 \cdot \text{segment\_length} \cdot (t_{\text{prev}} \cdot w_{\text{prev}} + t \cdot w_{\text{sil}}) $$
++   where $\text{segment\_length} = \max(\text{prev\_sdf\_value}, 0)$ and $t_{\text{prev}} = t - \text{prev\_sdf\_value}$ [S1, unofficial].
+ 7. Update ray position: $t \leftarrow t + s$ [S1, unofficial]. Check for intersection ($|s| < \epsilon$) and boundary conditions [S1, unofficial].
+ 
+@@ -57,19 +56,12 @@
+ 
+ def render_forward(scene, params):
+-    # [G] Standard AD framework context manager to suspend gradients during primal setup
+     with dr.suspend_grad():
+         sdf = scene.sdf_field
+-        # [G] Standard sampler initialization
+-        sampler = None
+-        # [G] Standard primary ray generation with optional warp application
+-        rays = None
++        rays = scene.generate_primary_rays()
+         primal_image = sample(scene, rays, mode=dr.ADMode.Primal, sdf=sdf)
+         scene.primal_image = primal_image
+-
+-    # [G] Resume gradients and compute sample position derivatives
+     dr.resume_grad()
+     grad_image = sample(scene, rays, mode=dr.ADMode.Forward, sdf=sdf)
+-    # [G] Standard accumulation of reparameterization gradients
+-    result_grad = None
++    result_grad = accumulate_gradients(grad_image)
+     return primal_image, result_grad
+ 
+@@ -77,8 +69,6 @@
+     with dr.suspend_grad():
+         sdf = scene.sdf_field
+-        sampler = None
+-        rays = None
++        rays = scene.generate_primary_rays()
+         primal_image = sample(scene, rays, mode=dr.ADMode.Primal, sdf=sdf)
+-
+     dr.resume_grad()
+     dr.enable_grad(primal_image)
+@@ -93,4 +83,5 @@
+     eta = 1.0
+     mis_em = 1.0
++    active = dr.any(rays.active)
+ 
+     if scene.warp_field is not None:
+@@ -98,5 +89,4 @@
+         shade_gradient_max_depth = reparam_max_depth
+     else:
+-        reparam_max_depth = 0
+         shade_gradient_max_depth = 0
+ 
+@@ -106,45 +96,31 @@
+     prev_sil_w = 0.0
+     t = 0.0
+-    active = True
+ 
+-    # Path Replay Backpropagation Loop
+     while active and depth < shade_gradient_max_depth:
+-        # [G] Standard ray-scene intersection returning hit point and mask
+-        pi_cur = scene.intersect(rays)
+-        active = pi_cur.hit
++        p = rays(t)
++        sdf_val = sdf.eval(p)
++        intersected = active & (dr.abs(sdf_val) < 1e-6)
++        sdf_grad = dr.detach(sdf.eval_grad(p))
+ 
+-        if active:
+-            p = pi_cur.position
+-            sdf_val = sdf.eval(p)
+-            sdf_grad = sdf.eval_grad(p)
++        n = sdf_grad / dr.norm(sdf_grad)
++        n_dot_d = dr.dot(rays.d, n)
++        sil_w = 1.0 / (1e-7 + dr.abs(sdf_val) + 0.05 * n_dot_d**2)**3
++        sil_w = dr.maximum(sil_w, 0.0)
+ 
+-            n = sdf_grad / dr.norm(sdf_grad)
+-            n_dot_d = dr.dot(rays.d, n)
+-            sil_weight_offset = 0.05
+-            w_sil = 1.0 / (1e-7 + dr.abs(sdf_val) + sil_weight_offset * n_dot_d**2)**3
+-            w_sil = dr.maximum(w_sil, 0.0)
++        segment_length = dr.maximum(prev_sdf_value, 0.0)
++        prev_t = t - prev_sdf_value
+ 
+-            segment_length = dr.maximum(prev_sdf_value, 0.0)
+-            prev_t = t - prev_sdf_value
++        weight_integral += 0.5 * segment_length * (prev_sil_w + sil_w)
++        warp_t_integral += 0.5 * segment_length * (prev_t * prev_sil_w + t * sil_w)
+ 
+-            weight_integral += 0.5 * segment_length * (prev_sil_w + w_sil)
+-            warp_t_integral += 0.5 * segment_length * (prev_t * prev_sil_w + t * w_sil)
++        t[~intersected] += sdf_val
++        active &= ~intersected
++        prev_sdf_value = sdf_val
++        prev_sil_w = sil_w
++        depth += 1
+ 
+-            t += sdf_val
+-            prev_sdf_value = sdf_val
+-            prev_sil_w = w_sil
+-            depth += 1
+-
+-            if dr.abs(sdf_val) < 1e-6:
+-                # [G] Standard BSDF evaluation and MIS weighting
+-                L += beta * 0.0
+-                break
+-        else:
+-            break
+-
+-    # [G] Final warp position estimation from accumulated integrals
+     if weight_integral > 0:
+-        warp_t_integral = warp_t_integral / weight_integral
+-    return L
++        warp_t_integral /= weight_integral
++    return L, warp_t_integral
+ ```
+ 
+@@ -152,9 +128,8 @@
+ *   **Time Complexity:** Not given in the sources [S1, unofficial].
+ *   **Memory Complexity:** Not given in the sources [S1, unofficial].
+-*   **Performance:** Performance depends heavily on the complexity of the SDF evaluation. The use of `reparam_rays=16` provides a balance between gradient accuracy and computational cost [S1, unofficial].
+-*   **Strengths:** Provides stable gradients for SDF-based shape optimization. Supports both forward and backward mode AD, allowing flexibility in optimization setups [S1, unofficial].
+-*   **Limitations:** Requires the SDF to be differentiable. The reparameterization warping may introduce bias if the warp field is poorly conditioned [G]. High `reparam_kappa` ($10^5$) and `reparam_exp` (3.0) are used to stabilize the warping but may require tuning for specific scenes [S1, unofficial].
++*   **Strengths:** Provides stable gradients for SDF-based shape optimization and supports both forward and backward mode automatic differentiation [S1, unofficial].
++*   **Limitations:** Requires the SDF to be differentiable and the reparameterization warping may introduce bias if the warp field is poorly conditioned [G]. High `reparam_kappa` ($10^5$) and `reparam_exp` (3.0) are used to stabilize the warping but may require tuning for specific scenes [S1, unofficial].
+ *   **When to use:** When optimizing SDF parameters for shape reconstruction or editing [S1, unofficial].
+-*   **When not to use:** When the scene does not involve SDFs or when memory is extremely constrained (due to path replay storage) [G].
++*   **When not to use:** When the scene does not involve SDFs or when memory is extremely constrained due to path replay storage requirements [G].
+ 
+ ## Background

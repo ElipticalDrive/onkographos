@@ -1,0 +1,227 @@
+--- v026.md
++++ v027.md
+@@ -4,29 +4,26 @@
+ 
+ ## Overview
+-This method implements the geometry processing stage of the VIRIM volume rendering architecture, specifically handling perspective calculations, gradient estimation, and volume data resampling [S1]. It solves the performance bottleneck of geometry operations, which consume approximately 80% of the computation time in software-based implementations of the VIRIM basic visualization algorithm [S1]. Unlike general-purpose GPU ray casting, this method uses dedicated hardware to generate ray starting points and sample values for a subsequent programmable ray-casting unit, enabling high-throughput object-order rendering [S1].
++This method implements the geometry processing stage of volume rendering on dedicated hardware, specifically performing perspective calculations, gradient estimation, and volume data resampling to generate ray starting points and sample values. It solves the performance bottleneck of geometry operations, which typically consume the majority of computation time in software-based volume rendering pipelines. It is distinguished from image-order architectures by its object-order approach, where rays belonging to a scanline reside on the same projection plane, allowing for efficient hardware-based resampling and view-dependent gradient estimation [S1].
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-*   **Input:** Original volume dataset (stored in ORAMs or DRAMs), ray starting points, and ray direction vectors for each scanline [S1].
+-*   **Output:** Resampled density values, gradient vectors (X and Y components), and transformed sampling locations for the ray-casting unit [S1].
++**Inputs:** Ray starting points and direction vectors for each scanline; volume dataset stored in memory; density lookup table (LUT).
++**Outputs:** Resampled density values and estimated X/Y gradient components for each sample location.
+ 
+ **Data Structures:**
+-*   **Weight Memory:** Size $256\text{K} \times 16$ bits [S1]. Stores precalculated interpolation weights [S1]. Addressed by three 6-bit fractional parts (one per coordinate: X, Y, Z) of the resampling location [S1].
+-*   **Gradient Buffer:** Limits the maximal resampled dataset size to $512^3$ [S1].
+-*   **Density LUT:** Maps raw voxel values to density values before interpolation [S1].
+-*   **Cache:** 1-entry cache for previously used data voxels [S1].
+-*   **Data Resolution:** 16 bits for density and gradient values [S1].
++*   **Weight Memory:** Size $256\text{K} \times 16$ bits. Stores precalculated interpolation weights. Addressed by three 6-bit fractional parts (one per coordinate: $u, v, w$).
++*   **Gradient Buffer:** Limited to $512^3$ resampled dataset size.
++*   **Memory Controller:** Returns 0 for addresses outside the data cube boundaries.
++*   **Cache:** 1-entry cache for previously used data voxels.
+ 
+-**Algorithm Steps:**
+-
++**Steps:**
+ 1.  **Ray Initialization:** For each scanline, store the ray starting point and the vector to the next resample location [S1].
+-2.  **Address Generation:** Use hardware to generate sampling point positions [S1]. Round the X, Y, and Z components of the sampling location to obtain integer addresses [S1].
+-3.  **Neighbor Access:** Identify the 8 neighbor voxels in the original dataset corresponding to the rounded addresses [S1]. Access these voxels conflict-free using Fast Page Mode, alternate memory bank read-out, and the 1-entry cache [S1]. If an address lies outside the data cube, the controller returns 0 [S1].
+-4.  **Density Mapping:** Map the raw voxel values of the 8 neighbors to density values using the Density Lookup Table (LUT) [S1].
+-5.  **Interpolation:** Perform backward mapping rotation using weighted interpolation among the 8 density-mapped voxel neighbors [S1]. The weights are retrieved from the Weight Memory using the 6-bit fractional parts of the sampling location [S1].
+-6.  **Gradient Estimation:** Estimate the X and Y components of the gradient using 20 Sobel filters applied to the interpolated data [S1].
++2.  **Address Generation:** Use hardware to generate sampling point positions. Round the $X, Y, Z$ components of the sampling location to obtain the integer addresses of the 8 neighbor voxels in the original dataset [S1].
++3.  **Memory Access:** Access the 8 neighbor voxels conflict-free. The system uses Fast Page Mode, alternate memory bank read-out, and a 1-entry cache. If an address is outside the data cube, the controller returns 0 [S1].
++4.  **Density Mapping:** Map the raw voxel values to density values using a density lookup table (LUT) before interpolation. This allows for grey value segmentation [S1].
++5.  **Interpolation (Resampling):** Perform backward mapping rotation using weighted interpolation among the 8 voxel neighbors. The weights are retrieved from the Weight Memory using the 6-bit fractional parts of the sampling coordinates [S1].
++6.  **Gradient Estimation:** Estimate the $X$ and $Y$ components of the gradient using 20 Sobel filters applied to the interpolated density values [S1].
+ 
+ **Formulas:**
+-The Sobel filter weights $w_{i,j}$ used for gradient estimation are defined as [S1]:
++The interpolation weights are precalculated. The Sobel filter weights $w_{i,j}$ used for gradient estimation are defined as [S1]:
+ 
+ $$
+@@ -35,62 +32,108 @@
+ 
+ **Parameters:**
+-*   **Dataset Size:** Max $256^3$ for 16-bit voxels with 4Mbit ORAMs; $512 \times 512 \times 256$ for 16Mbit DRAMs [S1].
+-*   **Resampled Size:** Max $512^3$ (limited by gradient buffer size) [S1].
+-*   **Weight Resolution:** 6 bits per fractional coordinate [S1].
+-*   **Throughput:** 26 to 36 million transformed locations per second using true 3D resampling [S1].
++*   **Data Resolution:** 16 bits for density and gradient values [S1].
++*   **Fractional Precision:** 6 bits per coordinate for interpolation weights. This resolution is sufficient to make artifacts from weight discreteness invisible to the viewer [S1].
++*   **Dataset Limits:**
++    *   Original dataset: $256^3$ for 16-bit voxels with 4Mbit ORAMs; $512 \times 512 \times 256$ for 16Mbit DRAMs [S1].
++    *   Resampled dataset: Max $512^3$, limited by gradient buffer size [S1].
++*   **Performance:** One unit generates 26 to 36 million transformed locations per second using true 3D resampling [S1].
+ *   **Memory Bandwidth:** Up to 640 MBytes/second (calculated as $40\text{MHz} \times 8 \text{ neighbors} \times 2 \text{ Bytes/voxel}$) [S1].
+-
+-**Pitfalls:**
+-*   **Discreteness Artifacts:** The use of precalculated weights with limited resolution (6 bits) can cause artifacts [S1]. The 6-bit resolution is chosen specifically to make these artifacts invisible to the viewer [S1].
+-*   **Boundary Conditions:** The hardware controller must correctly handle addresses outside the data cube by returning 0 to prevent invalid memory access [S1].
+ 
+ **Pseudocode:**
+ ```python
+-def geometry_unit_resample(scanline_start, scanline_vector, volume_data, density_lut, weight_memory, bounds):
++def geometry_unit_resample(scanline_start, scanline_vector, volume_data, density_lut, weight_memory):
+     """
+-    Resamples volume data for a single scanline.
+-    Assumes hardware handles parallel scanline processing and memory access.
++    Performs hardware-based geometry unit resampling for a single scanline.
++    
++    Args:
++        scanline_start: (x, y, z) starting point of the ray.
++        scanline_vector: (dx, dy, dz) vector to the next resample location.
++        volume_data: 3D array of voxel values.
++        density_lut: Lookup table mapping voxel values to density.
++        weight_memory: Precomputed interpolation weights indexed by 6-bit fractional parts.
++        
++    Returns:
++        List of (density, gradient_x, gradient_y) tuples for each sample.
+     """
++    samples = []
++    
++    # Initialize ray parameters
+     current_pos = scanline_start
+-    step_vector = scanline_vector
++    # Note: In hardware, these are stored in registers. 
++    # We assume a fixed number of samples per scanline for this implementation.
++    num_samples = 512  # Example, limited by gradient buffer size
++    
++    for i in range(num_samples):
++        # Step 2: Address Generation
++        # Round coordinates to get integer addresses of 8 neighbors
++        ix, iy, iz = int(round(current_pos.x)), int(round(current_pos.y)), int(round(current_pos.z))
++        
++        # Step 3: Memory Access
++        # Access 8 neighbors. Controller returns 0 if out of bounds.
++        # Get fractional parts for weight lookup (6-bit resolution)
++        fx = current_pos.x - ix
++        fy = current_pos.y - iy
++        fz = current_pos.z - iz
++        
++        # Quantize fractional parts to 6-bit indices (0-63)
++        fx_idx = int(fx * 64) & 63
++        fy_idx = int(fy * 64) & 63
++        fz_idx = int(fz * 64) & 63
++        
++        # Retrieve precalculated weights from weight memory
++        # Weight memory is 256Kx16 bits, addressed by (fx_idx, fy_idx, fz_idx)
++        weights = weight_memory.lookup(fx_idx, fy_idx, fz_idx)
++        
++        # Step 4 & 5: Density Mapping and Interpolation
++        # Read 8 neighbor voxels
++        voxel_values = []
++        for dx in [-1, 0, 1]:
++            for dy in [-1, 0, 1]:
++                for dz in [-1, 0, 1]:
++                    addr = (ix + dx, iy + dy, iz + dz)
++                    # Check bounds and use cache if available
++                    if is_in_bounds(addr, volume_data):
++                        val = volume_data.read(addr)
++                    else:
++                        val = 0  # Controller returns 0 for out-of-bounds
++                    
++                    # Map to density using LUT
++                    density = density_lut.lookup(val)
++                    voxel_values.append(density)
++        
++        # Perform weighted interpolation among 8 neighbors
++        # Note: weights array must correspond to the 8 neighbors in the same order
++        interpolated_density = 0
++        for k in range(8):
++            interpolated_density += voxel_values[k] * weights[k]
++            
++        # Step 6: Gradient Estimation
++        # Estimate X and Y components using 20 Sobel filters
++        # This requires access to neighboring sample densities in the resampled dataset
++        # For simplicity, we assume a function that computes gradient from local density field
++        gradient_x, gradient_y = estimate_gradient_sobel(interpolated_density, current_pos, volume_data)
++        
++        samples.append((interpolated_density, gradient_x, gradient_y))
++        
++        # Advance to next resample location
++        current_pos = current_pos + scanline_vector
++        
++    return samples
+ 
+-    # 1. Generate sampling point positions
+-    # Hardware generates positions; we simulate the rounding step
+-    rounded_x, rounded_y, rounded_z = int(round(current_pos.x)), int(round(current_pos.y)), int(round(current_pos.z))
++def is_in_bounds(addr, volume_data):
++    """Check if address is within volume data cube."""
++    x, y, z = addr
++    return (0 <= x < volume_data.width and 
++            0 <= y < volume_data.height and 
++            0 <= z < volume_data.depth)
+ 
+-    # 2. Access 8 neighbors conflict-free
+-    neighbors = []
+-    for dx in (0, 1):
+-        for dy in (0, 1):
+-            for dz in (0, 1):
+-                addr_x, addr_y, addr_z = rounded_x + dx, rounded_y + dy, rounded_z + dz
+-                # Boundary check: controller returns 0 if outside data cube
+-                if not (0 <= addr_x < bounds[0] and 0 <= addr_y < bounds[1] and 0 <= addr_z < bounds[2]):
+-                    neighbors.append(0)
+-                else:
+-                    # Conflict-free access via Fast Page Mode / alternate bank read-out / 1-entry cache
+-                    neighbors.append(volume_data[addr_x, addr_y, addr_z])
+-
+-    # 3. Density Mapping
+-    density_neighbors = [density_lut[v] for v in neighbors]
+-
+-    # 4. Interpolation
+-    # Extract 6-bit fractional parts for weight addressing
+-    frac_x = int((current_pos.x - rounded_x) * 64) & 63
+-    frac_y = int((current_pos.y - rounded_y) * 64) & 63
+-    frac_z = int((current_pos.z - rounded_z) * 64) & 63
+-
+-    # Retrieve precalculated weights from memory
+-    weights = weight_memory[frac_x, frac_y, frac_z]
+-
+-    # Weighted interpolation among 8 density-mapped voxel neighbors
+-    resampled_density = sum(w * d for w, d in zip(weights, density_neighbors))
+-
+-    # 5. Gradient Estimation
+-    # The sources do not specify the exact spatial arrangement of the 20 Sobel filters.
+-    # Standard Sobel gradient estimation on the resampled plane is applied conceptually here.
+-    gradient_x, gradient_y = 0.0, 0.0
+-
+-    return resampled_density, gradient_x, gradient_y, current_pos
++def estimate_gradient_sobel(density, pos, volume_data):
++    """
++    Placeholder for Sobel filter implementation.
++    In hardware, this uses 20 Sobel filters on the interpolated data.
++    """
++    # Simplified gradient estimation for pseudocode completeness
++    # Real implementation uses the specific Sobel weights defined in the article
++    return 0.0, 0.0
+ ```
+ 
+@@ -98,15 +141,15 @@
+ 
+ ### [VIRIM Architecture](3147-virim-architecture.md)
+-VIRIM (Virtual Reality in Medicine) is an object-order volume rendering engine developed at the University of Mannheim and commercially distributed by Volume Graphics GmbH. It separates the pipeline into a dedicated geometry unit for resampling and a programmable ray-casting unit for image generation. Unlike image-order architectures that process pixels directly, VIRIM uses projection plane raycasting, where rays belonging to a scanline reside on the same projection plane, allowing for efficient hardware-based resampling and view-dependent gradient estimation. It is distinguished by its use of programmable DSPs for the shading stage, enabling high-quality illumination models like the Heidelberg algorithm, at the cost of requiring replicated volume memory in parallel configurations. Choose this architecture when high-performance, flexible volume visualization is required and the hardware pipeline can be customized.
++VIRIM (Virtual Reality in Medicine) is an object-order volume rendering engine developed at the University of Mannheim and commercially distributed by Volume Graphics GmbH. It solves the problem of high-performance, flexible volume visualization by separating the pipeline into a dedicated geometry unit for resampling and a programmable ray-casting unit for image generation. Unlike image-order architectures that process pixels directly, VIRIM uses projection plane raycasting, where rays belonging to a scanline reside on the same projection plane, allowing for efficient hardware-based resampling and view-dependent gradient estimation. It is distinguished by its use of programmable DSPs for the shading stage, enabling high-quality illumination models like the Heidelberg algorithm, at the cost of requiring replicated volume memory in parallel configurations.
+ 
+ ## Operating characteristics
+-*   **Performance:** The geometry unit can generate 26 to 36 million transformed locations per second using true 3D resampling [S1].
+-*   **Memory Bandwidth:** Achieves up to 640 MBytes/second through conflict-free access of 8 neighbors, Fast Page Mode, and alternate memory bank read-out [S1].
+-*   **Complexity:** The method is hardware-specific and optimized for the VIRIM architecture [S1].
+-*   **Limitations:** The maximal resampled dataset size is limited to $512^3$ by the gradient buffer size [S1]. The use of 6-bit fractional weights introduces discretization artifacts, though they are designed to be visually imperceptible [S1].
+-*   **When to use:** Suitable for dedicated hardware implementations requiring high-throughput geometry processing for volume rendering, particularly in medical visualization contexts where the VIRIM pipeline is employed [S1].
++*   **Performance:** One geometry unit can generate 26 to 36 million transformed locations per second using true 3D resampling [S1].
++*   **Memory Bandwidth:** Achieves up to 640 MBytes/second using commercial DRAMs, enabled by conflict-free access to 8 neighbors, Fast Page Mode, alternate memory bank read-out, and a 1-entry cache [S1].
++*   **Complexity:** The method offloads 80% of the computation time required for geometry operations, perspective, and gradient calculations compared to software implementations [S1].
++*   **Limitations:** The maximal resampled dataset size is limited to $512^3$ by the gradient buffer size [S1]. Original dataset size is limited by available memory (4Mbit ORAMs or 16Mbit DRAMs) [S1].
++*   **Artifacts:** Discreteness of precalculated weights can cause artifacts, but 6-bit resolution for fractional parts is used to make these artifacts invisible to the viewer [S1].
+ 
+ ## Background
+-The method originates from the VIRIM project, developed at the University of Mannheim [S1]. It was designed to address the computational intensity of geometry operations in volume rendering, which accounted for 80% of the processing time in software implementations of the VIRIM basic visualization algorithm [S1]. The architecture was commercially distributed by Volume Graphics GmbH [S1]. The approach is detailed in the paper "Three Architectures for Volume Rendering" [S1].
++This method is part of the VIRIM (Virtual Reality in Medicine) architecture, developed at the University of Mannheim. It was designed to address the high computational cost of geometry operations in volume rendering, which traditionally consume the majority of processing time. The architecture separates the pipeline into a dedicated geometry unit for resampling and a programmable ray-casting unit for image generation, enabling high-performance, flexible volume visualization [S1].
+ 
+ ## Sources

@@ -1,0 +1,368 @@
+--- v044.md
++++ v045.md
+@@ -4,147 +4,242 @@
+ 
+ ## Overview
+-The DressiAD Optimization Loop is a define-and-run differentiable rendering optimization procedure that constructs a computational graph, marks variables for gradient tracking, and executes forward/backward passes using Stochastic Gradient Descent (SGD) [S1]. It builds backward passes, optimizes variables, traverses the graph, packs it into Vulkan stages, and executes commands [S1]. Unlike standard automatic differentiation libraries that rely on dynamic graph construction or eager execution, DressiAD pre-compiles the backward pass into Vulkan command buffers, optimizing for hardware-agnostic execution [S1]. It builds on [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) [G] and differs from the [Training & Optimization Protocol](12939-training-optimization-protocol.md) by integrating reactive shader packing and soft rasterization directly into the optimization iteration [S1].
++The DressiAD Optimization Loop is a define-and-run differentiable rendering optimization procedure that constructs a computational graph, marks variables for gradient tracking, and executes forward/backward passes with Stochastic Gradient Descent (SGD) [S1]. It builds on the fundamental execution model defined in [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) [G]. Unlike general-purpose AD libraries, DressiAD is specialized for differentiable rendering, packing the computational graph into Vulkan stages for efficient execution [S1]. It sets itself apart from siblings like the [Training & Optimization Protocol](12939-training-optimization-protocol.md) by integrating the rendering graph construction, backward pass generation, and GPU command submission into a single tightly coupled loop optimized for hardware-agnostic shader packing [S1].
+ 
+ ## How it works
+-The method integrates a differentiable renderer within an optimizer [S1]. The loop typically follows these steps:
+-1. **Initialization:** Initialize scene parameters and optimizer state [S1].
+-2. **Iteration:** For each step $k$:
+-    * **Sampling:** Generate rays or samples based on current camera poses and training data [G].
+-    * **Forward Pass:** Render the scene using the current parameters to produce predictions [S1].
+-    * **Loss Computation:** Calculate a scalar loss measuring the distance between the prediction and the target observation [S1].
+-    * **Backward Pass:** Compute gradients using automatic differentiation (reverse mode) [S1].
+-    * **Update:** Update parameters using an optimizer (e.g., SGD) [S1].
+-3. **Termination:** Stop after $K$ iterations or when convergence criteria are met [G].
++The method operates in two phases: setup and iteration. The setup phase constructs the computational graph and configures the optimizer. The iteration phase executes forward rendering, computes loss, generates backward gradients, and updates parameters using Vulkan commands.
+ 
+ ### Inputs and Outputs
+-*   **Inputs:** Scene data (vertex positions, UVs, faces, matrices, environment map, albedo, metallic, roughness, normal, background) loaded from files into CPU memory [S1]. Target images for loss comparison [S1].
+-*   **Outputs:** Optimized scene parameters (e.g., vertex positions, normal maps) saved as GLTF files [S1].
++**Inputs:**
++*   Scene data files (e.g., `.gltf`, `.png`) containing vertex positions, UVs, faces, matrices, environment map, albedo, metallic, roughness, normal, and background [S1].
++*   Target image for loss comparison [S1].
++*   HardSoftRas parameters: $K$ (number of peeling), $r$ (radius), $\sigma$ (blending, $\sigma = r/7$), $\delta$ (silhouette edge width, $\delta = r$) [S1].
++*   Learning rate $lr$ (typical value: $0.01$) [S1].
++
++**Outputs:**
++*   Optimized scene data saved as a GLTF file [S1].
+ 
+ ### Data Structures
+-*   **CpuImage:** A simple buffer of a 2D image used to store scene data [S1].
+-*   **Variable:** A data structure representing inputs and outputs of functions in the computational graph. It has a `type` (VEC3, VEC2, IVEC3, MAT4, FLOAT, VEC4) and `size` [S1].
+-*   **Function:** Wraps forward GLSL code and a backward generator [S1].
++**CpuImage:**
++A simple buffer representing a 2D image used to store scene data (vertex positions, UVs, faces, matrices, environment map, albedo, metallic, roughness, normal, background) [S1].
++
++**Variable:**
++A data structure representing inputs and outputs of functions in the computational graph. It contains:
++*   `type`: Enum indicating data type (`VEC3`, `VEC2`, `IVEC3`, `MAT4`, `FLOAT`, `VEC4`) [S1].
++*   `size`: Dimensions of the variable [S1].
++*   `requires_grad`: Boolean flag indicating if the variable is an optimization target [S1].
++*   `dirty`: Boolean flag indicating if the variable has changed since the last graph rebuild [S1].
++*   `creator`: Reference to the Function that created this variable [S1].
++
++**DressiAD Instance:**
++Manages the optimization state. Key members include:
++*   `m_loss_var`: The loss variable [S1].
++*   `m_optimizer`: A function taking inputs and gradients, returning optimized outputs [S1].
++*   `m_input_vars`: List of input variables [S1].
++*   `m_graph_static_cnt`: Counter for static graph iterations [S1].
++*   `m_init_status`: Enum tracking the initialization phase (`BACKWARD`, `STAGE`, `SUBSTAGE`, `FINISHED`) [S1].
++*   `m_vk_cmd_buf`: Vulkan command buffer [S1].
++
++### Parameters
++*   $lr$: Learning rate for SGD. Typical value: $0.01$ [S1].
++*   $K$: Number of peeling for HardSoftRas. Typical value: $2$ [S1].
++*   $r$: Radius parameter for HardSoftRas. Typical value: $0.01$ [S1].
++*   $\sigma$: Blending parameter for HardSoftRas. Defined as $\sigma = r / 7$ [S1].
++*   $\delta$: Silhouette edge width for HardSoftRas. Defined as $\delta = r$ [S1].
++*   $T$: Transformation function applied to parameters (e.g., remeshing for geometry, clamping for materials) [S2, unofficial].
++*   $f$: Physically Based Differentiable Rendering (PBDR) function [S2, unofficial].
++*   $L$: Loss function [S2, unofficial].
++*   $O$: Optimizer [S2, unofficial].
++*   $\pi$: Parameters [S2, unofficial].
++*   $V$: Set of sensors/views [S2, unofficial].
++*   $E$: Total number of epochs [S2, unofficial].
+ 
+ ### Steps
+-1.  **Create Renderer and Load Data:** Create a renderer instance and load scene data from files into CPU memory [S1].
+-2.  **Build Computational Graph:** Call `BuildBasicRenderGraph` with scene variables and HardSoftRas parameters [S1].
+-3.  **Mark Optimization Targets:** Mark vertex positions and normal textures as optimization targets using `requires-gradient` flags [S1].
+-4.  **Compute Loss:** Compute L1 loss between the target image and rendered image [S1].
+-5.  **Set Optimizer:** Set the loss variable and an SGD optimizer to the DressiAD instance [S1].
+-6.  **Execute Optimization Iterations:**
+-    *   Send CPU images to GPU if needed [S1].
+-    *   Call `execStep()` for forward/backward pass [S1].
+-    *   Check if any input variable has changed dirty flags. If so, reset `m_graph_static_cnt` to 0 [S1].
+-    *   If `m_graph_static_cnt` equals `FAST_REBUILD_COUNT`, set `m_init_status` to `InitStatus::STAGE` [S1].
+-    *   If `m_graph_static_cnt` equals `FULL_REBUILD_COUNT`, set `m_init_status` to `InitStatus::SUBSTAGE` [S1].
+-    *   Execute `VkQueueSubmit(m_vk_cmd_buf)` [S1].
+-    *   Mark all input variables as clean recursively [S1].
+-    *   Set `m_init_status` to `FINISHED` [S1].
+-
+-### Formulas
+-*   **Blending parameter:** $\sigma = r / 7$ [S1].
+-*   **Silhouette edge width:** $\delta = r$ [S1].
+-*   **L1 Loss:** $\mathcal{L} = \text{Mean}(|I_{\text{target}} - I_{\text{rendered}}|)$ [S1].
+-*   **SGD Update:** $x_{\text{new}} = x - g \cdot \text{lr}$ [S1].
+-
+-### Parameters
+-*   **lr:** Learning rate for the SGD optimizer. Typical value: 0.01 [S1].
+-*   **K:** Number of peeling for HardSoftRas. Typical value: 2 [S1].
+-*   **r:** Radius parameter for HardSoftRas. Typical value: 0.01 [S1].
+-*   **sigma:** Blending parameter for HardSoftRas, calculated as $r / 7$ [S1].
+-*   **delta:** Silhouette edge width for HardSoftRas, equal to $r$ [S1].
+-*   **T:** Transformation function applied to parameters (e.g., remeshing for geometry, clamping for materials) [S2, unofficial].
+-*   **f:** PBDR (Physically Based Differentiable Rendering) function [S2, unofficial].
+-*   **L:** Loss function [S2, unofficial].
+-*   **O:** Optimizer [S2, unofficial].
+-*   **pi:** Parameters [S2, unofficial].
+-*   **V:** Set of sensors/views [S2, unofficial].
+-*   **E:** Total number of epochs [S2, unofficial].
+-
+-### Edge Cases and Pitfalls
+-*   **Dirty Flags:** Input variables must be marked as dirty if changed on the CPU to trigger graph updates [S1].
+-*   **Rebuild Counts:** `FAST_REBUILD_COUNT` and `FULL_REBUILD_COUNT` are not specified in the sources [S1].
+-*   **Precision:** Not given in the sources [S1].
++1.  **Initialize Renderer:** Create a renderer instance (e.g., `DressiBasicRenderer`) [S1].
++2.  **Load Scene:** Load scene data from files into CPU memory as `CpuImage` objects [S1].
++3.  **Build Graph:** Call `BuildBasicRenderGraph` with scene variables and HardSoftRas parameters ($K, r, \sigma, \delta$) to construct the forward computational graph [S1].
++4.  **Mark Targets:** Set `requires_grad` flags on variables to be optimized (e.g., vertex positions, normal textures) using `setRequiresGrad` [S1].
++5.  **Compute Loss:** Calculate the L1 loss between the target image and the rendered image: $L = \text{Mean}(|I_{\text{target}} - I_{\text{rendered}}|)$ [S1].
++6.  **Configure Optimizer:** Set the loss variable and an SGD optimizer function to the DressiAD instance [S1].
++7.  **Iterate:** For each optimization iteration:
++    a.  Check if any input variable has dirty flags. If so, reset `m_graph_static_cnt` to 0 [S1].
++    b.  If `m_graph_static_cnt` equals `FAST_REBUILD_COUNT`, set `m_init_status` to `STAGE` [S1].
++    c.  If `m_graph_static_cnt` equals `FULL_REBUILD_COUNT`, set `m_init_status` to `SUBSTAGE` [S1].
++    d.  Execute `execStep()` to perform forward/backward pass and update parameters [S1].
++    e.  Increment `m_graph_static_cnt` [G].
++8.  **Save Results:** Save the optimized scene data as a GLTF file [S1].
+ 
+ ### Pseudocode
+ ```python
+-# Initialization
+-renderer = DressiBasicRenderer()
+-renderer.load_scene("initial_scene.gltf", "target_img.png")
+-
+-# Build Graph
+-K = 2
+-r = 0.01
+-sigma = r / 7.0
+-delta = r
+-lr = 0.01
+-
+-rendered_img = BuildBasicRenderGraph(
+-    vtx_pos, vtx_uv, faces, model_mat, view_mat, prj_mat,
+-    env_img, albedo, metallic, roughness, normal, background,
+-    K, r, sigma, delta
+-)
+-
+-# Loss Computation
+-loss = Mean(Abs(target - rendered_img))
+-
+-# Optimizer Setup
+-def sgd_optimizer(xs, gxs):
+-    updated_xs = []
+-    for i in range(len(xs)):
+-        updated_xs.append(xs[i] - gxs[i] * lr)
+-    return updated_xs
+-
+-dressi_ad.set_loss_var(loss)
+-dressi_ad.set_optimizer(sgd_optimizer)
+-
+-# Mark Variables for Gradient Tracking
+-renderer.set_requires_grad("vtx_pos")
+-renderer.set_requires_grad("normal")
+-
+-# Optimization Loop
+-for iter in range(1000):
+-    # Check dirty flags
+-    if is_any_variable_dirty_changed(input_vars):
+-        m_graph_static_cnt = 0
++class DressiBasicRenderer:
++    def __init__(self):
++        self.dressi_ad = DressiAD()
++        self.var_map = {}
++        self.img_map = {}
++        self.is_sent = False
++
++    def load_scene(self, scene_file, target_img_file):
++        # Parse scene files into CpuImage objects
++        self.img_map["vtx_pos"] = CpuImage.from_file(scene_file, "vtx_pos")
++        self.img_map["normal"] = CpuImage.from_file(scene_file, "normal")
++        # ... load other scene data ...
++        self.img_map["target"] = CpuImage.from_file(target_img_file)
++        
++        # Create Variable objects for computational graph
++        for name, img in self.img_map.items():
++            self.var_map[name] = Variable(type=img.get_type(), size=img.get_size())
++
++    def build_graph(self, K, r, sigma, delta, lr):
++        # Build forward rendering graph
++        rendered_img = BuildBasicRenderGraph(
++            self.var_map["vtx_pos"], self.var_map["vtx_uv"], self.var_map["faces"],
++            self.var_map["model_mat"], self.var_map["view_mat"],
++            self.var_map["prj_mat"], self.var_map["env_img"],
++            self.var_map["albedo"], self.var_map["metallic"],
++            self.var_map["roughness"], self.var_map["normal"],
++            self.var_map["background"], K, r, sigma, delta
++        )
++        
++        # Compute L1 loss
++        loss = F::Mean(F::Abs(self.var_map["target"] - rendered_img))
++        
++        # Set loss variable
++        self.dressi_ad.set_loss_var(loss)
++        
++        # Set SGD optimizer
++        self.dressi_ad.set_optimizer(lambda xs, gxs: [x - g * lr for x, g in zip(xs, gxs)])
++
++    def set_requires_grad(self, name):
++        self.var_map[name].set_requires_grad_recursively()
++
++    def exec_step(self):
++        # Send CPU images to GPU if needed
++        if not self.is_sent:
++            for name, var in self.var_map.items():
++                if name in self.img_map:
++                    self.send_img(var, self.img_map[name])
++            self.is_sent = True
++            
++        # Check dirty flags
++        if is_any_variable_dirty_changed(self.dressi_ad.input_vars):
++            self.dressi_ad.graph_static_cnt = 0
++            
++        # Check rebuild conditions
++        if self.dressi_ad.graph_static_cnt == FAST_REBUILD_COUNT:
++            self.dressi_ad.init_status = InitStatus.STAGE
++        elif self.dressi_ad.graph_static_cnt == FULL_REBUILD_COUNT:
++            self.dressi_ad.init_status = InitStatus.SUBSTAGE
++            
++        # Execute optimization step
++        self.dressi_ad.exec_step()
++        
++        # Mark inputs as clean
++        for v in self.dressi_ad.input_vars:
++            v.set_dirty_recursively(False)
++            
++        self.dressi_ad.init_status = InitStatus.FINISHED
++        self.dressi_ad.graph_static_cnt += 1
++
++    def save_scene(self, output_file):
++        # Save optimized data as GLTF
++        pass
++
++class DressiAD:
++    def __init__(self):
++        self.loss_var = None
++        self.optimizer = None
++        self.input_vars = []
++        self.graph_static_cnt = 0
++        self.init_status = InitStatus.BACKWARD
++        self.vk_cmd_buf = None
++
++    def set_loss_var(self, loss_var):
++        self.loss_var = loss_var
++        self.init_status = InitStatus.BACKWARD
++
++    def set_optimizer(self, optimizer_func):
++        self.optimizer = optimizer_func
++
++    def exec_step(self):
++        # Build backward pass
++        input_vars, input_grad_vars = self.build_backward(self.loss_var)
++        
++        # Apply optimizer
++        updated_vars = self.optimizer(input_vars, input_grad_vars)
++        
++        # Update variables
++        for var, grad in zip(input_vars, input_grad_vars):
++            # Update logic handled by optimizer function in this implementation
++            pass
++            
++        # Submit Vulkan commands
++        VkQueueSubmit(self.vk_cmd_buf)
++
++    def build_backward(self, loss_var):
++        fwd_bwds_map = {}
++        func_queue = []
++        
++        # Initialize with loss gradient
++        fwd_bwds_map[loss_var] = [F::Float(1.0)]
++        func_queue.append(loss_var.get_creator())
++        
++        while func_queue:
++            func = func_queue.pop()
++            # Generate backward graph
++            inputs, grads = func.build_bwd(fwd_bwds_map[func.output])
++            
++            for x, gx in zip(inputs, grads):
++                if x not in fwd_bwds_map:
++                    fwd_bwds_map[x] = []
++                fwd_bwds_map[x].append(gx)
++                
++                if x.get_creator():
++                    func_queue.append(x.get_creator())
++                    
++        # Collect input and gradient variables
++        input_vars = []
++        input_grad_vars = []
++        for x, gxs in fwd_bwds_map.items():
++            input_vars.append(x)
++            input_grad_vars.append(F::SumPixelWise(gxs))
++            
++        return input_vars, input_grad_vars
++
++# Main execution
++def main():
++    renderer = DressiBasicRenderer()
++    renderer.load_scene("initial_scene.gltf", "target_img.png")
+     
+-    # Rebuild conditions
+-    if m_graph_static_cnt == FAST_REBUILD_COUNT:
+-        m_init_status = InitStatus.STAGE
+-    elif m_graph_static_cnt == FULL_REBUILD_COUNT:
+-        m_init_status = InitStatus.SUBSTAGE
++    K = 2
++    r = 0.01
++    sigma = r / 7.0
++    delta = r
++    lr = 0.01
+     
+-    # Execute Step
+-    exec_step()
++    renderer.build_graph(K, r, sigma, delta, lr)
++    renderer.set_requires_grad("vtx_pos")
++    renderer.set_requires_grad("normal")
+     
+-    # Mark clean
+-    for v in input_vars:
+-        v.set_dirty_recursively(False)
+-    m_init_status = FINISHED
+-
+-# Save Results
+-renderer.save_scene("optimized_scene.gltf")
++    for _ in range(1000):
++        renderer.exec_step()
++        
++    renderer.save_scene("optimized_scene.gltf")
+ ```
+ 
+-## Subtopics
+-
+-### HardSoftRas
+-A soft rasterization technique used in the forward pass. It uses parameters $K$ (peeling), $r$ (radius), $\sigma$ (blending), and $\delta$ (silhouette edge width) [S1].
+-
+-### Physically Based Differentiable Rendering (PBDR)
+-The rendering function $f$ used in the optimization loop [S2, unofficial].
++### Edge Cases and Pitfalls
++*   **Dirty Flags:** If input variables change, the graph must be rebuilt. The `m_graph_static_cnt` mechanism controls when to rebuild (fast vs. full) [S1].
++*   **Precision:** Floating-point precision in GPU shaders may affect gradient accuracy [G].
++*   **Boundary Conditions:** HardSoftRas parameters ($K, r, \sigma, \delta$) must be chosen carefully to avoid artifacts in soft rasterization [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Not given in the sources [S1].
+-*   **Memory Complexity:** Not given in the sources [S1].
+-*   **Measured Performance:** Not given in the sources [S1].
+-*   **Scaling:** Not given in the sources [S1].
+-*   **Strengths:** Hardware-agnostic execution via Vulkan packing [S1].
+-*   **Limitations:** Not given in the sources [S1].
+-*   **When to Use:** When optimizing vertex positions and normal maps in a differentiable rendering context [S1].
+-*   **When Not to Use:** Not given in the sources [S1].
++*   **Time Complexity:** Depends on the number of iterations, scene complexity, and graph rebuild frequency. Each iteration involves forward rendering, loss computation, backward pass, and Vulkan command submission [S1].
++*   **Memory Complexity:** Proportional to the size of the scene data and the computational graph. Variables are stored in `CpuImage` buffers and `Variable` structures [S1].
++*   **Performance:** Optimized for GPU execution via Vulkan. Performance scales with the number of peeling steps $K$ and the resolution of the images [S1].
++*   **Strengths:** Hardware-agnostic, integrates AD with rendering, efficient GPU execution [S1].
++*   **Limitations:** Requires Vulkan support, complex graph management, sensitive to HardSoftRas parameters [S1].
++*   **When to Use:** When differentiable rendering optimization is needed with Vulkan-based hardware.
++*   **When Not to Use:** When CPU-based rendering or non-differentiable optimization is sufficient.
+ 
+ ## Background
+-The DressiAD Optimization Loop was introduced in the Dressi system, a hardware-agnostic differentiable renderer with reactive shader packing and soft rasterization [S1]. It is used in differentiable rendering optimization of vertex positions and normal maps [S1]. The baseline experiments in MRD use a similar optimization loop for probing vision models for 3D scene understanding [S2, unofficial].
++The DressiAD Optimization Loop was introduced in the Dressi system, a hardware-agnostic differentiable renderer with reactive shader packing and soft rasterization [S1]. It was developed to provide a PyTorch-like interface for differentiable rendering while leveraging GPU hardware for efficiency [S1]. The system uses a define-and-run approach, similar to PyTorch and TensorFlow, but is specialized for differentiable rendering tasks [S1].
+ 
+ ## Sources

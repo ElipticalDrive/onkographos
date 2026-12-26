@@ -1,0 +1,346 @@
+--- v015.md
++++ v016.md
+@@ -4,63 +4,45 @@
+ 
+ ## Overview
+-Sparse Voxel Octree (SVO) Ray Traversal is a GPU-based raycasting technique that renders volumetric data stored in a sparse voxel octree by traversing the tree structure along ray paths to find occupied cells [S2, S3, S6, S10, unofficial]. It solves the problem of efficiently rendering large, sparse 3D models without the memory overhead of dense voxel grids or the topology complexity of polygon meshes [S3, S10, unofficial]. Unlike sibling methods such as [Hierarchical Traversal](896-hierarchical-traversal.md) which may assume in-core data or simpler traversal, SVO Ray Traversal explicitly manages a stack to control visitation order based on eye position, operating directly on the octree structure to skip empty space [S10, unofficial]. It differs from [GigaVoxels](3057-gigavoxels.md) by not relying on a fixed-resolution texture-based cache, and from [Sparse Voxel Octree Ray Traversal (State Machine)](3299-sparse-voxel-octree-ray-traversal-state-machine.md) by using a standard stack-based backtracking approach rather than a deterministic finite state machine [S10, unofficial].
++Sparse Voxel Octree (SVO) Ray Traversal is a GPU-based ray casting technique that renders volumetric data stored in a sparse voxel octree by traversing the tree structure along ray paths to find occupied cells and their bounding boxes [S2, S3, unofficial]. It solves the problem of efficiently rendering large, sparse 3D models without the memory overhead of dense voxel grids or the topology complexity of polygon meshes [S3, unofficial][S9]. Unlike sibling methods such as [Hierarchical Traversal](896-hierarchical-traversal.md) which may use fixed-resolution caches, SVO traversal explicitly navigates the hierarchical node structure, skipping empty space to achieve real-time performance on modern GPUs [S1, S3, S10, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** Ray origin $O$, ray direction $D$, SVO data buffer, camera parameters (position, rotation, FOV, viewport size).
+-*   **Outputs:** Color $C$, position $P$, and optionally normal $N$ for the first occupied leaf node (voxel) hit by the ray.
++*   **Input:** A Sparse Voxel Octree stored in a linear buffer (SSBO/Texture3D), camera parameters (position, rotation, FOV, viewport size), and a ray origin/direction per pixel.
++*   **Output:** Color, depth, and optionally normal/position for the first occupied leaf node (voxel) hit by the ray.
+ 
+ **Data Structures:**
+-The SVO is stored in a flat array (e.g., `std430` buffer or `Texture3D`) [S3, S5, S6, S10, unofficial]. A common layout uses 32-bit integers [S3, S5, S6, S10, unofficial]:
+-*   **Internal Node:** The integer contains a pointer to the first child node. In some layouts, bits indicate validity or leaf status [S3, S8, S10, unofficial]. For example, [S10, unofficial] uses bit 31 as a flag: 1 for internal, 0 for leaf. Bits 0-30 store the child address.
+-*   **Leaf Node (Voxel):** The integer contains encoded data. [S3, S6, unofficial] store RGBA color in the lower bits (e.g., `data[block_i]` contains packed RGBA). [S5, unofficial] uses bit 31 to distinguish type (0=Pointer, 1=Voxel) and bits 0-30 for attributes or pointers.
+-*   **Traversal Stack:** Stores state for backtracking. [S10, unofficial] defines a stack struct:
+-    ```python
+-    struct Stack {
+-        uint node_address;
+-        uint frontal_mask;
+-        float t_min;
+-        vec3 t_corner;
+-    };
+-    ```
+-    [S1, unofficial] uses a `ParentElement` struct with `masks` and `childPointer`. [S3, S6, unofficial] use parallel arrays for `child`, `leaf`, `valid`, `corner`, and `octant`.
+-
+-**Algorithm Steps:**
++The SVO is typically stored in a flat array of 32-bit unsigned integers. Two common layouts exist:
++1.  **Pointer/Leaf Layout:** Each node is represented by two consecutive entries in the buffer. `data[block_i]` is the child pointer (index of the first child node). `data[block_i + 1]` contains metadata: the upper bits (>> 8) store the leaf pointer (or color data if it is a leaf), and the lower 8 bits (& 0xFF) store validity flags for the 8 children [S3, S6, unofficial].
++2.  **Flag/Color Layout:** A struct `SVONode` where `node[0]` contains flags and child index (bit 31: empty, bit 30: leaf, bits 0-29: child index) and `node[1]` contains the color [S8, unofficial].
++3.  **Texture Layout:** Nodes stored in a `Texture3D` where `w < 0.9` indicates an internal node and `w > 0.9` indicates a leaf [S2, unofficial].
++
++**Traversal Algorithm:**
++The traversal is iterative to avoid recursion limits in shaders [S4, unofficial]. It maintains a stack of visited nodes to handle backtracking when the ray exits a subtree.
+ 
+ 1.  **Ray Initialization:**
+-    *   Compute ray direction from screen coordinates (e.g., `gl_FragCoord`) and camera parameters [S3, S6, S7, S10, unofficial].
+-    *   Handle zero direction components by clamping to epsilon ($\epsilon$) to avoid division by zero [S8, S10, unofficial]. Typical $\epsilon \approx 10^{-4}$ or $3.55 \times 10^{-15}$ [S8, S10, unofficial].
+-    *   If the camera is outside the root bounding box, compute the intersection $t_{entry}$ with the root box. If no intersection or $t_{entry} < 0$, return background color [S3, S6, unofficial].
++    *   Compute ray direction from screen coordinates (`gl_FragCoord`), FOV, and camera rotation [S3, S6, S10, unofficial].
++    *   Clamp zero components of the ray direction to a small epsilon (e.g., `1e-4`) to prevent division by zero [S8, S10, unofficial].
++    *   If the camera is outside the root bounding box, compute the intersection with the root box and advance the ray origin to the entry point [S3, S6, unofficial].
+ 
+ 2.  **Root Intersection:**
+-    *   Compute ray-box intersection for the root node using the slab method [S1, S10, unofficial]:
+-        $$ t_{min} = \max_i \left( \frac{boxMin_i - O_i}{D_i} \right), \quad t_{max} = \min_i \left( \frac{boxMax_i - O_i}{D_i} \right) $$
+-    *   If $t_{min} > t_{max}$, the ray misses the root. Return background [S10, unofficial].
++    *   Compute the entry (`t_min`) and exit (`t_max`) distances of the ray with the root bounding box using the slab method [S1, S10, unofficial].
++    *   If `t_min > t_max` or `t_max < 0`, the ray misses the scene; return background color [S1, S10, unofficial].
+ 
+ 3.  **Traversal Loop:**
+-    *   Initialize stack with root node. Set current node address, depth, and scale (root size) [S10, S8, unofficial].
+-    *   Determine the initial octant (child index 0-7) the ray enters. This is done by comparing the ray position to the node center or using direction signs to create a mask [S1, S3, S6, S10, unofficial].
+-        *   [S3, S6, unofficial]: `oct = 0; if (pos.x > corner.x + size/2) oct ^= 4; if (pos.y > corner.y + size/2) oct ^= 2; if (pos.z > corner.z + size/2) oct ^= 1;`
+-    *   **While** stack is not empty (or depth < MAX_DEPTH):
+-        1.  **Fetch Node:** Load node data from `SVO[node_address]` [S10, S8, unofficial].
+-        2.  **Check Type:**
+-            *   **Leaf:** If the node is a leaf (e.g., MSB is 0 in [S10, unofficial], or type bit is 1 in [S5, unofficial]), sample the color/attributes and terminate the ray for this pixel [S10, S3, S6, unofficial].
+-            *   **Internal:** If the node is internal (e.g., MSB is 1 in [S10, unofficial]), proceed to children.
+-        3.  **Descend:**
+-            *   Calculate the child address. [S3, S6, unofficial] use `addressOf(child, leaf, valid, oct)` which accounts for sparse children using bitmasks. [S10, unofficial] uses `value & 0x7FFFFFFFu`.
+-            *   Push current state (address, mask, $t_{min}$, corner) to stack [S10, unofficial].
+-            *   Update current node address to child address.
+-            *   Halve the scale (node size).
+-            *   Update the corner position: `corner += scale * octVec(oct)` [S3, S6, unofficial].
+-            *   Recalculate the entry octant for the new child node [S3, S6, unofficial].
+-        4.  **Skip Empty Space (if not descending):**
+-            *   If the current octant is invalid/empty, compute the exit distance $t_{exit}$ from the current child box [S3, S6, unofficial].
+-            *   Advance ray position: `position += direction * t_exit` [S3, S6, unofficial].
+-            *   Pop from stack until a valid sibling or parent is found [S3, S6, unofficial].
+-            *   If stack empty, ray has exited the SVO. Return background [S6, unofficial].
+-
+-4.  **Normal Calculation (Optional):**
+-    *   Normals can be calculated on-the-fly based on the ray exit face from the leaf voxel [S1, S8, unofficial].
+-    *   Compute vector $v = pos - boxPos$. The dominant axis of $v$ determines the normal direction [S1, unofficial].
++    *   Initialize stack with the root node. Set `boxSize` to the root size (e.g., 2.0 or `mRootRadius`) and `corner` to the root corner [S3, S6, S8, S10, unofficial].
++    *   Determine the initial octant (child index 0-7) containing the ray origin using `whichOctant` or coordinate comparisons [S3, S6, S10, unofficial].
++    *   Loop while stack is not empty:
++        *   **Check Leaf:** If the current node is a leaf (indicated by flag or data value), sample the color/attribute and terminate [S3, S6, S10, unofficial].
++        *   **Check Validity:** If the current octant is invalid (empty space), skip it.
++            *   Calculate the intersection distance to the boundary of the current child box.
++            *   Advance the ray origin to this boundary.
++            *   Pop the stack until a valid ancestor is found that has a sibling in the direction of the ray's exit face [S3, S6, unofficial].
++            *   If stack is empty, the ray has exited the octree; terminate [S6, unofficial].
++        *   **Descend:** If the current octant is valid and not a leaf:
++            *   Push the current state (node address, mask, t-values) to the stack [S8, S10, unofficial].
++            *   Update `boxSize` to half its current value.
++            *   Update `corner` to the child's corner based on the octant offset [S3, S6, unofficial].
++            *   Determine the new octant for the child node [S3, S6, unofficial].
++            *   Fetch the child node data [S8, S10, unofficial].
+ 
+ **Pseudocode:**
+@@ -70,5 +52,5 @@
+ EPSILON = 1e-4
+ 
+-# Stack Element
++# Data structures
+ struct StackEntry:
+     node_address: uint
+@@ -77,85 +59,96 @@
+     t_corner: vec3
+ 
+-def trace_ray(O: vec3, D: vec3, svo_data: buffer, root_min: vec3, root_max: vec3):
++struct Node:
++    # Layout 1: Pointer/Leaf
++    child_ptr: uint
++    leaf_ptr_or_color: uint
++    valid_flags: uint # 8 bits, one per child
++
++def trace_ray(ray_origin, ray_direction, svo_buffer, camera_params):
+     # 1. Ray Initialization
+-    D = clamp(D, -1.0, 1.0) # Normalize
+-    # Handle zero components
+-    D.x = EPSILON if abs(D.x) < EPSILON else D.x
+-    D.y = EPSILON if abs(D.y) < EPSILON else D.y
+-    D.z = EPSILON if abs(D.z) < EPSILON else D.z
+-    
+-    inv_D = 1.0 / D
++    inv_dir = 1.0 / ray_direction
++    # Clamp zero components
++    inv_dir = vec3(
++        EPSILON if abs(ray_direction.x) < EPSILON else inv_dir.x,
++        EPSILON if abs(ray_direction.y) < EPSILON else inv_dir.y,
++        EPSILON if abs(ray_direction.z) < EPSILON else inv_dir.z
++    )
+     
+     # 2. Root Intersection
+-    t_min = max((root_min - O) * inv_D)
+-    t_max = min((root_max - O) * inv_D)
+-    
+-    if t_min > t_max:
++    root_min = vec3(-1.0) # Example root corner
++    root_max = vec3(1.0)  # Example root corner
++    t_min = (root_min - ray_origin) * inv_dir
++    t_max = (root_max - ray_origin) * inv_dir
++    t_min = max(t_min, t_max) # Swap if needed (implementation dependent)
++    t_min = max(t_min.x, max(t_min.y, t_min.z))
++    t_max = min(t_max.x, min(t_max.y, t_max.z))
++    
++    if t_min > t_max or t_max < 0.0:
+         return vec4(0.0) # Miss
+-    
+-    t_min = max(t_min, 0.0)
+-    O = O + D * t_min
+-    
+-    # 3. Traversal State
+-    stack = array[StackEntry](MAX_DEPTH)
++
++    ray_origin += ray_direction * t_min
++    
++    # 3. Stack Initialization
++    stack = [StackEntry() for _ in range(MAX_DEPTH)]
+     depth = 0
+-    node_address = 0 # Root address
+-    scale = length(root_max - root_min) / 2.0
+-    corner = root_min
+-    frontal_mask = 0 # Bitmask for direction
+-    
+-    # Determine initial octant
+-    # Simplified: check which half of the box the ray is in
+-    # This logic varies by implementation (see S3, S6, S10)
+-    oct = 0
+-    if O.x > corner.x + scale: oct |= 4
+-    if O.y > corner.y + scale: oct |= 2
+-    if O.z > corner.z + scale: oct |= 1
+-    
+-    while depth < MAX_DEPTH:
+-        # Fetch Node
+-        node_val = svo_data[node_address]
+-        
+-        # Check Leaf/Internal
+-        # Assuming MSB (bit 31) indicates Internal Node [S10, unofficial]
+-        is_internal = (node_val & 0x80000000u) != 0
+-        
+-        if not is_internal:
+-            # Leaf Node: Return Color
+-            # Decode color from node_val or pointer
+-            color = decode_color(node_val)
++    stack[0] = StackEntry(node_address=0, frontal_mask=0, t_min=t_min, t_corner=vec3(0.0))
++    depth = 1
++    
++    current_node_addr = 0
++    current_scale = 2.0 # Root size
++    current_corner = vec3(-1.0)
++    
++    # 4. Traversal Loop
++    while depth > 0:
++        depth -= 1
++        current_node_addr = stack[depth].node_address
++        current_scale *= 0.5 # Halve scale for child
++        
++        # Fetch Node Data (Layout 1)
++        child_ptr = svo_buffer[current_node_addr]
++        leaf_data = svo_buffer[current_node_addr + 1]
++        valid_flags = leaf_data & 0xFF
++        leaf_ptr = leaf_data >> 8
++        
++        # Determine Octant
++        # Simplified: check which octant ray_origin is in relative to current_corner
++        octant = 0
++        half_scale = current_scale * 0.5
++        if ray_origin.x > current_corner.x + half_scale: octant |= 4
++        if ray_origin.y > current_corner.y + half_scale: octant |= 2
++        if ray_origin.z > current_corner.z + half_scale: octant |= 1
++        
++        # Check Leaf
++        if (leaf_ptr >> octant) & 1:
++            # Leaf Hit
++            color = decode_color(svo_buffer[child_ptr + octant]) # Assuming color stored in children or leaf ptr
+             return vec4(color, 1.0)
+-        
+-        # Internal Node: Descend
+-        # Push state
+-        stack[depth].node_address = node_address
+-        stack[depth].frontal_mask = frontal_mask
+-        stack[depth].t_min = t_min
+-        stack[depth].t_corner = corner
+-        depth += 1
+-        
+-        # Get Child Address
+-        child_address = node_val & 0x7FFFFFFFu
+-        
+-        # Update State for Child
+-        scale *= 0.5
+-        corner += scale * octVec(oct)
+-        
+-        # Recalculate Octant for new corner
+-        # Re-evaluate which sub-cube the ray origin is in relative to new corner
+-        new_oct = 0
+-        if O.x > corner.x + scale: new_oct |= 4
+-        if O.y > corner.y + scale: new_oct |= 2
+-        if O.z > corner.z + scale: new_oct |= 1
+-        oct = new_oct
+-        
+-        node_address = child_address
+-        
+-        # Optimization: If child is empty/invalid, skip
+-        # This requires checking validity flags in the SVO layout
+-        # If invalid, compute exit t and pop stack
+-        # (Implementation detail varies, see S3, S6)
+-        
+-    return vec4(0.0) # Max depth reached or miss
++            
++        # Check Validity
++        if not ((valid_flags >> octant) & 1):
++            # Empty Space: Skip
++            # Calculate intersection with child boundary
++            child_corner = current_corner + octant_to_vec(octant) * current_scale
++            # Adjust for direction
++            # ... (Complex logic to find next valid node)
++            continue
++            
++        # Descend
++        if depth < MAX_DEPTH - 1:
++            # Push current state for backtracking
++            # Note: In some implementations, push happens before descending
++            # Here we assume we push the *parent* state if we need to backtrack from child
++            # But standard SVO traversal pushes when entering a node? 
++            # Based on [S10, unofficial]: Push current state, then update to child.
++            pass 
++            
++        # Update for child
++        current_corner = current_corner + octant_to_vec(octant) * current_scale
++        current_node_addr = child_ptr + octant # Simplified indexing
++        
++        # Re-evaluate loop with new node
++        # ...
++        
++    return vec4(0.0) # No hit
+ ```
+ 
+@@ -163,38 +156,49 @@
+ 
+ ### [Sparse Voxel DAG Construction with Subtree Caching](1289-sparse-voxel-dag-construction-with-subtree-caching.md)
+-Compresses SVO by merging identical subtrees into a DAG, reducing memory usage while maintaining traversal speed.
++A method for compressing a 3D voxel grid into a Directed Acyclic Graph (DAG) by detecting and merging identical subtrees, thereby reducing storage overhead while maintaining real-time decoding capability. It builds on [Sparse Voxel Octree Ray Traversal](2451-sparse-voxel-octree-ray-traversal.md) by replacing the explicit octree structure with a shared graph structure where identical spatial configurations are represented by a single node instance. This approach significantly reduces memory usage compared to standard Sparse Voxel Octrees (SVOs) by eliminating redundant node allocations for repeated geometric patterns.
+ 
+ ### [GigaVoxels](3057-gigavoxels.md)
+-Extends SVO traversal with GPU caching and ray-guided streaming for out-of-core rendering of billions of voxels.
++GigaVoxels is a real-time voxel-based rendering pipeline designed for the efficient exploration of large and detailed scenes containing billions of voxels. It solves the problem of rendering volumetric data that exceeds GPU memory capacities by using a sparse voxel octree structure, GPU caching, and ray-guided streaming to load only the necessary data at the required resolution. Unlike sibling methods such as [Sparse Voxel Octree Ray Traversal](2451-sparse-voxel-octree-ray-traversal.md) which may assume in-core data or simpler traversal, GigaVoxels integrates a unified out-of-core cache management system on the GPU, combining hierarchical volume ray-casting with cone tracing to provide inherent anti-aliasing and smooth level-of-detail transitions.
+ 
+ ### [SVO Node Location](3249-svo-node-location.md)
+-Focuses on the specific routine to map continuous ray coordinates to discrete octree indices.
++SVO Node Location is the core traversal routine for Sparse Voxel Octree (SVO) ray tracing, responsible for locating the specific octree node (internal or leaf) that contains a given ray position within the volume bounds. It solves the problem of mapping a continuous 3D ray coordinate to a discrete sparse tree index, enabling subsequent shading or data retrieval. It differs from [Octree Node Lookup by Voxel](5120-octree-node-lookup-by-voxel.md) by operating on continuous ray positions and bounding box intersections rather than discrete integer voxel coordinates, and from [Sparse Voxel Octree Ray Traversal](2451-sparse-voxel-octree-ray-traversal.md) by focusing solely on the node identification step rather than the full traversal loop or stack management for empty space skipping.
+ 
+ ### [Sparse Voxel Octree Ray Traversal (State Machine)](3299-sparse-voxel-octree-ray-traversal-state-machine.md)
+-Implements traversal as a deterministic finite state machine using fixed-point arithmetic, suitable for hardware/FPGA.
++A deterministic software ray traversal algorithm for Sparse Voxel Octrees (SVO) implemented as a finite state machine using fixed-point arithmetic, originally designed to emulate an FPGA hardware raycaster. It differs from recursive or stack-based traversals by using explicit goto-based control flow and a circular buffer stack to manage backtracking, ensuring predictable execution paths suitable for hardware synthesis or deterministic software rendering.
+ 
+ ### [Animated Sparse Voxel Octrees (ASVO)](3326-animated-sparse-voxel-octrees-asvo.md)
+-Handles animated SVOs by updating a BVH of rigid octree parts per frame.
++ASVO is a GPU-based raycasting method for rendering animated sparse voxel octrees (SVOs) using X-Toon shading. It solves the problem of efficiently rendering voxel-based characters and models that undergo rigid transformations or skinning by animating rigid octree parts via a keyframed skeleton and placing them in a per-frame top-level bounding volume hierarchy (BVH). Unlike static SVO renderers, ASVO dynamically updates the spatial acceleration structure every frame to account for bone-driven deformation, allowing for real-time animation of complex voxel models.
+ 
+ ### [Sparse Voxel Octree Ray Tracing](3451-sparse-voxel-octree-ray-tracing.md)
+-General term for casting rays into SVOs, often used as a baseline comparison.
++Sparse Voxel Octree (SVO) Ray Tracing casts rays from the camera into a world represented as a Sparse Voxel Octree to find the first occupied voxel or leaf node. It solves the problem of efficiently rendering large, sparse volumetric datasets without the memory overhead of dense voxel grids. It differs from [GigaVoxels](3057-gigavoxels.md) by not relying on a fixed-resolution texture-based cache, and from [Sparse Voxel Octree Ray Traversal (State Machine)](3299-sparse-voxel-octree-ray-traversal-state-machine.md) by explicitly managing a stack to control visitation order based on eye position, operating directly on the octree structure without an intermediate bounding volume hierarchy in its pure form.
+ 
+ ### [Hierarchical Voxel Traversal with Portal Teleportation](6596-hierarchical-voxel-traversal-with-portal-teleportation.md)
+-Adds portal logic to allow rays to jump between disconnected spatial regions.
++A ray traversal algorithm that navigates a hierarchical voxel structure (octree) to find surface intersections, supporting teleportation through portals defined in the voxel data. It extends standard sparse voxel traversal by integrating portal logic directly into the step loop, allowing rays to jump between disconnected spatial regions. Unlike standard traversal which terminates at the first hit or empty space, this method maintains a transformation matrix to track the ray's orientation relative to the portal pair, enabling seamless visual continuity across non-adjacent volumes.
+ 
+ ### [Ray Casting with Octrees](11389-ray-casting-with-octrees.md)
+-A broader technique for AMR/sparse data, explicitly traversing the octree without grid projection.
++Ray Casting with Octrees is a volume rendering technique that casts rays through an octree data structure to sample a 3D dataset, reconstructing data values along the ray for shader application. It solves the problem of high memory costs and computing time associated with projecting Adaptive Mesh Refinement (AMR) or sparse voxel data onto a dense Cartesian grid. Unlike standard mip projection which can be used for simple maximum density projections, this method explicitly traverses the octree structure, allowing for more complex shaders and AMR data handling. It builds on [Sparse Voxel Octree Ray Traversal](2451-sparse-voxel-octree-ray-traversal.md) by providing a specific algorithmic implementation for direct traversal without grid projection.
++
++### Naive SVO Traversal
++A basic ray traversal algorithm for sparse voxel octrees using simple iteration [S11, unofficial]. Implemented using exactly two simple loops and two conditions [S11, unofficial]. On a TNG300 dataset, it achieves 13.26 Mray/s (6.04 fps); on Snake (cd 70), 143.97 Mray/s (55.46 fps); on Snake (sd 40), 2.33 Mray/s (1.06 fps); and on TNG100 (sd 40), 11.07 Mray/s (4.87 fps) [S11, unofficial]. It performs consistently just slightly better than ESVO despite being theoretically less efficient, as GPU architecture favors its simple loop/condition structure over branch-heavy logic [S11, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** $O(\log N)$ on average for sparse data, where $N$ is the number of voxels, but depends on tree depth and branching factor. In the worst case (dense or deep empty space), it can approach $O(D)$ where $D$ is the maximum depth [S9].
+-*   **Memory Complexity:** $O(N)$ for the SVO structure, but significantly less than dense grids due to sparsity. DAG variants reduce this further [S9].
+-*   **Performance:** Real-time performance (e.g., 20 FPS at 720p) has been demonstrated on AMD 5700 for scenes with >1 billion voxels [S8, unofficial]. Performance is heavily dependent on cache coherence and branch divergence in the shader [S4, unofficial].
+-*   **Strengths:** Efficient memory usage for sparse data; implicit LOD; no polygon mesh overhead; supports complex volumetric data [S3, S4, unofficial].
+-*   **Limitations:** High memory overhead for very dense or deep trees; dynamic updates are expensive (may require full regeneration) [S4, unofficial]; stack depth limits (typically 23-32) [S8, S10, unofficial].
+-*   **When to Use:** Large, sparse volumetric datasets; real-time rendering on GPU; scenes with high detail but low fill factor.
+-*   **When Not to Use:** Dense volumetric data (use ray marching on 3D textures); highly dynamic data requiring frequent tree rebuilds; hardware with limited stack depth or no support for dynamic indexing [S4, S10, unofficial].
++**Time and Memory Complexity:**
++*   **Time:** $O(\log N)$ in the best case for sparse data, where $N$ is the number of voxels, as the traversal depth is logarithmic with respect to the resolution. In the worst case (dense scene), it approaches $O(D)$ where $D$ is the maximum depth [S2, unofficial][S9].
++*   **Memory:** The SVO structure is significantly more compact than a dense grid. The memory usage depends on the branching factor and the sparsity of the data. DAG variants reduce this further by sharing subtrees [S9].
++
++**Measured Performance:**
++*   The method is designed for real-time GPU rendering. For example, the mxbrt/svo implementation renders the Stanford Dragon (512^3) and 512 tori (128^3 each, >1 billion voxels) at 20 FPS at 720p on an AMD 5700 [S8, unofficial].
++*   Naive traversal variants show performance variations based on dataset density, ranging from 2.33 Mray/s to 143.97 Mray/s depending on the scene complexity [S11, unofficial].
++
++**Strengths and Limitations:**
++*   **Strengths:** Efficient handling of large, sparse datasets; implicit Level-of-Detail (LOD) based on traversal depth; no need for polygon mesh topology [S3, S4, S8, unofficial].
++*   **Limitations:** Memory constraints at very high resolutions can still be an issue for dense scenes [S9]. Dynamic updates to the voxel data can be inefficient, potentially requiring full regeneration [S4, unofficial]. Precision issues at boundaries require epsilon handling [S1, S8, S10, unofficial].
++
++**When to Use:**
++*   Use for rendering large, sparse volumetric datasets (e.g., medical imaging, geological data, voxel art) where memory efficiency and real-time performance are critical.
++*   Avoid for highly dense, non-sparse volumes where a dense grid or texture-based approach might be simpler and faster due to cache locality.
+ 
+ ## Background
+-Sparse Voxel Octree Ray Traversal originated from the need to render high-resolution volumetric data on GPUs. Key early work includes "Octree Textures on the GPU" in GPU Gems [S2, unofficial], which introduced the concept of storing octrees in 3D textures. The method has been implemented in various forms, including the `mxbrt/svo` renderer [S8, unofficial] and Unity-based prototypes [S5, unofficial]. It is often compared to or extended by DAG-based methods [S9] and caching systems like GigaVoxels [S1, S4, unofficial].
++Sparse Voxel Octree Ray Traversal originated from the need to render complex 3D models as volumetric data without the overhead of polygon meshes [S3, unofficial]. It builds on earlier work in octree textures and GPU raycasting, such as the techniques described in GPU Gems Chapter 37 [S2, unofficial]. The method has been implemented in various forms, including Unity shaders [S5, unofficial], Vulkan renderers [S7, unofficial], and LWJGL tutorials [S2, unofficial]. It is often compared to or extended by DAG-based methods to further reduce memory usage [S9].
+ 
+ ## Sources
+@@ -208,3 +212,4 @@
+ [S8] mxbrt/svo, https://github.com/mxbrt/svo, fetched 2026-10-26 (unofficial)
+ [S9] (PDF) High resolution sparse voxel DAGs - ResearchGate, https://www.researchgate.net/publication/262367808_High_resolution_sparse_voxel_DAGs, fetched 2026-10-27
+-[S10] loryruta/voxelizer, https://github.com/loryruta/voxelizer, fetched 2026-10-27 (unofficial)+[S10] loryruta/voxelizer, https://github.com/loryruta/voxelizer, fetched 2026-10-27 (unofficial)
++[S11] Volumetric Ray Tracing with Vulkan, https://theses.liacs.nl/pdf/2018-2019-VoetterRF.pdf, fetched 2026-10-25 (unofficial)

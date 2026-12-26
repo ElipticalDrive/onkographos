@@ -1,0 +1,304 @@
+Source for fully featured AAA Open 3D Engine. Contribute to carbonated-dev/o3de development by creating an account on GitHub.
+
+Add order independent transparency support. by akioCL · Pull Request #553 · carbonated-dev/o3de · GitHub
+Skip to content
+You signed in with another tab or window. Reload to refresh your session.
+You signed out in another tab or window. Reload to refresh your session.
+You switched accounts on another tab or window. Reload to refresh your session.
+Dismiss alert
+Conversation
+akioCL
+commented
+Jun 30, 2026
+•
+edited
+Loading
+Uh oh!
+There was an error while loading. Please reload this page.
+Copy link
+Copy Markdown
+Summary
+This PR adds Order Independent Transparency (OIT) support to Atom transparent rendering. OIT is used to improve rendering of intersecting or overlapping transparent geometry without relying only on CPU draw sorting. This is useful for cases like layered glass, particles, transparent VFX, and other scenes where transparent surfaces overlap in ways that sorted transparency cannot resolve correctly.
+Important: OIT is an approximation, not a physically perfect transparency solution. It is also more expensive than the default sorted transparent path because it adds extra render passes, extra full-resolution GPU resources, and shader-side storage/resolve work. It should remain disabled by default and only be enabled for scenes where intersecting transparent geometry visibly needs it.
+Some resources about OIT:
+https://interplayoflight.wordpress.com/2022/06/25/order-independent-transparency-part-1/
+https://interplayoflight.wordpress.com/2022/07/02/order-independent-transparency-part-2/
+https://interplayoflight.wordpress.com/2022/07/10/order-independent-transparency-endgame/
+Order Independent Transparency Feature Processor
+This PR adds OrderIndependentTransparencyFeatureProcessor, which owns the runtime OIT workflow for Atom scenes.
+The feature processor reads the OIT CVars, validates the requested mode, clamps invalid settings, and tracks when settings change. It checks whether the active RHI backend supports rasterizer ordered views, or the equivalent ordered shader-write feature, before allowing OIT to run. If the backend does not support the required feature, or if the expected TransparentParent pass is not available, OIT remains disabled and the renderer keeps using the normal sorted transparent path.
+When OIT is active, the feature processor sets the global shader option o_oitMethod so transparent shaders, including PopcornFX shaders, compile and execute the correct OIT path. It also updates the OIT constants in the Scene SRG, such as MLAB layer count, WBOIT weight settings, and MBOIT reconstruction settings.
+The feature processor manages the pass graph dynamically through pass request assets. It inserts the parent pass for the selected OIT method under TransparentParent, removes or disables inactive OIT mode passes, and ensures only one OIT method is active at a time. While OIT is active, it disables the normal TransparentPass; when OIT is disabled or unsupported, it re-enables the normal path.
+For settings that affect resource allocation, such as r_oitMlabLayerCount or r_oitMboitMomentCount, the feature processor queues the appropriate OIT parent pass for rebuild so the backing textures match the requested configuration.
+OIT Methods
+Method
+Advantages
+Disadvantages
+Passes
+Off (r_oitMethod = 0)
+Fastest path. No extra OIT textures or resolve passes. Preserves existing behavior.
+Sorting artifacts remain when transparent surfaces intersect or overlap in complex ways.
+Uses the normal TransparentPass.
+MLAB (r_oitMethod = 1)
+Better local ordering than weighted methods. Handles intersecting transparent surfaces more accurately when the layer count is sufficient. Supports tinted transparency through stored transmission.
+Memory cost scales with r_oitMlabLayerCount. Fixed layer count means overflow still requires approximation/merging. More expensive than WBOIT.
+OitMlabParentPass: owns MLAB resources and sizes layer textures from r_oitMlabLayerCount.
+OitMlabGatherPass: draws the transparent draw list and stores fragments into OIT ROV textures.
+OitMlabResolvePass: reads stored layers, composites over InputOutput, and clears/recycles per-pixel counts.
+WBOIT (r_oitMethod = 2)
+Lower memory cost than MLAB. Stable and simple for many overlapping transparent effects. Good fit for particle-heavy scenes and soft transparency.
+Does not preserve exact ordering. Weight tuning can affect visual quality. Additive PopcornFX particles remain on the normal additive path because exact additive support would need extra OIT accumulation storage.
+OitWboitParentPass: owns WBOIT accumulation and revealage resources.
+OitWboitGatherPass: draws the transparent draw list and accumulates weighted color/revealage through ROV textures.
+OitWboitResolvePass: resolves accumulated color and revealage into InputOutput.
+MBOIT (r_oitMethod = 3)
+Compact representation compared to storing many explicit layers. Can handle dense overlapping transparency better than simple weighted blending in some cases. Supports 4 or 6 moments for quality/performance tuning.
+Approximate reconstruction can produce artifacts. More complex and sensitive to bias/overestimation settings. 6-moment mode costs more memory than 4-moment mode.
+OitMboitParentPass: owns MBOIT moment and accumulation resources and resizes moment storage based on r_oitMboitMomentCount.
+OitMboitGatherPass: draws the transparent draw list and accumulates moments/color through ROV textures.
+OitMboitResolvePass: reconstructs transmittance from moments and composites into InputOutput.
+CVARS
+CVar
+Default
+Applies To
+Description
+r_oitMethod
+0
+General
+Selects the OIT method. 0 = Off, 1 = MLAB, 2 = WBOIT, 3 = MBOIT.
+r_oitMlabLayerCount
+4
+MLAB
+Number of MLAB layers stored per pixel. Valid range is 1 to 8. Higher values improve quality for deep overlap but increase memory cost.
+r_oitMlabDebugMode
+0
+MLAB
+MLAB debug output mode. 0 = normal.
+r_oitWboitWeightScale
+1.0
+WBOIT
+Scales fragment weights during WBOIT accumulation.
+r_oitWboitWeightBias
+0.01
+WBOIT
+Minimum weight bias used to avoid unstable low-weight fragments.
+r_oitWboitWeightMax
+3000.0
+WBOIT
+Maximum fragment weight clamp.
+r_oitWboitDebugMode
+0
+WBOIT
+WBOIT debug output mode. 0 = normal, 1 = accumulated weight, 2 = revealage.
+r_oitMboitMomentCount
+4
+MBOIT
+Number of optical-depth moments stored. Valid values are 4 or 6. 6 may improve reconstruction quality but costs more memory.
+r_oitMboitMomentBias
+0.001
+MBOIT
+Bias used during moment reconstruction to improve stability.
+r_oitMboitOverestimation
+0.25
+MBOIT
+Conservative overestimation factor used during resolve to reduce under-occlusion artifacts.
+r_oitMboitDebugMode
+0
+MBOIT
+MBOIT debug output mode. 0 = normal, 1 = total optical depth, 2 = moment variance.
+Shader Integration
+Transparent shaders use the global shader option o_oitMethod to compile the active OIT path. Shared OIT helpers provide a common way for material shaders and external shader systems, such as PopcornFX, to store transparent fragments.
+The OIT gather shaders return neutral render-target outputs while writing OIT data through ROV resources. This prevents the normal transparent blend state from modifying InputOutput; final composition happens in the OIT resolve pass.
+PopcornFX shaders were updated to support OIT through the same helper path, including blend-mode-aware behavior for alpha, premultiplied alpha, and additive modes.
+Backend Support
+OIT requires rasterizer ordered view support.
+DX12: Uses native ROV support.
+Vulkan: Uses fragment shader interlock support as the backend equivalent for ordered shader-side writes.
+If the backend does not support the required feature, OIT remains disabled and the renderer uses the normal sorted transparent path.
+In order to support ROV resources in the shaders, the DXC compiler was updated to the 1.8.2505.1 release.
+How was this PR tested?
+Tested on OCGA.
+Transparent objects blending changes depending on the camera movement when OIT is off.
+When OIT is on, blending is more stable.
+OIT.2.mp4
+akioCL
+added 3 commits
+June 30, 2026 15:56
+Add order independent transparency support.
+…
+826b1b7
+```
+ - r_oitMethod = 0 (OFF), 1 (MLAB), 2 (WBOIT) and 3 (MBOIT)
+```
+Update DXC for Linux
+b132865
+Merge branch 'carbonated/red/vertical-slice' into carbonated/red/akio…
+…
+7649521
+```
+…CL/CAR-32525-OIT
+```
+akioCL
+requested review from
+JasonCarbonated,
+aefimov3,
+carbonated-niko and
+pwalterscarb
+July 1, 2026 19:13
+akioCL
+marked this pull request as ready for review
+July 1, 2026 19:13
+aefimov3
+commented
+Jul 6, 2026
+Copy link
+Copy Markdown
+Can we switch the method (r_oitMethod) dynamically in runtime? (like nothing crashes, all the methods work properly)
+This simplifies performance testing.
+aefimov3
+reviewed
+Jul 6, 2026
+View reviewed changes
+Comment thread
+Gems/Atom/Feature/Common/Assets/ShaderLib/Atom/Features/Oit/OitMlab.azsli
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+Gems/Atom/Feature/Common/Assets/ShaderLib/Atom/Features/Oit/OitMlab.azsli
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+Comment thread
+...on/Code/Source/OrderIndependentTransparency/OrderIndependentTransparencyFeatureProcessor.cpp
+Resolved
+Uh oh!
+There was an error while loading. Please reload this page.
+JasonCarbonated
+commented
+Jul 8, 2026
+Copy link
+Copy Markdown
+Is it possible to have this turned on only within a volume -- or is it on/off level wide?
+JasonCarbonated
+commented
+Jul 8, 2026
+Copy link
+Copy Markdown
+Actually looking at your video answers my question, we can trigger it on off as needed.
+akioCL
+commented
+Jul 10, 2026
+Copy link
+Copy Markdown
+Author
+Can we switch the method (r_oitMethod) dynamically in runtime? (like nothing crashes, all the methods work properly) This simplifies performance testing.
+Yes, we can change it dynamically as shown in the video. It should only be enabled in scenes that have intersecting transparent objects. Everywhere else it should be OFF.
+akioCL
+commented
+Jul 10, 2026
+Copy link
+Copy Markdown
+Author
+Is it possible to have this turned on only within a volume -- or is it on/off level wide?
+Unfortunately it's not possible. That would be very complicated to implement.
+akioCL
+commented
+Jul 10, 2026
+Copy link
+Copy Markdown
+Author
+Actually looking at your video answers my question, we can trigger it on off as needed.
+Yes, with the CVAR we can enable/disable it. It should only be enabled in scenes where they have intersecting transparent objects. Everywhere else, ordered transparent objects should do the job (OIT off basically).
+akioCL
+added 2 commits
+July 9, 2026 21:13
+Fix Vulkan sync issues when using ROV
+32b9380
+Removed unnecessary settings
+5597f81
+akioCL
+changed the base branch from
+carbonated/red/vertical-slice
+to
+carbonated/red/dev
+July 13, 2026 15:39
+akioCL
+added 4 commits
+July 13, 2026 11:42
+Merge branch 'carbonated/red/dev' into carbonated/red/akioCL/CAR-3252…
+…
+7e4dbee
+```
+…5-OIT
+```
+Addressed comments
+d1173f6
+Fix issue with shader option overflow in MultiLayer material
+4ff1eec
+Add missing files in seedList
+0960250
+aefimov3
+approved these changes
+Jul 17, 2026
+View reviewed changes
+Hide details
+View details
+akioCL
+merged commit 54259e3
+into
+carbonated/red/dev
+Jul 19, 2026
+1 check passed
+Uh oh!
+There was an error while loading. Please reload this page.
+akioCL
+deleted the
+carbonated/red/akioCL/CAR-32525-OIT
+branch
+July 19, 2026 22:17
+akioCL
+added a commit
+that referenced
+this pull request
+Jul 20, 2026
+Revert "Order independent transparency support (OIT). (#553)"
+…
+54b3b3b
+```
+This reverts commit 54259e3.
+```
+akioCL
+restored the
+carbonated/red/akioCL/CAR-32525-OIT
+branch
+July 20, 2026 17:26
+akioCL
+added a commit
+that referenced
+this pull request
+Jul 23, 2026
+Order independent transparency support (OIT). (#553)
+…
+9929765
+```
+- r_oitMethod = 0 (OFF), 1 (MLAB), 2 (WBOIT) and 3 (MBOIT)
+- Update DXC for Linux to support ROV resources
+- Add support of OIT to PBR materials except MultilayerPBR
+```
+akioCL
+deleted the
+carbonated/red/akioCL/CAR-32525-OIT
+branch
+July 27, 2026 20:34
+Sign up for free
+to join this conversation on GitHub.
+Already have an account?
+Sign in to comment
+Uh oh!
+There was an error while loading. Please reload this page.
+Labels
+None yet
+3 participants
+Add this suggestion to a batch that can be applied as a single commit.This suggestion is invalid because no changes were made to the code.Suggestions cannot be applied while the pull request is closed.Suggestions cannot be applied while viewing a subset of changes.Only one suggestion per line can be applied in a batch.Add this suggestion to a batch that can be applied as a single commit.Applying suggestions on deleted lines is not supported.You must change the existing code in this line in order to create a valid suggestion.Outdated suggestions cannot be applied.This suggestion has been applied or marked resolved.Suggestions cannot be applied from pending reviews.Suggestions cannot be applied on multi-line comments.Suggestions cannot be applied while the pull request is queued to merge.Suggestion cannot be applied right now. Please check back later.
+You can’t perform that action at this time.

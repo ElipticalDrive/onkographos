@@ -1,0 +1,259 @@
+--- v013.md
++++ v014.md
+@@ -44,5 +44,5 @@
+ 
+ 2.  **Alternating Loop (Cycle $i$):**
+-    The loop consists of $N_{alt}$ alternations. In each cycle $i$:
++    The loop consists of $N_{alt}$ alternations [S1]. In each cycle $i$:
+ 
+     **Step 2a: SRM Optimization (Scene Representation and Pose Refinement)**
+@@ -77,5 +77,5 @@
+     *   **Output:** Updated depth $D_{i+1}$ and pose $P_{i+1}$ [S1].
+ 
+-3.  **Iteration:** Repeat Step 2 for $N_{alt}$ cycles.
++3.  **Iteration:** Repeat Step 2 for $N_{alt}$ cycles [S1].
+ 
+ ### Formulas and Definitions
+@@ -111,8 +111,4 @@
+ ```python
+ def altnerf(video_frames, intrinsics_K):
+-    """
+-    video_frames: List of images [I_0, ..., I_N]
+-    intrinsics_K: Camera intrinsic matrix
+-    """
+     # 1. Initialize SPM (Pretrained)
+     # f_d: Depth network (ResNet-50 encoder, Conv decoder)
+@@ -120,124 +116,148 @@
+     # These are assumed to be loaded with pretrained weights
+     
++    N = len(video_frames)
+     # 2. Initial Pose and Depth Estimation via SPM
+-    N = len(video_frames)
+-    poses = [IdentityMatrix()] # P_0
++    poses = [[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]] # P_0
+     depths = [f_d(video_frames[0])] # D_0
+     
+     for i in range(1, N):
+-        # Predict relative pose between i-1 and i
+         rel_pose = f_p(video_frames[i-1], video_frames[i])
+-        # Chain rule for absolute pose
+-        poses.append(rel_pose * poses[i-1])
+-        # Predict depth for current frame
++        poses.append(matrix_multiply(rel_pose, poses[i-1]))
+         depths.append(f_d(video_frames[i]))
+         
+     # 3. Alternating Optimization Loop
+-    for alt_iter in range(2): # N_alt = 2
++    N_alt = 2
++    gamma = 0.08 # Default for LLFF/CO3D
++    epsilon = 0.1 # Tolerance coefficient [G]
++    
++    for alt_iter in range(N_alt):
+         # --- SRM Step ---
+-        # Initialize SRM NeRF weights (random or pretrained)
+-        nerf_weights = init_nerf_weights()
+-        
+-        # Initialize residual pose delta (zeros)
+-        delta_poses = [ZeroVector() for _ in range(N)]
+-        
+-        # Warmup schedule for pose LR
+-        pose_lr_schedule = WarmupSchedule(start_lr=1e-5, peak_lr=2e-3, warmup_iters=1000)
++        nerf_weights = initialize_random_weights() # [G]
++        delta_poses = [[[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 1]] for _ in range(N)]
+         
+         for sr_iter in range(50000): # S_r = 50K
+-            # Current effective pose for each frame
+-            current_poses = []
+-            for i in range(N):
+-                # Refined pose P_hat = Delta_P * P_prior
+-                # Note: Matrix multiplication order depends on convention (left/right)
+-                # Source says P_hat = Delta_P * P. Assuming Delta_P is applied first or as residual.
+-                # Implementation detail: Delta_P is usually a 6D vector or 4x4 matrix.
+-                # Here we assume Delta_P is a transformation matrix.
+-                refined_p = delta_poses[i] * poses[i] 
+-                current_poses.append(refined_p)
+-            
+-            # Compute gradients for NeRF and Delta Poses
++            # Warmup pose LR: linear increase to 2e-3 after 1K iters, then exponential decay to 1e-5
++            if sr_iter < 1000:
++                pose_lr = 1e-5 + (2e-3 - 1e-5) * (sr_iter / 1000.0)
++            else:
++                pose_lr = 2e-3 * (1e-5 / 2e-3) ** ((sr_iter - 1000) / 199000.0)
++            nerf_lr = 1e-3 * (1e-4 / 1e-3) ** (sr_iter / 200000.0) # Exponential decay [G]
++            
++            current_poses = [matrix_multiply(delta_poses[i], poses[i]) for i in range(N)]
++            
+             loss_c = 0.0
+             loss_e = 0.0
+             
+             for i in range(N):
+-                # Cast rays for frame i using current_poses[i] and intrinsics_K
+-                rays = cast_rays(video_frames[i], current_poses[i], intrinsics_K)
+-                
+-                # Render color and depth
+-                rendered_colors, rendered_depths = render_nerf(rays, nerf_weights)
+-                
+-                # Reconstruction Loss
+-                loss_c += sum_squared_diff(rendered_colors, video_frames[i])
+-                
+-                # Depth Regularization Loss (Error-Tolerant)
+-                # D is the prior depth from SPM (depths[i])
+-                # Use multi-view consistency weighting if available
+-                uncertainty = compute_uncertainty(depths[i], rays, current_poses, intrinsics_K)
++                rays = compute_rays(video_frames[i], current_poses[i], intrinsics_K) # [G]
++                rendered_colors, rendered_depths = volume_render(rays, nerf_weights) # [G]
++                
++                loss_c += mean_squared_error(rendered_colors, video_frames[i])
++                
++                # Multi-view consistency uncertainty
++                warped_depths = warp_depths(depths[i], current_poses, intrinsics_K)
++                uncertainty = mean_absolute_error(depths[i], warped_depths)
+                 weight = softmin(uncertainty)
+                 
+-                # Huber loss on normalized depth difference
+-                depth_diff = abs(rendered_depths - depths[i]) / (rendered_depths + depths[i] + epsilon)
++                # Error-tolerant depth regularization
++                depth_diff = abs(rendered_depths - depths[i]) / (rendered_depths + depths[i] + 1e-6)
+                 depth_diff = max(depth_diff - epsilon, 0)
+                 loss_e += huber_loss(depth_diff) * weight
+             
+-            # Total Loss
+             total_loss = loss_c + gamma * loss_e
+             
+-            # Backpropagate
+-            # Update NeRF weights
+-            nerf_weights -= nerf_lr * gradient(nerf_weights, total_loss)
+-            
+-            # Update Delta Poses (with warmup LR)
+-            current_pose_lr = pose_lr_schedule.get_lr(sr_iter)
++            # Update weights
++            nerf_weights -= nerf_lr * compute_gradient(nerf_weights, total_loss)
+             for i in range(N):
+-                delta_poses[i] -= current_pose_lr * gradient(delta_poses[i], total_loss)
+-                
+-        # Output of SRM: Refined Poses and Depths
+-        refined_poses = []
+-        refined_depths = []
+-        for i in range(N):
+-            refined_poses.append(delta_poses[i] * poses[i])
+-            # Re-render depth for refined poses to get refined depth map
+-            rays = cast_rays(video_frames[i], refined_poses[i], intrinsics_K)
+-            _, refined_depths.append(render_nerf_depth(rays, nerf_weights))
+-            
++                delta_poses[i] -= pose_lr * compute_gradient(delta_poses[i], total_loss)
++                
++        # Output of SRM
++        refined_poses = [matrix_multiply(delta_poses[i], poses[i]) for i in range(N)]
++        refined_depths = [render_depth(r, nerf_weights) for r in compute_rays(video_frames, refined_poses, intrinsics_K)]
++        
+         # --- SPM Fine-tuning Step ---
+-        # Fine-tune f_d and f_p using distillation loss
+         for sp_iter in range(500): # S_p = 500
+             loss_pt = 0.0
+             for i in range(N):
+-                # Predict depth and relative pose using current SPM
+                 pred_depth = f_d(video_frames[i])
+-                if i > 0:
+-                    rel_pose = f_p(video_frames[i-1], video_frames[i])
+-                else:
+-                    rel_pose = IdentityMatrix()
+-                    
+-                # Distillation Loss: Compare pred_depth with refined_depths[i]
+-                # L_r = 1 - SSIM(D, D_hat) + 0.1 * XOR_boundary_loss
++                rel_pose = f_p(video_frames[i-1], video_frames[i]) if i > 0 else poses[0]
++                
+                 ssim_term = 1 - ssim(pred_depth, refined_depths[i])
+                 boundary_loss = compute_boundary_xor(pred_depth, refined_depths[i])
+                 loss_r = ssim_term + 0.1 * boundary_loss
+                 
+-                # Photometric Loss (reconstruction)
+-                # Warp source views using predicted pose and depth
+                 warped_images = warp_views(video_frames, pred_depth, rel_pose, intrinsics_K)
+                 loss_p = photometric_loss(video_frames[i], warped_images)
+-                
+-                # Smoothness Loss
+                 loss_s = smoothness_loss(pred_depth, video_frames[i])
+                 
+                 loss_pt += loss_p + loss_r + 1e-3 * loss_s
+             
+-            # Backpropagate to SPM weights
+-            f_d -= sp_lr * gradient(f_d, loss_pt)
+-            f_p -= sp_lr * gradient(f_p, loss_pt)
+-            
+-        # Update global poses and depths for next alternation
++            f_d -= 5.0e-5 * compute_gradient(f_d, loss_pt)
++            f_p -= 5.0e-5 * compute_gradient(f_p, loss_pt)
++            
+         poses = refined_poses
+         depths = refined_depths
+         
+     return nerf_weights, poses
++
++# Helper functions
++def matrix_multiply(A, B):
++    return [[sum(A[i][k] * B[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
++
++def compute_rays(image, pose, K):
++    # [G] Standard pinhole camera ray casting
++    pass
++
++def volume_render(rays, weights):
++    # [G] Discrete volume rendering integral
++    pass
++
++def mean_squared_error(a, b):
++    return sum((x - y)**2 for x, y in zip(a, b)) / len(a)
++
++def warp_depths(depth, poses, K):
++    # [G] Warp depth maps from source views
++    pass
++
++def mean_absolute_error(a, b):
++    return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
++
++def softmin(x):
++    return [exp(-xi) / sum(exp(-xj) for xj in x) for xi in x]
++
++def huber_loss(x, delta=1.0):
++    return [0.5 * xi**2 if abs(xi) < delta else delta * (abs(xi) - 0.5 * delta) for xi in x]
++
++def compute_gradient(params, loss):
++    # [G] Standard backpropagation
++    pass
++
++def ssim(a, b):
++    # [G] Structural similarity index
++    pass
++
++def compute_boundary_xor(a, b):
++    # [G] XOR of occluding boundary maps
++    pass
++
++def warp_views(frames, depth, pose, K):
++    # [G] Warp source views to target
++    pass
++
++def photometric_loss(target, warped):
++    # [G] L1 + SSIM reconstruction loss
++    pass
++
++def smoothness_loss(depth, image):
++    # [G] Edge-aware smoothness loss
++    pass
++
++def render_depth(rays, weights):
++    # [G] Mean terminating distance
++    pass
++
++def initialize_random_weights():
++    # [G] Random initialization
++    pass
+ ```
+ 
+@@ -251,5 +271,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Training takes 150K-200K total iterations, costing 4.0-6.4 hours on a single RTX 3090 GPU [S1].
+-*   **Memory Complexity:** Not given in the sources.
++*   **Memory Complexity:** Not given in the sources [S1].
+ *   **Scaling:** The method is designed for monocular videos. The number of iterations scales with the number of frames [S1].
+ *   **Strengths:** Resilient to imprecise camera poses and lack of explicit 3D supervision. Uses error-tolerant regularization to handle noisy depth priors. Alternating algorithm synergistically boosts SPM and SRM [S1].

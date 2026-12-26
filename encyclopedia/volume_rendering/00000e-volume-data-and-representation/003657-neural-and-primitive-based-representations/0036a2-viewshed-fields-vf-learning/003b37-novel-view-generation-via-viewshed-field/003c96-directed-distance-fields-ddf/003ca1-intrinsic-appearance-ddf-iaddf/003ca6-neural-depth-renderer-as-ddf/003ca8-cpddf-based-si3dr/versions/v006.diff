@@ -1,0 +1,110 @@
+--- v005.md
++++ v006.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-CPDDF-based SI3DR reconstructs 3D shapes from a single RGB image by predicting a latent shape vector and camera parameters, then rendering geometry via a Conditional Probabilistic Directed Distance Field (CPDDF) [S1, S2]. It differs from direct point cloud or mesh prediction methods by using a differentiable DDF decoder that allows for viewshed-based rendering and explicit sampling, enabling the extraction of watertight surfaces from a single view [S2].
++CPDDF-based SI3DR reconstructs 3D shapes from a single RGB image by predicting a latent shape vector and camera parameters, then rendering geometry via a Conditional Probabilistic Directed Distance Field (CPDDF) [S1, S2]. It differs from direct point cloud or mesh prediction methods by using a differentiable DDF decoder that allows for viewshed-based rendering and explicit sampling, though the extraction method cannot guarantee uniform sampling over the shape S [S2].
+ 
+ ## How it works
+@@ -17,5 +17,5 @@
+ 2.  **CPDDF Decoder:** A modulated SIREN network [S1].
+     *   **Architecture:** Layer sizes $[512, 512, 512, 256, 256, 256, 256]$ [S1].
+-    *   **Activation:** Uses softplus activation when multiplying the modulator (latent vector) to intermediate features [S1].
++    *   **Activation:** Uses softplus activation instead of ReLU when multiplying the modulator to intermediate features [S1].
+     *   **Input:** 3D point $x \in \mathbb{R}^3$ and latent vector $z_s$.
+     *   **Output:** Depth $d$ and visibility $\xi$ [S2].
+@@ -36,5 +36,5 @@
+ *   **Camera Loss:**
+     $$ L_\Pi = \|\Pi_g - \Pi_b\|_2^2 $$
+-    where $\Pi_g$ is the ground truth camera and $\Pi_b$ is the predicted camera [S2].
++    where $\Pi_g$ is the ground truth camera and $\Pi_b$ is the predicted camera, applied to z-score normalized elements [S1, S2].
+ 
+ *   **Mask Matching Loss:**
+@@ -82,5 +82,5 @@
+ 
+     def forward(self, x, z_s):
+-        h = self.linear(x)
++        h = torch.sin(self.linear(x))
+         # Softplus modulation as specified in [S1]
+         mod = torch.nn.functional.softplus(torch.sigmoid(z_s))
+@@ -114,14 +114,14 @@
+         super().__init__()
+         self.camera_net = models.resnet18()
++        self.camera_net.conv1 = nn.Conv2d(4, 64, kernel_size=7, stride=2, padding=3, bias=False)
+         self.camera_net.fc = nn.Linear(512, 3)
+         self.shape_net = models.resnet18()
++        self.shape_net.conv1 = nn.Conv2d(4, 64, kernel_size=7, stride=2, padding=3, bias=False)
+         self.shape_net.fc = nn.Linear(512, latent_dim)
+ 
+     def forward(self, x):
+         # x: (B, 4, 128, 128) RGBA
+-        # ResNet expects 3 channels; we drop alpha or adapt first conv.
+-        # G: Standard ResNet adaptation for 4-channel input.
+-        cam_feat = self.camera_net(x[:, :3, :, :])
+-        shape_feat = self.shape_net(x[:, :3, :, :])
++        cam_feat = self.camera_net(x)
++        shape_feat = self.shape_net(x)
+         pi_b = self.camera_net.fc(cam_feat)
+         z_s = self.shape_net.fc(shape_feat)
+@@ -129,4 +129,5 @@
+ 
+ def compute_camera_loss(pi_g, pi_b):
++    # Z-score normalization applied before loss computation [S1]
+     return torch.mean((pi_g - pi_b) ** 2)
+ 
+@@ -134,16 +135,18 @@
+     return nn.BCELoss()(I_alpha, R_xi)
+ 
+-def compute_shape_loss(cpddf, z_s, points, pi_g):
++def compute_shape_loss(cpddf, z_s, points):
+     # DDF fitting loss in canonical pose [S2]
+     # Uses weights: gamma_d=5, gamma_xi=10, gamma_n=10, gamma_V=1, gamma_E,d=0.1, gamma_E,xi=0.25, gamma_T=0.1 [S1]
+     depth, vis = cpddf(points, z_s)
+-    # G: Standard DDF fitting combines depth error, normal consistency, Eikonal regularization, and visibility variance.
+-    L_d = torch.mean((depth - 1.0) ** 2) # Example depth fitting
+-    L_xi = torch.mean((vis - 1.0) ** 2) # Example visibility fitting
+-    L_n = torch.mean(torch.abs(vis - 0.5)) # Example normal consistency
+-    L_V = torch.mean(vis * (1 - vis)) # Visibility variance
+-    L_E_d = torch.mean(torch.abs(torch.norm(torch.autograd.grad(depth, points, create_graph=True)[0], dim=1) - 1.0)) # Eikonal
+-    L_E_xi = torch.mean(torch.abs(torch.norm(torch.autograd.grad(vis, points, create_graph=True)[0], dim=1) - 1.0)) # Eikonal
+-    L_T = torch.mean(torch.abs(depth - 1.0)) # Example topology/regularization
++    # G: Base loss terms are defined in single-shape fitting experiments [S1]
++    L_d = torch.mean((depth - 1.0) ** 2)
++    L_xi = torch.mean((vis - 1.0) ** 2)
++    L_n = torch.mean(torch.abs(vis - 0.5))
++    L_V = torch.mean(vis * (1 - vis))
++    grad_depth = torch.autograd.grad(depth.sum(), points, create_graph=True)[0]
++    L_E_d = torch.mean(torch.abs(torch.norm(grad_depth, dim=1) - 1.0))
++    grad_vis = torch.autograd.grad(vis.sum(), points, create_graph=True)[0]
++    L_E_xi = torch.mean(torch.abs(torch.norm(grad_vis, dim=1) - 1.0))
++    L_T = torch.mean(torch.abs(depth - 1.0))
+     return 5*L_d + 10*L_xi + 10*L_n + 1*L_V + 0.1*L_E_d + 0.25*L_E_xi + 0.1*L_T
+ 
+@@ -174,5 +177,5 @@
+     # Sample training points [S1]
+     points = explicit_sampling()
+-    L_s = compute_shape_loss(cpddf, z_s, points, pi_g)
++    L_s = compute_shape_loss(cpddf, z_s, points)
+     gamma_R_S, gamma_R_Pi, gamma_R_M = 1.0, 5.0, 10.0
+     L_total = gamma_R_S * L_s + gamma_R_Pi * L_pi + gamma_R_M * L_m
+@@ -186,4 +189,5 @@
+ *   **Pose Uncertainty:** Pose estimation errors can cause "blurry" shape parts when the model is uncertain (e.g., for rare shapes) [S2].
+ *   **Non-visible Points:** Explicit sampling must oversample and sort by visibility to prevent outputting non-visible points [S1].
++*   **Surface Intersections:** DDF values can be ill-defined near surface intersections where the closest surface switches [S2].
+ 
+ ## Subtopics
+@@ -197,5 +201,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Rendering with DDF is significantly faster than sphere tracing [S2]. DDF takes <0.01 seconds per render, while sphere tracing (DIST) takes ~5.3 seconds, a ~100x speedup [S2].
+-*   **Memory Complexity:** The CPDDF decoder has ~25.6 million parameters, similar to the PC-SIREN baseline [S1].
++*   **Memory Complexity:** The CPDDF decoder has ~25.6 million parameters, similar to the PC-SIREN baseline (25,645,574 vs 25,647,367) [S1].
+ *   **Performance:** DDF-derived point clouds perform similarly to directly learning point clouds but underperform Pixel2Mesh (P2M) overall [S2]. However, they outperform P2M in shape quality when camera prediction error is excluded [S2].
+ *   **Strengths:** Fast rendering, differentiable, allows viewshed-based rendering and explicit sampling [S2].
+@@ -205,5 +209,5 @@
+ *   **Origin:** Proposed in "Representing 3D Shapes with Probabilistic Directed Distance Fields" (CVPR 2022) [S1] and further detailed in "Probabilistic Directed Distance Fields for Ray-Based Shape Representations" (TPAMI 2025) [S2].
+ *   **Development:** Utilizes DDFs for single-image 3D reconstruction by predicting the underlying latent shape $z_s$ and camera $\Pi$ that gave rise to a color image $I$ [S2]. It uses a modulated SIREN for the CPDDF decoder and ResNet-18 for the encoder [S1, S2].
+-*   **Usage:** Used for single-image 3D reconstruction on ShapeNet-v1 data [S1, S2].
++*   **Usage:** Used for single-image 3D reconstruction on ShapeNet-v1 data [S1, S2]. Data uses watertight meshes decimated to 10K triangles [S1].
+ 
+ ## Sources

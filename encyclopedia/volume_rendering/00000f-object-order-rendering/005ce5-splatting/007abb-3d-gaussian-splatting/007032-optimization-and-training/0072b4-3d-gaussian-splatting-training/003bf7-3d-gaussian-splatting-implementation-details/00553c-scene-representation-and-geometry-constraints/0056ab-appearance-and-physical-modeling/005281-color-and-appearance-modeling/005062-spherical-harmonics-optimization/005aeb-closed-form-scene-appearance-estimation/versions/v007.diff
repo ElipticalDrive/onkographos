@@ -1,0 +1,219 @@
+--- v006.md
++++ v007.md
+@@ -15,5 +15,5 @@
+     *   $A \in \mathbb{R}^{(K \cdot H \cdot W) \times (q N_v)}$: The design matrix, where $q$ is the number of SH coefficients per vertex and $N_v$ is the number of vertices [S1, unofficial].
+     *   $B \in \mathbb{R}^{(K \cdot H \cdot W) \times 3}$: The observation matrix containing RGB pixel values [S1, unofficial].
+-    *   $W \in \mathbb{R}^{(K \cdot H \cdot W) \times (K \cdot H \cdot W)}$: A diagonal matrix of confidence weights [S1, unofficial].
++    *   $W \in \mathbb{R}^{(K \cdot H \cdot W) \times (K \cdot H \cdot W)}$: A block-diagonal matrix of confidence weights, constructed as $W \leftarrow \text{blkdiag}(W_1, \dots, W_K)$ where each $W_k \leftarrow \text{diag}(w_{k,1}, \dots, w_{k,HW})$ [S1, unofficial].
+     *   $\Lambda \in \mathbb{R}^{(q N_v) \times (q N_v)}$: Block-diagonal regularization matrix [S1, unofficial].
+ 
+@@ -77,49 +77,41 @@
+     n_view = [0] * N_v
+     R = []
+-    
+-    # Storage for global sparse matrix in COO format
+-    A_rows, A_cols, A_vals = [], [], []
+-    B_rows, W_vals = [], []
+-
+-    # 1. Per-View Rasterization and Assembly
++    A_list, B_list, W_list = [], [], []
++    
++    # 1. Per-View Rasterization
+     for k in range(K):
+         I_k = images[k]
++        A_k, B_k, W_k = [], [], []
+         for r in range(H_img * W_img):
+             pixel = I_k[r]
+             vertex_idx, lambdas, directions = rasterize_pixel(mesh, k, r)
+-            
+-            row_idx = k * H_img * W_img + r
+             for s in range(3):  # s = 0, 1, 2 bands
+                 phi = lambdas[s] * spherical_harmonic_basis(directions[s], degree=2)
+-                # Fill q coefficients per vertex for this band
+-                for c in range(q // 3):
+-                    col_idx = vertex_idx * q + s * (q // 3) + c
+-                    A_rows.append(row_idx)
+-                    A_cols.append(col_idx)
+-                    A_vals.append(phi)
+-                n_view[vertex_idx] += 1
+-            
+-            B_rows.append(pixel)
+-            w = compute_confidence_weight(pixel, directions)
+-            W_vals.append(w)
+-            R.append((vertex_idx, lambdas, directions, w))
++                A_k.append(phi)
++                B_k.append(pixel)
++                w = compute_confidence_weight(pixel, directions)
++                W_k.append(w)
++                R.append((vertex_idx, lambdas, directions, w))
++            n_view[vertex_idx] += 1
++        A_list.append(A_k)
++        B_list.append(B_k)
++        W_list.append(W_k)
+ 
+     # 2. Global Assembly
+-    A = sparse_coo_to_csr(A_rows, A_cols, A_vals, (K * H_img * W_img, q * N_v))
+-    B = list_to_array(B_rows)
+-    W_diag = W_vals
+-
++    A = stack_rows(A_list)
++    B = stack_rows(B_list)
++    W_diag = concat(W_list)
++    
+     # 3. Regularization Construction
+     Lambda_blocks = []
+     for i in range(N_v):
+-        n = n_view[i]
+-        gamma = gamma_s if n > 0 else gamma_u
++        gamma = gamma_s if n_view[i] > 0 else gamma_u
+         Lambda_blocks.append(build_lambda_block(gamma, q))
+     Lambda = block_diag(Lambda_blocks)
+-
++    
+     # 4. Normal System Components
+     W_B = scale_cols(W_diag, B)
+-    G = mat_vec_mul(A.T, W_B)
+-
++    G = mat_vec_mul(transpose(A), W_B)
++    
+     # 5. Solve via PCG
+     X_star = triangle_pcg(A, W_diag, Lambda, G, delta, t_max)
+@@ -131,28 +123,29 @@
+     H = A^T W A + Lambda.
+     """
+-    N = G.shape[0]
+-    X_star = zeros((N, 3))
++    N = len(G)
++    X_star = [[0.0]*3 for _ in range(N)]
+     for channel in range(3):
+-        g = G[:, channel]
+-        x = zeros(N)
+-        r = g.copy()
++        g = [G[i][channel] for i in range(N)]
++        x = [0.0]*N
++        r = g[:]
+         z = solve_preconditioner(Lambda, r)
+-        p = z.copy()
+-        rz = dot(r, z)
++        p = z[:]
++        sigma = dot(r, z)
+         eta = dot(g, g)
+ 
+         for t in range(t_max):
+             h = triangle_normal(A, W_diag, Lambda, p)
+-            alpha = rz / dot(p, h)
+-            x = x + alpha * p
+-            r = r - alpha * h
++            alpha = sigma / dot(p, h)
++            x = [x[i] + alpha * p[i] for i in range(N)]
++            r = [r[i] - alpha * h[i] for i in range(N)]
+             if dot(r, r) <= delta**2 * eta:
+                 break
+             z = solve_preconditioner(Lambda, r)
+-            rz_new = dot(r, z)
+-            beta = rz_new / rz
+-            p = z + beta * p
+-            rz = rz_new
+-        X_star[:, channel] = x
++            sigma_new = dot(r, z)
++            beta = sigma_new / sigma
++            p = [z[i] + beta * p[i] for i in range(N)]
++            sigma = sigma_new
++        for i in range(N):
++            X_star[i][channel] = x[i]
+     return X_star
+ 
+@@ -161,5 +154,5 @@
+     Ap = mat_vec_mul(A, p)
+     W_Ap = scale_cols(W_diag, Ap)
+-    return add(mat_vec_mul(A.T, W_Ap), mat_vec_mul(Lambda, p))
++    return add(mat_vec_mul(transpose(A), W_Ap), mat_vec_mul(Lambda, p))
+ 
+ def solve_preconditioner(Lambda, r):
+@@ -168,16 +161,47 @@
+     return [r[i] / max(diag_L[i], 1e-8) for i in range(len(r))]
+ 
+-# Helper stubs for standard operations (defined per self-contained rule)
+-def rasterize_pixel(mesh, k, r): ...
+-def spherical_harmonic_basis(d, degree): ...
+-def compute_confidence_weight(pixel, directions): ...
+-def build_lambda_block(gamma, q): ...
+-def sparse_coo_to_csr(rows, cols, vals, shape): ...
+-def list_to_array(lst): ...
+-def scale_cols(W_diag, M): ...
+-def zeros(shape): ...
+-def dot(a, b): ...
+-def mat_vec_mul(M, v): ...
+-def add(a, b): ...
++def block_diag(blocks):
++    """Constructs a block diagonal matrix from a list of square matrices."""
++    n = sum(b.shape[0] for b in blocks)
++    m = n
++    result = [[0.0]*m for _ in range(n)]
++    curr = 0
++    for b in blocks:
++        size = b.shape[0]
++        for i in range(size):
++            for j in range(size):
++                result[curr+i][curr+j] = b[i][j]
++        curr += size
++    return result
++
++def stack_rows(list_of_lists):
++    """Converts list of lists of vectors into a 2D array."""
++    return [v for sublist in list_of_lists for v in sublist]
++
++def concat(list_of_lists):
++    """Concatenates lists of scalars."""
++    return [v for sublist in list_of_lists for v in sublist]
++
++def scale_cols(W_diag, M):
++    """Multiplies each row of M by corresponding scalar in W_diag."""
++    return [[M[i][j] * W_diag[i] for j in range(len(M[0]))] for i in range(len(M))]
++
++def mat_vec_mul(M, v):
++    return [sum(M[i][j] * v[j] for j in range(len(v))) for i in range(len(M))]
++
++def transpose(M):
++    return [[M[j][i] for j in range(len(M))] for i in range(len(M[0]))]
++
++def dot(a, b):
++    return sum(x * y for x, y in zip(a, b))
++
++def add(a, b):
++    return [x + y for x, y in zip(a, b)]
++
++# Standard graphics/math routines required by the pipeline
++def rasterize_pixel(mesh, k, r): ... # Standard rasterization to find covering triangle/vertex
++def spherical_harmonic_basis(direction, degree): ... # Standard SH evaluation returning vector of length q
++def compute_confidence_weight(pixel, directions): ... # Standard grazing-angle weighting function
++def build_lambda_block(gamma, q): ... # Constructs q x q regularization block based on gamma
+ ```
+ 
+@@ -185,20 +209,20 @@
+ 
+ ### First-order Spherical Harmonics Distillation
+-Distills SH coefficients into a simpler representation for faster rendering. Not given in the sources. [Link](9467-first-order-spherical-harmonics-distillation.md)
++Approximates higher-order SH coefficients to reduce computational cost during rendering. Not given in the sources. [Link](9467-first-order-spherical-harmonics-distillation.md)
+ 
+ ### Explicit Camera Jacobian Derivation
+-Provides analytical gradients for camera parameters. Not given in the sources. [Link](10077-explicit-camera-jacobian-derivation.md)
++Derives analytical gradients with respect to camera extrinsics and intrinsics for differentiable rendering. Not given in the sources. [Link](10077-explicit-camera-jacobian-derivation.md)
+ 
+ ### Efficient Multi-View Training for 3D Gaussian Splatting
+-Optimizes the training pipeline for multiple views. Not given in the sources. [Link](13982-efficient-multi-view-training-for-3d-gaussian-splatting.md)
++Optimizes the training pipeline to handle multiple views simultaneously without redundant computations. Not given in the sources. [Link](13982-efficient-multi-view-training-for-3d-gaussian-splatting.md)
+ 
+ ### Spherical Harmonics Vector Quantization
+-Reduces SH coefficient storage via quantization. Not given in the sources. [Link](14181-spherical-harmonics-vector-quantization.md)
++Reduces SH coefficient storage and bandwidth via codebook-based quantization. Not given in the sources. [Link](14181-spherical-harmonics-vector-quantization.md)
+ 
+ ### Adaptive SH Regularization
+-The core regularization strategy used in this method. Not given in the sources. [Link](16786-adaptive-sh-regularization.md)
++Dynamically adjusts regularization strength per coefficient based on directional view support to prevent overfitting in under-observed regions. Not given in the sources. [Link](16786-adaptive-sh-regularization.md)
+ 
+ ### Geometry-Guided Appearance Modeling
+-Uses geometry to constrain appearance. Not given in the sources. [Link](20876-geometry-guided-appearance-modeling.md)
++Uses geometric priors (normals, depth) to constrain appearance optimization and improve consistency. Not given in the sources. [Link](20876-geometry-guided-appearance-modeling.md)
+ 
+ ## Operating characteristics

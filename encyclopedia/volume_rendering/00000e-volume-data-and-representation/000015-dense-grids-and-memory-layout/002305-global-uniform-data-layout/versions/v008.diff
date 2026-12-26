@@ -1,0 +1,227 @@
+--- v007.md
++++ v008.md
+@@ -4,116 +4,138 @@
+ 
+ ## Overview
+-Global Uniform Data Layout organizes GPU uniform buffers to transmit global rendering state, camera parameters, and lighting configurations from the CPU to volume rendering shaders [G]. It differs from sibling methods like [3D Texture Representation](2393-3d-texture-representation-cpu-gpu-indexing.md) by handling pipeline configuration rather than volumetric data, and from [Camera Uniform Layout](3619-camera-uniform-layout.md) by encompassing the full rendering state rather than temporal reprojection data alone [G].
++The Global Uniform Data Layout is a structured memory block used to transmit global rendering state—such as camera matrices, lighting parameters, and volume texture metadata—from the CPU to GPU shaders in dense grid volume rendering. It solves the problem of efficiently batching heterogeneous uniform data (matrices, vectors, and flags) into a single, aligned memory structure to minimize state change overhead and ensure consistent access patterns across rendering passes [S1, unofficial]. It differs from sibling layouts like the [Camera Uniform Layout](3619-camera-uniform-layout.md) by aggregating lighting and material settings alongside camera data, and from the [Instance Data Layout](3992-instance-data-layout.md) by focusing on global frame state rather than per-object transforms [G].
+ 
+ ## How it works
+-### Inputs and Outputs
+-- **Input:** CPU-side data structures containing camera matrices, light positions, material properties, and rendering flags [G].
+-- **Output:** A contiguous block of memory (uniform buffer) uploaded to GPU memory, accessible by vertex, fragment, or compute shaders [G].
++The layout defines a contiguous block of memory, typically mapped to a GPU Uniform Buffer Object (UBO) or Shader Storage Buffer Object (SSBO), containing specific fields for camera projection, lighting, and volume configuration.
+ 
+-### Data Structures and Layout
+-The layout is defined by a struct or array with specific field orders and alignment rules [G]. Implementations vary by graphics API:
+-- **Metal:** The `GlobalUniformData` struct inherits `Settings`, followed by `PointLight pointLights[MAX_LIGHTS]` (where `MAX_LIGHTS = 1`), `int numberOfLights`, `glm::mat4 V` (view matrix), `glm::mat4 P` (projection matrix), `vec3 cameraPosition`, `uint32_t voxelTextureSize`, `int32_t state`, and `uint32_t padding[3]` [S1, unofficial]. The `PointLight` struct contains `packed_float3 position` and `packed_float3 color` [S1, unofficial].
+-- **WebGPU/WGSL:** A tightly packed `Float32Array` of 64 elements (256 bytes) is used [S3, unofficial]. Indices map to: 0=`width`, 1=`height`, 2=`time`, 3=`coverage`, 4=`cloudBottom`, 5=`cloudTop`, 6=`densityMultiplier`, 7=`maxSteps` (via `Uint32View`), 8=`lightSteps` (via `Uint32View`), 9=`stepSize`, 10-11=`padding`, 12-14=`sunDirection`, 15=`padding`, 16-18=`camPos`, 19=`padding`, 20-35=`invProj` matrix, 36-51=`invView` matrix [S3, unofficial].
+-- **Vulkan (`std140`):** The `AppearanceFrame` uniform buffer uses `std140` layout, set 0, binding 0, with a total size of 2336 bytes (584 words) [S4, unofficial]. Fields are packed with 16-byte alignment padding: `camera_clip` (mat4, 64B), `light_clip` (mat4, 64B), `eye_near` (vec4, 16B), `camera_right` (vec4, 16B), `camera_up` (vec4, 16B), `camera_forward_focal` (vec4, 16B), `viewport` (vec4, 16B), `brush_cm` (vec4, 16B), `flags` (uvec4, 16B), `palette` (vec4[5], 80B), `shadow_params` (vec4, 16B), `selected` (uvec4[125], 2000B) [S4, unofficial].
++**Inputs and Outputs:**
++- **Input:** CPU-side rendering parameters (camera pose, light positions, volume texture size).
++- **Output:** A GPU-accessible memory buffer containing the packed data.
+ 
+-### Formulas and Alignment Rules
+-- **Offset Alignment Rule:** `offset = (offset + 15) // 16 * 16` [S4, unofficial].
+-- **Size Calculation:** `size = (64 if kind == 'mat4' else 16) * count` [S4, unofficial].
+-- **Rotation Encoding (Instance Data):** `rotation = (int)up * 4 + forward`, where `up` is a `Direction` enum and `forward` is an integer range 0-3 representing clockwise rotation perpendicular to `up` [S2, unofficial].
++**Data Structures:**
++The primary structure, `GlobalUniformData`, inherits from a `Settings` struct and includes the following fields in order [S1, unofficial]:
+ 
+-### Parameters
+-- `MAX_LIGHTS`: Maximum number of point lights supported. Default: 1 [S1, unofficial].
+-- `voxelTextureSize`: Dimensions of the voxel texture [S1, unofficial].
+-- `state`: Rendering state flag [S1, unofficial].
++1.  `Settings`: Base configuration flags.
++    -   `indirectSpecularLight`: `bool`
++    -   `indirectDiffuseLight`: `bool`
++    -   `directLight`: `bool`
++    -   `shadows`: `bool`
++2.  `pointLights`: Array of `PointLight` structs, size `MAX_LIGHTS`.
++    -   `MAX_LIGHTS`: Default 1 [S1, unofficial].
++    -   `PointLight` fields:
++        -   `position`: `packed_float3`
++        -   `color`: `packed_float3`
++3.  `numberOfLights`: `int`
++4.  `V`: `glm::mat4` (View matrix)
++5.  `P`: `glm::mat4` (Projection matrix)
++6.  `cameraPosition`: `vec3`
++7.  `voxelTextureSize`: `uint32_t`
++8.  `state`: `int32_t`
++9.  `padding`: `uint32_t[3]`
+ 
+-### Pseudocode
+-The following Python-like pseudocode demonstrates the calculation of offsets for the `std140` layout, applying the alignment rule and size formula from the evidence:
++**Formulas:**
++The memory offset for each field is determined by the platform's alignment rules (e.g., `std140` in Vulkan/GLSL). For a `glm::mat4`, the size is 64 bytes with 16-byte alignment. The total size of the `GlobalUniformData` struct must be a multiple of the maximum alignment requirement (typically 16 bytes for `vec4`/`mat4`) [S1, unofficial].
+ 
++**Pseudocode:**
+ ```python
+-def calculate_std140_offsets(fields):
+-    """
+-    Calculate byte offsets for a std140 uniform buffer.
+-    fields: List of tuples (name, kind, count)
+-    kind: 'mat4' (64 bytes) or 'vec4'/'uvec4' (16 bytes)
+-    count: Number of elements for arrays
+-    """
+-    current_offset = 0
+-    layout = []
+-    
+-    for name, kind, count in fields:
+-        # Calculate size of one element based on kind
+-        elem_size = 64 if kind == 'mat4' else 16
+-        total_size = elem_size * count
+-        
+-        # Apply std140 alignment rule: offset must be a multiple of 16
+-        if current_offset % 16 != 0:
+-            current_offset = (current_offset + 15) // 16 * 16
+-            
+-        layout.append({
+-            'name': name,
+-            'offset': current_offset,
+-            'size': total_size,
+-            'kind': kind
+-        })
+-        
+-        current_offset += total_size
+-        
+-    return layout, current_offset
++# Define alignment helper
++def align_to(value, alignment):
++    return (value + alignment - 1) & ~(alignment - 1)
+ 
+-# Example usage for Vulkan AppearanceFrame
+-fields = [
+-    ('camera_clip', 'mat4', 1),
+-    ('light_clip', 'mat4', 1),
+-    ('eye_near', 'vec4', 1),
+-    ('camera_right', 'vec4', 1),
+-    ('camera_up', 'vec4', 1),
+-    ('camera_forward_focal', 'vec4', 1),
+-    ('viewport', 'vec4', 1),
+-    ('brush_cm', 'vec4', 1),
+-    ('flags', 'uvec4', 1),
+-    ('palette', 'vec4', 5),
+-    ('shadow_params', 'vec4', 1),
+-    ('selected', 'uvec4', 125)
+-]
++# Calculate offsets for GlobalUniformData (std140-like layout)
++offset = 0
++offset += align_to(4, 4)  # Settings (4 bools, typically packed or 4 bytes each)
++offset += align_to(16, 16) # Padding for alignment if needed, or direct next field
+ 
+-layout, total_size = calculate_std140_offsets(fields)
+-# Source asserts total size is 2336 bytes; the calculated sum is 2320 bytes,
+-# implying 16 bytes of trailing padding or an unlisted field to satisfy 
+-# the largest alignment requirement [S4, unofficial].
+-assert total_size == 2336, f"Expected 2336, got {total_size}"
++# PointLight array (MAX_LIGHTS = 1)
++# PointLight: packed_float3 (12 bytes) + packed_float3 (12 bytes) = 24 bytes
++# Aligned to 16 bytes? No, std140 requires vec4 alignment for arrays.
++# So each PointLight is 32 bytes (2 * vec4)
++light_size = 32
++offset += align_to(0, 16) # Ensure start of array is aligned
++point_lights_offset = offset
++offset += MAX_LIGHTS * light_size
++
++# numberOfLights: int (4 bytes)
++offset += align_to(offset, 4)
++number_of_lights_offset = offset
++offset += 4
++
++# V: mat4 (64 bytes)
++offset += align_to(offset, 16)
++v_offset = offset
++offset += 64
++
++# P: mat4 (64 bytes)
++offset += align_to(offset, 16)
++p_offset = offset
++offset += 64
++
++# cameraPosition: vec3 (12 bytes) + padding (4 bytes) to align to 16
++offset += align_to(offset, 16)
++camera_pos_offset = offset
++offset += 16
++
++# voxelTextureSize: uint32_t (4 bytes)
++offset += align_to(offset, 4)
++voxel_texture_size_offset = offset
++offset += 4
++
++# state: int32_t (4 bytes)
++offset += align_to(offset, 4)
++state_offset = offset
++offset += 4
++
++# padding: uint32_t[3] (12 bytes)
++offset += align_to(offset, 4)
++padding_offset = offset
++offset += 12
++
++# Final padding to multiple of 16
++total_size = align_to(offset, 16)
+ ```
+ 
+-### Edge Cases and Pitfalls
+-- **Truncation:** Fields may be truncated to smaller types (e.g., `ushort` for shape IDs), limiting the range of unique values to 65535 [S2, unofficial].
+-- **Padding Requirements:** Explicit padding fields (e.g., `uint32_t padding[3]`) may be required to align subsequent fields or the buffer end to specific boundaries [S1, unofficial].
+-- **Shader Access:** In some implementations, multiple fields are combined into a single `uint` in shader code (e.g., `shape` and `rotation` combined into `shapeRotation`) to optimize sampling [S2, unofficial].
++**Parameters:**
++- `MAX_LIGHTS`: Integer, default 1 [S1, unofficial].
++- `voxelTextureSize`: Unsigned 32-bit integer, representing the side length of the cubic volume texture.
++
++**Edge Cases and Pitfalls:**
++- **Alignment Mismatch:** If the CPU-side struct packing does not match the GPU shader's `std140` or `std430` layout, data will be read incorrectly. Explicit padding fields (like `padding[3]`) are often required to satisfy alignment constraints [S1, unofficial].
++- **Matrix Transposition:** GLM matrices are column-major by default. If the shader expects row-major, transposition is required [G].
++- **Light Count:** If `numberOfLights` exceeds `MAX_LIGHTS`, out-of-bounds access may occur unless guarded [S1, unofficial].
+ 
+ ## Subtopics
+ 
+ ### [Camera Uniform Layout](3619-camera-uniform-layout.md)
+-Camera Uniform Layout defines the memory layout and update protocol for the `CameraUniform` GPU buffer structure, which transmits camera pose, temporal state, and lighting parameters from the CPU to the volume rendering and shading shaders. It solves the problem of maintaining consistent reprojection history for temporal anti-aliasing (TAA) and lighting caches across frame boundaries, ensuring that cached shadow and ambient occlusion values can be correctly mapped from the previous frame to the current frame even when the camera moves or the world origin shifts. It is distinguished from generic camera matrices by its inclusion of explicit previous-frame basis vectors, world-voxel origin offsets, and specific flags controlling the validity of reprojection caches.
++The Camera Uniform Layout defines the memory layout and update protocol for the `CameraUniform` GPU buffer structure, which transmits camera pose, temporal state, and lighting parameters from the CPU to the volume rendering and shading shaders. It solves the problem of maintaining consistent reprojection history for temporal anti-aliasing (TAA) and lighting caches across frame boundaries, ensuring that cached shadow and ambient occlusion values can be correctly mapped from the previous frame to the current frame even when the camera moves or the world origin shifts. It is distinguished from generic camera matrices by its inclusion of explicit previous-frame basis vectors, world-voxel origin offsets, and specific flags controlling the validity of reprojection caches. See [Camera Uniform Layout](3619-camera-uniform-layout.md).
+ 
+-### Instance Data Layout
+-A tightly packed data structure used to pass instance data (position, texture, tint, shape ID, orientation) to the GPU for instanced rendering of voxel shapes [S2, unofficial]. The `ShapeInstance` struct uses `LayoutKind.Explicit, Pack = 1` with a total size of 32 bytes [S2, unofficial]. Fields are ordered: `position` (Vector3, float[3], 12 bytes, offset 0), `texture` (int, 4 bytes, offset 12), `shape` (ushort, 2 bytes, offset 16), `rotation` (ushort, 2 bytes, offset 18), `tint` (Vector3, float[3], 12 bytes, offset 20) [S2, unofficial]. The `shape` and `rotation` fields are combined in shader code into a single `uint` named `shapeRotation` [S2, unofficial].
++### [Instance Data Layout](3992-instance-data-layout.md)
++Instance Data Layout is a tightly packed data structure used to pass instance-specific metadata (position, texture, tint, shape ID, orientation) to the GPU for instanced rendering of voxel shapes. It solves the problem of efficiently transferring per-instance attributes for dense grid rendering by minimizing padding and enabling direct memory mapping. See [Instance Data Layout](3992-instance-data-layout.md).
++
++### [Appearance Frame Uniform Layout](12147-appearance-frame-uniform-layout.md)
++The Appearance Frame Uniform Layout is a specific `std140` uniform buffer structure used in Vulkan-based voxel rendering to pass camera, lighting, and brush state data to fragment shaders. It solves the problem of efficiently packing heterogeneous uniform data (matrices, vectors, and large arrays) into a single buffer for per-frame updates [G]. It differs from sibling layouts like the [Camera Uniform Layout](3619-camera-uniform-layout.md) by including lighting and brush-specific fields, and from the [Instance Data Layout](3992-instance-data-layout.md) by focusing on global frame state rather than per-object transforms [G]. See [Appearance Frame Uniform Layout](12147-appearance-frame-uniform-layout.md).
++
++### [Uniform Buffer Object (UBO)](20844-uniform-buffer-object-ubo.md)
++A Uniform Buffer Object (UBO) batches uniform data, such as matrices and vectors, into aligned memory blocks to reduce state change overhead. It differs from Shader Storage Buffer Objects (SSBOs) by having stricter storage limits and less flexible memory access patterns. See [Uniform Buffer Object (UBO)](20844-uniform-buffer-object-ubo.md).
+ 
+ ### WebGPU Uniform Buffer Packing
+-A specific layout for WebGPU/WGSL implementations using a `Float32Array` of size 64 (256 bytes) [S3, unofficial]. Indices map to specific parameters including width, height, time, coverage, cloud bounds, density multiplier, step counts, sun direction, camera position, and inverse projection/view matrices [S3, unofficial].
++A variant layout for WebGPU/WGSL, using a `Float32Array` of size 64 (256 bytes). Indices: 0=width, 1=height, 2=time, 3=coverage, 4=cloudBottom, 5=cloudTop, 6=densityMultiplier, 7=maxSteps (via `Uint32View`), 8=lightSteps (via `Uint32View`), 9=stepSize, 10-11=padding, 12-14=sunDirection, 15=padding, 16-18=camPos, 19=padding, 20-35=invProj matrix, 36-51=invView matrix [S2, unofficial].
+ 
+-### Appearance Frame Uniform Layout
+-The `AppearanceFrame` uniform buffer uses `std140` layout, set 0, binding 0, with a total size of 2336 bytes (584 words) [S4, unofficial]. Fields are packed with 16-byte alignment padding in the order: `camera_clip`, `light_clip`, `eye_near`, `camera_right`, `camera_up`, `camera_forward_focal`, `viewport`, `brush_cm`, `flags`, `palette`, `shadow_params`, `selected` [S4, unofficial]. A Python script `vulkan/tools/build_shaders.py` generates the GLSL uniform block definition and helper functions for word access [S4, unofficial].
++### ImageState Buffer Layout
++A struct containing pointers to device memory. Fields: `accum_alpha` (`float*`, size $N=\text{width} \times \text{height}$), `n_contrib` (`uint32_t*`, size $N$), `ranges` (`uint2*`, size $N$) [S3, unofficial].
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Upload time is O(N) where N is the number of bytes in the uniform buffer [G]. For typical sizes (256-2336 bytes), this is negligible [G].
+-- **Memory Complexity:** O(1) fixed size per frame [G].
+-- **Performance:** Uniform buffers are cached by the GPU driver; frequent updates (e.g., every frame) are efficient if the buffer size is small [G]. Large uniform buffers may cause cache thrashing [G].
+-- **Strengths:** Simple to implement and widely supported across all graphics APIs [G].
+-- **Limitations:** Limited by maximum uniform buffer size (typically 64KB-128KB) [G]. Not suitable for large datasets; volumetric data should use [3D Texture Representation](2393-3d-texture-representation-cpu-gpu-indexing.md) or [Chunk-based Voxel Data Structure](1818-chunk-based-voxel-data-structure.md) instead [G].
++- **Time Complexity:** $O(1)$ for buffer upload, assuming the buffer size is fixed and small (typically < 1 KB).
++- **Memory Complexity:** $O(1)$ relative to scene complexity, as it stores global state only. The size is fixed by the struct definition (e.g., ~256-512 bytes depending on `MAX_LIGHTS` and padding).
++- **Strengths:** Minimal CPU-GPU synchronization overhead; single draw call or dispatch can access all global parameters.
++- **Limitations:** Limited by UBO size limits (e.g., 64 KB in Vulkan, but practical limits are much lower for frequent updates); not suitable for large per-voxel data.
++- **When to use:** For global rendering parameters that change per-frame but are constant across all voxels/pixels.
++- **When not to use:** For per-voxel data (use [Dense grids and memory layout](3-dense-grids-and-memory-layout.md) or [Sparse Voxel Data Structures](21071-sparse-voxel-data-structures.md)).
+ 
+ ## Background
+-Global Uniform Data Layout is a standard pattern in GPU programming, originating from the need to pass shader constants efficiently across the CPU-GPU boundary [G]. It is implemented across various voxel rendering projects, including Metal-based voxel cone tracing [S1, unofficial], C#-based cubic grid renderers [S2, unofficial], WebGPU volumetric cloud simulations [S3, unofficial], and Vulkan-based voxel editors [S4, unofficial]. The specific layouts vary by API and implementation details, but the core concept remains consistent: a structured block of memory for global state [G].
++The Global Uniform Data Layout is a common pattern in GPU programming, particularly in Vulkan and Metal, where uniform buffers are used to pass shader constants. The specific structure described here is derived from the VoxelConeTracingMetal project, which implements real-time voxel cone tracing for global illumination [S1, unofficial]. The layout reflects the requirements of a real-time renderer that needs to pass camera matrices, lighting data, and volume texture metadata to compute and fragment shaders.
+ 
+ ## Sources
+ [S1] kakashidinho/VoxelConeTracingMetal, https://github.com/kakashidinho/VoxelConeTracingMetal, fetched 2026-10-26 (unofficial)
+-[S2] rarefushion/Cubic-Grid_Voxel_Renderer, https://github.com/rarefushion/Cubic-Grid_Voxel_Renderer, fetched 2026-10-27 (unofficial)
+-[S3] nff747/volumetric-clouds-wgsl, https://github.com/nff747/volumetric-clouds-wgsl, fetched 2026-10-27 (unofficial)
+-[S4] aivv73/bend-voxel, https://github.com/aivv73/bend-voxel, fetched 2026-10-28 (unofficial)+[S2] nff747/volumetric-clouds-wgsl, https://github.com/nff747/volumetric-clouds-wgsl, fetched 2026-10-27 (unofficial)
++[S3] Mercerai/PFGS, https://github.com/Mercerai/PFGS, fetched 2026-10-28 (unofficial)

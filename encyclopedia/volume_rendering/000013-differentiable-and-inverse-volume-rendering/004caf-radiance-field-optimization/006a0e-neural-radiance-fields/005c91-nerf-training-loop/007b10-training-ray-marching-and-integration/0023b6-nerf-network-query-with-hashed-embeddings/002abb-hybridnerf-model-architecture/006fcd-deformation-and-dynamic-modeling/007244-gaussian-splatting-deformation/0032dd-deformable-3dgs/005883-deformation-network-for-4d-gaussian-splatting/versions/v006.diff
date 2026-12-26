@@ -1,0 +1,103 @@
+--- v005.md
++++ v006.md
+@@ -37,7 +37,7 @@
+ 3.  **Encode Inputs:** Encode `point` using `pos_poc` [S2, unofficial]. Encode `scales` and `rotations` using `rotation_scaling_poc` [S2, unofficial]. Optionally encode `opacity` using `opacity_poc` [S2, unofficial].
+ 4.  **Time Network Processing:** Pass time $t$ through `self.timenet` to produce `timenet_output` [S2, unofficial].
+-5.  **Construct Deformation Network Input:** Assemble the input tensor for `self.deformation_net` [S2, unofficial]. The base input channels are: position (3 dims) + position PE ($3 \times \text{posbase\_pe} \times 2$ dims) + time output (`timenet_output` dims) [S2, unofficial].
++5.  **Construct Deformation Network Input:** Assemble the input tensor for `self.deformation_net` [S2, unofficial]. The base input channels are: position (3 dims) + position PE ($3 \times \text{posbase\_pe} \times 2$ dims) + time output (`timenet_output` dims) [S2, unofficial]. Raw `opacity`, `shs`, and `times_sel` are also passed to the network [S2, unofficial].
+ 6.  **Forward Dynamic Pass:** Pass the encoded embeddings, along with raw `opacity`, `shs`, and `times_sel` to `self.deformation_net` [S2, unofficial].
+-7.  **Trunk-Branch Prediction:** In the Trunk-Branch design, a shared trunk of four linear layers extracts global deformation context from the fused feature $f_{ST}$ [S1]. This context is distributed to task-specific branches (prediction heads), each consisting of two linear layers, to independently regress offsets for specific attributes ($\Delta \mu, \Delta s, \Delta r, \Delta o, \Delta c$) [S1]. All intermediate layers use ReLU [S1].
++7.  **Trunk-Branch Prediction:** A shared trunk of four linear layers extracts global deformation context from the fused feature $f_{ST}$ [S1]. This context is distributed to task-specific branches (prediction heads), each consisting of two linear layers, to independently regress offsets for specific attributes ($\Delta \mu, \Delta s, \Delta r, \Delta o, \Delta c$) [S1]. All intermediate layers use ReLU [S1].
+ 8.  **Apply Offsets:** Add the predicted offsets $\Delta \theta$ to the canonical attributes $\theta$ to obtain the dynamic parameters [S1].
+ 
+@@ -49,5 +49,4 @@
+ def poc_fre(x, poc_buf):
+     """Positional encoding: multiply by powers of 2, flatten, sin/cos, concat."""
+-    # x: (..., D), poc_buf: (F,)
+     x_mul = x.unsqueeze(-1) * poc_buf          # (..., D, F)
+     x_flat = x_mul.flatten(-2)                 # (..., D*F)
+@@ -66,5 +65,5 @@
+ 
+ class DeformationNetwork(nn.Module):
+-    def __init__(self, posbase_pe, scale_rotation_pe, timenet_width, timenet_output, net_width, defor_depth):
++    def __init__(self, posbase_pe, scale_rotation_pe, timenet_width, timenet_output, net_width, defor_depth, sh_dim=3):
+         super().__init__()
+         self.register_buffer('pos_poc', torch.pow(2.0, torch.arange(posbase_pe).float()))
+@@ -75,12 +74,19 @@
+         # Input channels: 3 (pos) + 3*posbase_pe*2 (pos PE) + timenet_output
+         input_ch = 3 + (3 * posbase_pe * 2) + timenet_output
+-        layers = []
+-        for i in range(defor_depth):
++        
++        # Trunk: 4 linear layers extracting global context [S1]
++        trunk_layers = []
++        for i in range(4):
+             in_ch = input_ch if i == 0 else net_width
+-            out_ch = net_width
+-            layers.append(nn.Linear(in_ch, out_ch))
+-            if i < defor_depth - 1:
+-                layers.append(nn.ReLU())
+-        self.deformation_net = nn.Sequential(*layers)
++            trunk_layers.append(nn.Linear(in_ch, net_width))
++            trunk_layers.append(nn.ReLU())
++        self.trunk = nn.Sequential(*trunk_layers)
++        
++        # Branches: 2 linear layers each for specific attributes [S1]
++        self.branch_mu = nn.Sequential(nn.Linear(net_width, net_width), nn.ReLU(), nn.Linear(net_width, 3))
++        self.branch_s = nn.Sequential(nn.Linear(net_width, net_width), nn.ReLU(), nn.Linear(net_width, 3))
++        self.branch_r = nn.Sequential(nn.Linear(net_width, net_width), nn.ReLU(), nn.Linear(net_width, 3))
++        self.branch_o = nn.Sequential(nn.Linear(net_width, net_width), nn.ReLU(), nn.Linear(net_width, 1))
++        self.branch_c = nn.Sequential(nn.Linear(net_width, net_width), nn.ReLU(), nn.Linear(net_width, sh_dim))
+         
+         self._init_weights()
+@@ -90,24 +96,32 @@
+             if isinstance(m, nn.Linear):
+                 nn.init.xavier_uniform_(m.weight, gain=1)
+-                nn.init.constant_(m.bias, 0)  # Fixed bug from [S2, unofficial]
++                nn.init.constant_(m.bias, 0)  # Fixed bug from [S2, unofficial] where bias was incorrectly initialized with xavier_uniform_
+ 
+-    def forward(self, points, scales, rotations, opacities, times):
+-        # 1. Positional Encoding
++    def forward(self, points, scales, rotations, opacities, shs, times):
++        # 1. Positional Encoding [S2, unofficial]
+         pos_pe = poc_fre(points, self.pos_poc)
+         scale_rot_pe = poc_fre(torch.cat([scales, rotations], dim=-1), self.scale_rot_poc)
+         
+-        # 2. Time Network
++        # 2. Time Network [S2, unofficial]
+         time_out = self.timenet(times)
+         
+-        # 3. Construct Input
++        # 3. Construct Input [S2, unofficial]
+         input_tensor = torch.cat([points, pos_pe, scale_rot_pe, time_out], dim=-1)
+         
+-        # 4. Forward Deformation Net
+-        offsets = self.deformation_net(input_tensor)
+-        return offsets
++        # 4. Trunk Processing [S1]
++        trunk_feat = self.trunk(input_tensor)
++        
++        # 5. Branch Predictions [S1]
++        delta_mu = self.branch_mu(trunk_feat)
++        delta_s = self.branch_s(trunk_feat)
++        delta_r = self.branch_r(trunk_feat)
++        delta_o = self.branch_o(trunk_feat)
++        delta_c = self.branch_c(trunk_feat)
++        
++        return delta_mu, delta_s, delta_r, delta_o, delta_c
+ ```
+ 
+ **Edge Cases and Pitfalls**
+-*   **Bias Initialization Bug:** In the unofficial implementation [S2, unofficial], the `initialize_weights` function incorrectly applies `init.xavier_uniform_(m.weight, gain=1)` to the bias tensor `m.bias` instead of initializing it to zero or using `init.xavier_uniform_` on the bias. This can lead to poor convergence [S2, unofficial].
++*   **Bias Initialization Bug:** In the unofficial implementation [S2, unofficial], the `initialize_weights` function incorrectly applies `init.xavier_uniform_(m.weight, gain=1)` to the bias tensor `m.bias` instead of initializing it to zero or using `init.xavier_uniform_` on the bias. This is corrected in the reference implementation by using `nn.init.constant_(m.bias, 0)` [S2, unofficial].
+ *   **Underfitting in Dynamic Scenes:** Without modeling 3D Gaussian motion (stretching/twisting), 4D Gaussians cannot fit dynamic scenes well, leading to underfitting during excessive stretching or failure to simulate microscopic movement [S3].
+ *   **Warm-up Stage:** Training without a warm-up coarse stage (optimizing 3D Gaussians first) can lead to numeric errors in optimizing the Gaussian deformation network and unstable training [S3].
+@@ -120,6 +134,6 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Not given in the sources [S2, unofficial][S3].
+-*   **Memory Complexity:** Storage for the Gaussian deformation field network is 8 MB in monocular tracking settings [S3]. Total storage for the model (including Gaussians) is 17 MB in some ablation studies [S3].
+-*   **Measured Performance:** In ablation studies on synthetic datasets, the full model achieves higher PSNR/SSIM compared to variants without HexPlane or warm-up [S3]. Removing specific deformation MLPs significantly degrades PSNR [S3].
++*   **Memory Complexity:** Storage for the Gaussian deformation field network is 8 MB in monocular tracking settings [S3]. Total storage for the model (including Gaussians) is 17 MB in ablation studies [S3].
++*   **Measured Performance:** In ablation studies on synthetic datasets, removing the HexPlane component drops PSNR to 27.05 dB and SSIM to 0.95 [S3]. Training without the warm-up coarse stage also suffers rendering quality [S3]. Removing position MLP $\phi_x$ drops PSNR to 26.67 dB, removing rotation MLP $\phi_r$ drops PSNR to 33.08 dB, and removing scale MLP $\phi_s$ drops PSNR to 33.02 dB, while keeping storage at 17 MB and training time at 8 mins [S3].
+ *   **Strengths:** Explicit representation allows for 4D Gaussian editing and tracking in monocular settings with low storage [S3]. Trunk-Branch design facilitates continuous dynamic mapping [S1].
+ *   **Limitations:** Shallow MLPs fall short in modeling complex deformations [S3]. Requires warm-up stage for stability [S3].

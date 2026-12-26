@@ -1,0 +1,208 @@
+--- v010.md
++++ v011.md
+@@ -17,4 +17,5 @@
+ *   Opacity $\alpha_i \in \mathbb{R}$ [S2]
+ *   Color $c_i \in \mathbb{R}^3$ (represented as spherical harmonics coefficients in standard 3DGS, but simplified to RGB for loss calculation) [S2]
++*   Normal vector $\mathbf{n}_i \in \mathbb{R}^3$ explicitly stored for each Gaussian [S2]
+ 
+ **Initialization:**
+@@ -29,5 +30,5 @@
+     $$ \hat{D}_{uv} = \sum_{i \in M} d_i \alpha_i \prod_{j=1}^{i-1} (1-\alpha_j) $$
+     where $M$ is the set of Gaussians contributing to pixel $(u,v)$, and $d_i$ is the $i$-th Gaussian's z-depth coordinate in view space [S2].
+-2.  **Transmittance Normalization:** Since 3DGS uses a single global sort rather than per-pixel sorting, the depth rendering is an approximation [S2]. To correct for pixels where accumulated transmittance $T_i \neq 1$, depth estimates are normalized by the final accumulated transmittance per pixel [S2]:
++2.  **Transmittance Normalization:** Since 3DGS uses a single global sort rather than per-pixel sorting, the depth rendering is an approximation [S2]. To correct for pixels where accumulated transmittance $T_{uv} \neq 1$, depth estimates are normalized by the final accumulated transmittance per pixel [S2]:
+     $$ \hat{D}_{uv}^{\text{norm}} = \frac{\hat{D}_{uv}}{T_{uv}} $$
+     where $T_{uv}$ is the accumulated transmittance for pixel $(u,v)$ [S2].
+@@ -57,5 +58,5 @@
+ The Gaussian parameters are updated via gradient descent to minimize the total loss [S2].
+ $$ \mathcal{L}_{\text{total}} = \mathcal{L}_{\text{RGB}} + \lambda_D L_{\hat{D}} + \lambda_N L_{\hat{N}} + \lambda_S L_{\text{smooth}} $$
+-where $\lambda_D, \lambda_N, \lambda_S$ are scalar hyperparameters [S2]. The method uses 30,000 training iterations [S2].
++where $\lambda_D, \lambda_N, \lambda_S$ are scalar hyperparameters [G]. The method uses 30,000 training iterations [S2].
+ 
+ **Mesh Extraction:**
+@@ -68,5 +69,4 @@
+ 
+ def back_project_depth(depth_map, pose, intrinsics):
+-    """Back-project a depth map to 3D points using camera pose and intrinsics."""
+     h, w = depth_map.shape
+     u, v = np.meshgrid(np.arange(w), np.arange(h))
+@@ -80,34 +80,26 @@
+ 
+ def initialize_gaussians(points_3d, num_target=1000000):
+-    """Initialize Gaussians at back-projected points with standard 3DGS parameters."""
+-    # Sample points if more than target, or pad if fewer
+     indices = np.random.choice(points_3d.shape[0] * points_3d.shape[1], num_target, replace=False)
+     means = points_3d.reshape(-1, 3)[indices]
+-    # Standard initialization: small scale, unit quaternion, high opacity, white color
+     scales = np.tile(np.log(0.1), (num_target, 3))
+     quats = np.tile([1.0, 0.0, 0.0, 0.0], (num_target, 1))
+     opacities = np.ones(num_target)
+     colors = np.ones((num_target, 3))
++    normals = np.tile([0.0, 0.0, 1.0], (num_target, 1))
+     return {"means": torch.tensor(means, dtype=torch.float32, requires_grad=True),
+             "scales": torch.tensor(scales, dtype=torch.float32, requires_grad=True),
+             "quats": torch.tensor(quats, dtype=torch.float32, requires_grad=True),
+             "opacities": torch.tensor(opacities, dtype=torch.float32, requires_grad=True),
+-            "colors": torch.tensor(colors, dtype=torch.float32, requires_grad=True)}
++            "colors": torch.tensor(colors, dtype=torch.float32, requires_grad=True),
++            "normals": torch.tensor(normals, dtype=torch.float32, requires_grad=True)}
+ 
+ def render_gaussians(gaussians, pose, intrinsics, img_h, img_w):
+-    """Simulate single-pass rasterization of color and depth with global sort."""
+-    # Convert to view space
+     means_v = (pose[:3, :3] @ gaussians["means"].T).T + pose[:3, 3]
+     depths = means_v[:, 2]
+-    # Global sort by depth
+     sort_idx = torch.argsort(depths)
+     sorted_means = means_v[sort_idx]
+     sorted_opacities = gaussians["opacities"][sort_idx]
+-    
+-    # Project to 2D (simplified orthographic for pseudocode clarity)
+-    u = (sorted_means[:, 0] * intrinsics[0] / sorted_means[:, 2]) + intrinsics[2]
+-    v = (sorted_means[:, 1] * intrinsics[1] / sorted_means[:, 2]) + intrinsics[3]
+-    
+-    # Rasterize
++    sorted_colors = gaussians["colors"][sort_idx]
++    
+     color_acc = torch.zeros((img_h, img_w, 3))
+     depth_acc = torch.zeros((img_h, img_w))
+@@ -115,18 +107,48 @@
+     
+     for i in range(len(sort_idx)):
+-        mu, alpha = u[i], v[i], sorted_opacities[i].item()
+-        if 0 <= mu < img_w and 0 <= v < img_h:
+-            t = transmittance[v, mu]
+-            c = sorted_means[i, :3] # Simplified color lookup
+-            d = sorted_means[i, 2]
++        mu, mv = sorted_means[i, 0], sorted_means[i, 1]
++        alpha = sorted_opacities[i].item()
++        color = sorted_colors[i]
++        d = sorted_means[i, 2]
++        
++        u, v = int(mu), int(mv)
++        if 0 <= u < img_w and 0 <= v < img_h:
++            t = transmittance[v, u]
+             weight = alpha * t
+-            color_acc[v, mu] = color_acc[v, mu] * (1 - weight) + c * weight
+-            depth_acc[v, mu] = depth_acc[v, mu] * (1 - weight) + d * weight
+-            transmittance[v, mu] *= (1 - alpha)
++            color_acc[v, u] = color_acc[v, u] * (1 - weight) + color * weight
++            depth_acc[v, u] = depth_acc[v, u] * (1 - weight) + d * weight
++            transmittance[v, u] *= (1 - alpha)
+             
+     return color_acc, depth_acc, transmittance
+ 
++def render_normals(gaussians, pose, intrinsics, img_h, img_w):
++    means_v = (pose[:3, :3] @ gaussians["means"].T).T + pose[:3, 3]
++    depths = means_v[:, 2]
++    sort_idx = torch.argsort(depths)
++    sorted_means = means_v[sort_idx]
++    sorted_opacities = gaussians["opacities"][sort_idx]
++    sorted_normals = gaussians["normals"][sort_idx]
++    
++    n_acc = torch.zeros((img_h, img_w, 3))
++    w_acc = torch.zeros((img_h, img_w))
++    transmittance = torch.ones((img_h, img_w))
++    
++    for i in range(len(sort_idx)):
++        mu, mv = sorted_means[i, 0], sorted_means[i, 1]
++        alpha = sorted_opacities[i].item()
++        n = sorted_normals[i]
++        
++        u, v = int(mu), int(mv)
++        if 0 <= u < img_w and 0 <= v < img_h:
++            t = transmittance[v, u]
++            weight = alpha * t
++            n_acc[v, u] = n_acc[v, u] * (1 - weight) + n * weight
++            w_acc[v, u] = w_acc[v, u] * (1 - weight) + weight
++            transmittance[v, u] *= (1 - alpha)
++            
++    n_acc = torch.where(w_acc > 1e-6, n_acc / w_acc.unsqueeze(-1), n_acc)
++    return n_acc
++
+ def compute_gradient_magnitude(rgb_img):
+-    """Compute gradient magnitude using Sobel operators."""
+     sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32).view(1, 1, 3, 3)
+     sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32).view(1, 1, 3, 3)
+@@ -136,12 +158,5 @@
+     return torch.sqrt(gx**2 + gy**2 + 1e-6)
+ 
+-def render_normals(gaussians, pose, intrinsics, img_h, img_w):
+-    """Render normals via alpha compositing (simplified)."""
+-    # In practice, normals are transformed to view space and composited similarly to depth
+-    # Returns normalized vector field
+-    return torch.zeros((img_h, img_w, 3)) # Placeholder for actual compositing logic
+-
+ def smoothness_loss(normals):
+-    """Compute smoothing prior over local neighborhood."""
+     kernel = torch.ones((1, 1, 3, 3)) / 9.0
+     n_flat = normals.permute(2, 0, 1).unsqueeze(0)
+@@ -150,23 +165,19 @@
+ 
+ def adaptive_densification(gaussians, training_images, camera_poses, intrinsics):
+-    """Standard 3DGS split/prune based on gradient magnitude and opacity thresholds."""
+-    # Implements gradient-based splitting and opacity-based pruning [G]
++    # Standard 3DGS split/prune based on gradient magnitude and opacity thresholds [G]
+     return gaussians
+ 
+ def extract_surface_from_gaussians(gaussians):
+-    """Sample points on Gaussian surfaces for meshing."""
+-    # Samples points along Gaussian axes weighted by opacity
+-    return gaussians["means"], torch.zeros_like(gaussians["means"])
++    # Samples points on Gaussian surfaces weighted by opacity for meshing [G]
++    return gaussians["means"], gaussians["normals"]
+ 
+ def poisson_reconstruction(points, normals):
+-    """Standard Poisson surface reconstruction algorithm."""
++    # Standard Poisson surface reconstruction algorithm [G]
+     return "MeshObject"
+ 
+ def dn_splatter_optimization(training_images, training_depths, training_normals, camera_poses, intrinsics):
+-    # 1. Initialization
+     points_3d = back_project_depth(training_depths[0], camera_poses[0], intrinsics[0])
+     gaussians = initialize_gaussians(points_3d, num_target=1000000)
+     
+-    # 2. Optimization Loop
+     for iteration in range(30000):
+         idx = np.random.randint(len(training_images))
+@@ -176,15 +187,9 @@
+         pose = camera_poses[idx]
+         
+-        # 3. Forward Pass: Render Depth and Color simultaneously
+         rgb_pred, depth_pred_raw, transmittance = render_gaussians(gaussians, pose, intrinsics, *training_images[0].shape[:2])
+-        
+-        # Normalize depth by transmittance to handle global sort approximation
+         depth_pred = depth_pred_raw / (transmittance + 1e-6)
+         
+-        # 4. Compute Losses
+-        # Photometric Loss (Standard 3DGS L1/SSIM)
+         loss_rgb = torch.mean(torch.abs(rgb_pred - rgb_gt))
+         
+-        # Gradient-Aware Depth Loss
+         rgb_grad = compute_gradient_magnitude(rgb_pred)
+         depth_weight = 1.0 / (1.0 + rgb_grad)
+@@ -192,18 +197,13 @@
+         loss_depth = torch.sum(depth_weight * torch.abs(depth_diff))
+         
+-        # Normal Loss
+         normal_pred = render_normals(gaussians, pose, intrinsics, *training_images[0].shape[:2])
+         loss_normal = torch.mean(torch.abs(normal_pred - normal_gt)) + torch.mean(1.0 - torch.sum(normal_pred * normal_gt, dim=-1))
+         
+-        # Normal Smoothing Prior (Optional)
+         loss_smooth = smoothness_loss(normal_pred)
+         
+-        # Total Loss
+         total_loss = loss_rgb + 0.5 * loss_depth + 0.5 * loss_normal + 0.1 * loss_smooth
+         
+-        # 5. Backward Pass
+         total_loss.backward()
+         
+-        # 6. Update Gaussians (Adam optimizer step)
+         with torch.no_grad():
+             for key in gaussians:
+@@ -212,5 +212,4 @@
+                     gaussians[key].grad.zero_()
+         
+-        # 7. Adaptive Densification (Interleaved)
+         if iteration % 100 == 0:
+             gaussians = adaptive_densification(gaussians, training_images, camera_poses, intrinsics)

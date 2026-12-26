@@ -1,0 +1,88 @@
+--- v007.md
++++ v008.md
+@@ -15,5 +15,5 @@
+ 
+ ### Data Structures and Layout
+-*   **Grid:** Stored as a contiguous tensor [S1, unofficial]. For 3D sampling, spatial dimensions are transposed to $(D, H, W)$ layout before sampling [S1, unofficial].
++*   **Grid:** Stored as a contiguous tensor [G]. For 3D sampling, spatial dimensions are transposed to $(D, H, W)$ layout before sampling [S1, unofficial].
+ *   **Coordinates:** Stored as floating-point values in the last dimension [S1, unofficial].
+ 
+@@ -36,7 +36,7 @@
+ 
+ ### Steps
+-1.  **Preprocessing:** Clone and detach coordinates to ensure gradient flow [S1, unofficial]. If the grid has one more dimension than coordinates, add a batch dimension to coordinates using `unsqueeze(0)` [S1, unofficial]. If the input is 3D, reorder coordinates from $(t, x, y)$ to $(x, y, t)$ [S1, unofficial]. Transpose the input grid spatial dimensions to $(D, H, W)$ if required [S1, unofficial].
+-2.  **Normalization:** Extract spatial coordinates from $U$ [S1, unofficial]. Apply the normalization formula based on `align_corners` for each spatial dimension [S1, unofficial]. Concatenate normalized coordinates along the last dimension to form the sampling grid $G$ [S1, unofficial].
+-3.  **Interpolation:** Call the underlying bilinear/trilinear sampler with the input grid $I$, sampling grid $G$, `align_corners`, and `padding_mode` [S1, unofficial]. Compute weights for the 4 (2D) or 8 (3D) surrounding grid points and return the weighted sum [S1, unofficial].
++1.  **Preprocessing:** Clone and detach coordinates, convert to input device and dtype [S1, unofficial]. If the grid has one more dimension than coordinates, add a batch dimension to the grid using `unsqueeze(0)` [S5, unofficial]. If coordinates are 2D, add a batch dimension using `unsqueeze(0)` [S5, unofficial]. If the input is 3D, reorder coordinates from $(t, x, y)$ to $(x, y, t)$ [S1, unofficial]. Transpose the input grid spatial dimensions to $(D, H, W)$ if required [S1, unofficial].
++2.  **Normalization:** Extract spatial coordinates from $U$ [S1, unofficial]. Compute scale: if `align_corners` is True, scale is $2 / \max(\text{size} - 1, 1)$ for each size in reversed(sizes); else scale is $2 / \text{size}$ [S1, unofficial]. Multiply coordinates by scale and subtract 1 [S1, unofficial]. Concatenate normalized coordinates along the last dimension to form the sampling grid $G$ [S1, unofficial].
++3.  **Interpolation:** Call the underlying bilinear/trilinear sampler with the input grid $I$, sampling grid $G$, `align_corners`, and `padding_mode` [S1, unofficial]. Compute weights for the 4 (2D) or 8 (3D) surrounding grid points and return the weighted sum [G].
+ 4.  **Post-processing:** Squeeze any singleton dimensions added during batching [S1, unofficial]. If a validity mask is requested, return a boolean mask where coordinates are within $(-1, 1)$ [S1, unofficial].
+ 
+@@ -48,10 +48,10 @@
+     
+     # 1. Preprocessing
+-    coords = coords.clone().detach().to(input_grid.device, input_grid.dtype)
++    coords = clone_and_detach(coords)
++    coords = to_device_and_dtype(coords, input_grid.device, input_grid.dtype)
+     
+-    # Handle batch dimensions: if grid.dim() == coords.dim() + 1, unsqueeze coords
++    # Handle batch dimensions
+     if input_grid.dim() == coords.dim() + 1:
+-        coords = coords.unsqueeze(0)
+-    # If coords is 2D, add batch dimension
++        input_grid = input_grid.unsqueeze(0)
+     if coords.dim() == 2:
+         coords = coords.unsqueeze(0)
+@@ -72,8 +72,7 @@
+             scale = 2.0 / size
+         normalized_coords.append(coord * scale - 1.0)
+-    grid = torch.stack(normalized_coords, dim=-1)
++    grid = stack(normalized_coords, dim=-1)
+     
+     # 3. Interpolation
+-    # Expand grid to match batch dimensions for sampling
+     if grid.dim() == 3:
+         grid = grid.unsqueeze(1)
+@@ -81,18 +80,35 @@
+         grid = grid.unsqueeze(1)
+         
+-    # Compute interpolation weights for surrounding grid points and return weighted sum
+-    # [G] Standard bilinear (2D) or trilinear (3D) kernel implementation
+-    output = compute_interpolation_weights(input_grid, grid, padding_mode)
++    output = trilinear_sample(input_grid, grid, padding_mode)
+     
+     # 4. Post-processing
+     output = output.squeeze(2)
+     return output
++
++def trilinear_sample(grid, coords, padding_mode):
++    # coords: (B, 1, N, 1, D) or (B, 1, N, D)
++    # grid: (B, C, D, H, W) or (B, C, H, W)
++    # Clamp coordinates to valid range based on padding_mode
++    coords = clamp(coords, -1.0, 1.0) if padding_mode == 'border' else coords
++    
++    # Extract integer and fractional parts
++    coords_floor = floor(coords)
++    coords_frac = coords - coords_floor
++    
++    # Compute interpolation weights
++    w_x = coords_frac[..., 0]
++    w_y = coords_frac[..., 1]
++    w_z = coords_frac[..., 2] if coords.shape[-1] == 3 else 1.0
++    
++    # Gather 8 surrounding grid points and compute weighted sum
++    # [G] Standard trilinear interpolation kernel implementation
++    return weighted_sum
+ ```
+ 
+ ### Edge Cases and Pitfalls
+-*   **Coordinate Convention Mismatch:** Using `align_corners=True` with data normalized to $[0, 1]$ without scaling results in incorrect sampling positions [S1, unofficial].
+-*   **Dimension Ordering:** 3D grids require transposing spatial dimensions to $(D, H, W)$ [S1, unofficial].
+-*   **Batch Dimension Handling:** Missing batch dimensions in coordinates or grid must be added via `unsqueeze` [S1, unofficial].
+-*   **Boundary Conditions:** Coordinates outside $[-1, 1]$ are handled by `padding_mode` ('zeros', 'border', 'reflection') [S1, unofficial].
++*   **Scale Computation:** The normalization scale depends on `align_corners`: if True, scale is $2 / \max(\text{size} - 1, 1)$; if False, scale is $2 / \text{size}$ [S1, unofficial].
++*   **Dimension Ordering:** For 3D inputs, coordinates are reordered from $(t, x, y)$ to $(x, y, t)$ to match the grid's spatial layout [S1, unofficial].
++*   **Batch Dimension Handling:** If the grid has one more dimension than coordinates, add a batch dimension to the grid using `unsqueeze(0)` [S5, unofficial]. If coordinates are 2D, add a batch dimension using `unsqueeze(0)` [S5, unofficial].
++*   **Boundary Conditions:** Coordinates outside $[-1, 1]$ are handled by `padding_mode`, which defaults to `'border'` [S1, unofficial].
+ 
+ ## Subtopics

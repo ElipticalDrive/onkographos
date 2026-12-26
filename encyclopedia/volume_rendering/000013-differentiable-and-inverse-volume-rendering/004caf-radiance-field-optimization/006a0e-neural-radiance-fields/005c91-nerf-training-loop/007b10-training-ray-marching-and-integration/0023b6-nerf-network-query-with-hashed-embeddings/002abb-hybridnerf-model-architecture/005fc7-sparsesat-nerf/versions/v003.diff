@@ -1,0 +1,179 @@
+--- v002.md
++++ v003.md
+@@ -54,5 +54,5 @@
+ 
+ def compute_uncertainty(corr_map, gamma=1.0, m=1e-4):
+-    """Compute input uncertainty Sigma from cross-correlation similarity."""
++    """Compute input uncertainty Sigma from cross-correlation similarity [S1]."""
+     return gamma * (1.0 - corr_map) + m
+ 
+@@ -62,5 +62,4 @@
+     h, w = image_shape
+     y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing='ij')
+-    # Back-project pixel coordinates to camera space
+     fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+     cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+@@ -69,5 +68,4 @@
+     y_cam = (y - cy) / fy
+     rays_cam = torch.stack([x_cam, y_cam, z_cam], dim=-1)
+-    # Transform to world space using camera pose
+     rays_dir = (camera_pose[:3, :3] @ rays_cam.view(-1, 3).T).T.view(h, w, 3)
+     rays_dir = rays_dir / torch.norm(rays_dir, dim=-1, keepdim=True)
+@@ -76,25 +74,22 @@
+ 
+ def volume_render(points, network, t_samples, near_plane, far_plane):
+-    """Query network and perform volume rendering."""
++    """Query network and perform volume rendering [G].
++    points: (H, W, N, 3), t_samples: (H, W, N)"""
+     sigma, color = network(points)
+-    # Compute deltas: delta_i = t_{i+1} - t_i
+-    deltas = torch.cat([t_samples[1:] - t_samples[:-1], torch.tensor([far_plane - t_samples[-1]])])
+-    # Compute opacity
++    deltas = torch.cat([t_samples[..., 1:] - t_samples[..., :-1],
++                        far_plane - t_samples[..., -1:]], dim=-1)
+     alpha = 1.0 - torch.exp(-sigma * deltas)
+-    # Compute transmittance: T_i = prod_{j=1}^{i-1} (1 - alpha_j)
+-    transmittance = torch.cumprod(1.0 - alpha, dim=0)
+-    transmittance = torch.cat([torch.ones_like(transmittance[:1]), transmittance[:-1]])
+-    # Render color
++    transmittance = torch.cumprod(1.0 - alpha, dim=-2)
++    transmittance = torch.cat([torch.ones_like(transmittance[..., :1, :]),
++                               transmittance[..., :-1, :]], dim=-2)
+     weights = transmittance * alpha
+-    rendered_color = torch.sum(weights.unsqueeze(-1) * color, dim=0)
+-    # Render depth
+-    rendered_depth = torch.sum(weights * t_samples, dim=0)
+-    # Render depth variance S^2
+-    depth_var = torch.sum(weights * (t_samples - rendered_depth)**2, dim=0)
++    rendered_color = torch.sum(weights.unsqueeze(-1) * color, dim=-2)
++    rendered_depth = torch.sum(weights * t_samples, dim=-2)
++    depth_var = torch.sum(weights * (t_samples - rendered_depth.unsqueeze(-1))**2, dim=-2)
+     return rendered_color, rendered_depth, depth_var
+ 
+-def train_step(images, depth_maps, corr_maps, camera_poses, intrinsics, 
++def train_step(images, depth_maps, corr_maps, camera_poses, intrinsics,
+                network, optimizer, near_plane, far_plane, lambda_depth=31):
+-    """Single training step."""
++    """Single training step [S1]."""
+     optimizer.zero_grad()
+     total_color_loss = 0.0
+@@ -102,61 +97,54 @@
+     N_random = 64
+     N_guided = 64
+-    
++
+     for image, depth_map, corr_map, cam_pose in zip(images, depth_maps, corr_maps, camera_poses):
+         rays_o, rays_d = generate_rays(image.shape[:2], cam_pose, intrinsics)
+         sigma_input = compute_uncertainty(corr_map)
+-        
+-        # Group 1: Random samples
+-        t_random = torch.rand(N_random) * (far_plane - near_plane) + near_plane
+-        points_random = rays_o + t_random.unsqueeze(1) * rays_d
+-        
+-        # Group 2: Guided samples
+-        valid_depth_mask = ~torch.isnan(depth_map)
+-        guided_points_list = []
+-        t_guided_list = []
+-        
+-        # Pixels with valid input depth
+-        if valid_depth_mask.any():
+-            d_input = depth_map[valid_depth_mask]
+-            s_input = sigma_input[valid_depth_mask]
+-            z = torch.randn(valid_depth_mask.sum(), N_guided)
+-            t_guided_valid = d_input.unsqueeze(1) + z * s_input.unsqueeze(1)
+-            t_guided_valid = torch.clamp(t_guided_valid, min=near_plane, max=far_plane)
+-            points_valid = rays_o[valid_depth_mask] + t_guided_valid.unsqueeze(2) * rays_d[valid_depth_mask]
+-            guided_points_list.append(points_valid)
+-            t_guided_list.append(t_guided_valid)
+-            
+-        # Pixels without input depth (occlusions) -> fallback to scene bounds midpoint [G]
+-        if (~valid_depth_mask).any():
++        H, W = rays_o.shape[:2]
++
++        # Group 1: Random samples within scene envelope [S1]
++        t_rand = torch.rand(H, W, N_random) * (far_plane - near_plane) + near_plane
++
++        # Group 2: Guided samples around depth prior [S1]
++        t_guid = torch.empty(H, W, N_guided)
++        valid = ~torch.isnan(depth_map)
++
++        # Pixels with valid input depth: N(D_input, Sigma) [S1]
++        if valid.any():
++            d_in = depth_map[valid]
++            s_in = sigma_input[valid]
++            z = torch.randn(valid.sum(), N_guided)
++            t_guid[valid] = d_in.unsqueeze(1) + z * s_in.unsqueeze(1)
++
++        # Pixels without input depth (occlusions) or test: N(D, S) [S1]
++        # Fallback to scene bounds midpoint with wide variance [G]
++        if (~valid).any():
+             d_fallback = (near_plane + far_plane) / 2.0
+             s_fallback = (far_plane - near_plane) / 4.0
+-            z = torch.randn((~valid_depth_mask).sum(), N_guided)
+-            t_guided_invalid = d_fallback + z * s_fallback
+-            t_guided_invalid = torch.clamp(t_guided_invalid, min=near_plane, max=far_plane)
+-            points_invalid = rays_o[~valid_depth_mask] + t_guided_invalid.unsqueeze(2) * rays_d[~valid_depth_mask]
+-            guided_points_list.append(points_invalid)
+-            t_guided_list.append(t_guided_invalid)
+-            
+-        guided_points = torch.cat(guided_points_list, dim=0)
+-        t_guided = torch.cat(t_guided_list, dim=0)
+-        
+-        # Combine and render
+-        all_points = torch.cat([points_random, guided_points], dim=0)
+-        all_t = torch.cat([t_random, t_guided], dim=0)
+-        rendered_color, rendered_depth, depth_var = volume_render(all_points, network, all_t, near_plane, far_plane)
+-        
+-        # Color Loss
++            z = torch.randn((~valid).sum(), N_guided)
++            t_guid[~valid] = d_fallback + z * s_fallback
++
++        t_guid = torch.clamp(t_guid, near_plane, far_plane)
++
++        # Combine and sort samples along each ray [G]
++        t_all = torch.cat([t_rand, t_guid], dim=-1)
++        t_all, _ = torch.sort(t_all, dim=-1)
++        points = rays_o.unsqueeze(-2) + t_all.unsqueeze(-1) * rays_d.unsqueeze(-2)
++
++        rendered_color, rendered_depth, depth_var = volume_render(points, network, t_all, near_plane, far_plane)
++
++        # Color Loss [S1]
+         color_loss = torch.mean((rendered_color - image)**2)
+-        
+-        # Depth Loss over R_sub
++
++        # Depth Loss over R_sub [S1]
+         diff = rendered_depth - depth_map
+         s_r = torch.sqrt(depth_var + 1e-8)
+         sigma_r = sigma_input
+-        
+-        # R_sub condition: S(r) > Sigma(r) OR |D(r) - D_input(r)| > Sigma(r)
++
++        # R_sub condition: S(r) > Sigma(r) OR |D(r) - D_input(r)| > Sigma(r) [S1]
+         mask_sub = (s_r > sigma_r) | (torch.abs(diff) > sigma_r)
+-        
+-        # Only compute depth loss where input depth is valid and mask_sub is true
+-        valid_and_active = valid_depth_mask & mask_sub
++
++        # Only compute depth loss where input depth is valid and mask_sub is true [S1]
++        valid_and_active = valid & mask_sub
+         if valid_and_active.any():
+             active_diff = diff[valid_and_active]
+@@ -165,8 +153,8 @@
+         else:
+             depth_loss_val = torch.tensor(0.0)
+-            
++
+         total_color_loss += color_loss
+         total_depth_loss += depth_loss_val
+-        
++
+     loss = total_color_loss + lambda_depth * total_depth_loss
+     loss.backward()
+@@ -194,5 +182,5 @@
+ *   **Time Complexity:** Training takes approximately 2 hours on an NVIDIA GPU with 40GB RAM for 30,000 iterations [S1].
+ *   **Memory Complexity:** Uses a single coarse network, reducing memory overhead compared to hierarchical NeRF models that require coarse and fine networks [S1].
+-*   **Strengths:** Efficiently handles sparse satellite views by leveraging external depth priors [S1]. The guided sampling reduces the number of samples needed to resolve geometry compared to pure random sampling [S1].
++*   **Strengths:** Efficiently handles sparse satellite views by leveraging external depth priors [S1].
+ *   **Limitations:** Relies on the quality of the input SGM depth maps [S1]. Performance degrades if depth maps are missing or inaccurate [S1]. The method uses only a coarse model, potentially lacking the fine-detail resolution of hierarchical NeRFs [S1].
+ *   **When to Use:** Suitable for sparse-view satellite imagery reconstruction where dense depth maps can be generated via SGM [S1].

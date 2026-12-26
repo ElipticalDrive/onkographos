@@ -1,0 +1,174 @@
+--- v005.md
++++ v006.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Depth-Guided Sampling is a ray sampling strategy for neural radiance fields that focuses scene sampling on estimated surface regions using depth priors from input views to increase sample density in relevant areas, thereby improving synthesis quality and allowing a reduction in the number of samples per ray [S2, S3]. It sets itself apart from uniform or hierarchical stratified sampling by explicitly leveraging predicted depth maps (and their uncertainties) to bias the placement of query points toward likely object surfaces, reducing redundant sampling in free space or occluded regions [S2].
++Depth-Guided Sampling is a ray sampling strategy for neural radiance fields that focuses scene sampling on estimated surface regions using depth priors from input views to increase sample density in relevant areas, thereby improving synthesis quality and allowing a reduction in the number of samples per ray [S2, S3]. It sets itself apart from uniform or hierarchical stratified sampling by explicitly leveraging predicted depth maps and their uncertainties to bias the placement of query points toward likely object surfaces, reducing redundant sampling in free space or occluded regions [S2].
+ 
+ ## How it works
+@@ -17,5 +17,5 @@
+     *   Estimated standard deviation map $D_{std}^{(i)}$ (depth uncertainty) [S2].
+     *   Camera projection matrix $K^{(i)}$ [S2].
+-    *   Depth map normals (derived from $D^{(i)}$) [S2].
++    *   Normals derived from depth maps $D^{(i)}$ [S2].
+ 
+ **Outputs:**
+@@ -79,4 +79,12 @@
+ [S4]
+ Steps $s_j$ are drawn from $\frac{1}{\xi\sqrt{2\pi}} \delta(s; u, v, i)$ [S4]. The hyperparameter $\xi$ is set to a small value to mimic a Dirac delta impulse [S4].
++
++### Alternative: Mip-NeRF RGB-D Strategies [S1]
++Mip-NeRF RGB-D proposes three depth-guided variants:
++*   **Stratified Sampling:** Divides the space between near and far bounds $[t_n, t_f]$ into $N$ evenly spaced bins and draws one sample uniformly at random from each bin, where bounds are generated close to the surface based on depth information [S1].
++*   **Gaussian Sampling:** Selects limits of conical segments from a normal distribution where the mean is the depth and the standard deviation $\varsigma$ is empirically chosen based on depth uncertainty [S1].
++*   **Adaptive Sampling:** Uses a normal distribution with a varying standard deviation $\varsigma(r)$ based on the epoch number and ray depth to improve fine photometric details and account for depth uncertainty increasing with distance [S1]. The standard deviation is calculated as:
++    $$ \varsigma(r) = \frac{D(r)}{(\exp^{-\lambda_r i} + \lambda_m)^4} $$
++    where $D(r)$ is the true depth of the ray, $i$ is the epoch number, $\lambda_r$ is the rate of decrease, and $\lambda_m$ is the minimum standard deviation [S1].
+ 
+ ### Parameters
+@@ -89,8 +97,12 @@
+ *   $\xi$: Hyperparameter controlling the width of the Gaussian impulse in stereo depth-cueing. Set to a small value to mimic a Dirac delta impulse [S4].
+ *   $\delta$: Step size for candidate samples, $(t_{far} - t_{near})/N_{cand}$ [S2].
++*   $\varsigma$: Gaussian standard deviation for Gaussian sampling. Default is $0.3$ [S1].
++*   $\lambda_r$: Rate of decrease for adaptive sampling. Default is $0.09$ [S1].
++*   $\lambda_m$: Minimum standard deviation for adaptive sampling. Default is $0.1$ [S1].
+ 
+ ### Edge Cases and Pitfalls
+ *   **Large Confidence Interval:** If the confidence interval $s$ is large, sampling might still cover blank areas, although this method reduces this occurrence compared to uniform camera-space sampling [S3].
+ *   **Occlusion Ordering:** The occlusion-aware likelihood calculation assumes a specific ordering of samples along the ray; incorrect ordering leads to incorrect $p_{oa}$ values [S2].
++*   **Zero Standard Deviation:** If the fitted Gaussian standard deviation $\sigma_t$ is zero (e.g., all occlusion-aware likelihood mass is concentrated at a single $t$), sampling will fail; a small epsilon guard is required [G].
+ 
+ ### Pseudocode
+@@ -98,5 +110,5 @@
+ ```python
+ import numpy as np
+-from scipy.stats import norm
++import math
+ 
+ def depth_guided_sampling(ray_origin, ray_direction, t_near, t_far, 
+@@ -123,27 +135,19 @@
+     # 1. Candidate Generation
+     delta = (t_far - t_near) / N_cand
+-    t_candidates = t_near + np.arange(N_cand) * delta
++    t_candidates = np.linspace(t_near, t_far, N_cand)
+     candidates = ray_origin + t_candidates[:, np.newaxis] * ray_direction
+     
+     # Helper to project point to camera space and get depth/std
+     def get_projected_depth_and_std(point, K, D, D_std):
+-        # Transform point to camera coordinates
+         point_h = np.append(point, 1.0)
+         cam_coords = (K @ point_h)[:3]
+         u, v, z_cam = cam_coords[0], cam_coords[1], cam_coords[2]
+-        
+-        # Check if point is within image bounds
+         if not (0 <= u < D.shape[1] and 0 <= v < D.shape[0]):
+             return None, None, None
+-            
+-        # Interpolate depth and std at (u, v)
+-        # Using nearest neighbor for simplicity; bilinear is better [G]
+         mu = D[int(v), int(u)]
+         sigma = D_std[int(v), int(u)]
+-        
+         return mu, sigma, z_cam
+ 
+     # 2. Per-View Likelihood Calculation
+-    # Initialize likelihood array
+     likelihoods = np.zeros(N_cand)
+     
+@@ -163,16 +167,10 @@
+                 continue
+                 
+-            # Step size delta
+-            delta = (t_far - t_near) / N_cand
+-            
+-            # Calculate likelihood by integrating Gaussian PDF over interval [z-delta/2, z+delta/2]
+-            # PDF: 1/(sqrt(2*pi)*sigma) * exp(-0.5 * ((z' - mu)/sigma)^2)
+-            # We integrate this from z_cam - delta/2 to z_cam + delta/2
+-            
+             lower = z_cam - delta / 2.0
+             upper = z_cam + delta / 2.0
+             
+-            # Using scipy norm.cdf for efficiency
+-            p_i = norm.cdf(upper, loc=mu, scale=sigma) - norm.cdf(lower, loc=mu, scale=sigma)
++            # Integrate Gaussian PDF over [z-delta/2, z+delta/2]
++            p_i = 0.5 * (math.erf((upper - mu) / (sigma * math.sqrt(2))) - 
++                         math.erf((lower - mu) / (sigma * math.sqrt(2))))
+             view_likelihoods[j] = p_i
+             
+@@ -184,24 +182,15 @@
+             
+     # 3. Shortlisting
+-    # Get indices of top N_samples likelihoods
+     top_indices = np.argsort(likelihoods)[-N_samples:][::-1]
+     shortlisted_samples = candidates[top_indices]
+     
+     # 4. Gaussian Boosting
+-    # Calculate occlusion-aware likelihoods
+-    # Sort candidates by distance (t value)
+     t_sorted_indices = np.argsort(t_candidates)
+     t_sorted = t_candidates[t_sorted_indices]
+-    candidates_sorted = candidates[t_sorted_indices]
+     likelihoods_sorted = likelihoods[t_sorted_indices]
+     
+-    # Calculate product of (1 - p(x_tilde)) for x_tilde < x
+-    one_minus_p = 1.0 - likelihoods_sorted
+-    # Handle cases where p=1 to avoid log(0) or negative probs
+-    one_minus_p = np.clip(one_minus_p, 1e-7, 1.0)
+-    
++    # Calculate occlusion-aware likelihoods
++    one_minus_p = np.clip(1.0 - likelihoods_sorted, 1e-7, 1.0)
+     cum_prod = np.cumprod(one_minus_p)
+-    # Shift cum_prod to align with current point (exclude current point's contribution)
+-    # For the first point, product is 1.0
+     occlusion_aware = np.zeros(N_cand)
+     occlusion_aware[0] = likelihoods_sorted[0]
+@@ -210,9 +199,5 @@
+         
+     # Fit Gaussian to occlusion_aware likelihoods along the ray
+-    # We treat t_sorted as the domain and occlusion_aware as the PDF
+-    # Normalize occlusion_aware to be a valid PDF
+     occlusion_aware_pdf = occlusion_aware / np.sum(occlusion_aware)
+-    
+-    # Calculate mean and std of this distribution
+     mean_t = np.sum(t_sorted * occlusion_aware_pdf)
+     std_t = np.sqrt(np.sum((t_sorted - mean_t)**2 * occlusion_aware_pdf))
+@@ -220,6 +205,8 @@
+     # Sample N_gauss points from this Gaussian
+     if N_gauss > 0:
+-        gaussian_t = np.random.normal(mean_t, std_t, N_gauss)
+-        # Clip to [t_near, t_far]
++        if std_t < 1e-6:
++            gaussian_t = np.full(N_gauss, mean_t)
++        else:
++            gaussian_t = np.random.normal(mean_t, std_t, N_gauss)
+         gaussian_t = np.clip(gaussian_t, t_near, t_far)
+         gaussian_samples = ray_origin + gaussian_t[:, np.newaxis] * ray_direction
+@@ -237,17 +224,23 @@
+ 
+ ### [Truncated Depth-Based Sampling](10613-truncated-depth-based-sampling.md)
+-Truncated Depth-Based Sampling (TDBS) is a ray sampling strategy that utilizes monocular depth priors informed by the truncated normal distribution to optimize ray point sampling, improving convergence speed and accuracy of pose estimation. It differs from siblings like [NoPe-NeRF](link) by explicitly using the truncated normal distribution for sampling to fully exploit depth priors, whereas NoPe-NeRF considers overall depth distortion and does not fully exploit the potential of monocular depth maps. It builds on [Depth-Guided Sampling](7490-depth-guided-sampling.md) by replacing uniform or heuristic sampling with a probabilistic model centered on the estimated depth.
++Truncated Depth-Based Sampling (TDBS) is a ray sampling strategy that utilizes monocular depth priors informed by a truncated normal distribution to optimize ray point sampling, improving convergence speed and accuracy of pose estimation in joint NeRF and pose optimization. It differs from uniform sampling by concentrating samples near the estimated surface depth, and from NoPe-NeRF by explicitly modeling the depth prior as a probability distribution rather than considering overall depth distortion. It builds on [Depth-Guided Sampling](7490-depth-guided-sampling.md) by providing a specific probabilistic mechanism for placing samples around the depth prior.
+ 
+ ### [Surface-Based Sampling](11356-surface-based-sampling.md)
+-Surface-Based Sampling is a strategy that restricts 3D sample point generation to a narrow band around the estimated surface of an object, rather than sampling throughout the entire volume or free space. It solves the problem of quality degradation caused by standard NeRF sampling in irrelevant regions (free space or occluded areas) by concentrating computational resources where the radiance field actually varies. It differs from its siblings by explicitly using depth priors to define this sampling band: [Pixel Region and Depth Guided Ray Sampling](8866-pixel-region-and-depth-guided-ray-sampling.md) uses pixel-region constraints, [Truncated Depth-Based Sampling](10613-truncated-depth-based-sampling.md) truncates rays based on depth, while Surface-Based Sampling defines a symmetric range around the depth value.
++Surface-Based Sampling is a strategy that restricts 3D sample point generation to a narrow band around the estimated surface of an object, rather than sampling throughout the entire volume or free space. It solves the problem of quality degradation caused by standard NeRF sampling in irrelevant regions (free space or occluded areas) by concentrating computational resources where the radiance field actually varies.
++
++### [Pixel Region and Depth Guided Ray Sampling](8866-pixel-region-and-depth-guided-ray-sampling.md)
++Stereo Depth-Cueing Ray Marching is a sampling strategy that uses stereo depth priors to concentrate point sampling near tissue surfaces, replacing hierarchical stratified sampling. It discretizes ray $r(s)$ into points $\{x_j \mid x_j = r(s_j)\}$ for $j=1..m$ by sampling ray steps $s_1 \le s_2 \le \dots \le s_m$. Steps $s_j$ are drawn from the normalized impulse distribution $\frac{1}{\xi\sqrt{2\pi}} \delta(s; u, v, i)$. The Gaussian transfer function is $\delta(s; u, v, i) = \exp(-(s - D_i[u, v])^2 / 2\xi^2)$, creating an impulse distribution centered at depth $D_i[u, v]$. The coarse depth map $D_i[u, v]$ is estimated from binocular captures, and the hyperparameter $\xi$ is set to a small value to mimic a Dirac delta impulse.
++
++### [Pixel Region and Depth Guided Ray Sampling](8866-pixel-region-and-depth-guided-ray-sampling.md)
++Unified SLAM Framework Sampling is a strategy that highlights fine surface details, making L2 loss more effective than the L1 loss traditionally used in earlier studies. For pixels with available ground truth depth, it divides samples into two categories: surface and free space. Surface samples are placed densely around the ground truth depth to capture surface details within the truncation range, while free space samples are distributed evenly along the ray. In cases where ground truth depth is absent, all samples are evenly allocated along the ray. The paper uses an off-the-shelf sampling strategy based on validated techniques from [40, 58, 59] because the incorporation of depth input simplifies the process, making it ineligible as a variable for examination.
+ 
+ ## Operating characteristics
+ *   **Time Complexity:** Not given in the sources [S2].
+ *   **Memory Complexity:** Not given in the sources [S2].
+-*   **Measured Performance:** [S2] reports improved synthesis quality and allows reduction of samples per ray on the FaceScape dataset. [S3] reports skipping coarse sampling and reducing sampling in blank areas. [S4] reports concentrating points near tissue surfaces for robotic surgery scenes.
++*   **Measured Performance:** [S2] reports improved synthesis quality and allows reduction of samples per ray on the FaceScape dataset. [S3] reports skipping coarse sampling and reducing sampling in blank areas. [S4] reports concentrating points near tissue surfaces for robotic surgery scenes. [S1] reports that adaptive sampling performs best among the proposed strategies, improving fine photometric details via coarse-to-fine variation of $\varsigma(r)$ and accounting for depth uncertainty increasing with distance.
+ *   **Scaling:** Scales linearly with the number of input views and candidate points.
+ 
+ ## Background
+-Depth-Guided Sampling was introduced in the DINER paper (2023) [S2] as part of a depth-aware image-based neural radiance field framework. It builds on pixelNeRF and uses TransMVSNet for depth estimation [S2]. The method was developed to address the inefficiency of uniform sampling in NeRF by focusing computation on relevant surface regions [S2]. Variants like NeRF-SDP [S3] and Stereo Depth-Cueing [S4] have adapted the core idea for generalizable NeRFs and stereo surgical reconstruction, respectively.
++Depth-Guided Sampling was introduced in the DINER paper (2023) [S2] as part of a depth-aware image-based neural radiance field framework. It builds on pixelNeRF and uses TransMVSNet for depth estimation [S2]. The method was developed to address the inefficiency of uniform sampling in NeRF by focusing computation on relevant surface regions [S2]. Variants like NeRF-SDP [S3] and Stereo Depth-Cueing [S4] have adapted the core idea for generalizable NeRFs and stereo surgical reconstruction, respectively. Mip-NeRF RGB-D [S1] later formalized stratified, Gaussian, and adaptive depth-guided strategies for fast neural radiance fields.
+ 
+ ## Sources

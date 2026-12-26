@@ -1,0 +1,133 @@
+# Local Ambient Occlusion Adaptive Sampling
+
+Also called: Scale-based step adjustment
+
+## Overview
+Local Ambient Occlusion Adaptive Sampling is a technique to improve Local Ambient Occlusion (LAO) performance and reduce artifacts by adjusting sampling density along rays based on the resolution level (scale) of the volume block currently being sampled [S1, unofficial]. It ensures features are not missed in low-resolution blocks while avoiding oversampling in high-resolution blocks [S1, unofficial]. It sets itself apart from standard LAO by dynamically scaling the step length relative to the block's scale factor, rather than using a fixed step size [S1, unofficial].
+
+## How it works
+**Inputs and Outputs:**
+*   **Input:** Ray parameters (origin, direction), volume data with multi-resolution blocks (scales $\kappa$), base sampling density $\Delta_B$, LAO sphere radius $R_\Omega$, initial offset $a$, and appearance parameter $\gamma$ [S1, unofficial].
+*   **Output:** Corrected opacity $\alpha'$, corrected emissive color $c'_E(s)$, and light contribution $l_i$ for each sample point $i$ along the LAO ray [S1, unofficial].
+
+**Data Structures:**
+*   Standard ray-marching state tracking current position, distance along ray, previous step length, and accumulation buffers [G].
+
+**Numbered Steps:**
+1.  **Initialize:** Set the distance along the ray $d$ to $0$ [G]. Initialize the previous step length $\Delta_{prev}$ to $0$ [G]. Initialize accumulated light $L = 0$ and accumulated color $C = [0, 0, 0]$ [G]. Initialize a history buffer for step lengths [G]. Set sample index $i = 1$ [G].
+2.  **Determine Block Scale:** Query the scale $\kappa$ of the volume block containing the current sample position [S1, unofficial]. Let $\kappa_{max}$ be the maximum resolution scale in the volume [S1, unofficial].
+3.  **Compute Step Length:** Calculate the adaptive step length $\Delta_{curr}$ for the current block using the base sampling density and block scale: $\Delta_{curr} = \frac{\Delta_B \cdot \kappa_{max}}{\kappa}$ [S1, unofficial].
+4.  **Handle Block Boundary Crossing:** If the ray crosses into a new block, snap the distance $d$ to the first discrete location according to the base sampling density that falls inside the next block [S1, unofficial]. This prevents undersampling or oversampling artifacts at boundaries [S1, unofficial].
+5.  **Compute Sample Extent $\Delta s_i$:** Calculate the effective extent of the current sample based on the current step $\Delta_{curr}$ and the previous step $\Delta_{prev}$:
+    $$ \Delta s_i = \begin{cases} \frac{\Delta_1}{2}, & \text{if } i = 1 \\ \frac{\Delta_{i-1} + \Delta_i}{2}, & \text{if } 1 < i < m \end{cases} $$
+    where $m$ is the total number of samples along the ray [S1, unofficial].
+6.  **Compute Light Contribution $l_i$:** Calculate the light contribution for the current sample to maintain unit contribution for the continuous volumetric light: $l_i = \frac{\Delta s_i}{R_\Omega - a}$ [S1, unofficial].
+7.  **Sample Volume:** Retrieve the original opacity $\alpha$ and emissive color $c_E(s)$ from the volume at the current sample position [G].
+8.  **Correct Opacity:** Adjust the opacity to account for the adaptive sampling density: $\alpha' = 1.0 - (1.0 - \alpha)^{\gamma \frac{\Delta s_i}{\Delta_B}}$ [S1, unofficial].
+9.  **Correct Emissive Color:** Adjust the emissive color contribution: $c'_E(s) = \frac{\Delta s_i}{\Delta_B} c_E(s)$ [S1, unofficial].
+10. **Accumulate:** Add $l_i$ to the total light contribution $L$ and add $c'_E(s)$ to the accumulated color $C$ [G]. Update $\Delta_{prev} = \Delta_{curr}$ and append $\Delta_{curr}$ to the history buffer [G].
+11. **Advance Ray:** Move the current position forward by $\Delta_{curr}$ along the ray direction [G].
+12. **Terminate:** Repeat steps 2-11 until the ray exits the volume [G].
+
+**Formulas:**
+*   **Step Length:** $\Delta_{curr} = \frac{\Delta_B \cdot \kappa_{max}}{\kappa}$ [S1, unofficial]
+*   **Sample Extent:** $\Delta s_i$ as defined in Step 5 [S1, unofficial]
+*   **Light Contribution:** $l_i = \frac{\Delta s_i}{R_\Omega - a}$ [S1, unofficial]
+*   **Opacity Correction:** $\alpha' = 1.0 - (1.0 - \alpha)^{\gamma \frac{\Delta s_i}{\Delta_B}}$ [S1, unofficial]
+*   **Emissive Correction:** $c'_E(s) = \frac{\Delta s_i}{\Delta_B} c_E(s)$ [S1, unofficial]
+
+**Parameters:**
+*   $\Delta_B$: Base sampling density. Not given in the sources.
+*   $\kappa_{max}$: Maximum resolution scale in the volume. Not given in the sources.
+*   $R_\Omega$: Radius of the LAO sphere. Typical value: 16 voxels [S1, unofficial].
+*   $a$: Initial offset to avoid self-occlusion. Not given in the sources.
+*   $\gamma$: Parameter controlling LAO appearance. Not given in the sources.
+
+**Edge Cases and Pitfalls:**
+*   **Block Boundary Crossing:** When entering a new block, the scheme must ensure density is properly adjusted [S1, unofficial]. The next position is set to the first discrete location, according to the base sampling density, which falls inside the next block [S1, unofficial]. Failure to do so can lead to undersampling or oversampling artifacts [S1, unofficial].
+*   **Interblock Interpolation:** Interblock interpolation is not considered in the LAO computations to avoid excessive texture lookups [S1, unofficial]. Minor artifacts may be observed due to this limitation [S1, unofficial].
+
+**Pseudocode:**
+> **Unverified code.** The code below did not pass a test run against a reference implementation, or no test fits it, so it may contain errors.
+
+```python
+import math
+
+def compute_lao_adaptive_sampling(ray_origin, ray_direction, volume_sample, block_get_scale, 
+                                  delta_B, kappa_max, R_Omega, a, gamma):
+    # Normalize direction for distance tracking
+    dir_len = math.sqrt(sum(d*d for d in ray_direction))
+    dir_norm = [d / dir_len for d in ray_direction]
+    
+    current_pos = list(ray_origin)
+    dist = 0.0
+    prev_delta = 0.0
+    deltas_history = []
+    accumulated_light = 0.0
+    accumulated_color = [0.0, 0.0, 0.0]
+    sample_index = 1
+    prev_block_scale = None
+
+    while volume_sample.is_inside(current_pos):
+        kappa = block_get_scale(current_pos)
+        
+        # Handle block boundary crossing
+        if prev_block_scale is not None and kappa != prev_block_scale:
+            dist = math.ceil(dist / delta_B) * delta_B
+            current_pos = [ray_origin[i] + dir_norm[i] * dist for i in range(3)]
+            
+        prev_block_scale = kappa
+        delta_curr = (delta_B * kappa_max) / kappa
+
+        # Compute sample extent
+        if sample_index == 1:
+            delta_s = delta_curr / 2.0
+        else:
+            delta_s = (prev_delta + delta_curr) / 2.0
+
+        # Sample volume
+        alpha, raw_emissive = volume_sample(current_pos)
+
+        # Compute light contribution
+        light_contribution = delta_s / (R_Omega - a)
+
+        # Correct opacity
+        alpha_prime = 1.0 - (1.0 - alpha) ** (gamma * (delta_s / delta_B))
+
+        # Correct emissive color
+        corrected_emissive = [(delta_s / delta_B) * c for c in raw_emissive]
+
+        # Accumulate
+        accumulated_light += light_contribution
+        accumulated_color = [accumulated_color[i] + corrected_emissive[i] for i in range(3)]
+
+        # Update state
+        deltas_history.append(delta_curr)
+        prev_delta = delta_curr
+        dist += delta_curr
+        current_pos = [ray_origin[i] + dir_norm[i] * dist for i in range(3)]
+        sample_index += 1
+
+    return accumulated_light, accumulated_color
+```
+
+## Subtopics
+
+### Local Ambient Occlusion (LAO)
+A shading technique that approximates ambient occlusion by sampling rays in a sphere around each point [S1, unofficial]. It differs from global illumination methods by using a fixed local sphere radius, making it faster but less physically accurate for large-scale shadows. Choose it when real-time performance is required for local shadowing effects in volume rendering. [Local Ambient Occlusion](803-gl-nerf.md)
+
+## Operating characteristics
+*   **Time Complexity:** The complexity is proportional to the number of samples along the LAO ray [S1, unofficial].
+*   **Memory Complexity:** Not given in the sources.
+*   **Measured Performance:** Not given in the sources.
+*   **Scaling:** Performance improves by reducing samples in low-resolution blocks and increasing them in high-resolution blocks [S1, unofficial].
+*   **Strengths:** Reduces artifacts caused by undersampling in low-resolution blocks and avoids oversampling in high-resolution blocks [S1, unofficial]. Improves LAO performance [S1, unofficial].
+*   **Limitations:** Interblock interpolation is not considered, which may lead to minor artifacts [S1, unofficial]. Requires careful handling of block boundaries [S1, unofficial].
+*   **When to use:** When rendering multi-resolution volumes with LAO shading and performance is a concern [S1, unofficial].
+*   **When not to use:** Not given in the sources.
+
+## Background
+Local Ambient Occlusion Adaptive Sampling was introduced in the context of direct volume rendering to improve the performance and visual quality of Local Ambient Occlusion (LAO) shading [S1, unofficial]. The technique addresses the issue of fixed sampling rates in multi-resolution volumes, which can lead to artifacts [S1, unofficial]. The method is described in [S1, unofficial].
+
+## Sources
+[S1] PDF Local Ambient Occlusion in Direct Volume Rendering - DiVA, https://www.diva-portal.org/smash/get/diva2:321233/FULLTEXT01.pdf, fetched 2026-10-27 (unofficial)

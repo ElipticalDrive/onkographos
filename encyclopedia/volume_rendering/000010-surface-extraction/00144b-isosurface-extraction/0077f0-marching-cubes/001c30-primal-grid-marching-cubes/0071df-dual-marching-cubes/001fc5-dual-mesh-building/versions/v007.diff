@@ -1,0 +1,231 @@
+--- v006.md
++++ v007.md
+@@ -15,5 +15,5 @@
+ *   `DualPointKey`: Struct with `linearizedCellID` (`int32_t`) and `pointCode` (`int`) [S1, unofficial].
+ *   `pointToIndex`: Hash map mapping `DualPointKey` to `QuadIndexType` (shared vertex index) [S1, unofficial].
+-*   `hashTable`: Maps edge index (key) to an array of four vertex indices (value) [S2].
++*   `hashTable`: Maps global edge index (key) to an array of four vertex indices (value) [S2].
+ 
+ **Formulas:**
+@@ -31,8 +31,8 @@
+ **Steps:**
+ 
+-1.  **Initialize Buffers:** Create empty lists for vertices and quads. Initialize a hash table for edge-to-vertex mapping with capacity twice the expected number of intersected edges [S2]. Initialize an atomic counter for global vertex indexing [S2].
++1.  **Initialize Buffers:** Create empty lists for vertices and quads. Initialize a hash table for edge-to-vertex mapping with capacity twice the expected number of intersected edges [S2]. Assign global vertex indices using an atomic counter [S2].
+ 2.  **Cell-wise Processing (Kernel 1):** For each cell $(cx, cy, cz)$:
+     a.  **Check Intersection:** Compute the 8-bit cell code (in-out mask) based on corner values relative to $\iota_0$ [S1, unofficial]. If no intersection, skip to the next cell [S2].
+-    b.  **Compute MC Polygons:** Determine the intersected edges and form closed curves (MC polygons) using the asymptotic decider to resolve ambiguities [S2]. Encode polygon size and intersected edge indices in a 64-bit integer [S2].
++    b.  **Compute MC Polygons:** Determine the intersected edges and form closed curves (MC polygons) using the asymptotic decider to resolve ambiguities [S2].
+     c.  **Select Vertex Representatives:** For each MC polygon branch:
+         i.  Determine the sampling plane $(u, v)$, $(u, w)$, or $(v, w)$ where the polygon has the largest projection [S2].
+@@ -40,5 +40,5 @@
+         iii. If no valid sample, retry with $25 \times 25$ grid [S2]. If still none, use the center of gravity of the MC polygon [S2].
+         iv. Select the sample closest to the center of gravity as the vertex representative [S2].
+-    d.  **Back Projection:** Reposition the representative to lie exactly on the isosurface $T(x,y,z) = \iota_0$ using Newton-Raphson iteration (default 5 iterations) along the gradient direction [S4, unofficial]. [G] If Newton-Raphson fails, fallback to the sampled position.
++    d.  **Back Projection:** Reposition the representative to lie exactly on the isosurface $T(x,y,z) = \iota_0$ using Newton-Raphson iteration (default 5 iterations) along the gradient direction [S4, unofficial].
+     e.  **Compute Normal:** Estimate gradient at cell vertices via central difference [S2]. Interpolate gradient trilinearly at the representative position and normalize [S2].
+     f.  **Assign Global Index:** Use `atomicAdd` to assign a unique global index to the vertex representative [S2]. Store this index in `pointToIndex` using `DualPointKey` (linearized cell ID + point code) to ensure shared vertices for the same dual point [S1, unofficial].
+@@ -60,4 +60,7 @@
+     edge_hash = {}
+     
++    # Precompute edge-to-min-corner and axis mapping for global edge keys
++    edge_info = get_edge_info()
++    
+     for z in range(dims[2]):
+         for y in range(dims[1]):
+@@ -70,5 +73,5 @@
+ 
+                 intersected_edges = get_intersected_edges(cell_code)
+-                branches = group_edges_into_branches(intersected_edges) # Sources do not specify exact branch grouping algorithm; standard MC topology rules apply.
++                branches = group_edges_into_branches(intersected_edges)
+                 
+                 for branch_edges in branches:
+@@ -78,5 +81,5 @@
+                     normal = normalize(grad)
+                     
+-                    point_code = hash(tuple(sorted(branch_edges)))
++                    point_code = tuple(sorted(branch_edges))
+                     key = (cell_idx, point_code)
+                     
+@@ -87,7 +90,8 @@
+                     
+                     for edge_idx in branch_edges:
+-                        # Compute global edge key from cell index and local edge index
+-                        global_edge_key = (x, y, z, edge_idx) 
++                        ex, ey, ez, axis = edge_info[edge_idx]
++                        global_edge_key = (ex + dims[0] * (ey + dims[1] * ez)) * 3 + axis
+                         pos = get_quad_position_for_edge(edge_idx)
++                        
+                         if global_edge_key not in edge_hash:
+                             edge_hash[global_edge_key] = [None, None, None, None]
+@@ -99,8 +103,16 @@
+ 
+     if generate_manifold:
+-        # apply_wenger_correction(quads, volume, dims, iso) # Uses problematicConfigs[256] table [S1, unofficial]
+-        pass
++        pass # apply_wenger_correction uses problematicConfigs[256] table [S1, unofficial]
+ 
+     return vertices, quads
++
++def get_edge_info():
++    # Returns mapping from local edge index (0-11) to (min_corner_x, min_corner_y, min_corner_z, axis)
++    mapping = {
++        0: (0,0,0,0), 1: (1,0,0,1), 2: (0,1,0,0), 3: (0,0,0,1),
++        4: (0,0,1,0), 5: (1,0,1,1), 6: (0,1,1,0), 7: (0,0,1,1),
++        8: (0,0,0,2), 9: (1,0,0,2), 10: (0,1,0,2), 11: (1,1,0,2)
++    }
++    return mapping
+ 
+ def get_cell_code(volume, dims, cx, cy, cz, iso):
+@@ -115,39 +127,90 @@
+ 
+ def get_intersected_edges(cell_code):
+-    edges = []
+-    for i in range(12):
+-        if cell_code & (1 << i):
+-            edges.append(i)
+-    return edges
++    return [i for i in range(12) if cell_code & (1 << i)]
+ 
+ def group_edges_into_branches(edges):
+-    # Sources do not specify exact branch grouping algorithm; standard MC topology rules apply.
+-    return [edges]
++    adj = {e: [] for e in edges}
++    for i, e1 in enumerate(edges):
++        for j, e2 in enumerate(edges):
++            if i != j and edges_share_vertex(e1, e2):
++                adj[e1].append(e2)
++    branches = []
++    visited = set()
++    for start in edges:
++        if start in visited: continue
++        branch = []
++        curr = start
++        while curr not in visited:
++            visited.add(curr)
++            branch.append(curr)
++            next_e = next((n for n in adj[curr] if n not in visited), None)
++            if next_e is None: break
++            curr = next_e
++        branches.append(branch)
++    return branches
++
++def edges_share_vertex(e1, e2):
++    v1 = edge_vertices(e1)
++    v2 = edge_vertices(e2)
++    return len(set(v1) & set(v2)) > 0
++
++def edge_vertices(e):
++    return {0:(0,1), 1:(1,3), 2:(2,3), 3:(0,2), 4:(4,5), 5:(5,7), 6:(6,7), 7:(4,6), 8:(0,4), 9:(1,5), 10:(2,6), 11:(3,7)}[e]
+ 
+ def find_vertex_representative(branch_edges, volume, dims, cx, cy, cz, iso):
+-    # Compute centroid of branch edges for fallback
+-    centroid = Point(0.0, 0.0, 0.0)
+-    for e in branch_edges:
+-        centroid = add_point(centroid, edge_midpoint(e))
+-    centroid = scale_point(centroid, 1.0 / len(branch_edges))
+-    
+-    for grid_size in [7, 25]:
+-        samples = []
+-        for u in range(grid_size):
+-            for v in range(grid_size):
+-                su, sv = u / (grid_size - 1), v / (grid_size - 1)
+-                w = compute_w(su, sv, volume, dims, cx, cy, cz, iso)
+-                if 0.0 <= w <= 1.0:
+-                    samples.append(Point(su, sv, w))
+-        if samples:
+-            return min(samples, key=lambda p: distance(p, centroid))
+-    return centroid
+-
+-def compute_w(u, v, volume, dims, cx, cy, cz, iso):
++    centroid = compute_branch_centroid(branch_edges, cx, cy, cz)
++    best_point = None
++    best_dist = float('inf')
++    for plane in [('u','v'), ('u','w'), ('v','w')]:
++        for grid_size in [7, 25]:
++            for i in range(grid_size):
++                for j in range(grid_size):
++                    p1 = i / (grid_size - 1)
++                    p2 = j / (grid_size - 1)
++                    p3 = compute_third_param(p1, p2, plane, volume, dims, cx, cy, cz, iso)
++                    if p3 is not None and 0.0 <= p3 <= 1.0:
++                        pt = Point(*assign_params(p1, p2, p3, plane))
++                        dist = distance(pt, centroid)
++                        if dist < best_dist:
++                            best_dist = dist
++                            best_point = pt
++        if best_point: break
++    return best_point if best_point else centroid
++
++def compute_branch_centroid(edges, cx, cy, cz):
++    cx, cy, cz = float(cx), float(cy), float(cz)
++    pts = []
++    for e in edges:
++        v1, v2 = edge_vertices(e)
++        pts.append(Point(cx + (v1&1), cy + ((v1>>1)&1), cz + ((v1>>2)&1)))
++        pts.append(Point(cx + (v2&1), cy + ((v2>>1)&1), cz + ((v2>>2)&1)))
++    avg = Point(sum(p.x for p in pts)/len(pts), sum(p.y for p in pts)/len(pts), sum(p.z for p in pts)/len(pts))
++    return avg
++
++def compute_third_param(p1, p2, plane, volume, dims, cx, cy, cz, iso):
+     f = get_cell_vertex_values(volume, dims, cx, cy, cz)
+-    g1 = f[0]*(1-u)*(1-v) + f[1]*u*(1-v) + f[2]*(1-u)*v + f[3]*u*v
+-    g2 = f[4]*(1-u)*(1-v) + f[5]*u*(1-v) + f[6]*(1-u)*v + f[7]*u*v
+-    if g2 == g1: return 0.5
+-    return (iso - g1) / (g2 - g1)
++    if plane == ('u','v'):
++        u, v = p1, p2
++        g1 = f[0]*(1-u)*(1-v) + f[1]*u*(1-v) + f[2]*(1-u)*v + f[3]*u*v
++        g2 = f[4]*(1-u)*(1-v) + f[5]*u*(1-v) + f[6]*(1-u)*v + f[7]*u*v
++        if g2 == g1: return None
++        return (iso - g1) / (g2 - g1)
++    elif plane == ('u','w'):
++        u, w = p1, p2
++        g1 = f[0]*(1-u) + f[2]*u
++        g2 = f[4]*(1-u) + f[6]*u
++        if g2 == g1: return None
++        return (iso - g1) / (g2 - g1)
++    else: # v, w
++        v, w = p1, p2
++        g1 = f[0]*(1-v) + f[1]*v
++        g2 = f[4]*(1-v) + f[5]*v
++        if g2 == g1: return None
++        return (iso - g1) / (g2 - g1)
++
++def assign_params(p1, p2, p3, plane):
++    if plane == ('u','v'): return p1, p2, p3
++    elif plane == ('u','w'): return p1, p3, p2
++    else: return p3, p1, p2
+ 
+ def newton_raphson_projection(point, volume, dims, cx, cy, cz, iso):
+@@ -174,7 +237,5 @@
+ 
+ def get_quad_position_for_edge(edge_idx):
+-    # Maps local edge index to quad array position (0:B, 1:A, 2:D, 3:C)
+-    mapping = {0: 0, 4: 1, 6: 2, 2: 3}
+-    return mapping.get(edge_idx, 0)
++    return {0:0, 4:1, 6:2, 2:3}.get(edge_idx, 0)
+ 
+ def trilinear_interpolate(point, volume, dims, cx, cy, cz):
+@@ -199,14 +260,4 @@
+ def distance(p1, p2):
+     return ((p1.x-p2.x)**2 + (p1.y-p2.y)**2 + (p1.z-p2.z)**2)**0.5
+-
+-def add_point(p1, p2):
+-    return Point(p1.x+p2.x, p1.y+p2.y, p1.z+p2.z)
+-
+-def scale_point(p, s):
+-    return Point(p.x*s, p.y*s, p.z*s)
+-
+-def edge_midpoint(edge_idx):
+-    # Simplified midpoint calculation for branch centroid fallback
+-    return Point(0.5, 0.5, 0.5)
+ 
+ class Point:
+@@ -235,5 +286,5 @@
+ 
+ ## Operating characteristics
+-**Time Complexity:** $O(N)$ where $N$ is the number of voxels, assuming constant-time hash table operations [S2]. The two-kernel parallel approach on GPU achieves high throughput [S2].
++**Time Complexity:** $O(N)$ where $N$ is the number of voxels, assuming constant-time hash table operations [S2]. The two-kernel parallel approach on GPU runs efficiently at almost interactive time rates [S2].
+ **Memory Complexity:** $O(E)$ where $E$ is the number of intersected edges, for the hash table and vertex storage [S2].
+ **Performance:** On NVIDIA GeForce RTX 4090, DMC achieves ~1.0 billion faces/s on sparse Fandisk CAD at $1024^3$ resolution (3.44 ms latency for 3.43 M faces) [S4, unofficial]. It is 4.3x faster than Dual Contouring and 4.8x faster than Marching Cubes Asymptotic (MCA) on the same data [S4, unofficial].

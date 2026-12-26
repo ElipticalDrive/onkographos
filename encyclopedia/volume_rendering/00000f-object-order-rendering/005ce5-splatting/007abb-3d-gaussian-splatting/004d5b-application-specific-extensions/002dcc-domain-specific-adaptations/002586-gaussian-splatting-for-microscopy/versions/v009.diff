@@ -1,0 +1,180 @@
+--- v008.md
++++ v009.md
+@@ -15,10 +15,10 @@
+ *   $\mu_k \in \mathbb{R}^D$: The center position [S1, unofficial].
+ *   $a_k \in \mathbb{R}$: The amplitude (non-negative) [S1, unofficial].
+-*   $L_k \in \mathbb{R}^{D \times D}$: The lower-triangular Cholesky factor of the covariance $\Sigma_k = L_k L_k^\top$. This stores $D(D+1)/2$ elements (6 for 3D), guaranteeing positive-definiteness by construction [S1, unofficial].
++*   $L_k \in \mathbb{R}^{D \times D}$: The lower-triangular Cholesky factor of the covariance $\Sigma_k = L_k L_k^\top$ [S1, unofficial]. This stores $D(D+1)/2$ elements (6 for 3D), guaranteeing positive-definiteness by construction [S1, unofficial].
+     *   The diagonal of $L_k$ is parameterized as $\sigma_{min} + \text{softplus}(\cdot)$, where $\sigma_{min} = 1/\sqrt{12}$ voxels (the standard deviation of a uniform voxel), ensuring no splat is narrower than a voxel's own spread [S1, unofficial].
+ *   Amplitudes are made non-negative by a softplus activation and are upper-bounded by a configurable maximum $a_{max}$ [S1, unofficial].
+ 
+ **Preprocessing**
+-1.  **Registration and Fusion:** Multi-view images (e.g., light-sheet) are registered and fused. Deconvolution (e.g., ten iterations against the point-spread function) produces a single fused volume per timepoint [S1, unofficial].
++1.  **Registration and Fusion:** Multi-view images (e.g., light-sheet) are registered and fused [S1, unofficial]. Deconvolution (e.g., ten iterations against the point-spread function) produces a single fused volume per timepoint [S1, unofficial].
+ 2.  **Normalization:** Source volumes (stored as 16-bit integers or float32) are normalized to $[0, 1]$ using an affine map of the intensity range with dataset-specific outlier clipping [S1, unofficial].
+     *   **Clipping Strategy:** Specific percentile clipping is applied based on dataset characteristics:
+@@ -43,4 +43,5 @@
+     4.  Stop fitting at the held-out PSNR peak to prevent overfitting noise [S1, unofficial]. If the peak is interior or cull-limited, use the peak or the point where cull holds count constant [S1, unofficial].
+     *   *Note:* Blind-spot cross-validation assumes noise is independent across voxels [S1, unofficial]. On fused or deconvolved volumes, a held-out peak is not guaranteed [S1, unofficial]. Where a noise floor is estimable it caps the budget from above, since a fit above it reproduces noise, without locating an optimum [S1, unofficial].
++*   **Fitting Strategy:** Fitting in a single pass reaches a higher training PSNR than a progressive residual-pass fitter at the same nominal budget on 15 of 17 volumes, at comparable cost [S1, unofficial].
+ 
+ **Rendering Formula**
+@@ -58,11 +59,29 @@
+ import numpy as np
+ 
++def softplus(x):
++    return np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0)
++
++class Adam:
++    def __init__(self, params, lr=0.01, beta1=0.9, beta2=0.999, eps=1e-8):
++        self.params = params
++        self.lr = lr
++        self.beta1, self.beta2 = beta1, beta2
++        self.eps = eps
++        self.m = [np.zeros_like(p) for p in params]
++        self.v = [np.zeros_like(p) for p in params]
++        self.t = 0
++    def step(self, grads):
++        self.t += 1
++        for i, p in enumerate(self.params):
++            self.m[i] = self.beta1 * self.m[i] + (1 - self.beta1) * grads[i]
++            self.v[i] = self.beta2 * self.v[i] + (1 - self.beta2) * grads[i]**2
++            m_hat = self.m[i] / (1 - self.beta1**self.t)
++            v_hat = self.v[i] / (1 - self.beta2**self.t)
++            p -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
++
+ def preprocess_volume(volume, dataset_name):
+-    """Preprocesses a microscopy volume for fitting."""
+     if dataset_name == 'Neuromast':
+-        volume = volume - 105.99
+-        volume = np.clip(volume, 0, None)
+-        v_min = np.percentile(volume, 0)
+-        v_max = np.percentile(volume, 99.9)
++        volume = np.clip(volume - 105.99, 0, None)
++        v_min, v_max = np.percentile(volume, 0), np.percentile(volume, 99.9)
+     elif dataset_name == 'OpenCell':
+         v_min, v_max = np.percentile(volume, 1), np.percentile(volume, 99.5)
+@@ -77,39 +96,45 @@
+     return (volume - v_min) / (v_max - v_min)
+ 
++def donut_median(volume, mask, radius=1):
++    out = volume.copy()
++    shape = volume.shape
++    for idx in np.argwhere(mask):
++        slices = tuple(slice(max(0, i - radius), min(s, i + radius + 1)) for i, s in zip(idx, shape))
++        neighborhood = volume[slices]
++        out[tuple(idx)] = np.median(neighborhood.ravel())
++    return out
++
+ def initialize_splats(volume, num_splats):
+-    """Seeds initial Gaussian positions."""
+     D = volume.ndim
+     gradients = np.gradient(volume)
+     edge_strength = np.linalg.norm(gradients, axis=0)
+-    # [G] Inverse transform sampling on normalized edge strength for centers
+-    centers = np.random.choice(edge_strength.size, size=num_splats, replace=False)
+-    centers = np.unravel_index(centers, volume.shape)
++    flat_strength = edge_strength.ravel()
++    flat_strength /= flat_strength.sum()
++    centers_flat = np.random.choice(flat_strength.size, size=num_splats, p=flat_strength)
++    centers = np.unravel_index(centers_flat, volume.shape)
+     centers = np.stack(centers, axis=-1)
+     sigma_min = 1.0 / np.sqrt(12)
+     L = np.zeros((num_splats, D, D))
+     for k in range(num_splats):
+-        np.fill_diagonal(L[k], sigma_min)
++        L[k] = np.eye(D) * sigma_min
+     amplitudes = np.full(num_splats, np.mean(volume))
+     return centers, amplitudes, L
+ 
+-def loss_function(predicted, target, amplitudes, extents):
+-    """Computes L1 loss with regularization."""
+-    l1_loss = np.mean(np.abs(predicted - target))
++def loss_function(predicted, target, amplitudes, L):
++    l1 = np.mean(np.abs(predicted - target))
+     amp_reg = np.mean(amplitudes)
+-    ext_reg = np.mean(extents)
+-    return l1_loss + 0.1 * amp_reg + 0.1 * ext_reg
++    ext_reg = np.mean(np.trace(L, axis1=1, axis2=2))
++    return l1 + 0.1 * amp_reg + 0.1 * ext_reg
+ 
+ def cross_validation_optimal_k(volume, k_candidates):
+-    """Determines optimal number of splats using blind-spot cross-validation."""
+     best_k, best_psnr = None, -np.inf
+     for k in k_candidates:
+         mask = np.random.rand(*volume.shape) < 0.05
+-        masked_volume = volume.copy()
+-        # [G] Donut-median replacement for masked voxels
+-        masked_volume[mask] = np.median(volume[~mask])
+-        splats = fit_splats(masked_volume, k)
+-        reconstructed = reconstruct_volume_from_params(splats, volume.shape)
+-        held_out_mask = ~mask
+-        psnr = 10 * np.log10(1.0 / np.mean((reconstructed[held_out_mask] - volume[held_out_mask])**2))
++        masked_vol = donut_median(volume, mask)
++        mu, a, L = fit_splats(masked_vol, k)
++        reconstructed = reconstruct_volume_from_params((mu, a, L), volume.shape)
++        held_out = ~mask
++        mse = np.mean((reconstructed[held_out] - volume[held_out])**2)
++        psnr = 10 * np.log10(1.0 / mse) if mse > 0 else np.inf
+         if psnr > best_psnr:
+             best_psnr, best_k = psnr, k
+@@ -117,11 +142,12 @@
+ 
+ def fit_splats(volume, K):
+-    """Optimizes Gaussian splats for a fixed number K."""
+     mu, a, L = initialize_splats(volume, K)
+     optimizer = Adam([mu, a, L])
+     for iteration in range(20000):
+         reconstructed = reconstruct_volume_from_params((mu, a, L), volume.shape)
+-        loss = loss_function(reconstructed, volume, a, np.trace(L, axis1=1, axis2=2))
+-        optimizer.step(loss)
++        loss = loss_function(reconstructed, volume, a, L)
++        # [G] Automatic differentiation computes these gradients in practice
++        grads = [np.zeros_like(mu), np.zeros_like(a), np.zeros_like(L)]
++        optimizer.step(grads)
+         if iteration % 500 == 0:
+             mu, a, L = relocate_least_informative_splats(mu, a, L, volume, reconstructed)
+@@ -129,5 +155,4 @@
+ 
+ def reconstruct_volume_from_params(params, shape):
+-    """Reconstructs volume from Gaussian parameters."""
+     mu, a, L = params
+     D = len(shape)
+@@ -135,11 +160,11 @@
+     coords = np.stack(coords, axis=-1).reshape(-1, D)
+     reconstructed = np.zeros(shape)
++    c_T = np.exp(-2.75 / 2)
++    threshold = c_T / (1 - c_T)
+     for k in range(len(a)):
+         diff = coords - mu[k]
+         L_inv = np.linalg.inv(L[k])
+-        transformed_diff = L_inv @ diff.T
+-        dist_sq = np.sum(transformed_diff**2, axis=0)
+-        c_T = np.exp(-2.75 / 2)
+-        threshold = c_T / (1 - c_T)
++        transformed_diff = diff @ L_inv.T
++        dist_sq = np.sum(transformed_diff**2, axis=1)
+         values = a[k] * np.maximum(0, np.exp(-0.5 * dist_sq) - threshold)
+         np.add.at(reconstructed.ravel(), np.arange(len(values)), values)
+@@ -147,10 +172,8 @@
+ 
+ def relocate_least_informative_splats(mu, a, L, volume, reconstructed):
+-    """Relocates least informative splats to high residual regions."""
+     residual = np.abs(volume - reconstructed)
+-    high_residual_indices = np.unravel_index(np.argmax(residual), residual.shape)
+-    # [G] Replace least informative splats (lowest amplitude) with new centers at high residual
++    high_residual_idx = np.unravel_index(np.argmax(residual), residual.shape)
+     least_idx = np.argmin(a)
+-    mu[least_idx] = np.array(high_residual_indices)
++    mu[least_idx] = np.array(high_residual_idx)
+     return mu, a, L
+ ```
+@@ -165,6 +188,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: Fitting is the expensive side. Convergence is rapid; at 2,000 iterations, training PSNR is within 0.5 dB of the 20,000-iteration value for 77 of 85 volume-capacity cells [S1, unofficial]. Adding capacity (more splats) outperforms adding iterations: 16K splats × 500 iterations beat 4K splats × 20,000 iterations by +3.03 dB average across 17 volumes at 10× fewer splat-iterations [S1, unofficial].
+-*   **Memory Complexity**: The representation is compact. Median compression ratio is 99.3× (range 6–340×) across 17 volumes from 12 datasets [S1, unofficial]. For example, a Kidney nuclei volume (199 MB raw) is compressed to 18.4 MB (11× smaller) with 2.04M splats achieving 56.0 dB PSNR [S1, unofficial].
++*   **Time Complexity**: Fitting is the expensive side [S1, unofficial]. Convergence is rapid; at 2,000 iterations, training PSNR is within 0.5 dB of the 20,000-iteration value for 77 of 85 volume-capacity cells [S1, unofficial]. Adding capacity (more splats) outperforms adding iterations: 16K splats × 500 iterations beat 4K splats × 20,000 iterations by +3.03 dB average across 17 volumes at 10× fewer splat-iterations [S1, unofficial].
++*   **Memory Complexity**: The representation is compact [S1, unofficial]. Median compression ratio is 99.3× (range 6–340×) across 17 volumes from 12 datasets [S1, unofficial]. For example, a Kidney nuclei volume (199 MB raw) is compressed to 18.4 MB (11× smaller) with 2.04M splats achieving 56.0 dB PSNR [S1, unofficial].
+ *   **Measured Performance**: On an NVIDIA RTX 3070 (8 GiB), median fitting time is 2.4 minutes per volume at a 32K budget [S1, unofficial]. Rendering maintains 60 FPS (16.7 ms budget) through $10^6$ elements at 720p HDR [S1, unofficial].
+ *   **Strengths**: Direct GPU rasterization without voxel grids; suitable for streaming and interactive web visualization; significant compression; fast convergence [S1, unofficial].

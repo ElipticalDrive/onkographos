@@ -1,0 +1,348 @@
+--- v013.md
++++ v014.md
+@@ -4,132 +4,283 @@
+ 
+ ## Overview
+-The Optimization and Training Loop is the iterative process that minimizes the photometric error between rendered images and ground-truth input photos by adjusting the parameters of a set of 3D Gaussians [S2][S1]. It relies on stochastic gradient descent with a fixed iteration budget and explicit densification/pruning heuristics [S2][S1].
++The optimization and training loop for 3D Gaussian Splatting (3DGS) is an iterative gradient-based procedure that minimizes the photometric difference between rendered images and ground-truth photographs by adjusting the parameters of a set of 3D Gaussians [S2]. It differs from non-differentiable methods by using gradient descent to simultaneously update millions of parameters based on the differentiable rasterizer's output, rather than relying on blind search or Monte Carlo sampling [S2]. The loop integrates density control (splitting and cloning) and pruning to adapt the primitive count to scene complexity, often augmented by resolution scheduling, loss weighting, and specialized regularization terms [S1][S3, unofficial][S4, S10].
+ 
+ ## How it works
+-Inputs: A set of 3D Gaussians $\mathcal{G} = \{g_i\}_{i=1}^N$ and a sequence of ground-truth images with camera poses.
+-Outputs: Optimized Gaussian parameters.
+-Data structures: Gaussians are stored in a flat array or list. Each Gaussian $g_i$ contains mean $\mu_i$, covariance $\Sigma_i$ (parameterized by rotation $\mathbf{q}_i$ and scale $\mathbf{s}_i$), opacity $\alpha_i$, and SH coefficients $\mathbf{c}_{i, l}$ [G].
+-Numbered steps:
+-1. Sample a random camera view from the training dataset.
+-2. Rasterize the 3D Gaussians onto the image plane to produce a rendered image $\hat{I}$.
+-3. Compute the composite loss $\mathcal{L}$ between $\hat{I}$ and the ground-truth image $I_{gt}$ [S1][S2].
+-4. Backpropagate the loss through the differentiable rasterizer to compute gradients for all Gaussian parameters [S1].
+-5. Update parameters using the Adam optimizer [S1][S2].
+-6. Periodically apply densification (splitting/cloning) and pruning heuristics based on gradient norms, opacity thresholds, and spectral entropy [S1].
+-7. Increment iteration counter and repeat until the fixed budget is reached.
+-
+-Formulas:
+-The standard photometric loss is a weighted sum of L1 loss and differentiable Structural Similarity (D-SSIM) [S1][S2]:
+-$$ \mathcal{L}_{img} = (1 - \lambda) \mathcal{L}_{L1} + \lambda \mathcal{L}_{D-SSIM} $$
+-where $\lambda \in [0, 1]$ balances the terms (typically $\lambda = 0.2$) [S1][S2].
+-For PyGS, the loss uses MSE and SSIM: $L = \lambda \cdot MSE(C, \hat{C}) + (1 - \lambda) \cdot SSIM(C, \hat{C})$ [S3, unofficial].
+-For C LUNO GS, the rendering loss is $L_{RGB} = (1 - \lambda)L_1 + \lambda L_{D-SSIM}$ [S8, unofficial].
+-Opacity sparsity loss adds an L1 term on opacity: $\mathcal{L}_{opacity} = \mathcal{L}_{img} + \lambda_{op} \sum \alpha_i$ [S10].
+-
+-Parameters:
+-- Adam optimizer: $\beta_1 = 0.9, \beta_2 = 0.99$ [S1][S2].
+-- Opacity threshold for pruning: $\epsilon_o$ [S1].
+-- Gradient norm threshold for densification: $\tau_{loss}$ [S1].
+-- Radius threshold for splitting: $\tau_{radius}$ [S1].
+-- Spectral entropy threshold: $\tau_{spectral}$ [S1].
+-- Training iterations: Fixed budget (e.g., 30,000 for standard 3DGS, ~6,000 for [Gaussian Primitive Training Schedule](18977-gaussian-primitive-training-schedule.md)) [G].
+-
+-Edge cases and pitfalls:
+-- Vanishing gradients for distant or "dead" primitives require gradient modification techniques [G].
+-- Standard densification/pruning is not employed when initializing from CAD meshes to maintain strict adherence to surface geometry [S7, unofficial].
+-- Progressive resolution scheduling avoids slow convergence at full resolution by starting at low resolution (e.g., 540x960) and increasing to target (1080x1920) using $R_t = R_{max} \cdot (t/T)^\gamma$ [S4].
++
++### Inputs and Outputs
++**Inputs:**
++- A set of $N$ 3D Gaussians, each defined by mean $\mu \in \mathbb{R}^3$, covariance $\Sigma \in \mathbb{R}^{3 \times 3}$ (or rotation $R$ and scale $S$), opacity $o \in [0, 1]$, and spherical harmonic (SH) coefficients $c$.
++- A set of training views with known camera poses and ground-truth RGB images $I_{gt}$.
++- Hyperparameters: learning rate, loss weights, thresholds for pruning/densification ($\epsilon_o, \tau_{loss}, \tau_{radius}, \tau_{spectral}$), and resolution schedule parameters [S1][S3, unofficial][S4, S10].
++
++**Outputs:**
++- Optimized Gaussian parameters ($\mu, \Sigma, o, c$) that minimize the rendering loss.
++
++### Data Structures
++The primary data structure is a list or array of Gaussian primitives. Each primitive stores:
++- `mean`: 3D position vector.
++- `covariance` or `rotation` (quaternion) and `scale` (3D vector).
++- `opacity`: scalar.
++- `sh_coeffs`: array of coefficients for view-dependent color.
++- `spectrum`: spectral representation (in Spectral-GS) [S1].
++
++### Numbered Steps
++The standard training loop proceeds as follows [S1][S3, unofficial][S4]:
++
++1. **Initialization**: Initialize Gaussians from SfM points or other sources. Set initial SH order (often 0 or 3) and resolution [S1][S3, unofficial][S4].
++2. **Camera Sampling**: Select a random training view for the current iteration [S1].
++3. **Resolution Scheduling**: Determine the current rendering resolution $R_t$ based on the iteration count $t$ [S4].
++   $$ R_t = R_{max} \cdot \left(\frac{t}{T}\right)^\gamma $$
++   where $R_{max}$ is the final resolution, $T$ is total steps, and $\gamma$ controls growth [S4].
++4. **Rendering**: Rasterize the Gaussians for the selected view to produce the rendered image $\hat{I}$ [S1].
++5. **Loss Computation**: Compute the loss $L$ between $\hat{I}$ and ground truth $I_{gt}$ [S1][S3, S8, unofficial][S10].
++6. **Backpropagation**: Compute gradients $\nabla L$ with respect to Gaussian parameters [S1].
++7. **Parameter Update**: Update parameters using an optimizer (e.g., Adam) [S1].
++8. **Density Control (Densification)**: If the iteration is a densification step, evaluate each Gaussian for splitting or cloning based on gradient magnitude and spectral properties [S1].
++9. **Pruning**: Remove Gaussians with low opacity or invalid spectra [S1, S10].
++10. **Iteration**: Increment counter and repeat until convergence [S1].
++
++### Formulas
++
++**Loss Function:**
++The base loss is a weighted combination of L1 loss and D-SSIM [S1][S8, unofficial]:
++$$ L_{RGB} = (1 - \lambda)L_1 + \lambda L_{D-SSIM} $$
++where $\lambda \in [0, 1]$ balances the terms [S8, unofficial].
++
++For PyGS, a combined MSE and SSIM loss is used [S3, unofficial]:
++$$ L = \lambda \cdot MSE(C, \hat{C}) + (1 - \lambda) \cdot SSIM(C, \hat{C}) $$
++where $C$ is ground-truth color and $\hat{C}$ is rendered color [S3, unofficial].
++
++**Opacity Sparsity Loss:**
++An L1 sparsity term on opacity is added to encourage lower opacity values, facilitating culling [S10]:
++$$ L_{total} = L_{RGB} + \alpha \sum_{i} o_i $$
++where $\alpha$ is a weight for the sparsity term [S10].
++
++**Resolution Schedule:**
++$$ R_t = R_{max} \cdot \left(\frac{t}{T}\right)^\gamma $$
++Typical values: Initial resolution 540x960, Final resolution 1080x1920 [S4].
++
++### Pseudocode
++
++```python
++def train_3dgs(gaussians, training_views, total_iterations, config):
++    """
++    Main training loop for 3D Gaussian Splatting.
++    """
++    # Initialize optimizer
++    optimizer = Adam(gaussians.parameters(), lr=config.initial_lr)
++    
++    for i in range(total_iterations):
++        # 1. Camera Sampling
++        view = random.choice(training_views)
++        
++        # 2. Resolution Scheduling
++        # Calculate current resolution based on iteration t
++        if config.use_progressive_resolution:
++            current_res = calculate_resolution(i, config.total_iterations, 
++                                               config.max_resolution, config.gamma)
++        else:
++            current_res = config.max_resolution
++            
++        # 3. Rendering
++        # Rasterize Gaussians for the selected view at current_res
++        rendered_image = rasterize(gaussians, view, resolution=current_res)
++        
++        # 4. Loss Computation
++        # Compute photometric loss
++        loss = compute_loss(rendered_image, view.gt_image, config.lambda_ssim)
++        
++        # Add opacity sparsity if enabled
++        if config.use_opacity_sparsity:
++            opacity_sparsity = sum(g.opacity for g in gaussians)
++            loss += config.opacity_sparsity_weight * opacity_sparsity
++            
++        # 5. Backpropagation
++        optimizer.zero_grad()
++        loss.backward()
++        
++        # 6. Parameter Update
++        optimizer.step()
++        
++        # 7. Density Control and Pruning (every N iterations)
++        if i % config.densification_interval == 0:
++            densify_and_prune(gaussians, config)
++            
++        # 8. SH Order Increment (optional, based on schedule)
++        if i in config.sh_increment_schedule:
++            increment_sh_order(gaussians)
++
++def densify_and_prune(gaussians, config):
++    """
++    Handles splitting, cloning, and pruning of Gaussians.
++    """
++    for gaussian in gaussians:
++        # Pruning: Check opacity and spectral validity
++        if gaussian.opacity < config.epsilon_opacity or is_invalid_spectrum(gaussian):
++            gaussian.mark_for_deletion()
++            continue
++            
++        # Densification: Check gradient magnitude
++        grad_norm = frobenius_norm(gaussian.gradient_of_mean)
++        if grad_norm > config.threshold_loss:
++            # Check radius for splitting vs cloning
++            radius = gaussian.radius(gaussian.covariance)
++            if radius > config.threshold_radius:
++                split_gaussian(gaussian)
++            else:
++                clone_gaussian(gaussian)
++                
++        # Spectral-based densification (Spectral-GS)
++        if gaussian.spectral_entropy < config.threshold_spectral:
++            spectral_split_gaussian(gaussian)
++            
++    # Remove marked Gaussians
++    gaussians.remove_deleted()
++
++def calculate_resolution(t, T, R_max, gamma):
++    """
++    Progressive resolution scheduling formula.
++    """
++    return R_max * (t / T) ** gamma
++```
++
++### Parameters and Typical Values
++- **Learning Rate**: Typically starts high (e.g., $1.6 \times 10^{-4}$) and decays [S1].
++- **$\lambda$ (Loss Weight)**: Balances L1 and D-SSIM, typically around 0.2 [S8, unofficial].
++- **$\epsilon_o$ (Opacity Threshold)**: Threshold for pruning, typically small (e.g., 0.005) [S1].
++- **$\tau_{loss}$ (Gradient Threshold)**: Threshold for gradient norm to trigger densification [S1].
++- **$\tau_{radius}$ (Radius Threshold)**: Threshold for Gaussian radius to decide between splitting and cloning [S1].
++- **$\tau_{spectral}$ (Spectral Entropy Threshold)**: Threshold for spectral entropy to trigger spectral-based splitting [S1].
++- **$\gamma$ (Resolution Growth Rate)**: Controls the speed of resolution increase in progressive scheduling [S4].
++- **Initial/Final Resolution**: e.g., 540x960 to 1080x1920 [S4].
++
++### Edge Cases and Pitfalls
++- **Gradient Collision**: Gradients from different viewpoints may cancel each other, preventing large Gaussians from splitting, leading to blur [S5].
++- **Vanishing Gradients**: Weakly contributing Gaussians may receive insufficient gradients; methods like Uncertainty-Guided Residual Learning address this [20901-uncertainty-guided-residual-learning-for-3dgs.md].
++- **Dead Primitives**: Primitives that are culled or saturated may receive zero gradients; Gradient Modification techniques address this [22461-gradient-modification.md].
++- **Precision**: High-precision arithmetic may be needed for stable gradient computation in some variants [S1].
++- **Boundary Conditions**: Handling Gaussians near image boundaries or occluded regions requires careful culling and gradient handling [S1].
+ 
+ ## Subtopics
+ 
+ ### [3D Gaussian Splatting Training Loop](15139-3d-gaussian-splatting-training-loop.md)
+-The standard iterative optimization process that minimizes photometric error by adjusting Gaussian parameters. It uses random view sampling, standard Adam optimization, and periodic densification/pruning heuristics.
++The core iterative optimization process that minimizes photometric difference by adjusting Gaussian parameters using gradient descent. It differs from non-differentiable methods by updating millions of parameters simultaneously based on differentiable rasterizer output.
+ 
+ ### [TurboGS](15697-turbogs.md)
+-An error-guided training framework that accelerates optimization by dynamically focusing computation on perceptually informative pixels, replacing dense rasterization with tile-wise sparse pixel sampling guided by persistent error and age maps.
++An error-guided training framework that accelerates optimization by dynamically focusing computation on perceptually informative pixels. It replaces dense rasterization with tile-wise sparse pixel sampling guided by persistent error and age maps, and uses a moment-damped Levenberg-Marquardt solver.
+ 
+ ### [Error-Guided Sparse Pixel Sampling](15708-error-guided-sparse-pixel-sampling.md)
+-A tile-wise training strategy that restricts loss evaluation and gradient computation to a sparse subset of pixels per tile, guided by persistent error and age maps, reallocating computation from well-reconstructed regions to perceptually informative pixels.
++A training acceleration strategy that restricts loss evaluation and gradient computation to a sparse subset of pixels per tile. It solves redundant gradient computation in well-reconstructed regions by reallocating effort to challenging pixels.
+ 
+ ### [Frequency Guided Resolution Scheduler](15751-frequency-guided-resolution-scheduler.md)
+-A training strategy that accelerates optimization by dynamically adjusting the rendering resolution based on the frequency content of the training data, using Fourier energy to determine switching points between resolution levels.
++A strategy to schedule rendering resolution throughout optimization by distributing steps based on frequency energy. It calculates a switch point based on the ratio of low-frequency energy to total energy, ensuring high-resolution optimization begins only after low-frequency structure is captured.
+ 
+ ### [Multi-View Regulated Gaussian Splatting](15783-multi-view-regulated-gaussian-splatting.md)
+-A training strategy that aggregates gradients from multiple views in each optimization step to enforce multi-view coherence and stabilize gradient descent, summing gradients rather than averaging them.
++A training strategy that aggregates gradients from multiple views in each optimization step to enforce multi-view coherence. It jointly optimizes parameters using summed gradients from $M$ views, reducing gradient variance and improving consistency.
+ 
+ ### [Mip-Splatting Training Loop & Evaluation Pipeline](17975-mip-splatting-training-loop-evaluation-pipeline.md)
+-The complete training iteration and evaluation procedure for Mip-Splatting, handling camera sampling, hybrid loss computation, adaptive densification/pruning, and explicitly managing subpixel offsets for both rendering and ground-truth resampling.
++The complete training iteration and evaluation procedure for Mip-Splatting, which extends 3DGS with subpixel-aware rendering and hybrid loss computation. It introduces explicit subpixel jittering and manages a specific schedule for SH degree increments and 3D filter updates.
+ 
+ ### [Distributed 3DGS Training Loop with Adaptive Workload Division](18650-distributed-3dgs-training-loop-with-adaptive-workload-divisi.md)
+-A distributed training workflow that batches camera selection, divides rendering workloads across multiple GPUs using an adaptive strategy based on historical performance, and synchronizes losses.
++A distributed training workflow that batches camera selection, divides rendering workloads across multiple GPUs using an adaptive strategy history, synchronizes losses, and schedules densification and SH degree updates. It addresses load imbalance by dynamically assigning camera batches to GPUs.
+ 
+ ### [Sparse SH Order Increment](18689-sparse-sh-order-increment.md)
+-A memory-efficient training strategy that dynamically increases the Spherical Harmonics (SH) order for a subset of Gaussians based on their view-dependent color error, initializing all Gaussians with SH order 0 and selectively promoting only those with significant rendering errors.
++A training-time optimization strategy that reduces GPU memory and storage overhead by selectively assigning higher-order SH coefficients. It initializes all Gaussians with SH order 0 and incrementally promotes specific Gaussians to higher orders based on view-dependent color error.
+ 
+ ### [Gaussian Splatting Training with SDS Loss](18710-gaussian-splatting-training-with-sds-loss.md)
+-A method that optimizes 3D Gaussian primitives using a Score Distillation Sampling (SDS) loss derived from a pretrained 2D diffusion model, enabling reconstruction from unstructured image collections or text prompts where ground-truth 3D geometry is unavailable.
++Optimizes 3D Gaussian primitives from unpaired 2D images using a pre-trained text-to-image diffusion model as a perceptual prior. It minimizes the Score Distillation Sampling (SDS) loss between rendered Gaussian images and the diffusion model's predicted noise, enabling single-image or sparse-view reconstruction.
+ 
+ ### [Regression-based FisherRF](18747-regression-based-fisherrf.md)
+-A variant of the FisherRF uncertainty estimation method that replaces the direct aggregation of color parameter variances with a meta-regression model to predict pixel-wise uncertainty, grouping Gaussian primitive parameter variances into six distinct categories.
++A variant of FisherRF uncertainty estimation that replaces direct summation of color parameter variances with a meta-regression model to predict pixel-wise uncertainty. It groups Gaussian primitive parameter variances into six distinct categories to form input feature maps.
+ 
+ ### [Gaussian Primitive Training Schedule](18977-gaussian-primitive-training-schedule.md)
+-A method that accelerates training by leveraging dense initial point clouds to significantly reduce the required optimization iterations, replacing the long, continuous densification process with a two-phase training loop interrupted by pseudo-view depth optimization.
++A condensed optimization procedure that leverages dense initial point clouds to drastically reduce required training iterations. It replaces the standard 300,000-iteration process with a structured 6,000-iteration schedule involving intermediate pseudo-view depth optimization and adaptive control for pruning and growing.
+ 
+ ### [Loss Function Design](19337-loss-function-design.md)
+-Defines the composite loss function $\mathcal{L}$ minimized during training, serving as the primary optimization objective. It relies on a standard weighted sum of L1 and differentiable Structural Similarity (D-SSIM) losses.
++Defines the objective functions used to optimize Gaussian parameters. It composes photometric terms with geometric, semantic, or frequency-domain regularizers to address limitations such as geometric degeneracy, sparse-view ambiguity, or lack of semantic understanding.
+ 
+ ### [Immediate 3D Gaussian Splat Reconstruction](20247-immediate-3d-gaussian-splat-reconstruction.md)
+-A streaming pipeline that processes an unordered sequence of RGB images to produce a real-time 3DGS model, interleaving matching, pose estimation, and Gaussian placement with a fixed local optimization window.
++A streaming pipeline that processes an unordered sequence of RGB images to produce a real-time 3DGS model. It maintains global consistency through loop closure and a covariance graph, processing images one by one and optimizing Gaussian primitives and camera poses locally.
+ 
+ ### [Active View Selection and Residual Learning for 3DGS](20899-active-view-selection-and-residual-learning-for-3dgs.md)
+-A training framework that combines active view selection with residual learning to improve reconstruction quality under sparse view conditions, integrating a self-augmented pre-filtering mechanism to stabilize the view selection process.
++A training framework that combines active view selection with residual learning to improve reconstruction from sparse input views. It uses a self-augmented pre-filtering strategy to stabilize view selection and residual supervision to improve reconstruction in sparse or ambiguous regions.
+ 
+ ### [Uncertainty-Guided Residual Learning for 3DGS](20901-uncertainty-guided-residual-learning-for-3dgs.md)
+-A training strategy that amplifies gradient flow to weakly contributing, high-uncertainty Gaussians by combining full-scene renders with uncertainty-intensified renders, acting as a skip-connection mechanism.
++A training strategy that mitigates vanishing gradients in weakly contributing, high-uncertainty Gaussians by combining standard full-set rendering with an uncertainty-intensified subset render. It explicitly targets supervision toward the most uncertain or least-updated Gaussians.
+ 
+ ### [Submap-based Gaussian SLAM Mapping](21005-submap-based-gaussian-slam-mapping.md)
+-A method that manages the incremental construction of a 3DGS model within a SLAM framework by dividing the scene into manageable spatial or temporal segments called "submaps," resetting the optimization state periodically.
++Manages incremental construction of a 3DGS model within a SLAM framework by partitioning the scene into localized "submaps". It restricts optimization to a local window of keyframes, ensuring the model adapts to new geometry without destabilizing previously mapped areas.
+ 
+ ### [3D Gaussian Splatting Optimization](22286-3d-gaussian-splatting-optimization.md)
+-Details the specific optimization schedule, initialization strategies, and hyperparameter configurations, employing a staged introduction of Spherical Harmonics (SH) and a resolution warm-up to mitigate artifacts.
++The training procedure that converts a sparse, random initialization of 3D Gaussians into a high-fidelity radiance field representation. It uses differentiable rasterization of anisotropic Gaussians with view-dependent spherical harmonics, achieving state-of-the-art quality in minutes.
+ 
+ ### [Gradient Modification](22461-gradient-modification.md)
+-Techniques that adjust the backward pass of 3DGS to address optimization failures such as vanishing gradients for distant or "dead" primitives, intercepting gradients to provide non-zero signals to primitives that would otherwise receive none.
++Techniques that address instability and vanishing gradient problems by intercepting the backward pass to inject surrogate signals or filter noisy updates. This ensures convergence in dynamic scenes, sparse-view settings, or when optimizing control points for complex shapes.
+ 
+ ### [Pose and Camera Optimization](23423-pose-and-camera-optimization.md)
+-Methods that estimate the relative or absolute camera poses by minimizing the photometric error between rendered images and ground-truth views using a 3DGS representation, treating camera poses as learnable parameters.
++The process of estimating extrinsic camera parameters by minimizing photometric error between observed and rendered images. It integrates pose estimation directly into the differentiable rendering loop, optimizing transformation parameters alongside Gaussian attributes.
+ 
+ ### DiffGS Framework
+-Applies an optimization process during Gaussian extraction to optimize Gaussians to exact locations [S2]. Introduces a truncation function $\lambda$ when modeling GauPF (Gaussian Probability Function) [S2]. The projection function $\tau$ is implemented either as $\tau(x) = e^{-x}$ (Exponent) or as a linear projection [S2]. Performance scales with Gaussian count: 50K Gaussians yield PSNR 28.61, SSIM 0.9787, LPIPS 0.0251; 100K yield PSNR 30.35, SSIM 0.9838, LPIPS 0.0151; 350K yield PSNR 34.01, SSIM 0.9879, LPIPS 0.0149 [S2].
++Applies an optimization process during Gaussian extraction to optimize Gaussians to exact locations. It introduces a truncation function $\lambda$ when modeling GauPF (Gaussian Probability Function) and implements a projection function $\tau$ as either $\tau(x) = e^{-x}$ or linear projection [S2].
+ 
+ ### PyGS Optimization
+-Uses a combined MSE and SSIM loss, along with density control strategies adapted from 3DGS, while preserving the multi-scale structure [S3, unofficial]. Applies splitting and cloning strategies from 3DGS for density control. Newly split/cloned Gaussians remain in their original level and cluster [S3, unofficial]. Routinely reassesses and reassigns the levels of Gaussians based on their scales to preserve multi-scale characteristics and balanced distribution across levels [S3, unofficial]. The loss is $L = \lambda \cdot MSE(C, \hat{C}) + (1 - \lambda) \cdot SSIM(C, \hat{C})$ where $\lambda$ balances the terms, $C$ is ground-truth color, and $\hat{C}$ is rendered color [S3, unofficial].
++Uses a combined MSE and SSIM loss, along with density control strategies adapted from 3DGS, while preserving multi-scale structure. It applies splitting and cloning strategies from 3DGS, retaining newly split/cloned Gaussians in their original level and cluster, and routinely reassesses levels based on scales [S3, unofficial].
+ 
+ ### Progressive Resolution Scheduling
+-Gradually increases rendering resolution during training to improve convergence speed and reduce computational overhead, starting from low resolution and increasing toward the target [S4]. The resolution at step $t$ follows $R_t = R_{max} \cdot (t/T)^\gamma$, where $R_{max}$ is the final resolution, $T$ is total training steps, and $\gamma$ controls growth rate [S4]. Initial resolution is 540x960, final is 1080x1920 [S4].
++A training strategy that gradually increases rendering resolution during training to improve convergence speed and reduce computational overhead. It starts from low resolution (e.g., 540x960) and increases toward the target (e.g., 1080x1920) using the formula $R_t = R_{max} \cdot (t/T)^\gamma$ [S4].
+ 
+ ### Frequency-Spectrum Regularization
+-Uses differences in frequency spectra of rendered and reference images to progressively regularize the model from coarse, low-frequency structures to fine, high-frequency details [S5].
++A method that uses differences in frequency spectra of rendered and reference images to progressively regularize the model from coarse, low-frequency structures to fine, high-frequency details [S5].
+ 
+ ### SuGaR Pipeline
+-Extracts meshes from 3D Gaussian Splatting and builds hybrid representations that enable easy composition and animation in Gaussian Splatting scenes by manipulating the mesh [S6, unofficial]. Steps: 1. Short vanilla 3DGS optimization for 7k iterations to position Gaussians. 2. SuGaR optimization to align Gaussians with the scene surface. 3. Mesh extraction from optimized Gaussians. 4. SuGaR refinement to build a hybrid Mesh+Gaussians representation. 5. Optional textured mesh extraction for visualization in Blender [S6, unofficial].
++A pipeline to extract meshes from 3DGS and build hybrid representations. It consists of: 1. Short vanilla 3DGS optimization (7k iterations), 2. SuGaR optimization for surface alignment, 3. Mesh extraction, 4. SuGaR refinement, and 5. Optional textured mesh extraction [S6, unofficial].
+ 
+ ### Geometric Initialization
+-Initializes 3D Gaussian primitives directly from a retrieved CAD mesh surface rather than SfM point clouds, providing strong inductive bias [S7, unofficial]. Defines target primitives $N_{splats}$, draws area-weighted uniform random samples from the mesh surface for initial canonical positions $\mu_{can}^{(i)}$, recovers surface normals $n_i$ by casting rays toward the mesh interior, and initializes rotation quaternions $q_i$ via shortest-arc rotation aligning the local z-axis with $n_i$ [S7, unofficial]. Standard 3DGS densification/pruning is not employed to maintain strict adherence to the CAD surface geometry [S7, unofficial].
++Initializes 3D Gaussian primitives directly from a retrieved CAD mesh surface rather than SfM point clouds. It draws area-weighted uniform random samples from the mesh surface, recovers surface normals, and initializes rotation quaternions to align with normals. Standard densification/pruning is not employed to maintain strict adherence to CAD geometry [S7, unofficial].
+ 
+ ### C LUNO GS
+-A compact framework for Language 3DGS that combines semantics-aware Gaussian sparsification and attribute vector quantization in a unified constrained objective, solved via an alternating primal-dual procedure [S8, unofficial]. Alternates among four updates: 1) Primal Update (differentiable scene optimization), 2) Sparsification Update (cardinality projection on opacities), 3) Vector Quantization Update (quantization of attributes), and 4) Dual Update (Lagrange multiplier updates) [S8, unofficial]. Uses rendering loss $L_{RGB} = (1 - \lambda)L_1 + \lambda L_{D-SSIM}$ where $\lambda \in [0, 1]$ balances the terms [S8, unofficial].
++A compact framework for Language 3DGS that combines semantics-aware Gaussian sparsification and attribute vector quantization in a unified constrained objective. It solves via an alternating primal-dual procedure: Primal Update, Sparsification Update, Vector Quantization Update, and Dual Update. The rendering loss is $L_{RGB} = (1 - \lambda)L_1 + \lambda L_{D-SSIM}$ [S8, unofficial].
+ 
+ ### Gaussian Optimization with Photometric Gradients
+-A refinement step that optimizes spherical harmonic coefficients and Gaussian structures using visual-derived photometric gradients to enhance photorealism and density [S9]. Optimizes SH coefficients using photometric gradients derived from captured images, and refines LiDAR Gaussian structures using images from various perspectives [S9].
++A refinement step that optimizes spherical harmonic coefficients and Gaussian structures using visual-derived photometric gradients. It optimizes SH coefficients using photometric gradients from captured images and refines LiDAR Gaussian structures with images from various perspectives [S9].
+ 
+ ### Opacity Sparsity Loss
+-Modifies the training loss function by adding an L1 sparsity term on opacity to encourage lower opacity values, facilitating effective culling [S10]. Adds the L1 sparsity term during optimization [S10].
++A modification to the training loss function that adds an L1 sparsity term on opacity to encourage lower opacity values, facilitating effective culling. This helps create lower-contribution primitives and is effective when culling redundant candidates [S10].
+ 
+ ## Operating characteristics
+ 
++**Time and Memory Complexity:**
++- Time complexity is dominated by the rasterization and gradient computation per iteration, scaling with the number of Gaussians and pixels. Progressive resolution scheduling reduces early iteration cost [S4].
++- Memory complexity scales with the number of Gaussians and their SH coefficients. Sparse SH Order Increment reduces memory peaks and final file sizes [S18689-sparse-sh-order-increment.md]. Distributed training reduces per-GPU memory load [S18650-distributed-3dgs-training-loop-with-adaptive-workload-divisi.md].
++
++**Measured Performance:**
++- Performance varies by method and dataset. For example, DiffGS achieves PSNR 34.01, SSIM 0.9879, LPIPS 0.0149 with 350K Gaussians on ShapeNet [S2]. PyGS achieves state-of-the-art accuracy on large-scale datasets [S3, unofficial].
++
++**Scaling:**
++- Scaling to large scenes is addressed by distributed training [S18650-distributed-3dgs-training-loop-with-adaptive-workload-divisi.md], hierarchical structures [17106-hierarchical-graph-based-and-adaptive-structures.md], and sparse representations [S18689-sparse-sh-order-increment.md].
++
++**Strengths and Limitations:**
++- Strengths: Fast convergence with differentiable rasterization, high-quality rendering, adaptability to various inputs (SfM, LiDAR, CAD, diffusion) [S1, S18710-gaussian-splatting-training-with-sds-loss.md][S7, unofficial][S9].
++- Limitations: Sensitivity to initialization, potential for gradient collision and vanishing gradients, high memory usage for large scenes and high SH orders [S5, S22461-gradient-modification.md, S18689-sparse-sh-order-increment.md].
++
++**When to Use:**
++- Use when high-fidelity, real-time rendering is required from multi-view images, LiDAR, or sparse inputs. Use variants like TurboGS for acceleration, SuGaR for mesh extraction, or DiffGS for generative modeling.
++
++**When Not to Use:**
++- Avoid when computational resources are extremely limited and high fidelity is not critical, or when the scene has extreme dynamic changes that standard static optimization cannot handle without dynamic modeling variants [16342-dynamic-and-spacetime-modeling.md].
++
+ ## Background
+-The standard 3D Gaussian Splatting optimization loop was introduced by Kerbl et al. in 2023 [S2]. It relies on a photorealistic loss function for optimization, which is a weighted combination of mean squared error (MSE) and structural similarity index measure (SSIM) [S2]. The method uses the same splitting and cloning strategies as 3DGS for density control [S2].
++
++**Origin:**
++The 3D Gaussian Splatting optimization loop originates from the seminal 3DGS paper by Kerbl et al. (SIGGRAPH 2023) [S6, S22286-3d-gaussian-splatting-optimization.md, unofficial]. It builds on differentiable rendering techniques and explicit scene representations.
++
++**History and Development:**
++Since its introduction, the training loop has been extended with various strategies for acceleration (TurboGS, Error-Guided Sparse Pixel Sampling), resolution scheduling (Progressive Resolution Scheduling, Mip-Splatting), multi-view coherence (MVGS), sparse SH (Sparse SH Order Increment), and integration with other modalities (LiDAR, CAD, Diffusion) [S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S15139-3d-gaussian-splatting-training-loop.md, S15697-turbogs.md, S15708-error-guided-sparse-pixel-sampling.md, S15751-frequency-guided-resolution-scheduler.md, S15783-multi-view-regulated-gaussian-splatting.md, S17975-mip-splatting-training-loop-evaluation-pipeline.md, S18650-distributed-3dgs-training-loop-with-adaptive-workload-divisi.md, S18689-sparse-sh-order-increment.md, S18710-gaussian-splatting-training-with-sds-loss.md, S18747-regression-based-fisherrf.md, S18977-gaussian-primitive-training-schedule.md, S19337-loss-function-design.md, S20247-immediate-3d-gaussian-splat-reconstruction.md, S20899-active-view-selection-and-residual-learning-for-3dgs.md, S20901-uncertainty-guided-residual-learning-for-3dgs.md, S21005-submap-based-gaussian-slam-mapping.md, S22286-3d-gaussian-splatting-optimization.md, S22461-gradient-modification.md, S23423-pose-and-camera-optimization.md].
++
++**Where it is used:**
++Used in 3D reconstruction, virtual reality, digital twins, autonomous driving, and robotics [S6, S7, S18710-gaussian-splatting-training-with-sds-loss.md, unofficial][S9].
+ 
+ ## Sources
++
+ [S1] Spectral-GS: Taming 3D Gaussian Splatting with Spectral Entropy, https://doi.org/10.1145/3757377.3763907, fetched 2026-10-29
+ [S2] DiffGS: Functional Gaussian Splatting Diffusion, https://arxiv.org/abs/2410.19657v2, fetched 2026-10-26

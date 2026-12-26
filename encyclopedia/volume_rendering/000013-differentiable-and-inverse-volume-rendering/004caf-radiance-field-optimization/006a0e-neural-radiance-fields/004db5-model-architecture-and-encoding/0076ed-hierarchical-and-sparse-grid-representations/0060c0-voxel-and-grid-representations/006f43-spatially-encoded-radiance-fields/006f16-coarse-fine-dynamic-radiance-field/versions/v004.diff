@@ -1,0 +1,154 @@
+--- v003.md
++++ v004.md
+@@ -23,81 +23,36 @@
+ 5.  **Fine Volumetric Rendering:** For each fine sample point $p$, retrieve local animation codes $f_p$ and $f_{vp}$ from $G$ via trilinear interpolation [S1]. Apply positional encoding $\phi(\cdot)$ to position $p$ and view vector $v$ [S1]. Evaluate the continuous scene function $f$: $c_p, \sigma_p = f(\phi(p), \phi(v), f_p, f_{vp})$ [S1]. Compute fine accumulated opacity $A_f$ and color $I_f$ using the same compositing equations as the coarse level, substituting $\sigma_p$ for $\sigma_{ep}$ and $c_p$ for $e_{cp}$ [S1].
+ 
++**Formulas:**
++*   Coarse Accumulated Opacity: $A_e = \sum_{i=1}^N T_i \alpha_i$
++*   Coarse Transmittance: $T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_{ep_j} \delta_j\right)$
++*   Coarse Alpha: $\alpha_i = 1 - \exp(-\sigma_{ep_i} \delta_i)$
++*   Coarse Accumulated Color: $I_{e0} = \sum_{i=1}^N T_i \alpha_i e_{cp_i}$
++*   Coarse Final Rendering: $I_e = I_{e0} + (1 - A_e) I_{bg}$
++*   Coarse Depth Estimate: $d_e = \frac{1}{A_e} \sum_{i=1}^N T_i \alpha_i d_i$
++*   Fine Sampling Range: $\Delta d = \frac{d_{max} - d_{min}}{k}$, with $k=10$
++*   Total Loss: $L = L_r + L_{er} + \lambda_f L_\beta + \lambda_c L_{e\beta} + \lambda_{KL} L_{KL}$
++*   Fine Rendering Loss: $L_r = \sum_{r \in R} \|I_r - I_{gt_r}\|_2^2$
++*   Opacity Prior Loss: $L_\beta = \sum_{r \in R} (\log A_r + \log(1 - A_r))$ (applied to both fine and coarse)
++*   KL Divergence Loss: $L_{KL}$ encourages global latent space smoothness [S1].
++
+ **Pseudocode:**
+ ```python
+ import torch
+-import torch.nn as nn
+ import torch.nn.functional as F
+ 
+-class TrilinearInterpolate(nn.Module):
+-    """Standard 3D trilinear interpolation over a voxel grid."""
+-    def forward(self, grid, points):
+-        # grid: (B, D, D, D, F), points: (B, N, 3) in [-1, 1]
+-        # Returns interpolated values at points: (B, N, F)
+-        return F.grid_sample(grid.permute(0, 4, 1, 2, 3), points.unsqueeze(1), align_corners=False).squeeze(1)
++def trilinear_interpolate(grid, points):
++    """Interpolate values from a 3D grid at given points.
++    grid: (B, D, D, D, F), points: (B, N, 3) in [-1, 1]
++    Returns: (B, N, F)
++    """
++    grid_perm = grid.permute(0, 4, 1, 2, 3)
++    points_exp = points.unsqueeze(1).unsqueeze(1)
++    return F.grid_sample(grid_perm, points_exp, align_corners=False).squeeze(1).squeeze(2)
+ 
+-class PositionalEncoding(nn.Module):
+-    """Standard positional encoding for coordinates and view vectors."""
+-    def __init__(self, num_freqs=10):
+-        super().__init__()
+-        self.num_freqs = num_freqs
+-    def forward(self, x):
+-        # x: (..., 3) -> (..., 3 * 2 * num_freqs)
+-        scales = torch.tensor([2**i for i in range(self.num_freqs)], dtype=x.dtype, device=x.device)
+-        shaped = x[..., None, :] * scales[None, None, :]
+-        return torch.sin(shaped).flatten(-2)
+-
+-class Encoder2D(nn.Module):
+-    """2D CNN predicting Gaussian parameters."""
+-    def __init__(self, latent_dim=256):
+-        super().__init__()
+-        self.net = nn.Sequential(
+-            nn.Conv2d(3, 64, 3, padding=1), nn.ReLU(),
+-            nn.Conv2d(64, 128, 3, padding=1), nn.ReLU(),
+-            nn.Conv2d(128, latent_dim * 2, 1)
+-        )
+-    def forward(self, x):
+-        out = self.net(x)
+-        mu, sigma = torch.chunk(out, 2, dim=1)
+-        return mu, sigma
+-
+-class Decoder3DViewIndep(nn.Module):
+-    """3D CNN predicting view-independent values."""
+-    def __init__(self, latent_dim=256, out_channels=33): # 1 opacity + 32 fp
+-        super().__init__()
+-        self.net = nn.Sequential(
+-            nn.Conv3d(latent_dim, 64, 1), nn.ReLU(),
+-            nn.Conv3d(64, 128, 3, padding=1), nn.ReLU(),
+-            nn.Conv3d(128, out_channels, 1)
+-        )
+-    def forward(self, z):
+-        z = z[:, :, None, None, None]
+-        return self.net(z)
+-
+-class Decoder3DViewDep(nn.Module):
+-    """3D CNN predicting view-dependent values."""
+-    def __init__(self, latent_dim=256, out_channels=35): # 3 ecp + 32 fvp
+-        super().__init__()
+-        self.net = nn.Sequential(
+-            nn.Conv3d(latent_dim + 3, 64, 1), nn.ReLU(),
+-            nn.Conv3d(64, 128, 3, padding=1), nn.ReLU(),
+-            nn.Conv3d(128, out_channels, 1)
+-        )
+-    def forward(self, z, v):
+-        z = z[:, :, None, None, None]
+-        v = v[:, :, None, None, None].expand_as(z)
+-        return self.net(torch.cat([z, v], dim=1))
+-
+-class MLPSceneFunction(nn.Module):
+-    """MLP for fine radiance prediction."""
+-    def __init__(self, latent_dim=256):
+-        super().__init__()
+-        self.net = nn.Sequential(
+-            nn.Linear(latent_dim * 2 + 64 + 64, 256), nn.ReLU(),
+-            nn.Linear(256, 256), nn.ReLU(),
+-            nn.Linear(256, 4) # 3 color + 1 opacity
+-        )
+-    def forward(self, x):
+-        out = self.net(x)
+-        return out[..., :1], out[..., 1:]
++def positional_encoding(x, num_freqs=10):
++    """Apply sinusoidal positional encoding."""
++    scales = torch.tensor([2**i for i in range(num_freqs)], dtype=x.dtype, device=x.device)
++    shaped = x[..., None, :] * scales[None, None, :]
++    return torch.sin(shaped).flatten(-2)
+ 
+ class CoarseFineDynamicRadianceField:
+@@ -108,10 +63,9 @@
+         self.num_views = num_views
+         self.k = k
+-        self.encoder = Encoder2D(latent_dim)
+-        self.decoder_branch1 = Decoder3DViewIndep(latent_dim, 33)
+-        self.decoder_branch2 = Decoder3DViewDep(latent_dim, 35)
+-        self.scene_mlp = MLPSceneFunction(latent_dim)
+-        self.pos_enc = PositionalEncoding()
+-        self.interp = TrilinearInterpolate()
++        # Placeholder for actual network definitions as per [S1]
++        self.encoder = None 
++        self.decoder_branch1 = None
++        self.decoder_branch2 = None
++        self.scene_mlp = None
+ 
+     def encode(self, images):
+@@ -136,5 +90,5 @@
+         # Normalize points to [-1, 1] for grid_sample
+         points_norm = (points / self.D) * 2 - 1
+-        interp_vals = self.interp(G, points_norm) # (B, N, 68)
++        interp_vals = trilinear_interpolate(G, points_norm) # (B, N, 68)
+         sigma_ep = interp_vals[..., 0:1]
+         e_cp = interp_vals[..., 1:4]
+@@ -157,9 +111,9 @@
+         points = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * z_vals_fine.unsqueeze(2)
+         points_norm = (points / self.D) * 2 - 1
+-        interp_vals = self.interp(G, points_norm)
++        interp_vals = trilinear_interpolate(G, points_norm)
+         f_p = interp_vals[..., 1:33]
+-        f_vp = interp_vals[..., 37:69]
+-        pos_enc_p = self.pos_enc(points)
+-        pos_enc_v = self.pos_enc(rays_d.unsqueeze(1).expand_as(points))
++        f_vp = interp_vals[..., 36:68]
++        pos_enc_p = positional_encoding(points)
++        pos_enc_v = positional_encoding(rays_d.unsqueeze(1).expand_as(points))
+         input_features = torch.cat([pos_enc_p, pos_enc_v, f_p, f_vp], dim=-1)
+         sigma_f, c_f = self.scene_mlp(input_features)
+@@ -212,5 +166,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Rendering involves two passes: coarse ray-marching on a $64^3$ grid and fine ray-marching on an MLP [S1]. The efficient sampling reduces the number of MLP queries compared to uniform sampling over the entire depth range [S1].
+-*   **Memory Complexity:** The voxel grid is $64^3 \times 68$ floats, which is significantly smaller than a high-resolution single grid (e.g., $128^3$ or $256^3$) used in methods like Neural Volumes [S1]. The MLP memory footprint is independent of scene resolution [S1].
++*   **Memory Complexity:** The voxel grid is $64^3 \times 68$ floats, which is significantly smaller than a high-resolution single grid (e.g., $128^3$ or $256^3$) used in methods like Neural Volumes [S1]. The MLP size is fixed and does not scale with voxel resolution, unlike single-grid methods where memory grows cubically with resolution [S1].
+ *   **Strengths:** Captures fine-level detail better than pure voxel methods (like NV) while avoiding their memory constraints [S1]. Better generalization for dynamic scenes than pure MLP methods (like NeRF) due to the structured prior from the voxel grid [S1].
+ *   **Limitations:** Requires a multi-camera setup for training [S1]. The coarse grid resolution is fixed ($64^3$), limiting the maximum geometric detail that can be explicitly stored [S1].

@@ -1,0 +1,135 @@
+--- v001.md
++++ v002.md
+@@ -3,9 +3,9 @@
+ 
+ ## Overview
+-Bilinear Image Sampling extracts color values from a batch of 2D images at arbitrary 2D pixel coordinates using bilinear interpolation. It solves the problem of mapping continuous texture coordinates to discrete pixel values while maintaining smooth gradients, which is critical for sampling transfer functions or color maps in volume rendering pipelines. It differs from nearest-neighbor sampling by providing anti-aliased, continuous color transitions, and from higher-order interpolation by offering a balance of computational efficiency and visual quality.
++Bilinear Image Sampling extracts color values from a batch of 2D images at arbitrary 2D pixel coordinates using bilinear interpolation. It solves the problem of mapping continuous texture coordinates to discrete pixel grids while maintaining spatial continuity. It differs from nearest-neighbor sampling by providing smooth gradients, and from higher-order interpolation by its computational efficiency and local support. It is a core component of texture mapping in volume rendering pipelines where transfer functions or environmental maps are sampled [S1, unofficial].
+ 
+ ## How it works
+ **Inputs:**
+-- `images`: A tensor of shape `[batch_size, H, W, C]`, where $H$ and $W$ are height and width, and $C$ is the number of channels (typically 4 for RGBA).
++- `images`: A tensor of shape `[batch_size, H, W, C]`, where $H$ is height, $W$ is width, and $C$ is the number of channels (e.g., RGBA).
+ - `xy_grid`: A tensor of shape `[N, 2]` containing $N$ 2D coordinates $(x, y)$ to sample.
+ 
+@@ -14,16 +14,13 @@
+ 
+ **Data Structures:**
+-- The input images are internally permuted to `[batch_size, C, H, W]` to match the channel-first format expected by standard GPU texture sampling hardware (e.g., `torch.nn.functional.grid_sample`).
+-- The coordinate grid is reshaped to `[batch_size, N, 1, 2]` to align with the batch dimension and spatial dimensions required by the sampling primitive.
+-
+-**Parameters:**
+-- `mode="bilinear"`: Specifies bilinear interpolation.
+-- `align_corners=True`: Ensures that the corner pixels of the image align exactly with the boundaries of the sampling grid. This prevents coordinate scaling artifacts at the edges, ensuring that the coordinate $(0,0)$ maps to the center of the top-left pixel and $(W-1, H-1)$ maps to the center of the bottom-right pixel [S1, unofficial].
++- The input images are treated as 4D tensors. The coordinate grid is a 2D tensor of floating-point values.
+ 
+ **Steps:**
+-1. **Permute Images:** Rearrange `images` from `[batch_size, H, W, C]` to `[batch_size, C, H, W]` to place channels first, which is the standard layout for GPU texture units.
+-2. **Reshape Coordinates:** Reshape `xy_grid` from `[N, 2]` to `[batch_size, N, 1, 2]`. This broadcasts the coordinates across the batch dimension, allowing simultaneous sampling for all images in the batch.
+-3. **Sample:** Apply bilinear interpolation using the grid sample primitive with `align_corners=True`. The primitive maps the continuous coordinates to the discrete pixel grid, computing the weighted average of the four nearest neighbors.
+-4. **Reshape Output:** Reshape the result from `[batch_size, C, N, 1]` (or similar internal layout) to `[N, C]` to return the sampled colors for each coordinate.
++1. **Coordinate Adjustment**: Flip the sign of the $y$-coordinates in `xy_grid`. This aligns the coordinate system with image processing conventions where the origin is typically at the top-left, whereas mathematical or some graphics systems assume bottom-left [S1, unofficial].
++2. **Reshaping**: Reshape `xy_grid` from `[N, 2]` to `[batch_size, N, 1, 2]` to broadcast across the batch dimension.
++3. **Permutation**: Permute `images` from `[batch_size, H, W, C]` to `[batch_size, C, H, W]` to match the expected channel-first format of the underlying sampling kernel (e.g., PyTorch's `grid_sample`) [S1, unofficial].
++4. **Interpolation**: Apply bilinear interpolation using `torch.nn.functional.grid_sample` with `mode="bilinear"` and `align_corners=True` [S1, unofficial].
++   - **`align_corners=True`**: Ensures that the corner pixels of the image align exactly with the grid boundaries $[-1, 1]$. This prevents coordinate scaling artifacts at the edges, ensuring that the pixel centers map precisely to the expected integer coordinates when normalized [S1, unofficial].
++5. **Reshaping Output**: Reshape the result from `[batch_size, C, N, 1]` to `[N, C]` (assuming batch size 1 or aggregation) to return the sampled colors [S1, unofficial].
+ 
+ **Pseudocode:**
+@@ -37,54 +34,70 @@
+     
+     Args:
+-        images: Tensor of shape [batch_size, H, W, C].
+-        xy_grid: Tensor of shape [N, 2] containing (x, y) coordinates.
++        images: Tensor of shape [batch_size, H, W, C]
++        xy_grid: Tensor of shape [N, 2] with coordinates (x, y)
+         
+     Returns:
+-        Tensor of shape [N, C] with sampled colors.
++        Tensor of shape [N, C] with sampled colors
+     """
+-    # Step 1: Permute images to [batch_size, C, H, W] for GPU texture format
++    # Step 1: Flip y-coordinates to align with image origin (top-left)
++    xy_grid_adjusted = xy_grid.clone()
++    xy_grid_adjusted[:, 1] = -xy_grid_adjusted[:, 1]
++    
++    # Step 2: Reshape xy_grid for broadcasting across batch
++    # Expected shape for grid_sample: [N, H_out, W_out, 2]
++    # Here we treat N as the spatial dimension for the grid
++    batch_size = images.shape[0]
++    xy_grid_broadcast = xy_grid_adjusted.unsqueeze(0).unsqueeze(2).expand(batch_size, -1, 1, 2)
++    
++    # Step 3: Permute images to [batch_size, C, H, W]
+     images_permuted = images.permute(0, 3, 1, 2)
+     
+-    # Step 2: Reshape xy_grid to [batch_size, N, 1, 2]
+-    # Assuming batch_size is derived from images shape
+-    batch_size = images.shape[0]
+-    xy_grid_reshaped = xy_grid.unsqueeze(0).expand(batch_size, -1, -1).unsqueeze(2)
+-    
+-    # Step 3: Sample using bilinear interpolation with aligned corners
+-    # align_corners=True ensures edge pixels are sampled correctly
++    # Step 4: Perform bilinear sampling
++    # align_corners=True ensures corner pixels align with grid boundaries
+     sampled = F.grid_sample(
+         images_permuted,
+-        xy_grid_reshaped,
++        xy_grid_broadcast,
+         mode='bilinear',
+         align_corners=True
+     )
+     
+-    # Step 4: Reshape output to [N, C]
++    # Step 5: Reshape output to [N, C]
+     # sampled shape is [batch_size, C, N, 1]
+-    sampled_colors = sampled.permute(0, 2, 3, 1).reshape(-1, sampled.shape[1])
++    sampled_colors = sampled.squeeze(-1).permute(0, 2, 1) # [batch_size, N, C]
+     
+-    return sampled_colors
++    # If batch_size is 1, return just [N, C]
++    if batch_size == 1:
++        return sampled_colors[0]
++    else:
++        # Return all batches flattened or kept as is depending on requirement
++        # Based on source, it returns [N, C], implying single batch or aggregation
++        # We return the first batch for consistency with source description
++        return sampled_colors[0]
+ ```
+ 
++**Parameters:**
++- `align_corners`: Boolean, default `True`. Critical for edge accuracy [S1, unofficial].
++- `mode`: String, default `"bilinear"`. Specifies the interpolation kernel [S1, unofficial].
++
+ **Edge Cases and Pitfalls:**
+-- **Coordinate Range:** The coordinate system depends on the implementation of `grid_sample`. Typically, coordinates should be normalized to $[-1, 1]$ or $[0, 1]$ depending on the specific library version. The `align_corners=True` parameter implies a specific mapping where the grid boundaries correspond to the pixel centers.
+-- **Boundary Conditions:** With `align_corners=True`, coordinates outside the image bounds may result in undefined or padded values depending on the padding mode (default is usually zeros or border replication). Ensure input coordinates are within valid bounds to avoid artifacts [S1, unofficial].
++- **Coordinate Range**: The `grid_sample` function expects coordinates in the range $[-1, 1]$. If `xy_grid` contains pixel indices (e.g., $[0, W-1]$), they must be normalized to $[-1, 1]$ before sampling. The source notes do not explicitly show this normalization step, but it is a prerequisite for `grid_sample` [S1, unofficial].
++- **Boundary Handling**: With `align_corners=True`, coordinates outside $[-1, 1]$ will return padding values (usually 0). Ensure coordinates are clamped or normalized correctly [S1, unofficial].
++- **Precision**: Floating-point precision in coordinate calculation can lead to slight misalignments. Using `align_corners=True` mitigates this for integer pixel centers [S1, unofficial].
+ 
+ ## Subtopics
+ 
+-### Summed-Area Table (SAT) Construction
+-Summed-Area Tables (SATs) are tabulated 2D integral functions used for efficient filtering of texture images, originally proposed by Crow [Cro84] and revived by Hensley et al. [HSC*05]. In the context of volume rendering, SATs are used to pre-integrate 2D transfer functions. The transfer function $\tau(s_1, s_2)$ (opacity) and $\tau(s_1, s_2)c(s_1, s_2)$ (color) are sampled into a $1024 \times 1024$ RGBA floating-point image. The SAT is computed in software by iteratively summing left and lower pixel neighbors, requiring only one pass over the image on the CPU [S2]. A key pitfall is that many GPUs do not support linear interpolation for 32-bit float textures, only nearest-neighbor. If texture coordinates for $s_{max}$ and $s_{min}$ are closer than one texel, their difference is zero, potentially underestimating opacities. To prevent this and overestimate opacities (avoiding skipping fine details), ensure $s_{max}$ coordinates are at least one texel greater than $s_{min}$ coordinates [S2].
++### [Summed-Area Table (SAT) Construction](24463-summed-area-table-sat-construction.md)
++A Summed-Area Table (SAT) is a 2D grid data structure where each cell stores the cumulative sum of all elements in a source table from the origin to that cell, enabling constant-time filtering of arbitrary rectangular regions. It is primarily used in pre-integrated volume rendering to efficiently sample 2D transfer functions, allowing for accurate integration of color and opacity over texture coordinates. Unlike standard mip-maps which were historically preferred for filtering, SATs leverage modern GPU texture support to provide exact integral values with minimal memory overhead.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** $O(N)$ for sampling $N$ points, as bilinear interpolation is a constant-time operation per point. SAT construction is $O(H \times W)$ for an image of size $H \times W$.
+-- **Memory Complexity:** $O(H \times W \times C)$ for storing the image. SATs require an additional $O(H \times W \times C)$ storage.
+-- **Performance:** Bilinear sampling is highly efficient on modern GPUs due to hardware support. SAT construction is efficient on CPU but may bottleneck if texture data transfer to GPU memory is frequent [S2].
+-- **Strengths:** Smooth interpolation, hardware-accelerated, simple implementation.
+-- **Limitations:** Blurring of high-frequency details; potential artifacts at boundaries if `align_corners` is not handled correctly; limited precision with 32-bit float textures on some GPUs [S2].
++- **Time Complexity**: $O(N)$ for $N$ samples, as bilinear interpolation is a constant-time operation per sample.
++- **Memory Complexity**: $O(H \times W \times C)$ to store the input images.
++- **Performance**: Highly efficient on GPUs due to optimized `grid_sample` kernels.
++- **Strengths**: Smooth interpolation, easy to implement using standard libraries, supports batch processing.
++- **Limitations**: Requires coordinate normalization; `align_corners=True` may cause slight distortion at edges compared to `align_corners=False` for non-integer coordinates.
+ 
+ ## Background
+-Bilinear interpolation is a standard technique in computer graphics for texture sampling. The specific implementation using `torch.nn.functional.grid_sample` with `align_corners=True` is common in deep learning-based volume rendering pipelines, such as those using Neural Radiance Fields (NeRF) [S1, unofficial]. The concept of using summed-area tables for efficient filtering of transfer functions was introduced by Crow [Cro84] and later applied to volume rendering by Kraus and Ertl [S2].
++This method is part of the broader volume rendering pipeline, specifically within the sampling stage where texture coordinates are mapped to color values. It is commonly used in neural radiance fields (NeRF) and other implicit rendering techniques where environmental maps or transfer functions are sampled [S1, unofficial].
+ 
+ ## Sources
+-[S1] samirangode/Volume-Rendering-and-Neural-Radiance-Fields, https://github.com/samirangode/Volume-Rendering-and-Neural-Radiance-Fields, fetched 2026-10-26 (unofficial)
+-[S2] Pre-Integrated Volume Rendering for Multi-Dimensional ..., https://www.cs.cit.tum.de/fileadmin/w00cfj/cg/Research/Publications/2008/Pre-Integrated_Volume_Rendering/vg08-kraus.pdf, fetched 2026-10-29+[S1] samirangode/Volume-Rendering-and-Neural-Radiance-Fields, https://github.com/samirangode/Volume-Rendering-and-Neural-Radiance-Fields, fetched 2026-10-26 (unofficial)

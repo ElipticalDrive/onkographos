@@ -1,0 +1,266 @@
+--- v003.md
++++ v004.md
+@@ -4,121 +4,181 @@
+ 
+ ## Overview
+-This method populates the leaf nodes of a Sparse Voxel Octree (SVO) with voxel color, normal, and irradiance data derived from a flat list of voxel fragments [S2, unofficial]. It serves as the final stage of the SVO construction pipeline, translating raw voxelized geometry into the hierarchical brick structure required for ray-marching or cone-tracing rendering [S2, unofficial]. Unlike sibling methods that focus on octree topology generation or mipmap creation, this step is strictly concerned with data transfer and packing into the leaf-level texture buffers [S2, unofficial].
++Sparse Voxel Octree Leaf Population is the final stage of SVO construction where flat voxel data is mapped into the hierarchical tree structure. It solves the problem of assigning geometric and photometric attributes (color, normal, irradiance) from a flat list of voxels to the appropriate leaf nodes of an octree. It differs from its siblings by focusing on the *writing* of leaf data into pre-allocated brick pools rather than the *allocation* of internal nodes or the *generation* of the tree topology itself. While [GPU-based Octree Generation](5332-gpu-based-octree-generation.md) and [FlagOctree Construction](16509-flagoctree-construction.md) focus on topology and memory layout, this method handles the content population.
+ 
+ ## How it works
+-**Inputs and Outputs:**
+-The method takes a list of voxel fragments (positions, colors, normals) and the current state of the SVO node pool as input [S2, unofficial]. It outputs populated `brickPool` textures (color, normal, irradiance) for the leaf nodes [S2, unofficial].
++The method operates in two distinct paradigms depending on the source data: variance-based subdivision for scientific/density fields [S1] and direct fragment mapping for rasterized voxel data [S2, unofficial].
+ 
+-**Data Structures:**
+-The implementation relies on OpenGL Image Units (UAVs) for unordered access [G]. The specific layouts are:
+-*   `voxelFragList_position`: `uimageBuffer` with format `r32ui`. Stores packed 30-bit positions (10 bits per axis) [S2, unofficial].
+-*   `voxelFragTex_color`: `uimage3D` with format `r32ui`. Stores packed color values per voxel [S2, unofficial].
+-*   `voxelFragTex_normal`: `uimage3D` with format `r32ui`. Stores packed normal values per voxel [S2, unofficial].
+-*   `nodePool_color`: `uimageBuffer` with format `r32ui`. Stores the brick pool index (address) for each octree node [S2, unofficial].
+-*   `brickPool_color`: `image3D` with format `rgba8`. Stores color data per brick corner [S2, unofficial].
+-*   `brickPool_normal`: `image3D` with format `rgba8`. Stores normal data per brick corner [S2, unofficial].
+-*   `brickPool_irradiance`: `image3D` with format `rgba8`. Stores irradiance data per brick corner [S2, unofficial].
++### Inputs and Outputs
++**Inputs (Variance-based [S1]):**
++*   $D_{gt}$: Ground truth volumetric data (downsampled for efficiency).
++*   $V_{tot}$: Total variance threshold for subdivision.
++*   $s$: Custom size threshold for minimum leaf dimension.
++*   $\alpha_i$: Weights for physical variables.
+ 
+-**Parameters:**
+-*   `voxelGridResolution`: The resolution of the input voxel grid, used to normalize voxel positions to the [0,1] range [S2, unofficial].
+-*   `numLevels`: The total number of levels in the octree [S2, unofficial].
++**Inputs (Fragment-based [S2, unofficial]):**
++*   `voxelFragList_position`: `uimageBuffer` (r32ui), storing packed 30-bit positions (10 bits per axis).
++*   `voxelFragTex_color`: `uimage3D` (r32ui), storing packed color values.
++*   `voxelFragTex_normal`: `uimage3D` (r32ui), storing packed normal values.
++*   `nodePool_color`: `uimageBuffer` (r32ui), storing brick pool indices per octree node.
++*   `voxelGridResolution`: Resolution of the voxel grid.
++*   `numLevels`: Number of levels in the octree.
+ 
+-**Algorithm Steps:**
+-1.  **Invocation:** Each shader invocation processes one voxel fragment [S2, unofficial]. The invocation index is derived from `gl_VertexID` [S2, unofficial].
+-2.  **Position Unpacking:** Load the packed position from `voxelFragList_position` [S2, unofficial]. Unpack the 30-bit integer into a `uvec3 voxelPos` representing the 10-bit per axis coordinates [S2, unofficial].
+-3.  **Normalization:** Compute the normalized texture coordinate `posTex` by dividing `voxelPos` by `voxelGridResolution`:
+-    $$ posTex = \frac{vec3(voxelPos)}{vec3(voxelGridResolution)} $$
+-4.  **Tree Traversal:** Call `traverseOctree_posOut(posTex, onLevel)` to determine the address of the leaf node in the octree corresponding to this voxel [S2, unofficial]. This function returns `nodeAddress` [S2, unofficial].
+-5.  **Node Data Load:** Load the brick pool index from `nodePool_color` at `nodeAddress`:
+-    ```glsl
+-    uint nodeColorU = imageLoad(nodePool_color, nodeAddress).x;
+-    ```
+-    A `memoryBarrier()` is required here to ensure visibility of previous writes to the node pool [S2, unofficial].
+-6.  **Brick Coordinate Calculation:** Convert the 10-bit `nodeColorU` into 3D brick coordinates `brickCoords`:
+-    ```glsl
+-    ivec3 brickCoords = ivec3(uintXYZ10ToVec3(nodeColorU));
+-    ```
+-7.  **Child Offset Calculation:** Determine the specific corner within the brick (child node) to store the data [S2, unofficial].
+-    *   Compute `offVec`:
+-        ```glsl
+-        uvec3 offVec = uvec3(2.0 * posTex);
+-        ```
+-    *   Compute linear offset `off`:
+-        $$ off = offVec.x + 2U \cdot offVec.y + 4U \cdot offVec.z $$
+-    *   The final index within the brick is determined by `childOffsets[off]` [S2, unofficial]. The target location is `brickCoords + 2 * ivec3(childOffsets[off])` [S2, unofficial]. The factor `2 *` indicates the brick storage uses a stride or padding, and `childOffsets` maps the linear offset to a specific 3D child index [S2, unofficial].
+-8.  **Data Storage:** Store the voxel's color and normal to the respective brick pools [S2, unofficial]. The values are converted from packed uints to `vec4` and scaled by $1/255.0$ to fit the `rgba8` format [S2, unofficial]. Irradiance is initialized to zero [S2, unofficial].
++**Outputs (Fragment-based [S2, unofficial]):**
++*   `brickPool_color`: `image3D` (rgba8), stores color per brick corner.
++*   `brickPool_normal`: `image3D` (rgba8), stores normal per brick corner.
++*   `brickPool_irradiance`: `image3D` (rgba8), stores irradiance per brick corner.
+ 
+-**Pseudocode:**
++### Data Structures
++The fragment-based approach uses a "brick" model where each leaf node corresponds to a $2 \times 2 \times 2$ block of corners in a texture pool.
++*   **Packed Position**: 30 bits total, 10 bits per axis ($x, y, z$).
++*   **Packed Color/Normal**: 32-bit unsigned integer, converted to `rgba8` (8 bits per channel) during storage.
++*   **Brick Coordinates**: 10-bit per axis integer indices into the brick pools.
++
++### Steps: Variance-Based Subdivision [S1]
++This variant initializes an octree to guide importance sampling.
++
++1.  **Initialize Root**: Start with a root node representing the entire volumetric domain (a cuboid).
++2.  **Compute Total Variance**: Calculate $V_{tot}$ for the entire domain using Equation 3 below.
++3.  **Subdivide Recursively**:
++    *   Divide the current node (cuboid) into 8 equal-sized subblocks.
++    *   For each subblock, compute its local variance $V_{sub\_tot}$ using the same method as $V_{tot}$.
++    *   **Check Conditions**: If $V_{sub\_tot} \ge V_{tot}$ AND at least one dimension of the subblock is greater than the threshold $s$:
++        *   Determine subdivision direction:
++            *   If all 3 dimensions $> s$: Subdivide in 3 directions (produces 8 new leaves).
++            *   If 2 dimensions $> s$: Subdivide in 2 directions (produces 4 new leaves).
++            *   If 1 dimension $> s$: Subdivide in 1 direction (produces 2 new leaves).
++        *   Recursively call Subdivide on the new children.
++    *   If conditions are not met, the subblock becomes a leaf node.
++4.  **Termination**: Repeat until no leaf node meets the subdivision conditions.
++
++**Formulas [S1]:**
++Mean of the $i$-th physical variable:
++$$ E_i = \frac{1}{n} \sum_{j=1}^{n} x_{ij} $$
++Variance of the $i$-th physical variable:
++$$ V_i = \frac{1}{n} \sum_{j=1}^{n} (x_{ij} - E_i)^2 $$
++Total Variance:
++$$ V_{tot} = \sum_{i=1}^{c} \alpha_i V_i $$
++Where:
++*   $n$ is the number of grid points in the subblock ($h \times w \times t$).
++*   $x_{ij}$ is the normalized value of the $i$-th physical variable at the $j$-th grid point.
++*   $c$ is the number of physical variables.
++*   $\alpha_i$ is the custom weight for variable $i$ ($\sum \alpha_i = c$).
++
++### Steps: Fragment Mapping [S2, unofficial]
++This variant populates leaf nodes with color, normal, and irradiance from a flat voxel fragment list.
++
++1.  **Dispatch**: Launch a compute shader where each invocation corresponds to a voxel in `voxelFragList_position`, indexed by `gl_VertexID`.
++2.  **Load Voxel Data**:
++    *   Load packed position from `voxelFragList_position`.
++    *   Unpack 10-bit per axis position into `uvec3 voxelPos`.
++    *   Load packed color from `voxelFragTex_color`.
++    *   Load packed normal from `voxelFragTex_normal`.
++3.  **Normalize Position**:
++    *   Compute texture coordinate: `posTex = vec3(voxelPos) / vec3(voxelGridResolution)`.
++4.  **Traverse to Leaf**:
++    *   Call `traverseOctree_posOut(posTex, onLevel)` to find the leaf node address in the octree.
++    *   Load `nodeColorU` from `nodePool_color` at `nodeAddress`. This value represents the base index in the brick pool.
++5.  **Compute Brick Offset**:
++    *   Convert `nodeColorU` to 10-bit brick coordinates: `brickCoords = uintXYZ10ToVec3(nodeColorU)`.
++    *   Compute corner offset within the $2 \times 2 \times 2$ brick:
++        *   `offVec = uvec3(2.0 * posTex)`
++        *   `off = offVec.x + 2U * offVec.y + 4U * offVec.z`
++    *   Determine the specific corner index using `childOffsets[off]`.
++6.  **Store Data**:
++    *   Store color: `imageStore(brickPool_color, brickCoords + 2 * ivec3(childOffsets[off]), convRGBA8ToVec4(voxelColorU) / 255.0)`.
++    *   Store normal: `imageStore(brickPool_normal, brickCoords + 2 * ivec3(childOffsets[off]), convRGBA8ToVec4(voxelNormalU) / 255.0)`.
++    *   Store irradiance: `imageStore(brickPool_irradiance, brickCoords + 2 * ivec3(childOffsets[off]), vec4(0.0, 0.0, 0.0, 1.0))`.
++
++**Pseudocode [S2, unofficial]:**
+ ```python
+-# Pseudocode representing the GLSL compute shader logic
+-# Assumes standard math/vector operations and image load/store semantics
+-
+-def process_voxel_fragment(gl_VertexID):
+-    # 1. Load Position
+-    packed_pos = image_load(voxelFragList_position, gl_VertexID)
+-    # Unpack 30-bit uint into uvec3 (10 bits per axis)
+-    voxel_pos = uvec3((packed_pos >> 20) & 0x3FF, (packed_pos >> 10) & 0x3FF, packed_pos & 0x3FF)
++# Pseudocode for a single compute shader invocation
++def store_in_leaf(voxel_id):
++    # 1. Load packed position (30 bits: 10 per axis)
++    packed_pos = image_load(voxelFragList_position, voxel_id)
++    voxel_pos = unpack_10bit_to_uvec3(packed_pos)
+     
+-    # 2. Normalize
++    # 2. Load packed color and normal
++    voxel_color_u = image_load(voxelFragTex_color, voxel_pos)
++    voxel_normal_u = image_load(voxelFragTex_normal, voxel_pos)
++    
++    # 3. Normalize position to [0, 1]
+     pos_tex = vec3(voxel_pos) / vec3(voxelGridResolution)
+     
+-    # 3. Traverse Octree to find leaf node address
+-    # traverse_octree_pos_out is not defined in the sources
++    # 4. Traverse octree to find leaf node address
++    # Note: traverseOctree_posOut is assumed to be defined in the parent SVO Builder context
+     node_address = traverse_octree_pos_out(pos_tex, numLevels)
+     
+-    # 4. Load Node Brick Index
++    # 5. Load node's brick pool base index
+     node_color_u = image_load(nodePool_color, node_address).x
+-    memory_barrier()  # Ensure node pool write is visible
++    memory_barrier()
+     
+-    # 5. Convert Node Index to Brick Coordinates
++    # 6. Convert node index to brick coordinates
+     brick_coords = uint_xyz10_to_vec3(node_color_u)
+     
+-    # 6. Calculate Child Offset within Brick
++    # 7. Compute corner offset within the 2x2x2 brick
+     off_vec = uvec3(2.0 * pos_tex)
+-    off = off_vec.x + 2 * off_vec.y + 4 * off_vec.z
++    off = off_vec.x + 2U * off_vec.y + 4U * off_vec.z
+     
+-    # childOffsets maps linear offset 0-7 to 3D child indices (0-7)
+-    child_offsets = [
+-        [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
+-        [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1]
+-    ]
+-    target_offset = 2 * ivec3(child_offsets[off])
+-    target_coord = brick_coords + target_offset
++    # childOffsets is a predefined lookup table mapping 0-7 to 0-7 corner indices
++    corner_idx = 2 * ivec3(childOffsets[off])
+     
+-    # 7. Load Voxel Color and Normal
+-    voxel_color_u = image_load(voxelFragTex_color, gl_VertexID).x
+-    voxel_normal_u = image_load(voxelFragTex_normal, gl_VertexID).x
+-    
+-    # 8. Store to Brick Pools
+-    # conv_rgba8_to_vec4 converts packed uint to vec4, scaled by 1/255.0
++    # 8. Store data
++    # convRGBA8ToVec4 converts uint to vec4 with values in [0, 1]
+     color_val = conv_rgba8_to_vec4(voxel_color_u) / 255.0
+     normal_val = conv_rgba8_to_vec4(voxel_normal_u) / 255.0
+     irradiance_val = vec4(0.0, 0.0, 0.0, 1.0)
+     
+-    image_store(brickPool_color, target_coord, color_val)
+-    image_store(brickPool_normal, target_coord, normal_val)
+-    image_store(brickPool_irradiance, target_coord, irradiance_val)
++    image_store(brickPool_color, brick_coords + corner_idx, color_val)
++    image_store(brickPool_normal, brick_coords + corner_idx, normal_val)
++    image_store(brickPool_irradiance, brick_coords + corner_idx, irradiance_val)
+ ```
+ 
+-**Edge Cases and Pitfalls:**
+-*   **Memory Barriers:** The `memoryBarrier()` after loading `nodeColorU` is critical [S2, unofficial]. If the node pool is written by a previous pass (e.g., node allocation) and read here without synchronization, race conditions may occur, leading to incorrect brick addresses [G].
+-*   **Precision:** The use of `r32ui` for positions and colors avoids floating-point precision loss during the initial packing/unpacking stages [S2, unofficial].
+-*   **Boundary Conditions:** The `traverseOctree_posOut` function must handle voxels that fall outside the defined octree bounds or correspond to empty nodes [G]. The source does not specify error handling for invalid nodes, implying the input fragment list is pre-filtered or the traversal guarantees a valid leaf address for all valid inputs [S2, unofficial].
+-*   **Irradiance Initialization:** Irradiance is hardcoded to zero [S2, unofficial]. This indicates that this step only handles direct lighting data (color/normal) [S2, unofficial].
++### Parameters
++*   **$s$ (Size Threshold)**: [S1] Custom size threshold for subdivision. Subdivision continues if a dimension is greater than $s$. Typical values depend on the domain size and desired leaf granularity.
++*   **$V_{tot}$ (Variance Threshold)**: [S1] Threshold for total variance. If a subblock's variance exceeds this, it is subdivided.
++*   **$\alpha_i$ (Weights)**: [S1] Weights for physical variables in variance calculation. Sum of $\alpha_i$ equals $c$ (number of variables).
++*   **`voxelGridResolution`**: [S2, unofficial] Resolution of the voxel grid.
++*   **`numLevels`**: [S2, unofficial] Number of levels in the octree.
++
++### Edge Cases and Pitfalls
++*   **Precision**: [S2, unofficial] The 10-bit position packing limits spatial resolution to $1024^3$. Positions must be accurately unpacked.
++*   **Boundary Conditions**: [S1] If a subblock dimension equals $s$, it is not subdivided in that direction.
++*   **Memory Barriers**: [S2, unofficial] `memoryBarrier()` is required after loading `nodeColorU` to ensure visibility before computing brick coordinates.
++*   **Degenerate Input**: [S1] If $V_{tot}$ is set too low, the tree may become excessively deep. If set too high, it may remain shallow with large leaves.
+ 
+ ## Subtopics
+ 
+ ### [Sparse Voxel Octree Construction from Density Field](18778-sparse-voxel-octree-construction-from-density-field.md)
+-This method converts a 3D density field into a compact sparse voxel octree (SVO) structure using an OpenCL-based pipeline. It is distinguished by its explicit handling of OpenCL/OpenGL interop limitations, opting for a download-reupload strategy to avoid rendering thread blocking.
++This variant converts a 3D density field into a compact SVO using an OpenCL-based pipeline. It identifies active voxels, compacts them into a contiguous node list, and computes leaf node data including quadratic error function (QEF) fits, normals, and materials. It is distinguished by its explicit handling of OpenCL/OpenGL interop limitations, opting for a download-reupload strategy to avoid rendering thread blocking.
++
++### Lossy Split Heuristic
++A heuristic used during sparse voxel octree construction to decide whether to split a node. It yields a smaller tree by terminating construction on nodes containing low detail, while preserving subvolumes with high detail. Lower memory consumption may be traded for detail by making the heuristic split less aggressively [S3, unofficial].
++*   **Standard Deviation**: Calculates the standard deviation of the voxel emission colors in the subvolume. Differences are calculated by the Euclidean distance between the RGB values of two emission colors. A split is decided by comparing the standard deviation to a threshold [S3, unofficial].
++*   **Maximum Difference, Channel-wise**: Calculates the largest difference in the subvolume for each of the emission color channels. The largest of these values is compared to a threshold to decide whether to split [S3, unofficial].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of voxel fragments, $O(N)$, where $N$ is the number of active voxels [G]. Each fragment requires one tree traversal and a constant number of memory accesses [S2, unofficial].
+-*   **Memory Complexity:** The memory footprint is determined by the size of the `brickPool` textures, which scale with the number of leaf nodes and the brick resolution (typically $2 \times 2 \times 2$ or similar small brick sizes) [S2, unofficial].
+-*   **Performance:** The method is designed for GPU execution via compute shaders, leveraging parallelism to process thousands of fragments simultaneously [S2, unofficial].
++*   **Time Complexity**:
++    *   Variance-based: $O(N \log N)$ or worse depending on the depth of subdivision, where $N$ is the number of grid points. Each subdivision requires computing variance for subblocks.
++    *   Fragment-based: $O(V)$, where $V$ is the number of voxels. Each voxel is processed once in a compute shader.
++*   **Memory Complexity**:
++    *   Variance-based: Depends on the tree depth and branching factor.
++    *   Fragment-based: $O(B)$, where $B$ is the number of bricks (leaf nodes $\times 8$ corners).
++*   **Performance**:
++    *   Fragment-based method is highly parallelizable on GPU [S2, unofficial].
++    *   Variance-based method can be computationally expensive due to recursive variance calculations [S1].
++*   **Strengths**:
++    *   Fragment-based: Efficient for rasterized data, simple mapping.
++    *   Variance-based: Adaptive to data importance, good for scientific data.
++*   **Limitations**:
++    *   Fragment-based: Requires pre-computed normals and irradiance (often zeroed).
++    *   Variance-based: Sensitive to threshold parameters, may produce unbalanced trees.
+ 
+ ## Background
+-This method originates from the Voxel Cone Tracing implementation by league1991, which demonstrates a real-time global illumination technique using sparse voxel octrees [S2, unofficial]. The specific leaf population step is part of the broader SVO construction pipeline described in the associated GitHub repository [S2, unofficial].
++*   **Variance-based Subdivision**: Originated in the context of volumetric super-resolution for scientific data, where an octree is initialized to guide importance sampling [S1]. The method uses physical variable variance to determine subdivision.
++*   **Fragment Mapping**: Derived from GPU-based voxel cone tracing techniques, where voxel fragments are directly mapped to octree leaves for real-time rendering [S2, unofficial].
++*   **Lossy Split Heuristic**: Introduced in the context of volumetric ray tracing with Vulkan to reduce tree size by ignoring low-detail subvolumes [S3, unofficial].
+ 
+ ## Sources
+ [S1] Octree-based hierarchical sampling optimization for the volumetric super-resolution of scientific data, https://doi.org/10.1016/j.jcp.2024.112804, fetched 2026-10-26
+-[S2] league1991/Voxel-Cone-Tracing, https://github.com/league1991/Voxel-Cone-Tracing, fetched 2026-10-26 (unofficial)+[S2] league1991/Voxel-Cone-Tracing, https://github.com/league1991/Voxel-Cone-Tracing, fetched 2026-10-26 (unofficial)
++[S3] Volumetric Ray Tracing with Vulkan, https://theses.liacs.nl/pdf/2018-2019-VoetterRF.pdf, fetched 2026-10-25 (unofficial)

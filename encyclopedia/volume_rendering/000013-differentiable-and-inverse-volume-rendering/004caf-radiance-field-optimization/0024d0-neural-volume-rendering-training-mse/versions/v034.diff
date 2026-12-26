@@ -1,0 +1,160 @@
+--- v033.md
++++ v034.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Neural Volume Rendering Training (MSE) refers to the iterative optimization procedure used to train Implicit Neural Representations (INRs) for 3D scenes by minimizing the discrepancy between rendered and observed images. It solves the problem of learning continuous volumetric density and radiance fields from sparse 2D observations. What sets this method apart from its siblings, such as [NeRF Training Loop](970-nerf-training-loop.md), is the specific emphasis on joint training of Fourier feature volumes with shallow MLPs and the integration of hierarchical geometric guidance (HGG) to initialize sampling regions using sparse depth priors without introducing direct depth supervision bias [S1][S2, unofficial].
++Neural Volume Rendering Training (MSE) refers to the iterative optimization procedure used to train Implicit Neural Representations (INRs) for 3D scenes by minimizing the discrepancy between rendered and observed images [S1][S2, unofficial]. It solves the problem of learning continuous volumetric density and radiance fields from sparse 2D observations [S1][S2, unofficial]. What sets this method apart from its siblings, such as [NeRF Training Loop](970-nerf-training-loop.md), is the joint training of a Fourier feature volume with a shallow MLP for compactness [S1], combined with Hierarchical Geometric Guidance (HGG) to initialize sampling regions using sparse depth priors without introducing direct depth supervision bias [S2, unofficial].
+ 
+ ## How it works
+@@ -42,5 +42,5 @@
+     *   Compute gradients $\nabla_\theta L$ via automatic differentiation through the differentiable renderer [S1][S2, unofficial].
+ 6.  **Update:**
+-    *   Update parameters $\theta$ (Fourier features and MLP weights) using an optimizer (e.g., Adam) [S1][S2, unofficial].
++    *   Update parameters $\theta$ (Fourier features and MLP weights) using an optimizer (e.g., Adam) [S2, unofficial].
+ 
+ **Formulas:**
+@@ -71,71 +71,62 @@
+ **Pseudocode:**
+ ```python
+-def train_neural_volume_rendering_mse(images, poses, depth_priors, total_iterations):
+-    # Initialization
+-    V = initialize_fourier_feature_volume(Q=80, R=8, L=4, D=4)
+-    MLP = initialize_shallow_mlp(F=32, hidden_size=16)
+-    optimizer = Adam(params=V.parameters() + MLP.parameters(), lr=1e-3)
+-    
+-    # HGG Parameters
++import math
++
++def train_neural_volume_rendering_mse(images, poses, depth_priors, total_iterations, scene_bounds):
++    # Initialization [G]
++    V = allocate_grid(shape=(80, 80, 80, 32)) # Q=80, F=32 [S1]
++    MLP = define_shallow_mlp(input_dim=32, hidden_dim=16, output_dim=19) # density + 18 features [S1]
++    params = list(V.parameters()) + list(MLP.parameters())
++    lr = 1e-3
+     N_hgg = int(0.1 * total_iterations)
+     epsilon_hgg = 0.2
+-    t_depth = compute_average_depth_from_priors(depth_priors)
++    t_depth = sum(depth_priors) / len(depth_priors) # [G]
+     t_n_initial = t_depth - 0.5
+     t_f_initial = t_depth + 0.5
+-    
++    t_n_full, t_f_full = scene_bounds # [G]
++
+     for i in range(1, total_iterations + 1):
+-        # 1. Sampling Region Adjustment (HGG)
++        # 1. Sampling Region Adjustment (HGG) [S2, unofficial]
+         if i <= N_hgg:
+-            gamma = (1 - math.cos((min(max(i / N_hgg, epsilon_hgg), 1)) * math.pi)) / 2
++            ratio = min(max(i / N_hgg, epsilon_hgg), 1.0)
++            gamma = (1.0 - math.cos(ratio * math.pi)) / 2.0
+             t_n = t_depth + (t_n_initial - t_depth) * gamma
+             t_f = t_depth + (t_f_initial - t_depth) * gamma
+         else:
+-            t_n = t_n_initial # Full bounds reached, use fixed bounds or continue expansion logic if defined
+-            t_f = t_f_initial
+-            
+-        # 2. Forward Pass
+-        loss = 0
++            t_n = t_n_full
++            t_f = t_f_full
++
++        total_loss = 0.0
+         for image, pose in zip(images, poses):
+-            rays = generate_rays(pose, image.shape)
+-            rendered_colors = []
+-            
++            rays = generate_rays_from_pose(pose, image.shape) # [G]
+             for ray in rays:
+-                # Sample points within [t_n, t_f]
+-                samples = sample_points(ray, t_n, t_f, num_samples=64)
+-                
+-                # Query Volume and MLP
++                samples = stratified_sample(ray.origin, ray.direction, t_n, t_f, num_samples=64) # [G]
+                 densities = []
+                 colors = []
+                 for t in samples:
+-                    features = query_fourier_volume(V, t)
+-                    density, feature_vec = query_mlp_first_layer(MLP, features)
++                    features = trilinear_interpolate(V, t) # [G]
++                    density, feature_vec = MLP.linear_layer_1(features) # [G]
+                     densities.append(density)
+-                    # Further MLP processing for color would occur here
+-                    # color = query_mlp_second_layer(MLP, feature_vec, viewing_direction)
+-                    colors.append(color) # Placeholder for actual color computation
+-                
+-                # Volume Rendering
++                    # Color computation [S1]
++                    color = MLP.color_head(feature_vec, ray.direction) # [G]
++                    colors.append(color)
++
++                # Volume Rendering [S2, unofficial]
+                 transmittance = 1.0
+                 rendered_color = 0.0
+                 for j in range(len(samples) - 1):
+                     delta = samples[j+1] - samples[j]
+-                    alpha = 1 - math.exp(-densities[j] * delta)
+-                    transmittance *= (1 - alpha)
++                    alpha = 1.0 - math.exp(-densities[j] * delta)
++                    transmittance *= (1.0 - alpha)
+                     rendered_color += transmittance * alpha * colors[j]
+-                    
+-                rendered_colors.append(rendered_color)
+-                
+-            # 3. Loss Computation (Huber Loss)
+-            # Huber loss is robust to outliers
+-            pixel_loss = huber_loss(rendered_colors, image.flatten())
+-            loss += pixel_loss
+-            
+-        # 4. Back-Propagation and Update
+-        loss.backward()
+-        optimizer.step()
+-        optimizer.zero_grad()
+-        
+-    # 5. Encoding
+-    binary_file = encode_to_cbor(V, MLP)
++
++                total_loss += huber_loss(rendered_color, image[ray.pixel_index])
++
++        # Back-Propagation and Update [S2, unofficial]
++        gradients = compute_gradients(total_loss, params) # [G]
++        apply_optimizer_step(params, gradients, lr) # [G]
++
++    # Encoding [S1]
++    binary_file = serialize_to_cbor(V, MLP) # [G]
+     return binary_file
+ 
+@@ -147,4 +138,14 @@
+     else:
+         return delta * (abs_diff - 0.5 * delta)
++
++# Helper functions [G]
++def allocate_grid(shape): return [0.0] * (shape[0] * shape[1] * shape[2] * shape[3])
++def define_shallow_mlp(input_dim, hidden_dim, output_dim): return {"layers": [input_dim, hidden_dim, output_dim]}
++def generate_rays_from_pose(pose, img_shape): return [{"origin": [0,0,0], "direction": [0,0,1], "pixel_index": i} for i in range(img_shape[0]*img_shape[1])]
++def stratified_sample(origin, direction, t_n, t_f, num_samples): return [t_n + (t_f - t_n) * (i + 0.5) / num_samples for i in range(num_samples)]
++def trilinear_interpolate(grid, t): return 0.0 # Placeholder for voxel lookup
++def compute_gradients(loss, params): return [0.0] * len(params) # Placeholder for autograd
++def apply_optimizer_step(params, grads, lr): pass # Placeholder for Adam update
++def serialize_to_cbor(V, MLP): return b"" # Placeholder for CBOR encoding
+ ```
+ 
+@@ -155,14 +156,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The training time is dominated by the volume rendering step, which scales with the number of samples per ray and the number of rays. The use of tiny-cuda-nn and voxel-based density caching accelerates ray integration [S1].
+-*   **Memory Complexity:** The Fourier feature volume size is determined by $Q^3 \times R \times D$. For PPNG-1, this is compact (125KB), while PPNG-3 is larger (32.7MB) [S1]. The RLE encoding adds 50KB-150KB [S1].
++*   **Time Complexity:** The training time is dominated by the volume rendering step, which scales with the number of samples per ray and the number of rays [S1]. The use of tiny-cuda-nn and voxel-based density caching accelerates ray integration [S1].
++*   **Memory Complexity:** The Fourier feature volume size is determined by $Q^3 \times R \times D$ [S1]. For PPNG-1, this is compact (125KB), while PPNG-3 is larger (32.7MB) [S1]. The RLE encoding adds 50KB-150KB [S1].
+ *   **Measured Performance:** On the DTU dataset, HG3-NeRF (using HGG) synthesizes images with more fine details and distinct depth edges compared to SOTA baselines [S2, unofficial].
+ *   **Strengths:** Robust to outliers via Huber loss; compact representation via Fourier features and RLE; avoids depth bias via HGG [S1][S2, unofficial].
+ *   **Limitations:** Requires posed images; performance depends on the quality of sparse depth priors for HGG initialization [S1][S2, unofficial].
+-*   **When to Use:** When training neural radiance fields from sparse views with limited memory constraints and access to sparse depth priors [S1][S2, unofficial].
++*   **When to Use:** When training neural radiance fields with limited memory constraints and access to sparse depth priors for initialization [S1][S2, unofficial].
+ *   **When Not to Use:** When high-precision geometric supervision is available and direct depth loss is preferred, or when real-time inference is critical and the overhead of MLP queries is prohibitive [S1][S2, unofficial].
+ 
+ ## Background
+-The method originates from the Plenoptic PNG (PPNG) paper, which introduced real-time neural radiance fields in 150 KB using Fourier feature volumes and shallow MLPs [S1]. It was further extended by HG3-NeRF, which introduced Hierarchical Geometric Guidance (HGG) to address the bias introduced by direct depth supervision in sparse view scenarios [S2, unofficial]. The approach builds on the foundational NeRF training loop but optimizes for compactness and robust initialization [S1][S2, unofficial].
++The method originates from the Plenoptic PNG (PPNG) paper, which introduced real-time neural radiance fields in 150 KB using Fourier feature volumes and shallow MLPs [S1]. It was further extended by HG3-NeRF, which introduced Hierarchical Geometric Guidance (HGG) to address the bias introduced by direct depth supervision in sparse view scenarios [S2, unofficial]. The approach builds on the foundational NeRF training loop [S1][S2, unofficial] but optimizes for compactness via Fourier feature volumes and CBOR encoding [S1], and robust initialization via HGG [S2, unofficial].
+ 
+ ## Sources

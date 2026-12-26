@@ -1,0 +1,167 @@
+--- v008.md
++++ v009.md
+@@ -49,15 +49,31 @@
+ 
+ ```python
++# Data Structures
++class Gaussian:
++    def __init__(self, mean, R, S, alpha, sh_coeffs):
++        self.mean = mean
++        self.R = R
++        self.S = S
++        self.alpha = alpha
++        self.sh_coeffs = sh_coeffs
++        self.cov = R @ (S @ S.T) @ R.T
++
++class Camera:
++    def __init__(self, view_matrix, width, height, pixels):
++        self.view_matrix = view_matrix
++        self.width = width
++        self.height = height
++        self.pixels = pixels
++
+ # Parameters
+ lambda_dssim = 0.2
+ lambda_r = 0.2  # Tuned per scene, typically 0.1-0.4 [S1]
+-entropy_reg_iters = 1000  # Short duration [S1]
++entropy_reg_iters = None  # Exact count not specified in sources [G]
+ max_iterations = 30000  # Standard 3DGS [G]
+ 
+ # Initialization
+-gaussians = [Gaussian(mean=p, cov=RSS^T, alpha=0.5, color=SH) for p in sparse_sfm_points]
+-cameras = load_camera_data(calibrated_images)
+-# Predict normals using a pretrained network (e.g., Omnidata) [G]
+-monocular_normals = predict_normals_from_pretrained_model(calibrated_images)
++gaussians = [Gaussian(mean=p, R=identity(), S=diag([1,1,1]), alpha=0.5, sh_coeffs=sh_init) for p in sparse_sfm_points]
++cameras = [Camera(view_matrix=cam_pose, width=w, height=h, pixels=load_image_pixels(img)) for cam_pose, img in zip(calibrated_cameras, images)]
++monocular_normals = predict_normals_from_pretrained_model(images) # Uses pretrained network like Omnidata [G]
+ 
+ # Optimization Loop
+@@ -66,24 +82,36 @@
+     rendered_colors = {}
+     rendered_depths = {}
++    total_photometric_loss = 0.0
++    total_ssim_loss = 0.0
++    pixel_count = 0
++
+     for cam in cameras:
+-        for pixel in cam.image_pixels:
+-            # Tile-based alpha compositing [S1]
+-            contributing = [g for g in gaussians if g.overlaps_pixel(pixel)]
+-            contributing.sort(key=lambda g: g.depth_at(pixel))
+-            alpha_acc = 0.0
+-            color_acc = [0.0, 0.0, 0.0]
+-            depth_acc = 0.0
+-            weight_sum = 0.0
+-            for g in contributing:
+-                alpha = g.opacity * g.alpha_at(pixel)
+-                weight = alpha * (1.0 - alpha_acc)
+-                color_acc = color_acc + g.color * weight
+-                depth_acc = depth_acc + g.depth_at(pixel) * weight
+-                weight_sum += weight
+-                alpha_acc += weight
+-            rendered_colors[pixel] = color_acc / max(weight_sum, 1e-8)
+-            rendered_depths[pixel] = depth_acc / max(weight_sum, 1e-8)
+-        photometric_loss = sum(abs(rendered_colors[p] - gt_colors[p]) for p in cam.image_pixels) / len(cam.image_pixels)
+-        ssim_loss = compute_dssim(rendered_colors, gt_colors) # Standard D-SSIM [G]
++        for u in range(cam.width):
++            for v in range(cam.height):
++                pixel = (u, v)
++                # Tile-based alpha compositing [S1]
++                contributing = [g for g in gaussians if g.overlaps_pixel(cam, pixel)]
++                contributing.sort(key=lambda g: g.depth_at(cam, pixel))
++                alpha_acc = 0.0
++                color_acc = [0.0, 0.0, 0.0]
++                depth_acc = 0.0
++                weight_sum = 0.0
++                for g in contributing:
++                    alpha = g.alpha * g.alpha_at(cam, pixel)
++                    weight = alpha * (1.0 - alpha_acc)
++                    color_acc = [c + g.color * w for c, w in zip(color_acc, weight)]
++                    depth_acc += g.depth_at(cam, pixel) * weight
++                    weight_sum += weight
++                    alpha_acc += weight
++                rendered_colors[pixel] = [c / max(weight_sum, 1e-8) for c in color_acc]
++                rendered_depths[pixel] = depth_acc / max(weight_sum, 1e-8)
++                gt_color = cam.pixels[pixel].color
++                total_photometric_loss += sum(abs(c - gc) for c, gc in zip(rendered_colors[pixel], gt_color))
++                total_ssim_loss += compute_dssim(rendered_colors, cam.pixels) # Standard D-SSIM [G]
++                pixel_count += 1
++
++    if pixel_count > 0:
++        photometric_loss = total_photometric_loss / pixel_count
++        ssim_loss = total_ssim_loss / pixel_count
+ 
+     # 2. SDF Gradient Estimation & Normal Regularization
+@@ -91,18 +119,20 @@
+     grad_count = 0
+     for cam in cameras:
+-        for pixel in cam.image_pixels:
+-            # Get 3D point from depth map and camera projection
+-            point_3d = cam.unproject(pixel, rendered_depths[pixel])
+-            # Estimate SDF value as depth difference
+-            sdf_value = point_3d.depth - rendered_depths[pixel]
+-            # Compute SDF gradient in world space [G]
+-            grad_sdf_world = compute_gradient(sdf_value, point_3d)
+-            # Project to camera space
+-            grad_sdf_camera = cam.world_to_view(grad_sdf_world)
+-            # Cosine similarity term
+-            target_normal = monocular_normals[pixel]
+-            cos_sim = abs(dot(grad_sdf_camera, target_normal)) / (norm(grad_sdf_camera) * norm(target_normal) + 1e-8)
+-            normal_reg_loss += cos_sim
+-            grad_count += 1
++        for u in range(cam.width):
++            for v in range(cam.height):
++                pixel = (u, v)
++                # Get 3D point from depth map and camera projection
++                point_3d = cam.unproject(pixel, rendered_depths[pixel])
++                # Estimate SDF value as depth difference [S1]
++                sdf_value = point_3d.depth - rendered_depths[pixel]
++                # Compute SDF gradient in world space [G]
++                grad_sdf_world = compute_sdf_gradient(sdf_value, point_3d)
++                # Project to camera space [S1]
++                grad_sdf_camera = cam.world_to_view(grad_sdf_world)
++                # Cosine similarity term [S1]
++                target_normal = monocular_normals[pixel]
++                cos_sim = abs(dot(grad_sdf_camera, target_normal)) / (norm(grad_sdf_camera) * norm(target_normal) + 1e-8)
++                normal_reg_loss += cos_sim
++                grad_count += 1
+ 
+     if grad_count > 0:
+@@ -112,16 +142,16 @@
+     total_loss = photometric_loss + lambda_dssim * ssim_loss + lambda_r * normal_reg_loss
+ 
+-    # 4. Opacity Entropy Regularization (for short duration)
+-    if iteration < entropy_reg_iters:
+-        opacity_entropy = sum(-o * log(o + 1e-8) - (1-o) * log(1-o + 1e-8) for g in gaussians for o in g.opacities)
++    # 4. Opacity Entropy Regularization (for short duration) [S1]
++    if entropy_reg_iters is None or iteration < entropy_reg_iters:
++        opacity_entropy = sum(-o * log(o + 1e-8) - (1-o) * log(1-o + 1e-8) for g in gaussians for o in [g.alpha])
+         total_loss += 0.05 * opacity_entropy # Weight [G]
+ 
+     # 5. Gradient Descent Step
+-    update_gaussians_via_gradient_descent(gaussians, total_loss) # Standard optimizer [G]
++    apply_gradient_descent_step(gaussians, total_loss) # Standard optimizer [G]
+ 
+-    # 6. Adaptive Density Control
++    # 6. Adaptive Density Control [S1]
+     gaussians = adaptive_density_control(gaussians, cameras) # Split/prune based on gradients/opacity [G]
+ 
+-# Mesh Extraction
++# Mesh Extraction [S1]
+ points_on_surface = sample_points_from_gaussians(gaussians) # Sample from Gaussian means/probability density [G]
+ mesh = poisson_reconstruction(points_on_surface) # Standard Poisson surface reconstruction [G]
+@@ -134,5 +164,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** The method adds overhead for monocular normal prediction (precomputed or online) and SDF gradient computation per iteration. The core rasterization remains efficient due to tile-based rendering [S1].
+-*   **Memory Complexity:** Similar to standard 3DGS, storing Gaussians. Additional memory for monocular normals if stored, or compute cost if predicted online [S1].
++*   **Memory Complexity:** Similar to standard 3DGS, storing Gaussians.
+ *   **Performance:** Scores higher on photorealism metrics (PSNR, SSIM) compared to other mesh-extracting methods like SuGaR on datasets such as Mip-NeRF360, Tanks and Temples, and Deep-Blending, without compromising mesh quality [S1].
+ *   **Strengths:** Enables high-quality surface mesh extraction from 3DGS; improves rendering quality in regions with high curvature or fine detail; leverages existing 3DGS efficiency [S1].
+@@ -142,5 +172,5 @@
+ ## Background
+ *   **Origin:** Proposed by Meenakshi Krishnan, Liam Fowl, and Ramani Duraiswami in "3D Gaussian Splatting with Normal Information for Mesh Extraction and Improved Rendering" (2025) [S1].
+-*   **History:** Builds on the original 3D Gaussian Splatting paper [1] and density-based surface extraction methods [8]. Addresses the limitation of photometric-only optimization leading to imprecise geometry [S1].
++*   **History:** Builds on the original 3D Gaussian Splatting paper and density-based surface extraction methods. Addresses the limitation of photometric-only optimization leading to imprecise geometry [S1].
+ *   **Usage:** Applied to datasets like Mip-NeRF360, Tanks and Temples, and Deep-Blending for downstream applications in video generation, animation, AR-VR, and gaming [S1].
+ 

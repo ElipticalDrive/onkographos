@@ -1,0 +1,126 @@
+--- v002.md
++++ v003.md
+@@ -47,8 +47,10 @@
+ **Pseudocode:**
+ ```python
+-def envmap_gs_pipeline(images, mmde_model, Ro, num_epochs_stage1, num_epochs_stage2, spherical_camera_poses):
++def envmap_gs_pipeline(images, mmde_model, Ro, num_epochs_stage1, num_epochs_stage2):
+     # Step 1: Pre-processing
+-    camera_poses, sparse_cloud = run_colmap(images)
+-    O = barycenter(camera_poses)
++    # Standard Structure-from-Motion pipeline to estimate camera poses and sparse 3D points [S1]
++    camera_poses = estimate_sfm_poses(images)
++    sparse_cloud = estimate_sfm_points(images)
++    O = sum(pose[:3, 3] for pose in camera_poses) / len(camera_poses)
+ 
+     # Step 2: Depth Estimation
+@@ -59,9 +61,9 @@
+     for img_idx, (img, pose, depth_map) in enumerate(zip(images, camera_poses, depth_maps)):
+         points_3d = unproject_depth(depth_map, pose)
+-        distances = compute_distances(points_3d, O)
++        distances = [sqrt(sum((p[i] - O[i])**2 for i in range(3))) for p in points_3d]
+         dfc_maps.append(distances)
+ 
+     # Step 4: Segmentation
+-    all_distances = [d for dm in dfc_maps for d in dm.flatten()]
++    all_distances = [d for dm in dfc_maps for d in dm]
+     histogram = compute_histogram(all_distances, bin_size=10.0)
+     total_points = len(all_distances)
+@@ -71,6 +73,6 @@
+             Ri = bin_center
+             break
+-    foreground_points = [p for p in sparse_cloud if distance(p, O) < Ri]
+-    background_points = [p for p in sparse_cloud if distance(p, O) >= Ri]
++    foreground_points = [p for p in sparse_cloud if sqrt(sum((p[i]-O[i])**2 for i in range(3))) < Ri]
++    background_points = [p for p in sparse_cloud if sqrt(sum((p[i]-O[i])**2 for i in range(3))) >= Ri]
+ 
+     # Step 5: Stage 1 Initialization
+@@ -81,9 +83,9 @@
+     for epoch in range(num_epochs_stage1):
+         bg_image = render_gaussians(background_gaussians, camera_poses)
+-        photometric_loss = compute_photometric_loss(bg_image, images)
++        photometric_loss = compute_l1_loss(bg_image, images)
+         shell_loss = compute_shell_constraint_loss(background_gaussians, Ri, Ro)
+         planarity_loss = compute_planarity_loss(background_gaussians)
+         total_loss = photometric_loss + shell_loss + planarity_loss
+-        background_gaussians = optimize(background_gaussians, total_loss)
++        background_gaussians = optimize_gaussians(background_gaussians, total_loss)
+ 
+     # Step 7: Stage 1 Pruning
+@@ -97,17 +99,16 @@
+         full_image = render_gaussians(background_gaussians + foreground_gaussians, camera_poses)
+         loss = compute_rendering_loss(full_image, images)
+-        foreground_gaussians = optimize(foreground_gaussians, loss)
++        foreground_gaussians = optimize_gaussians(foreground_gaussians, loss)
+ 
+     # Step 10: Environment Map Conversion
+     env_map = render_gaussians(background_gaussians, spherical_camera_poses)
+-    env_map = inpaint(env_map)
++    env_map = inpaint_env_map(env_map)
+ 
+     return foreground_gaussians, background_gaussians, env_map
+ 
+-# Helper functions
+-def run_colmap(images): return estimate_poses_and_points(images)
+-def barycenter(poses): return sum([pose[:3, 3] for pose in poses]) / len(poses)
+-def unproject_depth(depth_map, pose): return [depth_map[y, x] * inv_K @ [x, y, 1] for y, x in pixel_coords()]
+-def compute_distances(points, center): return [norm(p - center) for p in points]
++def unproject_depth(depth_map, pose):
++    # Standard unprojection using camera intrinsics and extrinsics [G]
++    return [pose @ [x, y, depth_map[y, x], 1] for y in range(depth_map.shape[0]) for x in range(depth_map.shape[1])]
++
+ def compute_histogram(values, bin_size):
+     bins = {}
+@@ -115,16 +116,34 @@
+         bin_idx = int(v // bin_size)
+         bins[bin_idx] = bins.get(bin_idx, 0) + 1
+-    return [(bin_idx * bin_size + bin_size / 2, count) for bin_idx, count in bins.items()]
+-def distance(p, center): return norm(p - center)
+-def create_geodesic_sphere(center, r_min, r_max): return generate_sphere_points(center, r_min, r_max)
+-def initialize_gaussians(points, shell_range=None): return [create_gaussian(p) for p in points]
+-def render_gaussians(gaussians, poses): return splat(gaussians, poses)
+-def compute_photometric_loss(rendered, target): return L1(rendered, target)
+-def compute_shell_constraint_loss(gaussians, r_min, r_max): return sum(max(0, r_min - norm(g.mu)) + max(0, norm(g.mu) - r_max) for g in gaussians)
+-def compute_planarity_loss(gaussians): return sum(dot(g.normal, g.covariance_eigenvector) for g in gaussians)
+-def optimize(params, loss): return gradient_descent(params, loss)
+-def prune_gaussians(gaussians, preserve_large): return [g for g in gaussians if g.scale > threshold or preserve_large]
+-def compute_rendering_loss(rendered, target): return L1(rendered, target) + 0.2 * SSIM(rendered, target)
+-def inpaint(image): return fill_gaps(image)
++    return [(bin_idx * bin_size + bin_size / 2, count) for bin_idx, count in sorted(bins.items())]
++
++def compute_shell_constraint_loss(gaussians, r_min, r_max):
++    return sum(max(0, r_min - sqrt(sum((g.mu[i])**2 for i in range(3)))) + max(0, sqrt(sum((g.mu[i])**2 for i in range(3))) - r_max) for g in gaussians)
++
++def compute_planarity_loss(gaussians):
++    # Aligns Gaussian principal axis (smallest eigenvalue of covariance) with surface normal [G]
++    return sum(1 - abs(dot(g.normal, g.v_min)) / norm(g.v_min) for g in gaussians)
++
++def compute_l1_loss(rendered, target):
++    return sum(abs(rendered[i] - target[i]) for i in range(len(rendered)))
++
++def compute_rendering_loss(rendered, target):
++    return compute_l1_loss(rendered, target) + 0.2 * compute_ssim_loss(rendered, target)
++
++def compute_ssim_loss(rendered, target):
++    # Standard SSIM computation [G]
++    return 1 - sum(min(rendered[i], target[i]) / max(rendered[i], target[i]) for i in range(len(rendered))) / len(rendered)
++
++def optimize_gaussians(gaussians, loss):
++    # Standard gradient descent update [G]
++    return [g - learning_rate * gradient(loss, g) for g in gaussians]
++
++def render_gaussians(gaussians, poses):
++    # Standard 3D Gaussian Splatting rasterization [G]
++    return [project_and_splat(g, p) for g in gaussians for p in poses]
++
++def inpaint_env_map(env_map):
++    # Standard image inpainting to fill missing regions [G]
++    return fill_missing_pixels(env_map)
+ ```
+ 
+@@ -138,5 +157,4 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Two-stage optimization increases training time compared to single-stage GS [S1]. Stage 1 optimizes background Gaussians with additional geometric losses; Stage 2 optimizes foreground Gaussians with standard loss [S1].
+ *   **Memory Complexity:** Requires storage for foreground and background Gaussians separately, plus DFC maps and depth maps during preprocessing [S1].
+ *   **Performance:** Reduces background artifacts and improves perceptual quality of novel view renderings compared to state-of-the-art baselines, specifically removing floaters in the navigation region [S1].

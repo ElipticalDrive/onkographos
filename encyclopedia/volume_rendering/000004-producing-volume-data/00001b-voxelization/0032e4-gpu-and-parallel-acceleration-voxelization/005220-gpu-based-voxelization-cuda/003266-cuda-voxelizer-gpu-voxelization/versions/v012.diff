@@ -1,0 +1,192 @@
+--- v011.md
++++ v012.md
+@@ -21,5 +21,5 @@
+     The specific bit within the integer is $z \pmod{32}$ [S2, unofficial]. Each `uint32` stores 32 voxels along the Z-axis [S2, unofficial].
+ 2.  **Voxel Info Struct:** Contains `bbox_mesh_cubed` (AABox<float3>), `gridsize` (uint3), `num_faces` (size_t), `delta`, and `inv_delta` [S3, unofficial].
+-3.  **Device Triangles:** Flat float array on GPU. Layout: 9 floats per triangle ($v_0.x, v_0.y, v_0.z, v_1.x, \dots, v_2.z$) [S3, unofficial]. Total size: $9 \cdot N_{triangles} \cdot 4$ bytes [S3, unofficial].
++3.  **Device Triangles:** Flat float array on GPU. Layout: 9 floats per triangle ($v_0.x, v_0.y, v_0.z, v_1.x, \dots, v_2.z$) [S3, unofficial]. Total size: $9 \cdot N_{\text{triangles}} \cdot 4$ bytes [S3, unofficial].
+ 
+ **Algorithm Steps:**
+@@ -33,9 +33,9 @@
+ 2.  **Kernel Launch Configuration:**
+     *   Block size: 128 threads [S2, unofficial].
+-    *   Block count: $\lceil N_{triangles} / 128 \rceil$ [S2, unofficial].
++    *   Block count: $\lceil N_{\text{triangles}} / 128 \rceil$ [S2, unofficial].
+     *   Launch `voxelize_kernel` with triangle data, voxel info, and grid pointers [S2, unofficial].
+ 
+ 3.  **Per-Triangle Processing (Device Kernel):**
+-    *   Each thread processes one triangle (or uses persistent threads for varying workloads) [S1, S4].
++    *   Threads process triangles, employing persistent threads for varying workloads [S1, S4].
+     *   Compute the triangle's bounding box in grid coordinates [S3, unofficial].
+     *   Calculate the triangle normal $\mathbf{n}$ and edge vectors $\mathbf{e}_0, \mathbf{e}_1, \mathbf{e}_2$ [S3, unofficial].
+@@ -46,5 +46,5 @@
+         If false, skip the voxel [S2, unofficial].
+     *   **Projection Tests:** If inside depth range, perform 2D projection tests on the YZ and ZX planes (or XY depending on normal) to verify the point is inside the triangle's silhouette [S3, unofficial].
+-    *   **Atomic Set:** If the point passes all tests, set the corresponding bit in the voxel grid using an atomic operation [S2, unofficial].
++    *   **Atomic Set:** If the point passes all tests, set the corresponding bit in the voxel grid using atomic operations [S1].
+ 
+ 4.  **Solid Voxelization (Optional):**
+@@ -53,5 +53,5 @@
+ 
+ 5.  **Post-Processing (Optional):**
+-    *   Sort voxels using radix sort (e.g., CUDPP) if a Morton-ordered output is required [S1, S4].
++    *   Sort voxels using radix sort (e.g., CUDPP), processing only significant bits [S1, S4].
+     *   Compaction using scan operations (e.g., chag::pp) [S1, S4].
+ 
+@@ -59,88 +59,73 @@
+ 
+ ```python
+-# Device Kernel: Process one triangle per thread
+-__global__ void voxelize_kernel(const float* vertices, const int* triangles, 
+-                                int num_triangles, const VoxelInfo info) {
+-    int tri_idx = blockIdx.x * blockDim.x + threadIdx.x;
+-    if (tri_idx >= num_triangles) return;
++import math
+ 
+-    // Load triangle vertices
+-    int v0_idx = triangles[tri_idx * 3];
+-    int v1_idx = triangles[tri_idx * 3 + 1];
+-    int v2_idx = triangles[tri_idx * 3 + 2];
++def dot(a, b):
++    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+ 
+-    float3 v0 = make_float3(vertices[v0_idx * 3], vertices[v0_idx * 3 + 1], vertices[v0_idx * 3 + 2]);
+-    float3 v1 = make_float3(vertices[v1_idx * 3], vertices[v1_idx * 3 + 1], vertices[v1_idx * 3 + 2]);
+-    float3 v2 = make_float3(vertices[v2_idx * 3], vertices[v2_idx * 3 + 1], vertices[v2_idx * 3 + 2]);
++def cross(a, b):
++    return (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
+ 
+-    // Compute normal and edges
+-    float3 e0 = v1 - v0;
+-    float3 e1 = v2 - v1;
+-    float3 e2 = v0 - v2;
+-    float3 n = normalize(cross(e0, e1));
++def point_in_triangle_2d(p, v0, v1, v2):
++    e0 = (v1[0]-v0[0], v1[1]-v0[1])
++    e1 = (v2[0]-v1[0], v2[1]-v1[1])
++    e2 = (v0[0]-v2[0], v0[1]-v2[1])
++    v = (p[0]-v0[0], p[1]-v0[1])
++    d00 = e0[0]**2 + e0[1]**2
++    d01 = e0[0]*e1[0] + e0[1]*e1[1]
++    d11 = e1[0]**2 + e1[1]**2
++    d20 = e2[0]*e0[0] + e2[1]*e0[1]
++    d21 = e2[0]*e1[0] + e2[1]*e1[1]
++    denom = d00 * d11 - d01 * d01
++    if denom == 0: return False
++    inv = 1.0 / denom
++    u = (d11 * d20 - d01 * d21) * inv
++    v_val = (d00 * d21 - d01 * d20) * inv
++    return u >= 0.0 and v_val >= 0.0 and u + v_val <= 1.0
+ 
+-    // Compute bounding box in grid coordinates
+-    float3 min_v = make_float3(min(v0.x, min(v1.x, v2.x)), min(v0.y, min(v1.y, v2.y)), min(v0.z, min(v1.z, v2.z)));
+-    float3 max_v = make_float3(max(v0.x, max(v1.x, v2.x)), max(v0.y, max(v1.y, v2.y)), max(v0.z, max(v1.z, v2.z)));
++def voxelize_kernel(vertices, triangles, num_triangles, gridsize, delta, voxel_grid):
++    block_size = 128
++    block_num = (num_triangles + block_size - 1) // block_size
++    for b in range(block_num):
++        for t in range(block_size):
++            tri_idx = b * block_size + t
++            if tri_idx >= num_triangles:
++                break
++            v0_idx, v1_idx, v2_idx = triangles[tri_idx*3], triangles[tri_idx*3+1], triangles[tri_idx*3+2]
++            v0 = (vertices[v0_idx*3], vertices[v0_idx*3+1], vertices[v0_idx*3+2])
++            v1 = (vertices[v1_idx*3], vertices[v1_idx*3+1], vertices[v1_idx*3+2])
++            v2 = (vertices[v2_idx*3], vertices[v2_idx*3+1], vertices[v2_idx*3+2])
+ 
+-    int3 grid_min = make_int3(0, 0, 0);
+-    int3 grid_max = make_int3(info.gridsize.x - 1, info.gridsize.y - 1, info.gridsize.z - 1);
+-    
+-    // Clamp to grid bounds
+-    int3 bbox_min = make_int3(max(0, (int)floor(min_v.x / info.delta.x)), 
+-                              max(0, (int)floor(min_v.y / info.delta.y)), 
+-                              max(0, (int)floor(min_v.z / info.delta.z)));
+-    int3 bbox_max = make_int3(min(info.gridsize.x - 1, (int)ceil(max_v.x / info.delta.x)), 
+-                              min(info.gridsize.y - 1, (int)ceil(max_v.y / info.delta.y)), 
+-                              min(info.gridsize.z - 1, (int)ceil(max_v.z / info.delta.z)));
++            e0 = (v1[0]-v0[0], v1[1]-v0[1], v1[2]-v0[2])
++            e1 = (v2[0]-v1[0], v2[1]-v1[1], v2[2]-v1[2])
++            e2 = (v0[0]-v2[0], v0[1]-v2[1], v0[2]-v2[2])
++            n = cross(e0, e1)
++            n_len = math.sqrt(n[0]**2 + n[1]**2 + n[2]**2)
++            n = (n[0]/n_len, n[1]/n_len, n[2]/n_len)
+ 
+-    // Precompute plane constants
+-    float d1 = dot(n, make_float3(bbox_min.x * info.delta.x, bbox_min.y * info.delta.y, bbox_min.z * info.delta.z) - v0);
+-    float d2 = dot(n, make_float3(bbox_max.x * info.delta.x, bbox_max.y * info.delta.y, bbox_max.z * info.delta.z) - v0);
++            min_v = (min(v0[0], v1[0], v2[0]), min(v0[1], v1[1], v2[1]), min(v0[2], v1[2], v2[2]))
++            max_v = (max(v0[0], v1[0], v2[0]), max(v0[1], v1[1], v2[1]), max(v0[2], v1[2], v2[2]))
++            bbox_min = (max(0, int(math.floor(min_v[0]/delta[0]))), max(0, int(math.floor(min_v[1]/delta[1]))), max(0, int(math.floor(min_v[2]/delta[2]))))
++            bbox_max = (min(gridsize[0]-1, int(math.ceil(max_v[0]/delta[0]))), min(gridsize[1]-1, int(math.ceil(max_v[1]/delta[1]))), min(gridsize[2]-1, int(math.ceil(max_v[2]/delta[2]))))
+ 
+-    // Iterate over bounding box
+-    for (int z = bbox_min.z; z <= bbox_max.z; ++z) {
+-        for (int y = bbox_min.y; y <= bbox_max.y; ++y) {
+-            for (int x = bbox_min.x; x <= bbox_max.x; ++x) {
+-                float3 p = make_float3(x * info.delta.x, y * info.delta.y, z * info.delta.z);
+-                
+-                // Depth test
+-                float n_dot_p = dot(n, p);
+-                if ((n_dot_p + d1) * (n_dot_p + d2) <= 0) continue;
++            p_min = (bbox_min[0]*delta[0], bbox_min[1]*delta[1], bbox_min[2]*delta[2])
++            p_max = (bbox_max[0]*delta[0], bbox_max[1]*delta[1], bbox_max[2]*delta[2])
++            d1 = dot(n, (p_min[0]-v0[0], p_min[1]-v0[1], p_min[2]-v0[2]))
++            d2 = dot(n, (p_max[0]-v0[0], p_max[1]-v0[1], p_max[2]-v0[2]))
+ 
+-                // Projection tests (simplified for X-dominant normal)
+-                // Check if point is inside triangle projection on YZ plane
+-                if (!point_in_triangle_2d(make_float2(p.y, p.z), make_float2(v0.y, v0.z), make_float2(v1.y, v1.z), make_float2(v2.y, v2.z))) continue;
+-                
+-                // Check if point is inside triangle projection on ZX plane
+-                if (!point_in_triangle_2d(make_float2(p.z, p.x), make_float2(v0.z, v0.x), make_float2(v1.z, v1.x), make_float2(v2.z, v2.x))) continue;
+-
+-                // Set voxel bit
+-                int grid_idx = (x + y * info.gridsize.x) * ((info.gridsize.z + 31) / 32) + (z / 32);
+-                int bit = z % 32;
+-                atomicOr(&info.voxel_grid[grid_idx], 1 << bit);
+-            }
+-        }
+-    }
+-}
+-
+-// Helper: Point in 2D triangle test using barycentric coordinates or edge functions
+-__device__ bool point_in_triangle_2d(float2 p, float2 v0, float2 v1, float2 v2) {
+-    float2 e0 = v1 - v0;
+-    float2 e1 = v2 - v1;
+-    float2 e2 = v0 - v2;
+-    
+-    float2 v = p - v0;
+-    float d00 = dot(e0, e0);
+-    float d01 = dot(e0, e1);
+-    float d11 = dot(e1, e1);
+-    float d20 = dot(e2, e0);
+-    float d21 = dot(e2, e1);
+-    float dval = 1.0f / (d00 * d11 - d01 * d01);
+-    float u = (d11 * d20 - d01 * d21) * dval;
+-    float v_val = (d00 * d21 - d01 * d20) * dval;
+-    
+-    return (u >= 0.0f) && (v_val >= 0.0f) && (u + v_val <= 1.0f);
+-}
++            for z in range(bbox_min[2], bbox_max[2]+1):
++                for y in range(bbox_min[1], bbox_max[1]+1):
++                    for x in range(bbox_min[0], bbox_max[0]+1):
++                        p = (x*delta[0], y*delta[1], z*delta[2])
++                        n_dot_p = dot(n, p)
++                        if (n_dot_p + d1) * (n_dot_p + d2) <= 0:
++                            continue
++                        if not point_in_triangle_2d((p[1], p[2]), (v0[1], v0[2]), (v1[1], v1[2]), (v2[1], v2[2])):
++                            continue
++                        if not point_in_triangle_2d((p[2], p[0]), (v0[2], v0[0]), (v1[2], v1[0]), (v2[2], v2[0])):
++                            continue
++                        grid_idx = (x + y * gridsize[0]) * ((gridsize[2] + 31) // 32) + (z // 32)
++                        bit = z % 32
++                        voxel_grid[grid_idx] |= (1 << bit)
+ ```
+ 
+@@ -172,5 +157,5 @@
+ *   **Strengths:** High throughput for real-time applications; supports both surface and solid voxelization [S3, S5, unofficial].
+ *   **Limitations:** Dense grid memory usage; atomic contention on older GPUs; requires watertight mesh for solid voxelization [S1][S3, unofficial][S4].
+-*   **When to use:** Real-time voxelization of polygon meshes; when a dense uniform grid is required.
++*   **When to use:** Real-time voxelization of polygon meshes; when a dense uniform grid is required [S5, unofficial].
+ *   **When not to use:** Sparse scenes (use [Hash-Table Voxelization (SYCL)](19773-hash-table-voxelization-sycl.md)); non-polygonal inputs (use [Parallel CPU/GPU Voxelization](7027-parallel-cpu-gpu-voxelization.md) for tetrahedral meshes) [S1].
+ 

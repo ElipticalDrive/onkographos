@@ -1,0 +1,383 @@
+--- v010.md
++++ v011.md
+@@ -4,9 +4,9 @@
+ 
+ ## Overview
+-WaH-NeRF is a training framework for Neural Radiance Fields from sparse inputs (NeRF-S) that mitigates rendering confusion by addressing two root causes: sample-position confusion ('WHERE to Sample?') and prediction confusion ('HOW to Predict?') [S1]. It differs from existing state-of-the-art methods (e.g., RegNeRF) by analyzing the sample-render process and mitigating confusion before volume rendering, rather than relying on regularization for rendered color and depth images after volume rendering [S1]. It sets itself apart from siblings like Simple-NeRF and FlipNeRF by combining a Deformable Sampling strategy for seen viewpoints with a Semi-Supervised NeRF Paradigm based on pose perturbation for unseen viewpoints [S1].
++WaH-NeRF is a training framework for Neural Radiance Fields from sparse inputs (NeRF-S) that mitigates rendering confusion by addressing two root causes: sample-position confusion ('WHERE to Sample?') and prediction confusion ('HOW to Predict?') [S1]. It differs from existing state-of-the-art methods (e.g., RegNeRF) by analyzing the sample-render process and mitigating confusion before volume rendering, rather than relying on regularization for rendered color and depth images after volume rendering [S1]. It combines a Deformable Sampling strategy for seen viewpoints with a Semi-Supervised NeRF Paradigm based on pose perturbation for unseen viewpoints [S1].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A set of $N$ seen viewpoints with associated images (typically $N=3$) and their camera poses. The baseline is mip-NeRF, which uses conical frustum sampling and integrated positional encoding [S1].
++*   **Inputs:** A set of $N$ seen viewpoints with associated images and camera poses (typically $N=3$) [S1].
+ *   **Outputs:** A trained neural network mapping 3D location $\mathbf{x}$ and viewing direction $\mathbf{d}$ to volume density $\sigma$ and view-dependent color $\mathbf{c}$, capable of rendering novel views [S1].
+ 
+@@ -24,11 +24,6 @@
+ **Numbered Steps:**
+ 1.  **Baseline Rendering:** For each ray/cone $r$, sample points using mip-NeRF's conical frustum sampling. Compute density $\sigma_i$ and color $\mathbf{c}_i$ for each point $i$ [S1].
+-2.  **Deformable Sampling (Seen Viewpoints):**
+-    *   For seen viewpoints, predict an offset $O_{offset}$ for each conical frustum using the Offset MLP [S1].
+-    *   Shift the original sampled conical frustum positions by $O_{offset}$ along the cone for adaptive sampling [S1].
+-    *   *Note:* This strategy is **not** applied to unseen perspectives to ensure training stability [S1].
+-3.  **Semi-Supervised Paradigm (Unseen Viewpoints):**
+-    *   For unseen viewpoints, perturb the camera pose (radius, azimuth, polar angle) to generate unseen-perturbed rays [S1].
+-    *   Render these perturbed rays to obtain pseudo-labels [S1].
++2.  **Deformable Sampling (Seen Viewpoints):** For seen viewpoints, predict an offset $O_{offset}$ for each conical frustum using the Offset MLP [S1]. Shift the original sampled conical frustum positions by $O_{offset}$ along the cone for adaptive sampling [S1]. This strategy is **not** applied to unseen perspectives to ensure training stability [S1].
++3.  **Semi-Supervised Paradigm (Unseen Viewpoints):** For unseen viewpoints, perturb the camera pose (radius, azimuth, polar angle) to generate unseen-perturbed rays [S1]. Render these perturbed rays to obtain pseudo-labels [S1].
+ 4.  **Loss Calculation:** Compute the total loss combining MSE, Deformable Sampling losses, and Pixel-Patch Correspondence Loss [S1].
+ 5.  **Optimization:** Iteratively optimize learnable parameters $\theta$ (and offset parameters) using Adam optimizer [S1].
+@@ -105,10 +100,6 @@
+         self.offset_mlp = offset_mlp
+         self.config = config
+-        
+-        # Initialize offset MLP weights and bias to 10^-7
+         for param in self.offset_mlp.parameters():
+             param.data.fill_(1e-7)
+-            
+-        # Hyperparameters
+         self.epsilon = config.get('epsilon', 5e-4)
+         self.lambda_mi = config.get('lambda_mi', 5e-3)
+@@ -117,187 +108,95 @@
+         self.patch_size = config.get('patch_size', 8)
+         self.coarse_coeff = config.get('coarse_coeff', 0.1)
+-        
+-        # Optimizer
+-        self.optimizer = torch.optim.Adam(list(self.model.parameters()) + 
+-                                          list(self.offset_mlp.parameters()), 
+-                                          lr=1e-3)
+-        # Learning rate scheduler: decay by factor of 10 every 2500 iters
++        self.optimizer = torch.optim.Adam(list(self.model.parameters()) + list(self.offset_mlp.parameters()), lr=1e-3)
+         self.scheduler = torch.optim.lr_scheduler.StepLR(self.optimizer, step_size=2500, gamma=0.1)
+ 
+     def get_offset(self, x_features):
+-        """
+-        Predict offset for sampling positions.
+-        :param x_features: Intermediate features F_psi(x) from baseline model, shape (M, d).
+-        :return: Offset O_offset, shape (M, 1).
+-        """
+-        # O_offset = w_0 * F_psi(x) + b_0
+-        # Assuming offset_mlp is a Linear layer implementing this
++        """Predict offset for sampling positions."""
+         return self.offset_mlp(x_features)
+ 
+     def compute_weight(self, sigma, delta):
+-        """
+-        Compute surface probability weight w_i.
+-        :param sigma: Density values, shape (M,).
+-        :param delta: Distances between points, shape (M,).
+-        :return: Weights w, shape (M,).
+-        """
+-        # w_i = (sum_{j=1}^{i-1} sigma_j * delta_j) * (1 - exp(-sigma_i * delta_i))
+-        # Cumulative sum of sigma * delta
++        """Compute surface probability weight w_i."""
+         sigma_delta = sigma * delta
+         cum_sum = torch.cumsum(sigma_delta, dim=0)
+-        # Shift cum_sum to align with i-1 (prepend 0)
+         cum_sum_shifted = F.pad(cum_sum, (1, 0), value=0)[:-1]
+         transmittance_term = 1 - torch.exp(-sigma * delta)
+         return cum_sum_shifted * transmittance_term
+ 
+-    def compute_mi_loss(self, weights, offsets, rays):
+-        """
+-        Compute Weight-based Mutual Information Loss.
+-        :param weights: Weights w, shape (M,).
+-        :param offsets: Offsets O_offset, shape (M, 1).
+-        :param rays: Set of rays R.
+-        :return: Loss_MI scalar.
+-        """
+-        # Mask positions where w is close to zero
++    def compute_entropy(self, tensor, bins=256):
++        """Calculate entropy using histogram binning."""
++        min_val, max_val = tensor.min(), tensor.max()
++        if min_val == max_val:
++            return torch.tensor(0.0, device=tensor.device)
++        hist, _ = torch.histogram(tensor, bins=bins, range=(min_val, max_val))
++        probs = hist / hist.sum()
++        probs = probs[probs > 0]
++        return -torch.sum(probs * torch.log(probs + 1e-10))
++
++    def compute_mi_loss(self, weights, offsets):
++        """Compute Weight-based Mutual Information Loss."""
+         mask = weights > self.epsilon
+-        
+-        # Apply mask
+         w_masked = weights[mask]
+         o_masked = offsets[mask]
+-        
+         if w_masked.numel() == 0:
+             return torch.tensor(0.0, device=weights.device)
+-            
+-        # 1 / (w + eps)
+         inv_w = 1.0 / (w_masked + self.epsilon)
+-        
+-        # Calculate Mutual Information I(1/(w+eps); O_offset)
+-        # H(1/(w+eps)) - H(1/(w+eps) | O_offset)
+-        # Note: Exact MI calculation requires density estimation or binning.
+-        # The source defines it as H(A) - H(A|B).
+-        # For implementation, we approximate entropy using histogram binning or KDE.
+-        # Here we assume a helper function 'calculate_entropy' exists.
+-        
+-        h_inv_w = calculate_entropy(inv_w)
+-        h_inv_w_given_o = calculate_conditional_entropy(inv_w, o_masked)
+-        
++        h_inv_w = self.compute_entropy(inv_w)
++        bins = 32
++        min_w, max_w = inv_w.min(), inv_w.max()
++        min_o, max_o = o_masked.min(), o_masked.max()
++        if min_w == max_w or min_o == max_o:
++            return torch.tensor(0.0, device=weights.device)
++        joint_hist, _, _ = torch.histogramdd(torch.stack([inv_w, o_masked], dim=1), bins=bins, range=[[min_w, max_w], [min_o, max_o]])
++        joint_probs = joint_hist / joint_hist.sum()
++        joint_probs = joint_probs[joint_probs > 0]
++        h_joint = -torch.sum(joint_probs * torch.log(joint_probs + 1e-10))
++        h_o = self.compute_entropy(o_masked)
++        h_inv_w_given_o = h_joint - h_o
+         mi = h_inv_w - h_inv_w_given_o
+-        
+-        # Loss_MI = - sum_{r in R} MI
+-        # Since we process batches, we sum over the batch dimension
+-        loss_mi = -torch.sum(mi)
+-        
+-        return loss_mi
+-
+-    def compute_ppc_loss(self, unseen_rays, perturbed_rays, patch_size):
+-        """
+-        Compute Pixel-Patch Correspondence Loss.
+-        :param unseen_rays: Rendered colors for unseen rays, shape (N_unseen, 3).
+-        :param perturbed_rays: Rendered colors for perturbed rays, shape (N_perturbed, 3).
+-        :param patch_size: PS.
+-        :return: Loss_PPC scalar.
+-        """
+-        # Loss_PPC = sum_p sum_r sum_i (1/PS^2) * (C_unseen(r) - C_pert(i)(r))^2
+-        # This implies comparing each unseen ray to the average of a patch in the perturbed view.
+-        # Assuming perturbed rays are organized in patches corresponding to unseen rays.
+-        
+-        # Reshape perturbed rays into patches
+-        # N_perturbed should be divisible by PS^2
+-        n_patches = perturbed_rays.shape[0] // (patch_size * patch_size)
+-        perturbed_patches = perturbed_rays.view(n_patches, patch_size * patch_size, 3)
+-        
+-        # Average over the patch
+-        avg_perturbed_patch = perturbed_patches.mean(dim=1) # Shape (N_unseen, 3) assuming 1-to-1 mapping for simplicity in batch
+-        
+-        # MSE between unseen ray and average of corresponding perturbed patch
+-        mse = F.mse_loss(unseen_rays, avg_perturbed_patch)
+-        
++        return -torch.sum(mi)
++
++    def compute_ppc_loss(self, unseen_colors, perturbed_colors, patch_size):
++        """Compute Pixel-Patch Correspondence Loss."""
++        n_patches = perturbed_colors.shape[0] // (patch_size * patch_size)
++        perturbed_patches = perturbed_colors.view(n_patches, patch_size * patch_size, 3)
++        avg_perturbed_patch = perturbed_patches.mean(dim=1)
++        mse = F.mse_loss(unseen_colors, avg_perturbed_patch)
+         return mse
+ 
+-    def forward(self, rays, poses, is_seen):
+-        """
+-        Forward pass for a batch of rays.
+-        :param rays: Ray origins and directions.
+-        :param poses: Camera poses.
+-        :param is_seen: Boolean mask indicating seen vs unseen viewpoints.
+-        :return: Rendered colors, densities, depths, and losses.
+-        """
+-        # 1. Baseline mip-NeRF rendering
+-        # Get intermediate features F_psi(x) for offset prediction
+-        # This requires modifying the baseline model to expose F_psi
++    def forward(self, rays, poses, gt_colors, is_seen):
++        """Forward pass for a batch of rays."""
+         sigma, color, features = self.model(rays, poses)
+-        
+-        # 2. Deformable Sampling (Only for seen viewpoints)
++        loss_offset = torch.tensor(0.0, device=sigma.device)
++        loss_ppc = torch.tensor(0.0, device=sigma.device)
++        loss_smooth = torch.tensor(0.0, device=sigma.device)
++
+         if is_seen.any():
+-            # Predict offset
+             offset = self.get_offset(features)
+-            
+-            # Shift sampling positions
+-            # This modifies the sampling points used in volume rendering
+-            # Implementation detail: Shift the z-coordinates of the conical frustums
++            # Shift sampling positions along the cone by O_offset
+             shifted_sigma, shifted_color = self.render_with_offset(rays, poses, offset)
+-            
+-            # Compute weights for MI loss
+-            # Need delta values from the shifted sampling
+-            delta = compute_delta(shifted_sigma) # Helper to compute distances
++            delta = compute_delta(shifted_sigma)
+             weights = self.compute_weight(shifted_sigma, delta)
+-            
+-            # Compute MI Loss
+-            loss_mi = self.compute_mi_loss(weights, offset, rays)
+-            
+-            # Compute Distortion Loss (Loss_dist)
+-            # Source mentions Loss_dist but doesn't give formula. 
+-            # Typically distortion loss penalizes the distance between sampled points and the surface.
+-            # We assume a standard distortion loss implementation exists.
++            loss_mi = self.compute_mi_loss(weights, offset)
++            # Loss_dist is not detailed in the sources [G]
+             loss_dist = compute_distortion_loss(shifted_sigma, delta)
+-            
+             loss_offset = self.lambda_mi * loss_mi + loss_dist
+-        else:
+-            shifted_sigma = sigma
+-            shifted_color = color
+-            loss_offset = torch.tensor(0.0, device=sigma.device)
+-            weights = None
+-            offset = None
+-
+-        # 3. Semi-Supervised Paradigm (For unseen viewpoints)
+-        loss_ppc = torch.tensor(0.0, device=sigma.device)
++
+         if not is_seen.all():
+-            # Perturb poses for unseen viewpoints
+             perturbed_poses = perturb_poses(poses[~is_seen])
+-            
+-            # Render perturbed rays
+             perturbed_sigma, perturbed_color, _ = self.model(rays[~is_seen], perturbed_poses)
+-            
+-            # Compute PPC Loss
+-            # Compare unseen rays with perturbed rays
+             loss_ppc = self.compute_ppc_loss(shifted_color[~is_seen], perturbed_color, self.patch_size)
+-            
+-            # Add depth consistency if available (Source mentions depth loss)
+-            # loss_ppc += compute_depth_ppc_loss(...)
+-
+-        # 4. MSE Loss
+-        # Ground truth colors C_GT
+-        loss_mse = F.mse_loss(shifted_color, self.gt_colors)
+-        
+-        # 5. Total Loss
+-        # Loss_smooth for depth smoothness (Source mentions it)
+-        loss_smooth = compute_smoothness_loss(shifted_sigma) # Placeholder for depth smoothness
+-        
++            # Depth consistency is added per sources [S1]
++            loss_ppc += compute_depth_ppc_loss(shifted_sigma[~is_seen], perturbed_sigma)
++
++        loss_mse = F.mse_loss(shifted_color, gt_colors)
++        # Loss_smooth improves depth smoothness [S1]
++        loss_smooth = compute_smoothness_loss(shifted_sigma)
+         total_loss = loss_mse + self.mu * loss_offset + self.nu * loss_ppc + loss_smooth
+-        
+-        # Apply coarse-sampling coefficient if applicable
+-        # Source says coefficient of coarse-sampling loss is 0.1
+-        # This usually applies to the initial coarse pass in mip-NeRF
+-        # Assuming the above losses are for the fine pass, we might need to add coarse losses
+-        # For simplicity, we assume the model handles coarse/fine internally or this is the final loss
+-        
+         return shifted_color, shifted_sigma, total_loss
+ 
+     def step(self, rays, poses, gt_colors, is_seen):
+-        """
+-        Perform one optimization step.
+-        """
++        """Perform one optimization step."""
+         self.optimizer.zero_grad()
+-        rendered_color, sigma, loss = self.forward(rays, poses, is_seen)
++        _, _, loss = self.forward(rays, poses, gt_colors, is_seen)
+         loss.backward()
+         self.optimizer.step()
+@@ -305,85 +204,25 @@
+         return loss.item()
+ 
+-def calculate_entropy(tensor):
+-    """
+-    Helper function to calculate entropy of a tensor using histogram binning.
+-    """
+-    # Binning strategy
+-    bins = 256
+-    min_val, max_val = tensor.min(), tensor.max()
+-    if min_val == max_val:
+-        return 0.0
+-    hist, _ = torch.histogram(tensor, bins=bins, range=(min_val, max_val))
+-    probs = hist / hist.sum()
+-    probs = probs[probs > 0]
+-    entropy = -torch.sum(probs * torch.log(probs + 1e-10))
+-    return entropy
+-
+-def calculate_conditional_entropy(x, y):
+-    """
+-    Helper function to calculate conditional entropy H(X|Y).
+-    Approximated using joint histogram.
+-    """
+-    # Bin both x and y
+-    bins = 32
+-    min_x, max_x = x.min(), x.max()
+-    min_y, max_y = y.min(), y.max()
+-    
+-    if min_x == max_x or min_y == max_y:
+-        return 0.0
+-        
+-    # Create 2D histogram
+-    hist, _, _ = np.histogram2d(x.cpu().numpy(), y.cpu().numpy(), bins=bins, range=[[min_x, max_x], [min_y, max_y]])
+-    probs = hist / hist.sum()
+-    probs = probs[probs > 0]
+-    
+-    # H(X|Y) = H(X,Y) - H(Y)
+-    # H(X,Y)
+-    h_xy = -torch.sum(torch.tensor(probs) * torch.log(torch.tensor(probs) + 1e-10))
+-    
+-    # H(Y)
+-    probs_y = probs.sum(axis=0)
+-    probs_y = probs_y[probs_y > 0]
+-    h_y = -torch.sum(torch.tensor(probs_y) * torch.log(torch.tensor(probs_y) + 1e-10))
+-    
+-    return h_xy - h_y
++def compute_delta(sigma):
++    # Compute distances between consecutive sampling points
++    pass # Not given in the sources.
++
++def compute_distortion_loss(sigma, delta):
++    # Standard distortion loss implementation
++    pass # Not given in the sources.
++
++def compute_smoothness_loss(sigma):
++    # Implementation depends on depth prediction
++    pass # Not given in the sources.
+ 
+ def perturb_poses(poses):
+-    """
+-    Perturb camera poses (radius, azimuth, polar angle).
+-    """
+-    # Implementation depends on specific perturbation method
+-    # Source mentions radius, azimuth, polar angle
+-    # We assume a helper function exists
+-    pass
+-
+-def compute_delta(sigma):
+-    """
+-    Compute distances between sampling points.
+-    """
+-    # Implementation depends on sampling strategy
+-    pass
+-
+-def compute_distortion_loss(sigma, delta):
+-    """
+-    Compute distortion loss.
+-    """
+-    # Standard distortion loss implementation
+-    pass
+-
+-def compute_smoothness_loss(sigma):
+-    """
+-    Compute depth smoothness loss.
+-    """
+-    # Implementation depends on depth prediction
+-    pass
++    # Perturb camera pose (radius, azimuth, polar angle)
++    pass # Not given in the sources.
+ ```
+ 
+ ## Operating characteristics
+-*   **Time and Memory Complexity:** WaH-NeRF uses mip-NeRF as a baseline, which shares training parameters in two stages (coarse and fine sampling) [S1]. The addition of the Deformable Sampling strategy adds an MLP layer for offset prediction, increasing memory slightly for the offset parameters [S1]. The Semi-Supervised Paradigm requires rendering perturbed rays, increasing computational cost per iteration compared to standard NeRF [S1].
+-*   **Measured Performance:**
+-    *   **Realistic Synthetic 360° (3 inputs):** Mean PSNR 17.90, SSIM 0.776, LPIPS 0.230 [S1].
+-    *   **LLFF (3 inputs):** Mean PSNR 19.23, SSIM 0.457, LPIPS 0.312 [S1].
+-*   **Scaling:** WaH-NeRF surpasses RegNeRF by 0.87 PSNR, 0.046 SSIM, and 0.048 LPIPS on Realistic Synthetic 360° [S1]. It improves over the baseline (mip-NeRF with patch-based training) by 1.18 PSNR, 0.065 SSIM, and 0.060 LPIPS [S1].
++*   **Time and Memory Complexity:** WaH-NeRF uses mip-NeRF as a baseline, which shares training parameters in two stages (coarse and fine sampling) [S1]. The addition of the Deformable Sampling strategy adds an MLP layer for offset prediction, increasing memory for the offset parameters [S1]. The Semi-Supervised Paradigm requires rendering perturbed rays, increasing computational cost per iteration compared to standard NeRF [S1].
++*   **Measured Performance:** On the Realistic Synthetic 360° dataset with 3 inputs, WaH-NeRF achieved mean PSNR of 17.90, SSIM of 0.776, and LPIPS of 0.230 [S1]. On the LLFF dataset with 3 inputs, it achieved mean PSNR of 19.23, SSIM of 0.457, and LPIPS of 0.312 [S1].
++*   **Scaling:** WaH-NeRF surpasses the previous state-of-the-art method (RegNeRF) by 0.87 PSNR, 0.046 SSIM, and 0.048 LPIPS on the Realistic Synthetic 360° dataset [S1]. It achieves a substantial improvement of 1.18 PSNR, 0.065 SSIM, and 0.060 LPIPS over the baseline model (mip-NeRF with patch-based training) [S1].
+ *   **Strengths:** Mitigates confusion in sparse view settings by addressing root causes (sampling and prediction) rather than post-rendering regularization [S1]. Uses semi-supervised learning with pose perturbation, avoiding time-consuming image warping [S1].
+ *   **Limitations:** Relies on pose perturbation, which may not capture all variations in unseen views [S1]. The Deformable Sampling strategy is not applied to unseen views, potentially limiting its effectiveness in highly sparse scenarios with large viewpoint gaps [S1].

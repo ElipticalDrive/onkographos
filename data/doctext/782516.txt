@@ -1,0 +1,1079 @@
+# SOC 2025 — 3D Gaussian Splatting
+
+Educational implementation of **3D Gaussian Splatting** (Kerbl et al., SIGGRAPH 2023) built from first principles.
+
+## What this repo covers
+
+| Module | Contents |
+|--------|----------|
+| `rasterization/` | Triangle rasterizer from scratch (perspective projection, z-buffer, Gouraud shading) |
+| `gaussian_splatting/gaussian.py` | 3D Gaussian primitive with covariance from quaternion + scale |
+| `gaussian_splatting/projection.py` | EWA projection of 3D Gaussians to 2D screen space |
+| `gaussian_splatting/renderer.py` | Alpha-compositing renderer + tile-based variant |
+| `gaussian_splatting/optimization.py` | Loss functions (L1 + D-SSIM), densification heuristics, training loop structure |
+
+## Quick start
+
+```bash
+pip install -r requirements.txt
+
+# Rasterization demo (coloured cube)
+python rasterization/demo.py
+
+# Gaussian splatting demo (sphere of 400 splats)
+python gaussian_splatting/demo.py
+```
+
+Outputs are saved to `outputs/`.
+
+## Key paper
+
+> **3D Gaussian Splatting for Real-Time Radiance Field Rendering**  
+> Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, George Drettakis  
+> SIGGRAPH 2023 — [arXiv 2308.04079](https://arxiv.org/abs/2308.04079)
+
+## Algorithm in one paragraph
+
+A scene is represented as N learnable 3D Gaussians, each with a position, orientation (quaternion), scale, opacity, and colour (spherical harmonics). To render a view, each Gaussian is projected to a 2D ellipse on the image plane using the local Jacobian of the perspective transform (EWA splatting). The resulting 2D Gaussians are depth-sorted and alpha-composited front-to-back. Gradients flow back through the differentiable rasterizer to optimise all Gaussian parameters simultaneously. Adaptive density control (clone / split / prune) during training lets the scene grow detail where needed.
+
+## Resources
+
+- [Scratchapixel — Rasterization](https://www.scratchapixel.com/lessons/3d-basic-rendering/rasterization-practical-implementation/overview-rasterization-algorithm.html)
+- [Kerbl et al. 2023](https://arxiv.org/abs/2308.04079)
+- [Gaussian Splatting Through Code](https://karthik-ragunath-ananda-kumar-blogs.notion.site/Gaussian-Splatting-Explained-Through-Code-34211b898cc48030b2e4d5ee1f956bdf)
+- [Awesome 3D Gaussian Splatting](https://mrnerf.github.io/awesome-3D-gaussian-splatting/)
+
+### gaussian_splatting/__init__.py
+```
+"""
+3D Gaussian Splatting — educational implementation.
+
+Based on: "3D Gaussian Splatting for Real-Time Radiance Field Rendering"
+          Kerbl et al., SIGGRAPH 2023  (arXiv 2308.04079)
+"""
+```
+
+### gaussian_splatting/demo.py
+```
+"""
+Gaussian Splatting demo: render a random cloud of 3D Gaussians.
+
+Run:
+    python gaussian_splatting/demo.py
+"""
+
+import numpy as np
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+from gaussian_splatting.gaussian import GaussianCloud, Gaussian3D
+from gaussian_splatting.projection import Camera, project_cloud
+from gaussian_splatting.renderer import GaussianRenderer
+
+
+def look_at(eye, center, up=np.array([0., 1., 0.])):
+    f = center - eye; f /= np.linalg.norm(f)
+    r = np.cross(f, up); r /= np.linalg.norm(r)
+    u = np.cross(r, f)
+    M = np.eye(4)
+    M[0, :3] = r;  M[0, 3] = -r @ eye
+    M[1, :3] = u;  M[1, 3] = -u @ eye
+    M[2, :3] = -f; M[2, 3] =  f @ eye
+    return M
+
+
+def make_sphere_cloud(n: int = 300, radius: float = 1.5) -> GaussianCloud:
+    """Place Gaussians on the surface of a sphere for a pretty demo."""
+    rng = np.random.default_rng(1)
+    cloud = GaussianCloud()
+
+    pts = rng.standard_normal((n, 3))
+    pts /= np.linalg.norm(pts, axis=1, keepdims=True)
+    pts *= radius
+
+    for p in pts:
+        # Colour by surface normal direction (HSV-like)
+        nrm = p / radius
+        color = np.clip((nrm + 1) / 2, 0, 1)
+
+        # Tangential orientation: flatten along the radial direction
+        q = np.array([1., 0., 0., 0.])   # identity
+
+        s = rng.uniform(0.03, 0.12, 3)
+        s[np.argmax(np.abs(nrm))] *= 0.3  # squash along radial axis
+
+        q_rand = rng.standard_normal(4)
+        q_rand /= np.linalg.norm(q_rand)
+
+        cloud.add(Gaussian3D(
+            mean=p,
+            quaternion=q_rand,
+            scale=s,
+            opacity=float(rng.uniform(0.5, 0.95)),
+            color=color,
+        ))
+    return cloud
+
+
+def main():
+    W, H = 800, 600
+    cam   = Camera.from_fov(fov_y_deg=45, width=W, height=H)
+    rend  = GaussianRenderer(width=W, height=H)
+
+    cloud = make_sphere_cloud(n=400)
+    print(f"Scene: {len(cloud)} Gaussians")
+
+    eye    = np.array([0., 0., 5.])
+    view   = look_at(eye, np.zeros(3))
+
+    projected = project_cloud(cloud, view, cam)
+    print(f"Visible Gaussians: {len(projected)}")
+
+    img_f = rend.render(projected)
+    img_u8 = (img_f * 255).astype(np.uint8)
+
+    os.makedirs("outputs", exist_ok=True)
+    try:
+        from PIL import Image
+        out = "outputs/gaussian_splat.png"
+        Image.fromarray(img_u8).save(out)
+        print(f"Saved {out}")
+    except ImportError:
+        print("Install Pillow to save: pip install Pillow")
+
+    # Also show a matplotlib visualisation of the 2D splat centres
+    try:
+        import matplotlib.pyplot as plt
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+        axes[0].imshow(img_u8)
+        axes[0].set_title(f"Rendered ({len(projected)} splats visible)")
+        axes[0].axis("off")
+
+        # Top-down view of 3D positions
+        means, _, _, opacities, colors = cloud.to_arrays()
+        axes[1].scatter(means[:, 0], means[:, 2],
+                        c=colors, s=8, alpha=opacities)
+        axes[1].set_aspect("equal")
+        axes[1].set_title("Top-down view (X-Z plane)")
+        axes[1].set_xlabel("X"); axes[1].set_ylabel("Z")
+
+        plt.tight_layout()
+        plt.savefig("outputs/gaussian_overview.png", dpi=120)
+        print("Saved outputs/gaussian_overview.png")
+        plt.close()
+    except ImportError:
+        print("Install matplotlib for the overview plot: pip install matplotlib")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### gaussian_splatting/gaussian.py
+```
+"""
+3D Gaussian primitive.
+
+Each Gaussian is defined by:
+  μ  (mean)       — 3D position in world space
+  q  (quaternion) — rotation of the Gaussian ellipsoid
+  s  (scale)      — per-axis scale (log-scale in optimisation)
+  α  (opacity)    — sigmoid-activated scalar in [0, 1]
+  c  (color)      — RGB from spherical harmonics (degree-0 = constant colour)
+
+The 3D covariance matrix Σ = R S S^T R^T where
+  R = rotation_matrix(q)
+  S = diag(s)
+
+Reference: §4 of Kerbl et al. 2023
+"""
+
+import numpy as np
+from dataclasses import dataclass, field
+
+
+def quat_to_rotation(q: np.ndarray) -> np.ndarray:
+    """
+    Convert a unit quaternion [w, x, y, z] to a 3×3 rotation matrix.
+    Uses the standard formula from the paper's supplemental.
+    """
+    w, x, y, z = q / np.linalg.norm(q)
+    return np.array([
+        [1 - 2*(y*y + z*z),   2*(x*y - w*z),     2*(x*z + w*y)],
+        [2*(x*y + w*z),       1 - 2*(x*x + z*z), 2*(y*z - w*x)],
+        [2*(x*z - w*y),       2*(y*z + w*x),     1 - 2*(x*x + y*y)],
+    ], dtype=np.float64)
+
+
+@dataclass
+class Gaussian3D:
+    """A single 3D Gaussian splat."""
+    mean: np.ndarray                        # (3,)  world-space centre
+    quaternion: np.ndarray                  # (4,)  [w, x, y, z] unit quaternion
+    scale: np.ndarray                       # (3,)  per-axis scale (positive)
+    opacity: float = 0.8                    # α ∈ (0, 1)
+    color: np.ndarray = field(             # RGB ∈ [0, 1]
+        default_factory=lambda: np.array([0.5, 0.5, 0.5]))
+
+    def covariance_3d(self) -> np.ndarray:
+        """Σ = R S² R^T  (3×3 positive semi-definite matrix)."""
+        R = quat_to_rotation(self.quaternion)
+        S = np.diag(self.scale)
+        return R @ S @ S.T @ R.T
+
+    def __repr__(self):
+        return (f"Gaussian3D(pos={self.mean.round(3)}, "
+                f"scale={self.scale.round(3)}, α={self.opacity:.2f})")
+
+
+class GaussianCloud:
+    """Collection of 3D Gaussians representing a scene."""
+
+    def __init__(self):
+        self.gaussians: list[Gaussian3D] = []
+
+    def add(self, g: Gaussian3D):
+        self.gaussians.append(g)
+
+    def __len__(self):
+        return len(self.gaussians)
+
+    @classmethod
+    def random_scene(cls, n: int = 500, seed: int = 0) -> "GaussianCloud":
+        """Create a random cloud for quick testing."""
+        rng = np.random.default_rng(seed)
+        cloud = cls()
+        for _ in range(n):
+            q = rng.standard_normal(4)
+            q /= np.linalg.norm(q)
+            cloud.add(Gaussian3D(
+                mean=rng.uniform(-2, 2, 3),
+                quaternion=q,
+                scale=rng.uniform(0.01, 0.2, 3),
+                opacity=float(rng.uniform(0.3, 0.95)),
+                color=rng.uniform(0.1, 0.9, 3),
+            ))
+        return cloud
+
+    @classmethod
+    def from_arrays(cls, means: np.ndarray, quats: np.ndarray,
+                    scales: np.ndarray, opacities: np.ndarray,
+                    colors: np.ndarray) -> "GaussianCloud":
+        """Build a cloud from batched numpy arrays (N, *)."""
+        cloud = cls()
+        for i in range(len(means)):
+            cloud.add(Gaussian3D(
+                mean=means[i],
+                quaternion=quats[i],
+                scale=scales[i],
+                opacity=float(opacities[i]),
+                color=colors[i],
+            ))
+        return cloud
+
+    def to_arrays(self):
+        """Return (means, quats, scales, opacities, colors) as stacked arrays."""
+        means     = np.stack([g.mean        for g in self.gaussians])
+        quats     = np.stack([g.quaternion  for g in self.gaussians])
+        scales    = np.stack([g.scale       for g in self.gaussians])
+        opacities = np.array([g.opacity     for g in self.gaussians])
+        colors    = np.stack([g.color       for g in self.gaussians])
+        return means, quats, scales, opacities, colors
+```
+
+### gaussian_splatting/optimization.py
+```
+"""
+Simplified gradient-based optimisation of Gaussian parameters.
+
+The full training loop from Kerbl et al. 2023 uses PyTorch autograd +
+a custom CUDA rasterizer. This module implements the loss functions,
+densification heuristics, and the training loop structure in pure NumPy
+so the mechanics are visible without CUDA.
+
+Full pipeline (§5 of the paper):
+  1. Initialise Gaussians from SfM point cloud
+  2. For each training view:
+      a. Rasterise → image
+      b. Compute L1 + D-SSIM loss vs. ground-truth
+      c. Backprop (handled by PyTorch in the real code)
+      d. Adam update
+      e. Adaptive density control every 100 iterations:
+           - Clone Gaussians with large positional gradient (under-reconstruction)
+           - Split Gaussians that are too large
+           - Prune Gaussians with low opacity
+"""
+
+import numpy as np
+from dataclasses import dataclass
+from .gaussian import Gaussian3D, GaussianCloud
+
+
+# ---------------------------------------------------------------------------
+# Loss functions
+# ---------------------------------------------------------------------------
+
+def l1_loss(rendered: np.ndarray, target: np.ndarray) -> float:
+    return float(np.mean(np.abs(rendered - target)))
+
+
+def ssim_loss(rendered: np.ndarray, target: np.ndarray,
+              window_size: int = 11, C1: float = 0.01**2,
+              C2: float = 0.03**2) -> float:
+    """
+    Simplified SSIM between two (H, W, 3) images.
+    Uses a uniform window instead of a Gaussian window for simplicity.
+    """
+    from scipy.ndimage import uniform_filter
+    w = window_size
+
+    def _ssim_channel(x, y):
+        mu_x = uniform_filter(x, w)
+        mu_y = uniform_filter(y, w)
+        mu_x2 = mu_x * mu_x
+        mu_y2 = mu_y * mu_y
+        mu_xy = mu_x * mu_y
+        sigma_x2 = uniform_filter(x*x, w) - mu_x2
+        sigma_y2 = uniform_filter(y*y, w) - mu_y2
+        sigma_xy = uniform_filter(x*y, w) - mu_xy
+        num = (2*mu_xy + C1) * (2*sigma_xy + C2)
+        den = (mu_x2 + mu_y2 + C1) * (sigma_x2 + sigma_y2 + C2)
+        return np.mean(num / (den + 1e-10))
+
+    ssim_vals = [_ssim_channel(rendered[..., c], target[..., c]) for c in range(3)]
+    return float(1.0 - np.mean(ssim_vals))
+
+
+def combined_loss(rendered: np.ndarray, target: np.ndarray,
+                  lambda_dssim: float = 0.2) -> float:
+    """L = (1 - λ) * L1 + λ * D-SSIM  (Equation 7 in the paper)."""
+    return (1 - lambda_dssim) * l1_loss(rendered, target) + \
+           lambda_dssim * ssim_loss(rendered, target)
+
+
+# ---------------------------------------------------------------------------
+# Adaptive density control
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DensificationStats:
+    grad_accum: np.ndarray      # (N,) accumulated positional gradients
+    count:      np.ndarray      # (N,) how many views contributed
+
+
+def clone_gaussians(cloud: GaussianCloud, grad_threshold: float = 0.002,
+                    stats: DensificationStats | None = None,
+                    rng: np.random.Generator | None = None) -> GaussianCloud:
+    """
+    Clone small Gaussians that have high positional gradient.
+    These correspond to under-reconstructed regions.
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+
+    new_cloud = GaussianCloud()
+    for i, g in enumerate(cloud.gaussians):
+        new_cloud.add(g)
+        # If gradient is high and the Gaussian is small → clone
+        if stats is not None:
+            avg_grad = stats.grad_accum[i] / max(stats.count[i], 1)
+            is_small = np.max(g.scale) < 0.05
+            if avg_grad > grad_threshold and is_small:
+                # Clone with a small positional jitter
+                clone = Gaussian3D(
+                    mean=g.mean + rng.normal(0, np.max(g.scale) * 0.5, 3),
+                    quaternion=g.quaternion.copy(),
+                    scale=g.scale.copy(),
+                    opacity=g.opacity,
+                    color=g.color.copy(),
+                )
+                new_cloud.add(clone)
+    return new_cloud
+
+
+def split_gaussians(cloud: GaussianCloud, grad_threshold: float = 0.002,
+                    scale_threshold: float = 0.1,
+                    stats: DensificationStats | None = None,
+                    rng: np.random.Generator | None = None) -> GaussianCloud:
+    """
+    Split large Gaussians with high gradient into two smaller ones.
+    These cover too large a region (over-reconstruction).
+    """
+    if rng is None:
+        rng = np.random.default_rng()
+
+    new_cloud = GaussianCloud()
+    for i, g in enumerate(cloud.gaussians):
+        should_split = False
+        if stats is not None:
+            avg_grad = stats.grad_accum[i] / max(stats.count[i], 1)
+            is_large = np.max(g.scale) > scale_threshold
+            should_split = avg_grad > grad_threshold and is_large
+
+        if should_split:
+            # Sample two child positions along the longest axis
+            R = np.eye(3)   # simplified: axis-aligned
+            axis = np.argmax(g.scale)
+            offset = np.zeros(3)
+            offset[axis] = g.scale[axis] * 0.5
+
+            for sign in [+1, -1]:
+                child = Gaussian3D(
+                    mean=g.mean + sign * R @ offset,
+                    quaternion=g.quaternion.copy(),
+                    scale=g.scale / 1.6,        # φ = 1.6 from the paper
+                    opacity=g.opacity,
+                    color=g.color.copy(),
+                )
+                new_cloud.add(child)
+        else:
+            new_cloud.add(g)
+
+    return new_cloud
+
+
+def prune_gaussians(cloud: GaussianCloud,
+                    opacity_threshold: float = 0.005,
+                    max_world_size: float = 5.0) -> GaussianCloud:
+    """Remove Gaussians that are transparent or outside the scene."""
+    new_cloud = GaussianCloud()
+    for g in cloud.gaussians:
+        if g.opacity < opacity_threshold:
+            continue
+        if np.any(np.abs(g.mean) > max_world_size):
+            continue
+        new_cloud.add(g)
+    return new_cloud
+
+
+# ---------------------------------------------------------------------------
+# Training loop (structure only — no autograd)
+# ---------------------------------------------------------------------------
+
+def training_loop_sketch(cloud: GaussianCloud, train_views: list,
+                         n_iters: int = 30_000,
+                         densify_from: int = 500,
+                         densify_every: int = 100,
+                         densify_until: int = 15_000,
+                         opacity_reset_every: int = 3000) -> GaussianCloud:
+    """
+    Skeleton of the 3DGS training loop (Algorithm 1 in the paper).
+
+    In the real implementation this drives PyTorch autograd + Adam.
+    Here we just print what would happen at each step.
+
+    Args:
+        cloud:      Initial GaussianCloud (from SfM or random init)
+        train_views: List of (image, camera) pairs
+        n_iters:    Total number of gradient steps
+
+    Returns:
+        Optimised GaussianCloud
+    """
+    rng = np.random.default_rng(42)
+    print(f"Starting training: {len(cloud)} Gaussians, {n_iters} iterations")
+
+    for iteration in range(1, n_iters + 1):
+        # Pick a random training view
+        view_idx = rng.integers(len(train_views))
+        # img, cam = train_views[view_idx]
+
+        # --- forward pass ---
+        # rendered = renderer.render(project_cloud(cloud, cam.view_matrix, cam))
+        # loss = combined_loss(rendered, img)
+
+        # --- backward pass (autograd in real impl) ---
+        # loss.backward()
+        # optimiser.step()
+
+        # --- adaptive density control ---
+        if (densify_from <= iteration <= densify_until and
+                iteration % densify_every == 0):
+            cloud = clone_gaussians(cloud, rng=rng)
+            cloud = split_gaussians(cloud, rng=rng)
+            cloud = prune_gaussians(cloud)
+            print(f"  [{iteration:6d}] Densified → {len(cloud)} Gaussians")
+
+        # Periodically reset opacity to let pruning work
+        if iteration % opacity_reset_every == 0:
+            for g in cloud.gaussians:
+                g.opacity = min(g.opacity, 0.01)
+            print(f"  [{iteration:6d}] Opacity reset")
+
+        if iteration % 5000 == 0:
+            print(f"  [{iteration:6d}] checkpoint")
+
+    print(f"Training complete: {len(cloud)} Gaussians")
+    return cloud
+```
+
+### gaussian_splatting/projection.py
+```
+"""
+Project 3D Gaussians into 2D screen space.
+
+The key insight from Zwicker et al. 2002 (EWA Splatting) and
+Kerbl et al. 2023 §4: a 3D Gaussian projects to a 2D Gaussian under
+the perspective camera model via the Jacobian of the local affine
+approximation.
+
+Given the 3D covariance Σ and Jacobian J of the projective transform:
+    Σ' = J W Σ W^T J^T
+where W is the viewing transform (rotation only).
+The 2D covariance is the upper 2×2 block of Σ'.
+"""
+
+import numpy as np
+from dataclasses import dataclass
+from .gaussian import Gaussian3D, quat_to_rotation
+
+
+@dataclass
+class Camera:
+    fx: float           # focal length x (pixels)
+    fy: float           # focal length y (pixels)
+    cx: float           # principal point x
+    cy: float           # principal point y
+    width:  int = 800
+    height: int = 600
+    near: float = 0.1
+
+    @classmethod
+    def from_fov(cls, fov_y_deg: float, width: int = 800,
+                 height: int = 600) -> "Camera":
+        fy = (height / 2) / np.tan(np.radians(fov_y_deg) / 2)
+        fx = fy                         # square pixels
+        return cls(fx=fx, fy=fy, cx=width/2, cy=height/2,
+                   width=width, height=height)
+
+
+@dataclass
+class Projected2DGaussian:
+    """A 2D Gaussian on the image plane, ready for rasterization."""
+    center: np.ndarray      # (2,) pixel coordinates of the projected mean
+    cov2d:  np.ndarray      # (2, 2) 2D covariance in pixel space
+    opacity: float
+    color:   np.ndarray     # (3,) RGB
+    depth:   float          # camera-space depth for sorting
+
+
+def project_gaussian(g: Gaussian3D, view_mat: np.ndarray,
+                     camera: Camera) -> Projected2DGaussian | None:
+    """
+    Project a single 3D Gaussian to 2D screen space.
+
+    Args:
+        g:        3D Gaussian splat
+        view_mat: (4, 4) world-to-camera matrix
+        camera:   intrinsic parameters
+
+    Returns:
+        Projected2DGaussian or None if the Gaussian is behind the camera.
+    """
+    # --- 1. Transform mean to camera space ---------------------------------
+    mean_h = np.append(g.mean, 1.0)
+    p_cam  = view_mat @ mean_h       # (4,)
+    z      = p_cam[2]                # camera-space depth (negative = in front)
+
+    if z >= -camera.near:            # behind or on the near plane
+        return None
+
+    t = -z                           # positive depth value
+
+    # --- 2. Project mean to pixel coords ------------------------------------
+    px = camera.fx * p_cam[0] / t + camera.cx
+    py = camera.fy * p_cam[1] / t + camera.cy   # y down in image space
+
+    # --- 3. Build the Jacobian of the projective mapping (local affine) ----
+    # Partial derivatives of the perspective divide at the current point
+    J = np.array([
+        [camera.fx / t,           0,   -camera.fx * p_cam[0] / (t*t)],
+        [          0,   camera.fy / t,  -camera.fy * p_cam[1] / (t*t)],
+    ], dtype=np.float64)
+
+    # Rotation part of view_mat (3×3)
+    W = view_mat[:3, :3]
+
+    # --- 4. Project 3D covariance to 2D ------------------------------------
+    # Σ_3d in world space
+    sigma_3d = g.covariance_3d()
+
+    # Σ_3d in camera space
+    sigma_cam = W @ sigma_3d @ W.T   # (3, 3)
+
+    # Σ_2d = J Σ_cam J^T  (2×2)
+    sigma_2d = J @ sigma_cam @ J.T   # (2, 2)
+
+    # Add a small isotropic term to avoid singular covariances (§B of paper)
+    sigma_2d[0, 0] += 0.3
+    sigma_2d[1, 1] += 0.3
+
+    return Projected2DGaussian(
+        center=np.array([px, py]),
+        cov2d=sigma_2d,
+        opacity=g.opacity,
+        color=g.color,
+        depth=t,
+    )
+
+
+def project_cloud(gaussians, view_mat: np.ndarray,
+                  camera: Camera) -> list[Projected2DGaussian]:
+    """Project all Gaussians in a cloud, returning depth-sorted list."""
+    projected = []
+    for g in gaussians.gaussians:
+        pg = project_gaussian(g, view_mat, camera)
+        if pg is not None:
+            projected.append(pg)
+    # Sort back-to-front for alpha compositing
+    projected.sort(key=lambda p: p.depth, reverse=True)
+    return projected
+
+
+def gaussian_2d_pdf(cov2d: np.ndarray, dx: np.ndarray) -> np.ndarray:
+    """
+    Evaluate the unnormalised 2D Gaussian response.
+
+    pdf(dx) = exp(-0.5 * dx^T Σ^{-1} dx)
+
+    Args:
+        cov2d: (2, 2) covariance matrix
+        dx:    (..., 2) offset from centre
+
+    Returns:
+        (...,) response values in [0, 1]
+    """
+    det = cov2d[0,0]*cov2d[1,1] - cov2d[0,1]*cov2d[1,0]
+    if abs(det) < 1e-14:
+        return np.zeros(dx.shape[:-1])
+
+    inv = np.array([
+        [ cov2d[1,1], -cov2d[0,1]],
+        [-cov2d[1,0],  cov2d[0,0]],
+    ]) / det
+
+    # Mahalanobis distance  dx^T Σ^{-1} dx
+    mhd = np.einsum("...i,ij,...j->...", dx, inv, dx)
+    return np.exp(-0.5 * mhd)
+```
+
+### gaussian_splatting/renderer.py
+```
+"""
+Alpha-compositing renderer for projected 2D Gaussians.
+
+Implements the front-to-back (after depth sorting) alpha compositing:
+    C = Σ_i  c_i * α_i * T_i
+    T_i = Π_{j<i} (1 - α_j * G_j(p))
+
+where G_j(p) is the Gaussian response at pixel p.
+
+This is the CPU reference implementation — the real-time version from
+Kerbl et al. 2023 uses a CUDA tile rasterizer.
+"""
+
+import numpy as np
+from .projection import Projected2DGaussian, gaussian_2d_pdf
+
+
+class GaussianRenderer:
+    def __init__(self, width: int = 800, height: int = 600):
+        self.width  = width
+        self.height = height
+
+    def render(self, projected: list[Projected2DGaussian],
+               background: np.ndarray | None = None) -> np.ndarray:
+        """
+        Render depth-sorted 2D Gaussians via alpha compositing.
+
+        Args:
+            projected:  back-to-front sorted list of Projected2DGaussians
+            background: (H, W, 3) background image or None (black)
+
+        Returns:
+            image: (H, W, 3) float32 in [0, 1]
+        """
+        H, W = self.height, self.width
+        if background is None:
+            color_buf = np.zeros((H, W, 3), dtype=np.float32)
+        else:
+            color_buf = background.astype(np.float32).copy()
+
+        # Transmittance buffer (how much light still passes through)
+        T_buf = np.ones((H, W), dtype=np.float32)
+
+        # Pixel coordinate grids
+        ys, xs = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
+        coords  = np.stack([xs, ys], axis=-1).astype(np.float32)  # (H, W, 2)
+
+        # Render back-to-front (projected is already back-to-front sorted)
+        for pg in projected:
+            dx = coords - pg.center.astype(np.float32)   # (H, W, 2)
+
+            # Gaussian response
+            G = gaussian_2d_pdf(pg.cov2d, dx).astype(np.float32)  # (H, W)
+
+            # Screen-space alpha  α * G(p)
+            alpha = float(pg.opacity) * G                         # (H, W)
+
+            # Skip Gaussians with negligible contribution
+            if alpha.max() < 1e-5:
+                continue
+
+            # Contribution to colour
+            contrib = (alpha * T_buf)[..., None] * pg.color.astype(np.float32)
+            color_buf += contrib
+
+            # Update transmittance
+            T_buf *= (1.0 - alpha)
+
+            # Early exit if transmittance is essentially zero everywhere
+            if T_buf.max() < 1e-4:
+                break
+
+        return np.clip(color_buf, 0.0, 1.0)
+
+    def render_tiled(self, projected: list[Projected2DGaussian],
+                     tile_size: int = 16) -> np.ndarray:
+        """
+        Tile-based rendering that mirrors the CUDA kernel structure.
+
+        Divides the image into tiles and only processes Gaussians that
+        overlap each tile — important for understanding the paper's
+        performance model (§5).
+        """
+        H, W = self.height, self.width
+        color_buf = np.zeros((H, W, 3), dtype=np.float32)
+        T_buf     = np.ones((H, W),     dtype=np.float32)
+
+        n_tiles_y = (H + tile_size - 1) // tile_size
+        n_tiles_x = (W + tile_size - 1) // tile_size
+
+        for ty in range(n_tiles_y):
+            for tx in range(n_tiles_x):
+                y0, y1 = ty * tile_size, min((ty+1)*tile_size, H)
+                x0, x1 = tx * tile_size, min((tx+1)*tile_size, W)
+
+                # Tile centre for fast culling
+                tc_x = (x0 + x1) / 2
+                tc_y = (y0 + y1) / 2
+
+                for pg in projected:
+                    # Quick bounding-box test: is the Gaussian's 3σ radius
+                    # too far from the tile?
+                    r = 3.0 * np.sqrt(max(pg.cov2d[0,0], pg.cov2d[1,1]))
+                    if (pg.center[0] + r < x0 or pg.center[0] - r > x1 or
+                            pg.center[1] + r < y0 or pg.center[1] - r > y1):
+                        continue
+
+                    ys, xs = np.meshgrid(np.arange(y0, y1), np.arange(x0, x1),
+                                         indexing="ij")
+                    coords = np.stack([xs, ys], axis=-1).astype(np.float32)
+                    dx = coords - pg.center.astype(np.float32)
+
+                    G = gaussian_2d_pdf(pg.cov2d, dx).astype(np.float32)
+                    alpha = float(pg.opacity) * G
+
+                    if alpha.max() < 1e-5:
+                        continue
+
+                    T_tile = T_buf[y0:y1, x0:x1]
+                    contrib = (alpha * T_tile)[..., None] * pg.color.astype(np.float32)
+                    color_buf[y0:y1, x0:x1] += contrib
+                    T_buf[y0:y1, x0:x1] *= (1.0 - alpha)
+
+        return np.clip(color_buf, 0.0, 1.0)
+```
+
+### rasterization/demo.py
+```
+"""
+Rasterization demo: render a colored cube.
+
+Run:
+    python rasterization/demo.py
+"""
+
+import numpy as np
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+
+from rasterization.rasterizer import Camera, Rasterizer
+
+
+def look_at(eye: np.ndarray, center: np.ndarray, up: np.ndarray) -> np.ndarray:
+    f = center - eye; f /= np.linalg.norm(f)
+    r = np.cross(f, up); r /= np.linalg.norm(r)
+    u = np.cross(r, f)
+    M = np.eye(4)
+    M[0, :3] = r
+    M[1, :3] = u
+    M[2, :3] = -f
+    M[:3, 3] = [-np.dot(r, eye), -np.dot(u, eye), np.dot(f, eye)]
+    return M
+
+
+def cube_mesh():
+    """Unit cube centred at the origin."""
+    v = np.array([
+        [-1,-1,-1], [ 1,-1,-1], [ 1, 1,-1], [-1, 1,-1],
+        [-1,-1, 1], [ 1,-1, 1], [ 1, 1, 1], [-1, 1, 1],
+    ], dtype=np.float64)
+
+    # Face colours: R G B C M Y
+    face_colors = [
+        [1,0,0], [1,0,0],
+        [0,1,0], [0,1,0],
+        [0,0,1], [0,0,1],
+        [0,1,1], [0,1,1],
+        [1,0,1], [1,0,1],
+        [1,1,0], [1,1,0],
+    ]
+
+    tris = [
+        [0,1,2],[0,2,3],  # back
+        [4,6,5],[4,7,6],  # front
+        [0,4,5],[0,5,1],  # bottom
+        [2,6,7],[2,7,3],  # top
+        [0,3,7],[0,7,4],  # left
+        [1,5,6],[1,6,2],  # right
+    ]
+
+    # Expand to per-triangle vertices so we can set per-face colour easily
+    all_v, all_t, all_c = [], [], []
+    for idx, (tri, col) in enumerate(zip(tris, face_colors)):
+        base = len(all_v)
+        for vi in tri:
+            all_v.append(v[vi])
+            all_c.append(col)
+        all_t.append([base, base+1, base+2])
+
+    return (np.array(all_v, dtype=np.float64),
+            np.array(all_t, dtype=np.int32),
+            np.array(all_c, dtype=np.float64))
+
+
+def main():
+    cam = Camera(fov_y=45, near=0.1, far=100, width=800, height=600)
+    rast = Rasterizer(cam)
+
+    vertices, triangles, colors = cube_mesh()
+
+    eye = np.array([3.0, 2.5, 4.0])
+    view = look_at(eye, np.zeros(3), np.array([0, 1, 0]))
+
+    img = rast.render(vertices, triangles, colors, view)
+
+    try:
+        from PIL import Image
+        out = "outputs/cube_rasterized.png"
+        os.makedirs("outputs", exist_ok=True)
+        Image.fromarray(img).save(out)
+        print(f"Saved {out}")
+    except ImportError:
+        print("Install Pillow to save the output image: pip install Pillow")
+
+    print(f"Rendered {len(triangles)} triangles — image shape {img.shape}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### rasterization/rasterizer.py
+```
+"""
+Triangle rasterizer from scratch.
+
+Implements the core rasterization pipeline:
+  1. Perspective projection (3D → 2D NDC → screen)
+  2. Bounding-box culling per triangle
+  3. Barycentric coordinate test for pixel coverage
+  4. Z-buffer (depth buffer) for visibility
+  5. Gouraud shading via barycentric interpolation
+
+Reference: https://www.scratchapixel.com/lessons/3d-basic-rendering/
+           rasterization-practical-implementation/overview-rasterization-algorithm.html
+"""
+
+import numpy as np
+from dataclasses import dataclass
+
+
+@dataclass
+class Camera:
+    fov_y: float = 60.0       # vertical field of view in degrees
+    near: float = 0.1
+    far: float = 100.0
+    width: int = 800
+    height: int = 600
+
+    @property
+    def aspect(self) -> float:
+        return self.width / self.height
+
+    def projection_matrix(self) -> np.ndarray:
+        """OpenGL-style perspective projection matrix."""
+        f = 1.0 / np.tan(np.radians(self.fov_y) / 2.0)
+        n, fa = self.near, self.far
+        return np.array([
+            [f / self.aspect, 0,               0,                    0],
+            [0,               f,               0,                    0],
+            [0,               0,  (fa + n)/(n - fa), (2*fa*n)/(n - fa)],
+            [0,               0,              -1,                    0],
+        ], dtype=np.float64)
+
+
+def project_vertices(vertices: np.ndarray, view_mat: np.ndarray,
+                     proj_mat: np.ndarray, camera: Camera) -> tuple:
+    """
+    Project 3D world-space vertices to 2D screen-space pixel coordinates.
+
+    Args:
+        vertices: (N, 3) array of 3D positions
+        view_mat: (4, 4) world-to-camera transform
+        proj_mat: (4, 4) perspective projection matrix
+        camera:   Camera parameters
+
+    Returns:
+        screen_coords: (N, 2) pixel coordinates
+        depths:        (N,)   camera-space Z values (for z-buffer)
+        valid:         (N,)   bool mask — False for vertices behind the near plane
+    """
+    N = len(vertices)
+    # Homogeneous world coords
+    ones = np.ones((N, 1))
+    v_h = np.hstack([vertices, ones])           # (N, 4)
+
+    # Camera space
+    v_cam = (view_mat @ v_h.T).T                # (N, 4)
+    depths = v_cam[:, 2]
+
+    # Clip space
+    v_clip = (proj_mat @ v_cam.T).T             # (N, 4)
+
+    # Perspective divide → NDC [-1, 1]
+    w = v_clip[:, 3:4]
+    valid = (w[:, 0] > 1e-6)
+    ndc = v_clip[:, :3] / np.where(w > 1e-6, w, 1e-6)
+
+    # Viewport transform → pixel coords
+    px = (ndc[:, 0] + 1.0) * 0.5 * camera.width
+    py = (1.0 - (ndc[:, 1] + 1.0) * 0.5) * camera.height
+
+    return np.stack([px, py], axis=1), depths, valid
+
+
+def edge_function(a: np.ndarray, b: np.ndarray, p: np.ndarray) -> np.ndarray:
+    """
+    Signed area of the parallelogram formed by vectors (b-a) and (p-a).
+    Positive ↔ p is to the left of directed edge a→b (counter-clockwise winding).
+    """
+    return (p[..., 0] - a[0]) * (b[1] - a[1]) - (p[..., 1] - a[1]) * (b[0] - a[0])
+
+
+def rasterize_triangle(v0: np.ndarray, v1: np.ndarray, v2: np.ndarray,
+                       c0: np.ndarray, c1: np.ndarray, c2: np.ndarray,
+                       d0: float, d1: float, d2: float,
+                       color_buf: np.ndarray, depth_buf: np.ndarray) -> None:
+    """
+    Rasterize one triangle into color_buf / depth_buf.
+
+    Args:
+        v0/v1/v2: screen-space (x, y) coords of triangle vertices
+        c0/c1/c2: per-vertex RGB colors in [0, 1]
+        d0/d1/d2: camera-space depths (positive = in front of camera)
+        color_buf: (H, W, 3) float image to write into
+        depth_buf: (H, W)    depth buffer (initialized to +inf)
+    """
+    H, W = color_buf.shape[:2]
+
+    # Bounding box (clamped to image)
+    x_min = max(0, int(np.floor(min(v0[0], v1[0], v2[0]))))
+    x_max = min(W - 1, int(np.ceil(max(v0[0], v1[0], v2[0]))))
+    y_min = max(0, int(np.floor(min(v0[1], v1[1], v2[1]))))
+    y_max = min(H - 1, int(np.ceil(max(v0[1], v1[1], v2[1]))))
+
+    if x_min > x_max or y_min > y_max:
+        return
+
+    area = edge_function(v0, v1, v2)
+    if abs(area) < 1e-8:          # degenerate triangle
+        return
+
+    # Pixel grid for the bounding box
+    xs = np.arange(x_min, x_max + 1) + 0.5
+    ys = np.arange(y_min, y_max + 1) + 0.5
+    px, py = np.meshgrid(xs, ys)
+    pts = np.stack([px, py], axis=-1)  # (bh, bw, 2)
+
+    w0 = edge_function(v1, v2, pts) / area
+    w1 = edge_function(v2, v0, pts) / area
+    w2 = edge_function(v0, v1, pts) / area
+
+    inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
+
+    # Perspective-correct depth interpolation
+    z_inv = w0 / d0 + w1 / d1 + w2 / d2
+    z = np.where(z_inv > 1e-8, 1.0 / z_inv, np.inf)
+
+    # Z-buffer test
+    block_depth = depth_buf[y_min:y_max+1, x_min:x_max+1]
+    closer = inside & (z < block_depth)
+
+    # Perspective-correct color interpolation
+    block_color = color_buf[y_min:y_max+1, x_min:x_max+1]
+    for ch in range(3):
+        c_interp = (w0 * c0[ch] / d0 + w1 * c1[ch] / d1 + w2 * c2[ch] / d2)
+        c_interp = np.where(z_inv > 1e-8, c_interp / z_inv, 0.0)
+        block_color[..., ch] = np.where(closer, c_interp, block_color[..., ch])
+
+    depth_buf[y_min:y_max+1, x_min:x_max+1] = np.where(closer, z, block_depth)
+
+
+class Rasterizer:
+    """Software rasterizer for a triangle mesh."""
+
+    def __init__(self, camera: Camera):
+        self.camera = camera
+
+    def render(self, vertices: np.ndarray, triangles: np.ndarray,
+               vertex_colors: np.ndarray, view_mat: np.ndarray) -> np.ndarray:
+        """
+        Render a mesh to an RGB image.
+
+        Args:
+            vertices:      (V, 3) float, world-space positions
+            triangles:     (T, 3) int, indices into vertices
+            vertex_colors: (V, 3) float, per-vertex RGB in [0, 1]
+            view_mat:      (4, 4) world-to-camera matrix
+
+        Returns:
+            image: (H, W, 3) uint8 image
+        """
+        H, W = self.camera.height, self.camera.width
+        color_buf = np.zeros((H, W, 3), dtype=np.float64)
+        depth_buf = np.full((H, W), np.inf, dtype=np.float64)
+
+        proj_mat = self.camera.projection_matrix()
+        screen, depths, valid = project_vertices(vertices, view_mat, proj_mat, self.camera)
+
+        for tri in triangles:
+            i0, i1, i2 = tri
+            if not (valid[i0] and valid[i1] and valid[i2]):
+                continue
+            # Only render front-facing triangles (depths are camera-space Z, negative = in front)
+            d0, d1, d2 = -depths[i0], -depths[i1], -depths[i2]
+            if d0 <= 0 or d1 <= 0 or d2 <= 0:
+                continue
+
+            rasterize_triangle(
+                screen[i0], screen[i1], screen[i2],
+                vertex_colors[i0], vertex_colors[i1], vertex_colors[i2],
+                d0, d1, d2,
+                color_buf, depth_buf,
+            )
+
+        return (np.clip(color_buf, 0, 1) * 255).astype(np.uint8)
+```

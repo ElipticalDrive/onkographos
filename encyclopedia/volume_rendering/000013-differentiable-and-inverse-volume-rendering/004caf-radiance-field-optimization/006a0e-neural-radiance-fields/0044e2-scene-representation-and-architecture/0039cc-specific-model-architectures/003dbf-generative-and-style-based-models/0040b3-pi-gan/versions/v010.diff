@@ -1,0 +1,204 @@
+--- v009.md
++++ v010.md
+@@ -77,138 +77,88 @@
+ 
+ class MappingNetwork(nn.Module):
+-    """
+-    Maps latent vector z to SIREN parameters (frequencies and phase shifts).
+-    """
+-    def __init__(self, z_dim, n_layers, hidden_dim):
++    """Maps latent vector z to SIREN parameters (frequencies and phase shifts)."""
++    def __init__(self, z_dim, n_layers, layer_width):
+         super().__init__()
+         self.n_layers = n_layers
+-        self.hidden_dim = hidden_dim
++        self.layer_width = layer_width
+         # Simple ReLU MLP as described in [S3]
+-        layers = [nn.Linear(z_dim, hidden_dim), nn.ReLU()]
+-        for _ in range(n_layers - 1):
+-            layers.extend([nn.Linear(hidden_dim, hidden_dim), nn.ReLU()])
+-        self.mlp = nn.Sequential(*layers)
+-        # Output 2 * n_layers * hidden_dim values
+-        self.param_head = nn.Linear(hidden_dim, 2 * n_layers * hidden_dim)
++        self.mlp = nn.Sequential(
++            nn.Linear(z_dim, layer_width),
++            nn.ReLU(),
++            nn.Linear(layer_width, layer_width),
++            nn.ReLU(),
++            nn.Linear(layer_width, 2 * n_layers * layer_width)
++        )
+ 
+     def forward(self, z):
+-        h = self.mlp(z)
+-        params = self.param_head(h)
+-        # Reshape to (n_layers, 2, hidden_dim) -> (n_layers, hidden_dim) for gamma and beta
+-        params = params.view(self.n_layers, 2, self.hidden_dim)
++        params = self.mlp(z)
++        # Reshape to (n_layers, 2, layer_width)
++        params = params.view(self.n_layers, 2, self.layer_width)
+         gammas = params[:, 0, :]
+         betas = params[:, 1, :]
+         return gammas, betas
+ 
+-class SIRENLayer(nn.Module):
+-    def __init__(self, in_features, out_features, gamma, beta):
+-        super().__init__()
+-        self.linear = nn.Linear(in_features, out_features, bias=True)
+-        # Initialize weights for sine activation stability [G]
+-        self.linear.weight.data.uniform_(-1 / in_features, 1 / in_features)
+-        self.linear.bias.data.uniform_(-1 / in_features, 1 / in_features)
+-        self.gamma = gamma
+-        self.beta = beta
+-
+-    def forward(self, x):
+-        # phi_i(x_i) = sin(gamma_i * (W_i * x_i + b_i) + beta_i)
+-        affine = self.linear(x)
+-        return torch.sin(self.gamma * affine + self.beta)
+-
+ class SIRENBackbone(nn.Module):
+-    def __init__(self, in_dim, n_layers, hidden_dim, gammas, betas):
+-        super().__init__()
+-        self.layers = nn.ModuleList()
+-        for i in range(n_layers):
+-            in_f = in_dim if i == 0 else hidden_dim
+-            out_f = hidden_dim
+-            self.layers.append(SIRENLayer(in_f, out_f, gammas[i], betas[i]))
+-
+-    def forward(self, x):
++    """SIREN MLP with periodic sine activations."""
++    def __init__(self, in_dim, n_layers, layer_width):
++        super().__init__()
++        self.n_layers = n_layers
++        self.layer_width = layer_width
++        self.layers = nn.ModuleList([
++            nn.Linear(in_dim if i == 0 else layer_width, layer_width)
++            for i in range(n_layers)
++        ])
++
++    def forward(self, x, gammas, betas):
++        """
++        x: (B, N, 3)
++        gammas: (B, n_layers, layer_width)
++        betas: (B, n_layers, layer_width)
++        Returns: (B, N, layer_width)
++        """
+         h = x
+-        for layer in self.layers:
++        for i, layer in enumerate(self.layers):
++            # Affine transform: W_i * h + b_i
+             h = layer(h)
++            # Sine activation: sin(gamma_i * h + beta_i)
++            h = torch.sin(gammas[:, i, :].unsqueeze(1) * h + betas[:, i, :].unsqueeze(1))
+         return h
+ 
+ class PiGANGenerator(nn.Module):
+-    def __init__(self, z_dim, n_layers, hidden_dim):
+-        super().__init__()
+-        self.mapping = MappingNetwork(z_dim, n_layers, hidden_dim)
+-        self.n_layers = n_layers
+-        self.hidden_dim = hidden_dim
+-        # Density head
+-        self.density_head = nn.Linear(hidden_dim, 1)
+-        # Color head
+-        self.color_head = nn.Linear(hidden_dim + 3, 3) # [Phi(x), d] -> RGB
++    def __init__(self, z_dim, n_layers, layer_width):
++        super().__init__()
++        self.mapping = MappingNetwork(z_dim, n_layers, layer_width)
++        self.backbone = SIRENBackbone(3, n_layers, layer_width)
++        self.density_head = nn.Linear(layer_width, 1)
++        self.color_head = nn.Linear(layer_width + 3, 3)
+ 
+     def forward(self, z, camera_poses):
+-        """
+-        z: (B, z_dim)
+-        camera_poses: (B, 6) or similar structure defining rays [G]
+-        Returns: rendered images (B, H, W, 3)
+-        """
+         # 1. Map z to SIREN parameters
+-        gammas, betas = self.mapping(z) # (B, n_layers, hidden_dim)
++        gammas, betas = self.mapping(z) # (B, n_layers, layer_width)
+ 
+         # 2. Sample points along rays [G]
+-        # Assuming camera_poses provides ray origins o and directions d
+-        # For simplicity, assume we have sampled points x_samples (B, N, 3)
+-        # and directions d_samples (B, N, 3) corresponding to these points
+-        # In a real implementation, this involves ray casting logic
+-        x_samples, d_samples = self.sample_rays(camera_poses)
+-
+-        # 3. Compute SIREN output for all points
+-        # Expand gammas/betas to match batch and sample dimensions
+-        gammas_exp = gammas.unsqueeze(1).expand(-1, x_samples.shape[1], -1, -1)
+-        betas_exp = betas.unsqueeze(1).expand(-1, x_samples.shape[1], -1, -1)
+-        
+-        phi_output = self.compute_siren_output(x_samples, gammas_exp, betas_exp)
++        # camera_poses defines ray origins o and directions d
++        # For a fixed resolution, we generate a grid of 3D points and their viewing directions
++        x_samples, d_samples = self._cast_rays(camera_poses) # (B, N, 3)
++
++        # 3. Compute SIREN output
++        phi_output = self.backbone(x_samples, gammas, betas) # (B, N, layer_width)
+ 
+         # 4. Predict Density
+-        # phi_output shape: (B, N, hidden_dim)
+         sigma = self.density_head(phi_output).squeeze(-1) # (B, N)
+ 
+         # 5. Predict Color
+-        # Concatenate phi_output and d_samples
+-        color_input = torch.cat([phi_output, d_samples], dim=-1) # (B, N, hidden_dim + 3)
++        color_input = torch.cat([phi_output, d_samples], dim=-1) # (B, N, layer_width + 3)
+         color = self.color_head(color_input) # (B, N, 3)
+ 
+-        # 6. Volume Rendering
+-        images = self.volume_render(x_samples, sigma, color, camera_poses)
++        # 6. Volume Rendering [G]
++        images = self._volume_render(x_samples, sigma, color, camera_poses)
+         return images
+ 
+-    def compute_siren_output(self, x, gammas, betas):
+-        """
+-        Computes the output of the SIREN backbone for a batch of points.
+-        x: (B, N, 3)
+-        gammas: (B, n_layers, hidden_dim)
+-        betas: (B, n_layers, hidden_dim)
+-        Returns: (B, N, hidden_dim)
+-        """
+-        B, N, _ = x.shape
+-        n_layers = self.n_layers
+-        hidden_dim = self.hidden_dim
+-        
+-        h = x # (B, N, 3)
+-        
+-        for i in range(n_layers):
+-            W = self.mapping.layers[i].linear.weight # (hidden_dim, in_dim)
+-            b = self.mapping.layers[i].linear.bias   # (hidden_dim,)
+-            gamma_i = gammas[:, i, :]                # (B, hidden_dim)
+-            beta_i = betas[:, i, :]                  # (B, hidden_dim)
+-            
+-            # Affine transform: W @ x.T + b
+-            h = torch.matmul(h, W.T) + b
+-            
+-            # Sine activation: sin(gamma * h + beta)
+-            h = torch.sin(gamma_i.unsqueeze(1) * h + beta_i.unsqueeze(1))
+-            
+-        return h
+-
+-    def sample_rays(self, camera_poses):
++    def _cast_rays(self, camera_poses):
+         # Not given in the sources.
+         pass
+ 
+-    def volume_render(self, x_samples, sigma, color, camera_poses):
++    def _volume_render(self, x_samples, sigma, color, camera_poses):
+         # Not given in the sources.
+         pass
+@@ -231,9 +181,5 @@
+ 
+ ### Parameters and Typical Values
+-*   **Latent Dimension ($d_z$):** Not given in the sources.
+-*   **SIREN Layers ($n$):** Not given in the sources.
+-*   **Hidden Dimension ($N_{hidden}$):** Not given in the sources.
+-*   **Number of Samples ($N$):** Not given in the sources.
+-*   **Learning Rate:** Not given in the sources.
++Specific hyperparameter values (latent dimension $d_z$, SIREN layers $n$, hidden dimension $N_{hidden}$, number of samples $N$, learning rate) are not given in the sources [S3].
+ 
+ ### Edge Cases and Pitfalls

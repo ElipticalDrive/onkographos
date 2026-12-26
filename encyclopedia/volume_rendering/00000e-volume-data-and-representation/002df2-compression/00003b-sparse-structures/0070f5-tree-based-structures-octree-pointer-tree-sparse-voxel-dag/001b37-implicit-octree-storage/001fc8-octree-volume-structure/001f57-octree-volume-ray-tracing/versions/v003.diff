@@ -1,0 +1,141 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Octree Volume Ray Tracing is a technique for interactive isosurface rendering of large compressed structured volumes by using a single octree structure that serves simultaneously as a lossless compression format for scalar data and an acceleration structure for ray traversal [S1][S2, unofficial]. It solves the problem of rendering multi-gigabyte volumes on commodity hardware by avoiding the memory overhead of separate acceleration structures (which can exceed 3x the data size) and the topological inaccuracies of mesh extraction methods [S1][S2, unofficial]. Unlike siblings such as [Compact Octree Memory Layout](2828-compact-octree-memory-layout.md) which focus on storage efficiency, this method integrates traversal and compression into a unified rendering pipeline [S1].
++Octree Volume Ray Tracing is a technique for interactive isosurface rendering of large compressed structured volumes by using a single octree structure that serves simultaneously as a lossless compression format for scalar data and an acceleration structure for ray traversal [S1][S2, unofficial]. It solves the problem of rendering multi-gigabyte volumes on commodity hardware by avoiding the memory overhead of separate acceleration structures (which can exceed 3x the data size) and the topological inaccuracies of mesh extraction methods [S1][S2, unofficial]. Unlike direct volume rendering which is limited by GPU memory and video bus bandwidth, this method operates as a completely in-core CPU algorithm that scales to large time-variant data [S2, unofficial].
+ 
+ ## How it works
+@@ -22,5 +22,5 @@
+ 3.  Calculate the variance of the 8 voxels [S1].
+ 4.  If the voxels are identical (lossless) or the combined variance is below a specified **Compression Threshold** (lossy), compute their average and consolidate them into a single node at the previous depth level [S1].
+-5.  Repeat recursively from the finest resolution up to the root [S1].
++5.  Repeat recursively in a bottom-up fashion from the finest resolution to the root [S1].
+ 6.  For interior nodes, store the min and max of their children's values to form the min/max hierarchy [S1].
+ 
+@@ -66,6 +66,65 @@
+ 
+ def intersect_trilinear_cell(origin, direction, cell_origin, voxel_size, values, isovalue):
+-    """Standard ray-trilinear-interpolant intersection [G]. The sources do not provide the exact algorithm."""
+-    # Solves f(x,y,z) = isovalue along the ray for piecewise trilinear interpolation [G]
++    """Ray-trilinear-interpolant intersection [G]. Solves f(x,y,z) = isovalue along the ray."""
++    inv_dir = Vector3(1.0/direction.x if direction.x != 0 else float('inf'),
++                      1.0/direction.y if direction.y != 0 else float('inf'),
++                      1.0/direction.z if direction.z != 0 else float('inf'))
++    t0 = (cell_origin.x - origin.x) * inv_dir.x
++    t1 = (cell_origin.x + voxel_size - origin.x) * inv_dir.x
++    if t0 > t1: t0, t1 = t1, t0
++    t0y = (cell_origin.y - origin.y) * inv_dir.y
++    t1y = (cell_origin.y + voxel_size - origin.y) * inv_dir.y
++    if t0y > t1y: t0y, t1y = t1y, t0y
++    t0z = (cell_origin.z - origin.z) * inv_dir.z
++    t1z = (cell_origin.z + voxel_size - origin.z) * inv_dir.z
++    if t0z > t1z: t0z, t1z = t1z, t0z
++
++    t_enter = max(t0, t0y, t0z)
++    t_exit = min(t1, t1y, t1z)
++    if t_enter > t_exit: return None
++
++    def trilinear_val(t):
++        p = origin + direction * t
++        u = (p.x - cell_origin.x) / voxel_size
++        v = (p.y - cell_origin.y) / voxel_size
++        w = (p.z - cell_origin.z) / voxel_size
++        u = max(0.0, min(1.0, u))
++        v = max(0.0, min(1.0, v))
++        w = max(0.0, min(1.0, w))
++        v000 = values[0]; v100 = values[1]; v010 = values[2]; v110 = values[3]
++        v001 = values[4]; v101 = values[5]; v011 = values[6]; v111 = values[7]
++        lu = v000 * (1-u) + v100 * u
++        lv = v010 * (1-u) + v110 * u
++        lu = lu * (1-v) + lv * v
++        lv = v001 * (1-u) + v101 * u
++        lv = lv * (1-v) + lv * v
++        return lu * (1-w) + lv * w
++
++    lo, hi = t_enter, t_exit
++    for _ in range(64):
++        mid = (lo + hi) / 2.0
++        val = trilinear_val(mid)
++        if abs(val - isovalue) < 1e-6:
++            return mid
++        if (val - isovalue) * (trilinear_val(lo) - isovalue) < 0:
++            hi = mid
++        else:
++            lo = mid
++    return (lo + hi) / 2.0 if abs(trilinear_val(lo) - isovalue) < 1e-4 else None
++
++def traverse_octree_acceleration(ray_origin, ray_dir, node, isovalue):
++    """Standard octree traversal using min/max bounds for pruning [S1]."""
++    if node is None:
++        return None
++    if not ray_intersects_bbox(ray_origin, ray_dir, node.bbox_min, node.bbox_max):
++        return None
++    if not (node.min_value <= isovalue <= node.max_value):
++        return None
++    if node.is_leaf:
++        return node
++    for child in node.children:
++        result = traverse_octree_acceleration(ray_origin, ray_dir, child, isovalue)
++        if result is not None:
++            return result
+     return None
+ 
+@@ -76,9 +135,5 @@
+         return None
+ 
+-    # The leaf scalar is logically at the lower-left corner of the cell [S1]
+-    # Shift position backward by half voxel width to align with cell origin [S1]
+     cell_origin = node.position - (voxel_size / 2.0)
+-
+-    # Retrieve the 7 forward neighbors to form an 8-voxel cell primitive [S1]
+     voxel_values = []
+     for x in [0, 1]:
+@@ -86,39 +141,9 @@
+             for z in [0, 1]:
+                 neighbor_coord = cell_origin + voxel_size * Vector3(x, y, z)
+-                # Use hash table for point location to find the leaf node [S1]
+                 leaf = hash_table.lookup(neighbor_coord)
+-                if leaf is not None:
+-                    voxel_values.append(leaf.scalar_value)
+-                else:
+-                    # Values outside the octree data are defined to be zero [S1]
+-                    voxel_values.append(0.0)
++                voxel_values.append(leaf.scalar_value if leaf else 0.0)
+ 
+-    # Perform ray intersection with the piecewise trilinear interpolant [S2, unofficial]
+     intersection = intersect_trilinear_cell(ray_origin, ray_dir, cell_origin, voxel_size, voxel_values, isovalue)
+     return intersection
+-
+-def traverse_octree_acceleration(ray_origin, ray_dir, node, isovalue):
+-    """Standard octree traversal using min/max bounds for pruning [S1]."""
+-    if node is None:
+-        return None
+-
+-    # Check if ray intersects the node's bounding box
+-    if not ray_intersects_bbox(ray_origin, ray_dir, node.bbox_min, node.bbox_max):
+-        return None
+-
+-    # Check min/max hierarchy for isovalue containment [S1]
+-    if not (node.min_value <= isovalue <= node.max_value):
+-        return None
+-
+-    # If leaf, return it
+-    if node.is_leaf:
+-        return node
+-
+-    # Recurse into children
+-    for child in node.children:
+-        result = traverse_octree_acceleration(ray_origin, ray_dir, child, isovalue)
+-        if result is not None:
+-            return result
+-    return None
+ ```
+ 
+@@ -150,5 +175,4 @@
+     *   Neighbor retrieval via hash table is more intensive than direct array indexing [S1].
+ *   **When to Use:** When rendering large, structured volumes on CPU-only systems where memory is constrained and topological accuracy of the isosurface is critical [S1][S2, unofficial].
+-*   **When Not to Use:** When GPU memory is sufficient for direct volume rendering, or when real-time performance on very large datasets is required and GPU acceleration is available [S2, unofficial].
+ 
+ ## Background

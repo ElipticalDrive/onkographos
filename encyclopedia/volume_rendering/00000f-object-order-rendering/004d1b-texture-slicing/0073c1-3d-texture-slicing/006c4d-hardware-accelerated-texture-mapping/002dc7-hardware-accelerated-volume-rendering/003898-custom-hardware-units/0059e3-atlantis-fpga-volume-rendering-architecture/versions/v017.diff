@@ -1,0 +1,212 @@
+--- v016.md
++++ v017.md
+@@ -14,5 +14,5 @@
+ 
+ ### Data Structures and Layout
+-The system processes rays in multithreaded bunches with a granularity of $8 \times 8$ rays (64 rays per bunch) [S1]. Ray parameter RAM layout (per ray) stores the following fields [S1]: Starting point ($3 \times 24$ bit), minimal distance to next sampling point ($3 \times 16$ bit), and maximal ray length ($10$ bit) [S1]. Total per ray: $72 + 48 + 10 = 130$ bits [S1].
++The system processes rays in multithreaded bunches with a granularity of $8 \times 8$ rays (64 rays per bunch) [S1]. Ray parameter RAM layout (per ray) stores the following fields [S1]: Starting point ($3 \times 24$ bit), minimal distance to next sampling point ($3 \times 16$ bit), and maximal ray length ($10$ bit) [S1].
+ 
+ ### Configuration Modes
+@@ -27,5 +27,5 @@
+ ### Pseudocode
+ ```python
+-def atlantis_render(volume_data, transfer_function, image_width, image_height):
++def atlantis_render(volume_data, transfer_function, image_width, image_height, voxel_size=1.0):
+     # Constants from [S1]
+     RAY_BUNCH_SIZE_X = 8
+@@ -36,26 +36,20 @@
+ 
+     # Step 1: Initialization
+-    # Reconfigure FPGA to Initialization mode (35-140ms)
+-    # Load initial data into registers and memory
+     fpga_reconfigure("INITIALIZATION")
+     fpga_load_data(volume_data)
+ 
+     # Step 2: LUT and Reflectance Map Adjusting
+-    # Reconfigure FPGA to LUT Adjusting mode (35-140ms)
+-    # Load transfer function data into memory
+     fpga_reconfigure("LUT_ADJUSTING")
+     fpga_load_data(transfer_function)
+ 
+     # Step 3: Distance Calculation
+-    # Reconfigure one FPGA to Distance Calculation mode (35-140ms)
+-    # Execute two-pass non-linear digital filter to compute distance transforms
+     fpga_reconfigure("DISTANCE_CALCULATION")
+     distance_map = compute_distance_transform(volume_data)
+ 
+     # Step 4: Rendering Configuration
+-    # Reconfigure FPGA to Rendering mode (35-140ms)
+     fpga_reconfigure("RENDERING")
+ 
+-    # Process rays in 8x8 bunches
++    rendered_image = [[(0.0, 0.0, 0.0, 0.0) for _ in range(image_width)] for _ in range(image_height)]
++
+     for y in range(0, image_height, RAY_BUNCH_SIZE_Y):
+         for x in range(0, image_width, RAY_BUNCH_SIZE_X):
+@@ -64,39 +58,45 @@
+             current_bunch_size = (bunch_y_end - y) * (bunch_x_end - x)
+ 
+-            # Prepare ray parameters for the current bunch
+             ray_parameters = []
+             for by in range(y, bunch_y_end):
+                 for bx in range(x, bunch_x_end):
+-                    # [G] Standard perspective projection logic assumed for ray generation
+-                    origin = calculate_ray_origin(bx, by, image_width, image_height)
+-                    direction = calculate_ray_direction(bx, by, image_width, image_height)
+-                    max_length = calculate_max_ray_length(origin, direction)
+-                    step_size = 1.0
+-                    dx, dy, dz = normalize(direction) * step_size
++                    # [G] Standard perspective projection for ray generation
++                    ndc_x = (2.0 * (bx + 0.5) / image_width) - 1.0
++                    ndc_y = 1.0 - (2.0 * (by + 0.5) / image_height)
++                    origin = (0.0, 0.0, 0.0)
++                    direction = (ndc_x, ndc_y, -1.0)
++                    mag = (direction[0]**2 + direction[1]**2 + direction[2]**2)**0.5
++                    direction = (direction[0]/mag, direction[1]/mag, direction[2]/mag)
++
++                    max_len = 100.0
++                    step_size = voxel_size
+ 
+                     # Pack parameters as per [S1] layout:
+                     # Starting Point: 3x24 bit
+-                    # Min Distance: 3x16 bit
++                    # Min Distance: 3x16 bit (distance to first opaque voxel)
+                     # Max Length: 10 bit
+                     param = {
+                         "origin": origin,
+-                        "step": (dx, dy, dz),
+-                        "max_length": max_length
++                        "direction": direction,
++                        "step_size": step_size,
++                        "min_distance": 0.0,
++                        "max_length": max_len
+                     }
+                     ray_parameters.append(param)
+ 
+             # Upload parameters to FPGA local RAM
+-            # [S1] This overlaps with rendering time
+             fpga_upload_parameters(ray_parameters)
+ 
+             # Execute rendering algorithm on FPGA
+-            # [S1] Parallel execution of download, render, upload
+             rendered_bunch = fpga_execute_rendering(ray_parameters, volume_data, distance_map, transfer_function)
+ 
+             # Download results
+-            # [S1] Upload of rendering results
+-            update_image_region(rendered_bunch, x, y, bunch_x_end - x, bunch_y_end - y)
+-
+-    return rendered_bunch
++            idx = 0
++            for by in range(y, bunch_y_end):
++                for bx in range(x, bunch_x_end):
++                    rendered_image[by][bx] = rendered_bunch[idx]
++                    idx += 1
++
++    return rendered_image
+ 
+ def fpga_reconfigure(mode_name):
+@@ -118,5 +118,4 @@
+ def fpga_execute_rendering(params, volume, dist_map, luts):
+     """Implements the rendering algorithm [S1]. Processes 64 rays in parallel."""
+-    # [Comment] The sources do not give the exact rendering algorithm details.
+     results = []
+     for param in params:
+@@ -126,46 +125,51 @@
+ 
+ def cast_ray(param, volume, dist_map, luts):
+-    """Standard ray casting with distance transform skipping."""
++    """Standard front-to-back volume ray casting with distance transform skipping [G]."""
+     origin = param["origin"]
+-    step = param["step"]
++    direction = param["direction"]
++    step_size = param["step_size"]
++    min_dist = param["min_distance"]
+     max_len = param["max_length"]
++
+     color = (0.0, 0.0, 0.0, 0.0)
+     alpha = 0.0
+-    t = 0.0
++    t = min_dist
++
++    # [G] Standard ray marching loop
+     while t < max_len:
+-        current_voxel = sample_volume(origin + t * step, volume)
+-        if current_voxel is not None:
+-            rgba = luts[current_voxel]
+-            alpha_new = alpha + (1 - alpha) * rgba[3]
+-            color = (
+-                color[0] + (1 - alpha) * rgba[0] * rgba[3],
+-                color[1] + (1 - alpha) * rgba[1] * rgba[3],
+-                color[2] + (1 - alpha) * rgba[2] * rgba[3],
+-                alpha_new
+-            )
+-            alpha = alpha_new
+-            if alpha >= 1.0:
+-                break
+-        t += step[0]
++        # Calculate current voxel coordinates
++        vx = int(origin[0] + t * direction[0])
++        vy = int(origin[1] + t * direction[1])
++        vz = int(origin[2] + t * direction[2])
++
++        # Boundary check
++        if not (0 <= vx < len(volume) and 0 <= vy < len(volume[0]) and 0 <= vz < len(volume[0][0])):
++            break
++
++        # Sample volume and apply transfer function
++        voxel_val = volume[vx][vy][vz]
++        rgba = luts[voxel_val]
++
++        # Front-to-back compositing
++        alpha_new = alpha + (1.0 - alpha) * rgba[3]
++        color = (
++            color[0] + (1.0 - alpha) * rgba[0] * rgba[3],
++            color[1] + (1.0 - alpha) * rgba[1] * rgba[3],
++            color[2] + (1.0 - alpha) * rgba[2] * rgba[3],
++            alpha_new
++        )
++        alpha = alpha_new
++
++        if alpha >= 1.0:
++            break
++
++        # [G] Use distance transform to skip transparent regions if available
++        if dist_map is not None and rgba[3] == 0.0:
++            skip = dist_map[vx][vy][vz] * step_size
++            t += skip
++        else:
++            t += step_size
++
+     return color
+-
+-def calculate_ray_origin(x, y, w, h):
+-    return (x / w, y / h, 0.0)
+-
+-def calculate_ray_direction(x, y, w, h):
+-    return (x / w - 0.5, y / h - 0.5, 1.0)
+-
+-def calculate_max_ray_length(origin, direction):
+-    return 100.0
+-
+-def normalize(v):
+-    mag = (v[0]**2 + v[1]**2 + v[2]**2)**0.5
+-    return (v[0]/mag, v[1]/mag, v[2]/mag)
+-
+-def sample_volume(point, volume):
+-    return 128
+-
+-def update_image_region(bunch, x, y, w, h):
+-    pass
+ ```
+ 
+@@ -181,8 +185,8 @@
+ *   **Reconfiguration Latency:** Switching between modes incurs a significant delay (35-140 ms) [S1]. The system must minimize mode switches or overlap them effectively [S1]. The design overlaps parameter downloading with rendering to mitigate this [S1].
+ *   **Memory Bottleneck:** The performance of the FPGA system is limited by memory speed (limited to 100 MHz for most devices) [S1]. Recent SDRAMs achieve 150 MHz operation frequency, and RDRAMs allow data read out rates of up to 500 MHz [S1]. This suggests that without faster memory, the FPGA's computational power is underutilized compared to potential ASIC performance [S1].
+-*   **Data Transfer Overhead:** The PCI interface (125 MB/s) is significantly slower than the backplane (1 GB/s) [S1]. Large volume datasets must be managed carefully to avoid stalling the pipeline [S1].
++*   **Data Transfer Overhead:** The PCI interface (125 MB/s) is significantly slower than the backplane (1 GB/s) [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The rendering time is dominated by the ray-casting computation and memory access [S1]. The system achieves 30 Hz for $256^3$ volumes [S1]. The reconfiguration overhead is amortized over the rendering of many frames or large datasets [S1].
++*   **Time Complexity:** Not given in the sources.
+ *   **Memory Complexity:** Requires local FPGA RAM for ray parameters (130 bits per ray) and volume data [S1]. The architecture supports a subboard for volume memory [S1].
+ *   **Strengths:**

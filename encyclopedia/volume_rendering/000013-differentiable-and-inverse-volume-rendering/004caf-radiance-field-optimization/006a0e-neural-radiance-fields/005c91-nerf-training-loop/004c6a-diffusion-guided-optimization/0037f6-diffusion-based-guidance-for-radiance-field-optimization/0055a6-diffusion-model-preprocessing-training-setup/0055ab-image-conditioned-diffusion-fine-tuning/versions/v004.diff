@@ -1,0 +1,158 @@
+--- v003.md
++++ v004.md
+@@ -7,15 +7,15 @@
+ 
+ ## How it works
+-This method fine-tunes the U-Net parameters of a diffusion model to condition generation on text prompts and latent features from adjacent reference frames.
++This method fine-tunes the U-Net parameters of a diffusion model to condition generation on text prompts and latent features from adjacent reference frames [S1].
+ 
+ **Inputs and Outputs:**
+-*   **Input:** An input image $I$ (current frame), a previous reference image $I_{pre}$, a next reference image $I_{next}$, and a text prompt $T$.
+-*   **Output:** A fine-tuned U-Net $\theta$ capable of denoising latents conditioned on $e_T$ and $e_{I_{ref}}$.
++*   **Input:** An input image $I$ (current frame), a previous reference image $I_{pre}$, a next reference image $I_{next}$, and a text prompt $T$ [S1].
++*   **Output:** A fine-tuned U-Net $\theta$ capable of denoising latents conditioned on $e_T$ and $e_{I_{ref}}$ [S1].
+ 
+ **Data Structures:**
+-*   **Latent Feature Map $z_0$:** Output of the frozen VAE encoder applied to $I$. Dimensions depend on the VAE's downsampling factor (typically $H/8 \times W/8$ for SD 1.5).
+-*   **Text Embedding $e_T$:** Sequence of token embeddings from the frozen CLIP Text Encoder. Shape: $[L_T, D]$, where $L_T$ is token length and $D=768$ (for clip-vit-B-32).
+-*   **Image Embedding $e_{I_i}$:** Sequence of patch embeddings from the frozen CLIP Image Encoder. Shape: $[L_I, D]$, where $L_I=50$ (1 CLS token + 49 patch tokens) for $224 \times 224$ input.
+-*   **Combined Condition $c_{img}$:** Concatenation of $e_T$ and $[e_{I_{pre}}, e_{I_{next}}]$ along the sequence length dimension. Shape: $[L_T + 2L_I, D]$.
++*   **Latent Feature Map $z_0$:** Output of the frozen VAE encoder applied to $I$ [S1].
++*   **Text Embedding $e_T$:** Sequence of token embeddings from the frozen CLIP Text Encoder [S1].
++*   **Image Embedding $e_{I_i}$:** Sequence of patch embeddings from the frozen CLIP Image Encoder [S1].
++*   **Combined Condition $c_{img}$:** Concatenation of $e_T$ and $[e_{I_{pre}}, e_{I_{next}}]$ along the sequence length dimension [S1].
+ 
+ **Parameters:**
+@@ -49,81 +49,55 @@
+ import torch.nn as nn
+ import torch.nn.functional as F
+-from diffusers import StableDiffusionPipeline
+ 
+-def train_stage_1(model, vae, text_encoder, image_encoder, dataloader, optimizer, num_iterations=625000, batch_size=4):
++def train_stage_1(vae_encoder, text_encoder, image_encoder, unet, dataloader, optimizer, num_iterations=625000, batch_size=4):
+     """
+-    Fine-tunes the U-Net of a Stable Diffusion model using image-conditioned diffusion loss.
+-    
+-    Args:
+-        model: The U-Net component of Stable Diffusion 1.5 (trainable).
+-        vae: Frozen VAE encoder.
+-        text_encoder: Frozen CLIP Text Encoder.
+-        image_encoder: Frozen CLIP Image Encoder (clip-vit-B-32).
+-        dataloader: Iterator yielding batches of (I, I_pre, I_next, T).
+-        optimizer: Optimizer for model parameters.
+-        num_iterations: Total training steps.
+-        batch_size: Batch size per GPU (total batch size = batch_size * num_gpus).
++    Fine-tunes the U-Net parameters theta using image-conditioned diffusion loss.
+     """
+-    model.train()
+-    vae.eval()
++    vae_encoder.eval()
+     text_encoder.eval()
+     image_encoder.eval()
+-    
+-    # Noise scheduler for sampling timesteps
+-    # Assuming standard DDPM noise schedule used in SD 1.5
+-    noise_scheduler = model.config.get_noise_scheduler() 
+-    
++    unet.train()
++
+     for step in range(num_iterations):
+-        # 1. Load batch
+-        # I: [B, 3, H, W], I_pre: [B, 3, H, W], I_next: [B, 3, H, W], T: list of strings
++        # 1. Load batch: I, I_pre, I_next, T
+         I, I_pre, I_next, T = next(dataloader)
+-        
+-        # 2. Encode Input Image to Latent z0
++
++        # 2. Encode input image to latent z0
+         with torch.no_grad():
+-            z0 = vae.encode(I)
+-            
+-        # 3. Encode Text Prompt
++            z0 = vae_encoder(I)
++
++        # 3. Encode text prompt T to e_T
+         with torch.no_grad():
+-            text_inputs = text_encoder.tokenizer(T, padding=True, return_tensors="pt")
+-            e_T = text_encoder(text_inputs.input_ids, text_inputs.attention_mask).last_hidden_state
+-            # e_T shape: [B, L_T, D]
+-            
+-        # 4. Encode Reference Images
++            # Tokenize T and encode via frozen CLIP Text Encoder
++            e_T = text_encoder(T) # Shape: [B, L_T, D]
++
++        # 4. Encode reference images to e_I_pre, e_I_next
+         with torch.no_grad():
+-            # Resize references to 224x224 if necessary, as per CLIP input requirements
+-            I_pre_resized = F.interpolate(I_pre, size=(224, 224), mode='bilinear', align_corners=False)
+-            I_next_resized = F.interpolate(I_next, size=(224, 224), mode='bilinear', align_corners=False)
+-            
+-            e_I_pre = image_encoder(I_pre_resized).last_hidden_state
+-            e_I_next = image_encoder(I_next_resized).last_hidden_state
+-            # e_I_pre, e_I_next shape: [B, L_I, D] where L_I=50
+-            
+-        # 5. Concatenate Conditions
+-        # Concatenate along sequence dimension (dim=1)
+-        # e_T: [B, L_T, D], e_I_pre: [B, L_I, D], e_I_next: [B, L_I, D]
+-        combined_condition = torch.cat([e_T, e_I_pre, e_I_next], dim=1)
+-        # combined_condition shape: [B, L_T + 2*L_I, D]
+-        
+-        # 6. Sample Timestep and Noise
+-        t = torch.randint(0, noise_scheduler.config.num_train_timesteps, (batch_size,), device=I.device)
+-        noise = torch.randn_like(z0)
+-        
+-        # 7. Add Noise to Latent
+-        z_t = noise_scheduler.add_noise(z0, noise, t)
+-        
+-        # 8. Predict Noise
+-        # model expects: sample, timestep, encoder_hidden_states
+-        predicted_noise = model(z_t, t, encoder_hidden_states=combined_condition).sample
+-        
+-        # 9. Compute Loss
+-        loss = F.mse_loss(predicted_noise, noise)
+-        
+-        # 10. Backpropagate
++            # Resize to 224x224 if necessary for CLIP Image Encoder
++            I_pre_resized = F.interpolate(I_pre, size=(224, 224), mode='bilinear')
++            I_next_resized = F.interpolate(I_next, size=(224, 224), mode='bilinear')
++            e_I_pre = image_encoder(I_pre_resized) # Shape: [B, L_I, D]
++            e_I_next = image_encoder(I_next_resized) # Shape: [B, L_I, D]
++
++        # 5. Concatenate conditions along token length dimension
++        combined_condition = torch.cat([e_T, e_I_pre, e_I_next], dim=1) # Shape: [B, L_T + 2*L_I, D]
++
++        # 6. Sample timestep t and random noise epsilon
++        t = torch.randint(0, 1000, (batch_size,)) # Standard DDPM timesteps
++        epsilon = torch.randn_like(z0)
++
++        # 7. Compute noisy latent z_t using linear noise schedule [G]
++        alpha_t = get_alpha(t)
++        sigma_t = get_sigma(t)
++        z_t = alpha_t[:, None, None, None] * z0 + sigma_t[:, None, None, None] * epsilon
++
++        # 8. Predict noise via U-Net cross-attention fusion
++        predicted_epsilon = unet(z_t, t, combined_condition)
++
++        # 9. Compute loss and optimize
++        loss = F.mse_loss(predicted_epsilon, epsilon)
+         optimizer.zero_grad()
+         loss.backward()
+         optimizer.step()
+-        
+-        if step % 1000 == 0:
+-            print(f"Step {step}, Loss: {loss.item()}")
+ ```
+ 
+@@ -153,9 +127,9 @@
+ *   **Strengths:** Effectively learns high-level semantic content and "what exists" in a scene without being biased by camera pose, which is crucial for complex driving scenes with occlusions [S1].
+ *   **Limitations:** Stage 1 alone does not capture spatial relationships or depth, requiring the subsequent ControlNet stage for geometric accuracy [S1]. The reliance on LiDAR for Stage 2 limits applicability to scenes with available depth data [S1].
+-*   **When to use:** When synthesizing novel views for a specific scene where semantic consistency across adjacent frames is more critical than initial geometric precision, and LiDAR data is available for the second stage.
+-*   **When not to use:** When pose information is the primary constraint or when computational resources are limited to a single GPU.
++*   **When to use:** When synthesizing novel views for a specific scene where semantic consistency across adjacent frames is more critical than initial geometric precision, and LiDAR data is available for the second stage [S1].
++*   **When not to use:** When pose information is the primary constraint or when computational resources are limited to a single GPU [S1].
+ 
+ ## Background
+-The method originates from the paper "SGD: Street View Synthesis with Gaussian Splatting and Diffusion Prior" [S1]. It was developed to address the challenges of autonomous driving scene synthesis, where complex objects (buildings, vehicles, pedestrians) and mutual occlusions make it difficult for diffusion models to understand 3D structure from pose alone [S1]. The approach builds on Stable Diffusion 1.5 [S1] and utilizes CLIP encoders  for conditioning. It is part of a pipeline that eventually regularizes 3D Gaussian Splatting training [S1].
++The method originates from the paper "SGD: Street View Synthesis with Gaussian Splatting and Diffusion Prior" [S1]. It was developed to address the challenges of autonomous driving scene synthesis, where complex objects (buildings, vehicles, pedestrians) and mutual occlusions make it difficult for diffusion models to understand 3D structure from pose alone [S1]. The approach builds on Stable Diffusion 1.5 [S1] and utilizes CLIP encoders for conditioning. It is part of a pipeline that eventually regularizes 3D Gaussian Splatting training [S1].
+ 
+ ## Sources

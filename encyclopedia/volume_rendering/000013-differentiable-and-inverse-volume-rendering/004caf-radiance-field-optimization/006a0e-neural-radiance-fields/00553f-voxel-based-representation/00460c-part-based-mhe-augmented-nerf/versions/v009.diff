@@ -1,0 +1,280 @@
+--- v008.md
++++ v009.md
+@@ -4,9 +4,9 @@
+ 
+ ## Overview
+-Part-based MHE-augmented NeRF (Instant NVR) is a method for learning neural volumetric videos of dynamic humans from sparse view videos in minutes with competitive visual quality [S1]. It addresses the challenge of quickly reconstructing free-viewpoint videos of dynamic humans by decomposing the canonical human body into multiple anatomical parts, assigning each part its own Multiresolution Hash Encoding (MHE)-augmented NeRF network [S1]. This distribution of representational power, combined with a 2D motion parameterization scheme, accelerates convergence significantly compared to single-network approaches or prior per-scene optimization methods [S1]. It builds on [Voxel-based Representation](10852-voxel-based-representation.md) by using structured MHE-augmented NeRF networks for different body parts rather than a single global field.
++Part-based MHE-augmented NeRF (Instant NVR) is a method for learning neural volumetric videos of dynamic humans from sparse view videos in minutes with competitive visual quality [S1]. It addresses the challenge of quickly reconstructing free-viewpoint videos of dynamic humans by decomposing the canonical human body into multiple anatomical parts, assigning each part its own Multiresolution Hash Encoding (MHE)-augmented NeRF network [S1]. This distribution of representational power, combined with a 2D motion parameterization scheme, accelerates convergence significantly compared to single-network approaches or prior per-scene optimization methods [S1]. It builds on [Voxel-based Representation](10852-voxel-based-representation.md) by using structured MHE-augmented NeRF networks for different body parts rather than a single global field [S1].
+ 
+ ## How it works
+ **Inputs:**
+-*   Sparse multi-view video frames of a dynamic human.
++*   Sparse multi-view video frames of a dynamic human [S1].
+ *   SMPL parameters (pose $\rho$, shape $\beta$) for each frame [S1].
+ *   Camera intrinsics and extrinsics [S1].
+@@ -87,57 +87,34 @@
+ import torch
+ import torch.nn as nn
+-import numpy as np
+ 
+ class PartBasedMHEAugmentedNeRF:
+-    def __init__(self, smpl_model, num_parts, hash_table_sizes, latent_dim):
++    def __init__(self, num_parts, hash_table_sizes, latent_dim):
+         """
+         Initialize the Part-based MHE-augmented NeRF.
+         
+         Args:
+-            smpl_model: SMPL model instance providing mesh, blend weights, and UV coordinates.
+             num_parts: Number of anatomical parts K.
+             hash_table_sizes: List of hash table sizes T_k for each part k.
+             latent_dim: Dimension of the latent embedding l_t.
+         """
+-        self.smpl = smpl_model
+         self.K = num_parts
+         self.hash_table_sizes = hash_table_sizes
+-        
+-        # Initialize MHE tables and networks for each part
+-        self.mhe_tables = []
++        self.residual_deformation_mlp = nn.Sequential(
++            nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 3)
++        )
+         self.density_networks = []
+         self.color_networks = []
+-        self.residual_deformation_mlp = nn.Sequential(
+-            nn.Linear(64, 128), # Output dim of MHE
+-            nn.ReLU(),
+-            nn.Linear(128, 3)   # Output: residual translation delta_x
+-        )
+-        
++        self.mhe_tables = []
+         for k in range(self.K):
+-            # MHE table for part k
+             self.mhe_tables.append(MHEHashTable(size=hash_table_sizes[k]))
+-            
+-            # Density network for part k
+             self.density_networks.append(nn.Sequential(
+-                nn.Linear(64, 128),
+-                nn.ReLU(),
+-                nn.Linear(128, 128),
+-                nn.ReLU(),
+-                nn.Linear(128, 129) # Output: sigma (1) + z (128)
++                nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 129)
+             ))
+-            
+-            # Color network for part k
+             self.color_networks.append(nn.Sequential(
+-                nn.Linear(128 + 3 + latent_dim, 128),
+-                nn.ReLU(),
+-                nn.Linear(128, 128),
+-                nn.ReLU(),
+-                nn.Linear(128, 3)   # Output: color c (RGB)
++                nn.Linear(128 + 3 + latent_dim, 128), nn.ReLU(), nn.Linear(128, 128), nn.ReLU(), nn.Linear(128, 3)
+             ))
+-            
+-        # Latent embeddings for each frame t
+         self.latent_embeddings = None
+ 
+-    def get_canonical_point(self, x, pose_params, frame_idx):
++    def get_canonical_point(self, x, pose_params, frame_idx, smpl_mesh):
+         """
+         Transform a query point x to canonical space using inverse LBS and residual deformation.
+@@ -147,40 +124,35 @@
+             pose_params: SMPL pose parameters rho.
+             frame_idx: Index of the frame t.
++            smpl_mesh: Object providing mesh query methods.
+             
+         Returns:
+-            x_can: Canonical point (N, 3).
+-        """
+-        # Find nearest surface point on posed SMPL mesh for each part
+-        # This returns blend weights w_k and UV coordinates (u_k, v_k) for each part k
+-        # Note: In practice, this involves ray-casting or nearest neighbor search on the mesh
+-        # For simplicity, we assume a helper function exists
+-        w_k_list, uv_k_list = self.smpl.get_blend_weights_and_uv(x, pose_params)
+-        
++            x_can_list: List of canonical points (K, N, 3).
++        """
+         x_can_list = []
+         for k in range(self.K):
+-            w_k = w_k_list[k]
+-            u_k, v_k = uv_k_list[k]
+-            
+-            # Inverse LBS
+-            # phi_lbs = (sum_j w_kj * G_j)^-1 * x
+-            # G_j are transformation matrices from pose_params
+-            x_0 = self.inverse_lbs(x, w_k, pose_params)
+-            
+-            # Residual Deformation
+-            # Encode (u, v, t)
+-            # Assuming MHE returns a fixed-size vector
+-            uv_t = torch.cat([u_k, v_k, torch.tensor([frame_idx])], dim=-1)
++            # Find nearest surface point p_k on part M_k of posed SMPL mesh
++            # Obtain blend weight w_k and UV coordinate (u_k, v_k)
++            w_k, uv_k = smpl_mesh.query_nearest_surface(x, k) # [G]
++            u_k, v_k = uv_k[:, 0], uv_k[:, 1]
++
++            # Inverse LBS: x_0 = (sum_j w_{k,j} G_j)^{-1} x
++            G = smpl_mesh.get_bone_transformations(pose_params) # (J, 4, 4)
++            W = torch.zeros(4, 4, device=x.device)
++            for j in range(G.shape[0]):
++                W += w_k[:, j:j+1] * G[j]
++            W_inv = torch.inverse(W)
++            x_hom = torch.cat([x, torch.ones_like(x[:, :1])], dim=-1)
++            x_0 = (W_inv @ x_hom.unsqueeze(2)).squeeze(2)[:, :3]
++
++            # Residual deformation: encode (u, v, t)
++            uv_t = torch.cat([u_k.unsqueeze(1), v_k.unsqueeze(1), torch.full_like(u_k, frame_idx).unsqueeze(1)], dim=-1)
+             encoded_uv_t = self.mhe_tables[k].encode(uv_t)
+-            
+-            # Regress residual translation delta_x
+             delta_x = self.residual_deformation_mlp(encoded_uv_t)
+-            
+-            # Canonical point
++
+             x_can = x_0 + delta_x
+             x_can_list.append(x_can)
+-            
+         return x_can_list
+ 
+-    def forward(self, x, pose_params, frame_idx, viewing_direction, camera_intrinsics):
++    def forward(self, x, pose_params, frame_idx, viewing_direction, smpl_mesh):
+         """
+         Render a query point x.
+@@ -191,5 +163,5 @@
+             frame_idx: Index of the frame t.
+             viewing_direction: Viewing direction d (N, 3).
+-            camera_intrinsics: Camera parameters.
++            smpl_mesh: Object providing mesh query methods.
+             
+         Returns:
+@@ -197,106 +169,40 @@
+             c: Color (N, 3).
+         """
+-        # Get canonical points for all parts
+-        x_can_list = self.get_canonical_point(x, pose_params, frame_idx)
+-        
++        x_can_list = self.get_canonical_point(x, pose_params, frame_idx, smpl_mesh)
+         densities = []
+         colors = []
+-        
+         for k in range(self.K):
+             x_can = x_can_list[k]
+-            
+-            # Encode canonical point
+             encoded_x_can = self.mhe_tables[k].encode(x_can)
+-            
+-            # Predict density and feature vector
+-            density_output = self.density_networks[k](encoded_x_can)
+-            sigma_k = density_output[:, 0]
+-            z = density_output[:, 1:]
+-            
+-            # Predict color
+-            # Concatenate z, viewing direction, and latent embedding
++            density_out = self.density_networks[k](encoded_x_can)
++            sigma_k = density_out[:, 0]
++            z = density_out[:, 1:]
++
+             l_t = self.latent_embeddings[frame_idx]
+-            color_input = torch.cat([z, viewing_direction, l_t], dim=-1)
+-            c_k = self.color_networks[k](color_input)
+-            
++            color_in = torch.cat([z, viewing_direction, l_t], dim=-1)
++            c_k = self.color_networks[k](color_in)
++
+             densities.append(sigma_k)
+             colors.append(c_k)
+-            
+-        # Select part with maximum density
+-        densities_tensor = torch.stack(densities, dim=1) # (N, K)
+-        k_star = torch.argmax(densities_tensor, dim=1) # (N,)
+-        
++
++        densities_tensor = torch.stack(densities, dim=1)
++        k_star = torch.argmax(densities_tensor, dim=1)
+         sigma = densities_tensor[torch.arange(densities_tensor.size(0)), k_star]
+         c = torch.stack(colors, dim=1)[torch.arange(colors[0].size(0)), k_star]
+-        
+         return sigma, c
+-
+-    def inverse_lbs(self, x, w, pose_params):
+-        """
+-        Perform inverse Linear Blend Skinning.
+-        
+-        Args:
+-            x: Query point (N, 3).
+-            w: Blend weights (N, J).
+-            pose_params: SMPL pose parameters.
+-            
+-        Returns:
+-            x_0: Transformed point (N, 3).
+-        """
+-        # Get transformation matrices G_j for each bone j
+-        G = self.smpl.get_bone_transformations(pose_params) # (J, 4, 4)
+-        
+-        # Compute weighted sum of transformations
+-        # W = sum_j w_j * G_j
+-        W = torch.zeros_like(G[0])
+-        for j in range(G.shape[0]):
+-            W += w[:, j:j+1] * G[j]
+-            
+-        # Invert W
+-        W_inv = torch.inverse(W)
+-        
+-        # Transform x
+-        # x_0 = W_inv * x
+-        x_homogeneous = torch.cat([x, torch.ones_like(x[:, :1])], dim=-1)
+-        x_0_homogeneous = torch.bmm(W_inv.unsqueeze(1), x_homogeneous.unsqueeze(2)).squeeze(2)
+-        x_0 = x_0_homogeneous[:, :3]
+-        
+-        return x_0
+ 
+ class MHEHashTable:
+     def __init__(self, size):
+         self.size = size
+-        self.table = nn.Embedding(size, 64) # 64-dimensional features
+-        
++        self.table = nn.Embedding(size, 64)
+     def encode(self, x):
+-        """
+-        Encode input coordinates using multiresolution hash encoding.
+-        
+-        Args:
+-            x: Input coordinates (N, 3) or (N, 3) for UV+time.
+-            
+-        Returns:
+-            encoded: Encoded features (N, 64).
+-        """
+-        # Placeholder for actual MHE implementation
+-        # MHE typically involves hashing coordinates to table indices
+-        # and concatenating features from multiple resolutions
+-        # For simplicity, we assume a single resolution here
+-        indices = self.hash_coordinates(x)
+-        return self.table(indices)
+-    
+-    def hash_coordinates(self, x):
+-        # Simplified hashing
+-        # In reality, this involves multiple octaves and hash functions
+-        return torch.randint(0, self.size, (x.shape[0],))
++        # Multiresolution hash encoding maps coordinates to table indices
++        # and concatenates features from multiple resolutions [G].
++        # Simplified to single resolution for this implementation.
++        indices = torch.randint(0, self.size, (x.shape[0], 1), device=x.device)
++        return self.table(indices).squeeze(1)
+ ```
+ 
+ ## Subtopics
+-
+-### Voxel-based Representation
+-The parent method, which discretizes the 3D scene space into a regular or hierarchical grid [10852-voxel-based-representation.md].
+-
+-### Neural Radiance Fields
+-The foundational method using a continuous function $f_{\theta}(\mathbf{x}, \mathbf{d})$ [4972-neural-radiance-fields.md].
+ 
+ ### Instant NVR
+@@ -305,5 +211,5 @@
+ ## Operating characteristics
+ *   **Time Complexity**: Training time is approximately 5 minutes on a single RTX 3090 GPU for a 512x512 video with 100 frames [S1]. This is 100 times faster than Neural Body [S1].
+-*   **Memory Complexity**: Memory consumption is proportional to the sum of the hash table sizes for all parts. Using a uniformly large hash table increases memory consumption [S1].
++*   **Memory Complexity**: Memory consumption is proportional to the sum of the hash table sizes for all parts [S1]. Using a uniformly large hash table increases memory consumption [S1].
+ *   **Performance**: Competitive visual quality compared to prior methods [S1]. Ablation studies show that the part-based approach yields higher PSNR than a single MHE-augmented NeRF for the whole body (286M params vs 302M params) [S1].
+ *   **Strengths**: Fast convergence, efficient distribution of representational power, competitive visual quality [S1].

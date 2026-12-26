@@ -1,0 +1,123 @@
+--- v002.md
++++ v003.md
+@@ -4,22 +4,28 @@
+ 
+ ## Overview
+-Volume Occupancy Map Skip is a rendering optimization that accelerates ray traversal in sparse volumetric data by bypassing empty regions [S1, unofficial]. It builds on [Two-stage Ray Marching with Empty-Space Skipping](2985-two-stage-ray-marching-with-empty-space-skipping.md) by using a preprocessed occupancy map to jump directly from one non-empty voxel to the next, avoiding density evaluations in empty space [S1, unofficial]. Unlike [PDF Light Weight Space Leaping](5848-pdf-light-weight-space-leaping.md), which typically uses hierarchical structures like octrees for space leaping, this method relies on a flat or sparse occupancy grid to identify empty voxels, offering a trade-off between memory overhead and traversal simplicity for specific sparse datasets [S1, unofficial].
++Volume Occupancy Map Skip is a rendering optimization that accelerates ray traversal in sparse volumetric data by bypassing empty regions [S1, unofficial]. It builds on [Two-stage Ray Marching with Empty-Space Skipping](2985-two-stage-ray-marching-with-empty-space-skipping.md) by using a preprocessed occupancy map to jump directly from one non-empty voxel to the next, avoiding density evaluations in empty space [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   Input: A 3D volumetric dataset (density field) and a set of rays [S1, unofficial].
+-*   Output: Rendered image or accumulated density/transmittance [S1, unofficial].
+-*   Auxiliary: A preprocessed Volume Occupancy Map (binary mask) [S1, unofficial][S2].
++*   Input: Ray origins and directions, a preprocessed Volume Occupancy Map, and the volume bounding box [S1, unofficial].
++*   Output: Traversal path or accumulated color/transmittance (integration is handled by the standard volume rendering pipeline) [G].
+ 
+ **Data Structures:**
+-*   **Volume Occupancy Map:** A binary volume of the same dimensions as the density field, recording whether each voxel is empty or occupied [S2].
+-*   **Density Field:** The primary volumetric data containing density values [S1, unofficial].
++*   **Volume Occupancy Map:** A 3D binary array aligned with the density grid, where `1` indicates an occupied voxel and `0` indicates an empty voxel [S2].
+ 
+ **Algorithm Steps:**
+-1.  **Preprocessing (Offline/Initial Stage):** Analyze the volumetric dataset to determine which voxels contain non-zero density or significant content [S1, unofficial]. Construct the Volume Occupancy Map by setting each voxel to `1` if occupied or `0` if empty [S1, unofficial][S2]. For dynamic scenes, update the mask volume based on empty voxels determined from multiple static scenes [S2].
+-2.  **Ray Traversal (Runtime):** For each ray, perform standard ray-box intersection to find the entry point into the volume bounding box [G]. Initialize ray parameters (position, direction, step size) [G]. Loop through the ray: check the current voxel's occupancy status in the Volume Occupancy Map [S1, unofficial]. If empty ($Map[v] == 0$), skip sampling the density function and jump to the next non-empty voxel [S1, unofficial]. If occupied ($Map[v] == 1$), sample the density function at the current ray position [S1, unofficial]. Accumulate color and opacity using standard volume rendering integration [S1, unofficial]. Advance the ray by a step size (e.g., 0.5 voxel spacing) [S1, unofficial]. Update ray position [G]. Terminate if the ray exits the volume bounding box [G] or if transmittance drops below a threshold (early ray termination) [G].
++1.  **Preprocessing:** Analyze the volumetric dataset to determine voxel occupancy. Construct the occupancy map by marking voxels as occupied if their density exceeds a threshold, otherwise empty [S2]. For dynamic scenes, update the mask based on empty voxels determined from multiple static scenes [S2].
++2.  **Ray-Box Intersection:** Compute the entry ($t_{min}$) and exit ($t_{max}$) distances of each ray against the volume bounding box [G].
++3.  **Initialization:** Set current traversal distance $t = t_{min}$, accumulated color $C = 0$, and transmittance $T = 1.0$ [G].
++4.  **Traversal Loop:** While $t < t_{max}$ and $T > \text{threshold}$:
++    a. Compute current ray position $P = O + t \cdot D$ [G].
++    b. Map $P$ to voxel coordinates $v = \lfloor P / \text{voxel\_size} \rfloor$ [G].
++    c. Check occupancy: If $Map[v] == 0$, calculate the distance to the next voxel boundary along the ray direction and advance $t$ by that distance, skipping sampling [S1, unofficial].
++    d. If $Map[v] == 1$, sample the density field and composite color/opacity using standard volume rendering integration [G]. Advance $t$ by the configured step size [S1, unofficial].
++5.  **Termination:** Exit the loop when the ray leaves the bounding box or transmittance drops below the threshold [G].
+ 
+ **Formulas:**
+ *   Occupancy Check: $Occupancy(v) = 1$ if $\rho(v) > \epsilon$, else $0$, where $\rho(v)$ is the density at voxel $v$ and $\epsilon$ is a small threshold [G].
++*   Skip Distance: $t_{skip} = \min_{i \in \{x,y,z\}, D_i \neq 0} \frac{B_i - P_i}{D_i}$, where $P_i$ is the current position component, $D_i$ is the direction component, and $B_i$ is the coordinate of the next grid plane along $D_i$ [G].
+ 
+ **Parameters:**
+@@ -29,5 +35,5 @@
+ **Edge Cases and Pitfalls:**
+ *   **Precision:** Floating-point comparisons for occupancy should use a small epsilon to avoid missing thin structures due to numerical noise [G].
+-*   **Boundaries:** Ensure the occupancy map covers the entire volume bounding box and handle rays exiting the box correctly [S1, unofficial].
++*   **Boundaries:** Ensure the occupancy map covers the entire volume bounding box and handle rays exiting the box correctly via ray-box intersection [G].
+ *   **Dynamic Scenes:** For dynamic scenes, the occupancy map must be updated efficiently based on multiple static scenes [S2].
+ *   **Sparse Data:** If the data is extremely sparse, a flat occupancy map may consume significant memory, though the method is designed for sparse clouds and large volumes [S1, unofficial].
+@@ -35,34 +41,53 @@
+ **Pseudocode:**
+ ```python
+-def volume_occupancy_map_skip(rays, density_field, occupancy_map, voxel_size=1.0, step_ratio=0.5):
++def volume_occupancy_map_skip(rays, occupancy_map, voxel_size=1.0, box_min=[0,0,0], box_max=[100,100,100]):
+     # rays: list of (origin: vec3, direction: vec3)
+-    # density_field: 3D array of densities
+     # occupancy_map: 3D binary array (1=occupied, 0=empty)
+-    rendered_image = []
++    # box_min, box_max: volume bounding box corners
++    rendered = []
+     for origin, direction in rays:
+-        # [G] Standard ray-box intersection to find entry t_min
+-        t_min, t_max = intersect_ray_box(origin, direction, bounds)
+-        if t_max < 0:
+-            rendered_image.append(0.0)
++        # [G] Standard ray-box intersection
++        t_min = -float('inf')
++        t_max = float('inf')
++        for i in range(3):
++            if direction[i] == 0:
++                if origin[i] < box_min[i] or origin[i] > box_max[i]:
++                    t_min = 1.0; t_max = 0.0; break
++            else:
++                t1 = (box_min[i] - origin[i]) / direction[i]
++                t2 = (box_max[i] - origin[i]) / direction[i]
++                t_min = max(t_min, min(t1, t2))
++                t_max = min(t_max, max(t1, t2))
++        if t_max < t_min:
++            rendered.append(0.0)
+             continue
++
+         t = t_min
+-        accumulated_color = 0.0
++        accumulated_color = [0.0, 0.0, 0.0]
+         transmittance = 1.0
+-        # [G] Early termination threshold typical in volume rendering
+-        while t < t_max and transmittance > 0.01:
+-            voxel_coords = floor((origin + t * direction) / voxel_size)
+-            if occupancy_map[voxel_coords] == 0:
+-                # Skip empty voxel: advance to next voxel boundary
+-                # [G] Standard DDA step along dominant axis
++        threshold = 0.01
++        while t < t_max and transmittance > threshold:
++            pos = [origin[i] + t * direction[i] for i in range(3)]
++            voxel = [int(pos[i] / voxel_size) for i in range(3)]
++            if occupancy_map[voxel] == 0:
++                # Skip empty: advance to next voxel boundary along ray
++                dist = float('inf')
++                for i in range(3):
++                    if direction[i] != 0:
++                        next_boundary = (voxel[i] + 1) * voxel_size if direction[i] > 0 else voxel[i] * voxel_size
++                        d = (next_boundary - pos[i]) / direction[i]
++                        if d > 0:
++                            dist = min(dist, d)
++                t += dist
++            else:
++                # [G] Sample density and composite using standard volume rendering integration
++                density = 0.5 # Placeholder for density_field[voxel]
++                alpha = 1.0 - exp(-density * voxel_size)
++                color_sample = [0.8, 0.2, 0.1] # Placeholder for RGB sample
++                accumulated_color = [accumulated_color[i] + color_sample[i] * transmittance * alpha for i in range(3)]
++                transmittance *= (1.0 - alpha)
+                 t += voxel_size
+-            else:
+-                density = density_field[voxel_coords]
+-                # [G] Standard density sampling and compositing
+-                color_sample, alpha = sample_density(density, direction, t)
+-                accumulated_color += color_sample * transmittance
+-                transmittance *= (1.0 - alpha)
+-                t += step_ratio * voxel_size
+-        rendered_image.append(accumulated_color)
+-    return rendered_image
++        rendered.append(accumulated_color)
++    return rendered
+ ```
+ 

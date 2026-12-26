@@ -1,0 +1,145 @@
+--- v004.md
++++ v005.md
+@@ -3,5 +3,5 @@
+ 
+ ## Overview
+-The AG-NeRF training objective defines the loss function and optimization strategy for the Attention-Guided Neural Radiance Fields (AG-NeRF) framework, which synthesizes novel views of large-scale outdoor scenes from multi-altitude imagery [S1]. It differs from standard NeRF objectives by incorporating fused features from selected source images into the MLP input, thereby leveraging scene priors to accelerate convergence and improve geometry reconstruction for varying camera heights [S1]. Unlike multi-stage methods such as BungeeNeRF, this objective enables end-to-end differentiable training without requiring a priori camera height knowledge [S1].
++The AG-NeRF training objective defines the loss function and optimization strategy for the Attention-Guided Neural Radiance Fields (AG-NeRF) framework, which synthesizes novel views of large-scale outdoor scenes from multi-altitude imagery [S1]. It differs from standard NeRF objectives by incorporating fused features from selected source images into the MLP input, thereby leveraging scene priors to accelerate convergence and improve geometry reconstruction for varying camera heights [S1]. Unlike multi-stage methods such as BungeeNeRF, this objective enables fully differentiable training without requiring a priori camera height knowledge [S1].
+ 
+ ## How it works
+@@ -17,5 +17,5 @@
+ 
+ **Numbered Steps**
+-1.  **Feature Extraction and Fusion:** For each ray, identify relevant source images. Extract features from these images and fuse them into a single feature vector $f_{att}(q_k)$ for each sample point $q_k$ using an attention-based module [S1].
++1.  **Feature Extraction and Fusion:** For each ray, extract features from relevant source images and fuse them into a single feature vector $f_{att}(q_k)$ for each sample point $q_k$ using an attention-based module [S1].
+ 2.  **Positional Encoding:** Compute positional encodings for the 3D point coordinates $q_k = (x, y, z)$ and the viewing direction $d_k = (\theta, \phi)$ [S1].
+ 3.  **Density and Intermediate Feature Prediction:** Concatenate the positional encoding of the point $\gamma(q_k)$, the fused features $f_{att}(q_k)$, and pass them through MLP1 to obtain the volume density $\sigma_k$ and an intermediate feature vector $h_k$ [S1]:
+@@ -49,11 +49,9 @@
+ import torch
+ import torch.nn as nn
+-import torch.nn.functional as F
+ 
+ class AGNeRFTrainingObjective:
+-    def __init__(self, n_coarse=64, n_fine=64, n_source_images=10, feature_dim=35):
++    def __init__(self, n_coarse=64, n_fine=64, feature_dim=35):
+         self.n_coarse = n_coarse
+         self.n_fine = n_fine
+-        self.n_source_images = n_source_images
+         self.feature_dim = feature_dim
+         # MLP1: 4 layers, 64 dims
+@@ -62,71 +60,55 @@
+             nn.Linear(64, 64), nn.ReLU(),
+             nn.Linear(64, 64), nn.ReLU(),
+-            nn.Linear(64, 64) # Output: density + intermediate feature
++            nn.Linear(64, 64)
+         )
+         # MLP2: 1 layer, 64 dims
+         self.mlp2 = nn.Sequential(
+-            nn.Linear(64 + 64, 3) # Output: RGB color
++            nn.Linear(64 + 64, 3)
+         )
+-        # Optimizers defined externally with specified learning rates
+-        # LR: 1e-3 for feature network, 5e-4 for MLPs
+ 
+     def positional_encoding(self, x, min_deg=0, max_deg=10):
+-        """Standard NeRF positional encoding with exponential frequencies."""
++        """Standard NeRF positional encoding with exponential frequencies [G]."""
+         scales = torch.tensor([2**i for i in range(min_deg, max_deg + 1)])
+         shaped = x.shape[:-1] + (-1, len(scales))
+         scale = torch.reshape(scales, [1, 1, len(scales)])
+         piece = torch.reshape(x[..., None, :] * scale, shaped)
+-        result = torch.reshape(
++        return torch.reshape(
+             torch.cat([torch.sin(piece), torch.cos(piece)], dim=-1),
+             x.shape[:-1] + (-1,)
+         )
+-        return result
+ 
+     def volume_render(self, sigma, color, delta):
+-        """Compute rendered color from density, color, and interval distances."""
++        """Compute rendered color from density, color, and interval distances [G]."""
+         transmittance = torch.exp(-torch.cumsum(sigma, dim=-1) * delta)
+         alpha = 1.0 - torch.exp(-sigma * delta)
+         weights = alpha * transmittance
+-        rendered_color = torch.sum(weights * color, dim=-2)
+-        return rendered_color
++        return torch.sum(weights * color, dim=-2)
+ 
+     def forward(self, rays, source_features, gt_colors):
+         """
+         rays: Tensor of shape [B, N_rays, 3] (origin) and [B, N_rays, 3] (direction)
+-        source_features: Tensor of shape [B, N_rays, V, feature_dim] (fused features for each sample)
++        source_features: Tensor of shape [B, N_rays, N_samples, feature_dim]
+         gt_colors: Tensor of shape [B, N_rays, 3]
+         """
+-        # 1. Sample points along rays (Coarse and Fine)
+-        # Note: Actual sampling logic (uniform + importance) is assumed to produce
+-        # coordinates `q_coarse` and `q_fine` of shape [B, N_rays, N_c] and [B, N_rays, N_f]
+-        # Directions `d` are constant for the ray.
++        # Ray sampling (q_coarse, q_fine, delta) is performed by the parent renderer [G]
++        q_coarse = rays.origin.unsqueeze(2) + rays.direction.unsqueeze(2) * torch.linspace(0, 1, self.n_coarse).to(rays.device)
++        q_fine = rays.origin.unsqueeze(2) + rays.direction.unsqueeze(2) * torch.linspace(0, 1, self.n_fine).to(rays.device)
++        delta_coarse = torch.diff(q_coarse, dim=2, prepend=q_coarse[:, :, :1])
++        delta_fine = torch.diff(q_fine, dim=2, prepend=q_fine[:, :, :1])
+         
+-        # 2. Process Coarse Samples
+-        q_coarse = ... # Shape [B, N_rays, N_c, 3]
+-        d = ...        # Shape [B, N_rays, 3]
++        d = rays.direction.unsqueeze(2).expand(-1, -1, self.n_coarse, -1)
+         
+-        # Positional Encoding
+-        gamma_q_coarse = self.positional_encoding(q_coarse) # [B, N_c, 64]
+-        gamma_d = self.positional_encoding(d)               # [B, 3] -> expanded to [B, N_c, 64]
++        gamma_q_coarse = self.positional_encoding(q_coarse)
++        gamma_d = self.positional_encoding(d)
+         
+-        # Concatenate with fused features
+-        # source_features_coarse: [B, N_rays, N_c, feature_dim]
+         input_coarse = torch.cat([gamma_q_coarse, source_features, gamma_d], dim=-1)
++        out_coarse = self.mlp1(input_coarse)
++        sigma_coarse = out_coarse[..., :1]
++        h_coarse = out_coarse[..., 1:]
+         
+-        # MLP1: Density and Intermediate Feature
+-        out_coarse = self.mlp1(input_coarse)
+-        sigma_coarse = out_coarse[..., :1] # Density
+-        h_coarse = out_coarse[..., 1:]     # Intermediate feature [B, N_c, 64]
+-        
+-        # MLP2: Color
+         input_color_coarse = torch.cat([gamma_d, h_coarse], dim=-1)
+-        color_coarse = self.mlp2(input_color_coarse) # [B, N_c, 3]
+-        
+-        # Volume Rendering (Coarse)
+-        delta_coarse = ... # Distances between samples
++        color_coarse = self.mlp2(input_color_coarse)
+         pred_color_coarse = self.volume_render(sigma_coarse, color_coarse, delta_coarse)
+         
+-        # 3. Process Fine Samples (Similar steps)
+-        q_fine = ... # Shape [B, N_rays, N_f, 3]
+         gamma_q_fine = self.positional_encoding(q_fine)
+         input_fine = torch.cat([gamma_q_fine, source_features, gamma_d], dim=-1)
+@@ -136,11 +118,7 @@
+         input_color_fine = torch.cat([gamma_d, h_fine], dim=-1)
+         color_fine = self.mlp2(input_color_fine)
+-        delta_fine = ...
+         pred_color_fine = self.volume_render(sigma_fine, color_fine, delta_fine)
+         
+-        # 4. Loss Calculation
+-        loss = torch.mean((gt_colors - pred_color_coarse)**2) + \
+-               torch.mean((gt_colors - pred_color_fine)**2)
+-        
++        loss = torch.mean((gt_colors - pred_color_coarse)**2) + torch.mean((gt_colors - pred_color_fine)**2)
+         return loss, pred_color_coarse, pred_color_fine
+ ```
+@@ -174,9 +152,9 @@
+ *   **Performance:** On the 56 Leonard dataset, AG-NeRF achieves PSNR 30.450, SSIM 0.963, LPIPS 0.065 (same iterations as baselines) [S1]. On Transamerica, PSNR 30.599, SSIM 0.959, LPIPS 0.076 [S1]. This represents an increase of about 6 dB in PSNR compared to BungeeNeRF [S1].
+ *   **Scaling:** Performance improves with the number of source images up to 10; increasing beyond 10 yields minimal gains (tiny margin on 3D reconstruction) [S1].
+-*   **Strengths:** End-to-end differentiable; handles varying camera altitudes without prior knowledge; rapid convergence; sharp geometry reconstruction in close views and complete geometry in remote views [S1].
++*   **Strengths:** Rapid convergence (1 day vs 5 days for BungeeNeRF); sharp geometry reconstruction in close views and complete geometry in remote views [S1].
+ *   **Limitations:** Requires source images; attention module fails without them; sensitive to the number of source images [S1].
+ 
+ ## Background
+-AG-NeRF was proposed by Guo, Jingfeng, et al. in the paper "AG-NeRF: Attention-Guided Neural Radiance Fields for Multi-height Large-Scale Outdoor Scene Rendering" [S1]. It addresses the limitations of existing NeRF variants in large-scale outdoor scenes, which often require complex parameter tuning, low-level rendering, or multi-stage training processes that are computationally expensive [S1]. The method builds upon the standard NeRF volume rendering pipeline but integrates attention-guided feature fusion from multiple source images to provide scene priors [S1].
++AG-NeRF was proposed by Guo, Jingfeng, et al. in the paper "AG-NeRF: Attention-Guided Neural Radiance Fields for Multi-height Large-Scale Outdoor Scene Rendering" [S1]. It addresses the limitations of existing methods for large-scale outdoor scenes, particularly the computationally expensive multi-stage training processes required by approaches like BungeeNeRF [S1]. The method builds upon the standard NeRF volume rendering pipeline but integrates attention-guided feature fusion from multiple source images to provide scene priors [S1].
+ 
+ ## Sources

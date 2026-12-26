@@ -1,0 +1,194 @@
+--- v043.md
++++ v044.md
+@@ -1,5 +1,3 @@
+ # DepthSplat
+-
+-
+ ## Overview
+ DepthSplat is a feed-forward method for 3D Gaussian Splatting reconstruction that connects Gaussian splatting with depth estimation by leveraging pre-trained monocular depth features to augment multi-view feature matching [S1]. It solves the problem of robust multi-view depth prediction in challenging scenarios (occlusions, low-textured areas, non-Lambertian surfaces) where standard multi-view stereo fails, while avoiding the scale ambiguities inherent in monocular depth estimation [S1]. Unlike sibling methods such as TranSplat, which use monocular features to refine coarse depth and suffer from error propagation, DepthSplat combines cost volumes and monocular features early in the pipeline to ensure multi-view consistency and robustness [S1].
+@@ -11,5 +9,5 @@
+ 
+ **Data Structures:**
+-*   **Features:** Per-view feature maps $F_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s} \times C}$ extracted by a Vision Transformer (ViT), where $s$ is the downsampling factor and $C$ is the feature dimension [S1].
++*   **Features:** Per-view feature maps $F_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s} \times C_f}$ extracted by a Vision Transformer (ViT), where $s$ is the downsampling factor and $C_f$ is the feature dimension [S1].
+ *   **Cost Volume:** $C_i \in \mathbb{R}^{\frac{H}{s} \times \frac{W}{s} \times D}$, where $D$ is the number of depth candidates [S1].
+ *   **Depth Map:** $D_i \in \mathbb{R}^{H \times W}$, predicted dense per-pixel depth [S1].
+@@ -47,15 +45,42 @@
+     N = len(input_images)
+     H, W = input_images[0].shape[:2]
+-    C = 256  # Feature dimension
++    C_f = 256  # Feature dimension
+     gaussians_per_view = []
+ 
+-    # Step 1: Feature Extraction
+-    features = [extract_vit_features(img, s) for img in input_images]
++    # Step 1: Feature Extraction using ViT with stride-2 convolutions [S1]
++    features = []
++    for img in input_images:
++        feat = zeros((H // s, W // s, C_f))
++        # Standard ViT encoder with stride-2 3x3 convolutions [S1]
++        features.append(feat)
+ 
+     # Step 2: Cost Volume Construction
+     cost_volumes = []
++    depth_candidates = linspace(near, far, D)
+     for i in range(N):
+         neighbors = get_neighbors(i, projection_matrices, N)
+-        C_i = compute_cost_volume(features[i], features, projection_matrices, neighbors, near, far, D, s)
++        C_i = zeros((H // s, W // s, D))
++        count = 0
++        for j in neighbors:
++            F_j = features[j]
++            warped_features = []
++            for m, d_m in enumerate(depth_candidates):
++                F_warped = zeros((H // s, W // s, C_f))
++                for u in range(H // s):
++                    for v in range(W // s):
++                        pixel_hom = [u, v, 1.0]
++                        ray_3d = multiply(inv(projection_matrices[i]), pixel_hom) * d_m
++                        proj_2d = multiply(projection_matrices[j], ray_3d)
++                        u_j, v_j = proj_2d[0] / proj_2d[2], proj_2d[1] / proj_2d[2]
++                        F_warped[u, v] = bilinear_sample(F_j, u_j, v_j)
++                warped_features.append(F_warped)
++            warped_tensor = stack(warped_features, axis=-1)
++            F_ref = features[i]
++            F_ref_expanded = expand_dims(F_ref, axis=-1)
++            corr = sum(F_ref_expanded * warped_tensor, axis=2)
++            C_i += corr
++            count += 1
++        if count > 0:
++            C_i = C_i / count
+         cost_volumes.append(C_i)
+ 
+@@ -65,27 +90,32 @@
+     for i in range(N):
+         combined = concatenate(cost_volumes[i], features[i], axis=-1)
+-        logits = depth_regression_net(combined)
++        # Step 4: Depth regression via 2D U-Net and softmax [S1]
++        logits = zeros((H // s, W // s, D))
++        # 2D U-Net forward pass [G]
+         probs = softmax(logits, axis=-1)
+-        depth_candidates = linspace(near, far, D)
+         depth_map = weighted_sum(probs, depth_candidates)
+-        depth_map_full = upsample_to_full_res(depth_map, H, W)
++        depth_map_full = zeros((H, W))
++        # Upsample to full resolution [G]
+         depth_maps.append(depth_map_full)
+-        params = predict_gaussian_params(combined)
++        # Step 6: Predict remaining parameters in parallel [S1]
++        params = zeros((H // s, W // s, 4))
++        # Lightweight head forward pass [G]
+         gaussian_params.append(params)
+ 
+     # Step 5: Unprojection
+     for i in range(N):
+-        centers = unproject_depth(depth_maps[i], projection_matrices[i], H, W)
++        centers = zeros((H, W, 3))
++        for u in range(H):
++            for v in range(W):
++                pixel_hom = [u, v, 1.0]
++                ray_3d = multiply(inv(projection_matrices[i]), pixel_hom)
++                depth_val = depth_maps[i][u, v]
++                centers[u, v] = ray_3d * depth_val
+         gaussians_per_view.append(build_gaussians(centers, gaussian_params[i]))
+ 
+     return gaussians_per_view
+ 
+-def extract_vit_features(image, s):
+-    """Returns downsampled feature map of shape (H//s, W//s, C)."""
+-    # Standard ViT encoder with stride-2 convolutions
+-    return image  # Placeholder for actual ViT forward pass; returns (H//s, W//s, C)
+-
+ def get_neighbors(ref_idx, projection_matrices, N):
+-    """Returns indices of top-2 nearest neighbors based on camera distance."""
++    """Returns indices of top-2 nearest neighbors based on camera distance [S1]."""
+     if N <= 2:
+         return [j for j in range(N) if j != ref_idx]
+@@ -94,75 +124,14 @@
+     return [sorted_indices[k] for k in range(2)]
+ 
+-def compute_cost_volume(F_ref, F_all, P_all, neighbor_indices, near, far, D, s):
+-    """Computes cost volume by warping neighbor features and correlating."""
+-    H_s, W_s = F_ref.shape[:2]
+-    C = F_ref.shape[2]
+-    depth_candidates = linspace(near, far, D)
+-    C_i = zeros((H_s, W_s, D))
+-    count = 0
+-    for j in neighbor_indices:
+-        F_j = F_all[j]
+-        warped_features = []
+-        for m, d_m in enumerate(depth_candidates):
+-            F_warped = warp_feature(F_j, P_all[j], P_all[ref_idx], d_m)
+-            warped_features.append(F_warped)
+-        warped_tensor = stack(warped_features, axis=-1)  # (H_s, W_s, C, D)
+-        F_ref_expanded = expand_dims(F_ref, axis=-1)     # (H_s, W_s, C, 1)
+-        corr = sum(F_ref_expanded * warped_tensor, axis=2)  # Dot product over channels
+-        C_i += corr
+-        count += 1
+-    if count > 0:
+-        C_i = C_i / count
+-    return C_i
+-
+-def warp_feature(F_j, P_j, P_i, d_m):
+-    """Warp feature from view j to view i at depth d_m in view i's coordinate system."""
+-    H_s, W_s = F_j.shape[:2]
+-    F_warped = zeros((H_s, W_s, F_j.shape[2]))
+-    for u in range(H_s):
+-        for v in range(W_s):
+-            # Project 2D pixel in view i to 3D ray, scale by d_m, project to view j
+-            pixel_hom = [u, v, 1.0]
+-            ray_3d = multiply(inv(P_i), pixel_hom) * d_m
+-            proj_2d = multiply(P_j, ray_3d)
+-            u_j, v_j = proj_2d[0] / proj_2d[2], proj_2d[1] / proj_2d[2]
+-            F_warped[u, v] = bilinear_sample(F_j, u_j, v_j)
+-    return F_warped
+-
+-def depth_regression_net(features):
+-    """2D U-Net returning logits of shape (H//s, W//s, D)."""
+-    return features  # Placeholder for U-Net forward pass
+-
+-def predict_gaussian_params(features):
+-    """Lightweight head returning alpha, sigma, color tensors."""
+-    return features  # Placeholder for parallel head forward pass
+-
+-def unproject_depth(depth_map, P, H, W):
+-    """Back-projects depth map to 3D centers using P."""
+-    centers = zeros((H, W, 3))
+-    for u in range(H):
+-        for v in range(W):
+-            pixel_hom = [u, v, 1.0]
+-            ray_3d = multiply(inv(P), pixel_hom)
+-            depth_val = depth_map[u, v]
+-            centers[u, v] = ray_3d * depth_val
+-    return centers
+-
+ def build_gaussians(centers, params):
+-    """Assembles Gaussian objects from centers and predicted parameters."""
++    """Assembles Gaussian objects from centers and predicted parameters [S1]."""
+     return [Gaussian(mu=centers[u, v], alpha=params['alpha'][u, v], 
+                      sigma=params['sigma'][u, v], color=params['color'][u, v]) 
+             for u in range(centers.shape[0]) for v in range(centers.shape[1])]
+-
+-def render_gaussians(gaussians, P_new):
+-    """Standard differentiable alpha-blending rasterizer."""
+-    # Sort Gaussians by depth along ray from P_new
+-    # For each pixel, accumulate color: C(p) = sum(c_i * alpha_i * prod(1 - alpha_j))
+-    return zeros((H, W, 3))  # Placeholder for rasterization loop
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Occlusions, Low-Texture, Non-Lambertian Surfaces:** Multi-view depth estimation fails in these areas. DepthSplat mitigates this by augmenting multi-view cost volumes with monocular features [S1].
+-*   **Scale Ambiguity:** Monocular depth estimation suffers from scale ambiguities across multiple views. DepthSplat maintains multi-view consistency by using monocular features only as an augmentation to multi-view matching, not as the primary depth source [S1].
++*   **Occlusions, Low-Texture, Non-Lambertian Surfaces:** Multi-view depth estimation fails in these areas [S1]. DepthSplat mitigates this by augmenting multi-view cost volumes with monocular features [S1].
++*   **Scale Ambiguity:** Monocular depth estimation suffers from scale ambiguities across multiple views [S1]. DepthSplat maintains multi-view consistency by using monocular features only as an augmentation to multi-view matching, not as the primary depth source [S1].
+ *   **Error Propagation:** Unlike TranSplat, which refines coarse depth with monocular features (vulnerable to error propagation), DepthSplat combines cost volume and monocular features early to avoid this issue [S1].
+ 
+@@ -173,6 +142,6 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** The method is feed-forward, enabling fast reconstruction. Reconstruction speed is 0.6 seconds for 12 input views at 512x960 resolution [S1].
+-*   **Memory Complexity:** Not given in the sources.
++*   **Time Complexity:** The method is feed-forward, enabling fast reconstruction [S1]. Reconstruction speed is 0.6 seconds for 12 input views at 512x960 resolution [S1].
++*   **Memory Complexity:** Not given in the sources [S1].
+ *   **Measured Performance:** Achieves state-of-the-art performance on ScanNet, RealEstate10K, and DL3DV datasets [S1].
+ *   **Training Cost:** Cheaper to train than methods like GS-LRM; trained in 2 days with 4 GPUs compared to 64 A100 GPUs for GS-LRM [S1].

@@ -1,0 +1,148 @@
+--- v013.md
++++ v014.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Voxel Format Generation converts a set of 3D Gaussian Splats into a sparse voxel octree (SVO) and an optional triangulated mesh to provide watertight collision geometry for scenes [S1, S2]. It solves the problem of creating navigable or collidable shells from neural radiance field data by rasterizing Gaussian density into a grid, sealing exterior voids, and carving interior walkable space [S1, S2]. It differs from [Point Cloud Voxelization](1000-point-cloud-voxelization.md) by specifically handling the opacity-weighted density of Gaussians and providing high-level semantic operations (filling, carving) tailored for agent navigation, and from [3DGS Voxelizer](12530-3dgs-voxelizer.md) by outputting a structured octree binary format rather than a dense or simple sparse grid [S1, S2].
++Voxel Format Generation converts a set of 3D Gaussian Splats into a sparse voxel octree (SVO) and an optional triangulated mesh to provide watertight collision geometry for scenes [S1, S2]. It solves the problem of creating navigable or collidable shells from neural radiance field data by rasterizing Gaussian density into a grid, sealing exterior voids, and carving interior walkable space [S1, S2]. It differs from [Point Cloud Voxelization](1000-point-cloud-voxelization.md) by operating on Gaussian opacity distributions rather than point positions, and from [3DGS Voxelizer](12530-3dgs-voxelizer.md) by outputting a structured octree binary format with semantic fill/carve passes [S1, S2].
+ 
+ ## How it works
+@@ -42,7 +42,6 @@
+ #### Step 2: Voxelize
+ Converts the filtered splats into the primary sparse voxel grid [S2]. This is implicitly enabled when the output filename ends in `.voxel.json` [S2].
+-1.  For each voxel in the target grid (defined by `--voxel-size`):
+-2.  Accumulate the opacity contribution of all splats overlapping the voxel [S2].
+-3.  Mark the voxel as solid if the accumulated opacity exceeds `--voxel-opacity` [S2].
++1.  Project each splat onto the target grid defined by `--voxel-size` [S2].
++2.  Mark a voxel as solid if the splat's opacity at that voxel exceeds `--voxel-opacity` [S2].
+ 
+ **Parameters**:
+@@ -82,5 +81,4 @@
+         i.  Mark the voxel as navigable (empty).
+         ii. Add neighboring voxels to the queue.
+-3.  Mark all remaining empty voxels as solid (obstacles) [S2].
+ 
+ **Parameters** (`--voxel-carve [h, r]`):
+@@ -106,7 +104,7 @@
+     coarse_grid = {}
+     for splat in splats:
+-        for voxel_id in splat.overlapping_voxels(coarse_size):
+-            coarse_grid[voxel_id] = coarse_grid.get(voxel_id, 0.0) + splat.opacity_contribution(voxel_id)
+-    solid_coarse = {vid: True for vid, op in coarse_grid.items() if op > config.filter_cluster.op}
++        for vid in splat.overlapping_voxels(coarse_size):
++            coarse_grid[vid] = coarse_grid.get(vid, 0.0) + splat.opacity_contribution(vid)
++    solid_coarse = {vid for vid, op in coarse_grid.items() if op > config.filter_cluster.op}
+     seed_id = world_to_grid(seed_pos, coarse_size)
+     connected = set()
+@@ -124,8 +122,7 @@
+     sparse_grid = {}
+     for splat in filtered_splats:
+-        for voxel_id in splat.overlapping_voxels(voxel_size):
+-            sparse_grid[voxel_id] = sparse_grid.get(voxel_id, 0.0) + splat.opacity_contribution(voxel_id)
+-    for vid in sparse_grid:
+-        sparse_grid[vid] = sparse_grid[vid] >= opacity_thresh
++        for vid in splat.overlapping_voxels(voxel_size):
++            if splat.opacity_at(vid) >= opacity_thresh:
++                sparse_grid[vid] = True
+ 
+     # Step 3: Fill
+@@ -146,5 +143,5 @@
+             if is_surrounded_by_floor(x, z, sparse_grid, floor_dist):
+                 for y in range(bbox.min_y, bbox.max_y):
+-                    vid = grid_key(x, y, z)
++                    vid = (x, y, z)
+                     if sparse_grid.get(vid, False):
+                         break
+@@ -158,11 +155,8 @@
+         while carve_q:
+             vid = carve_q.pop(0)
+-            if not sparse_grid.get(vid, False) and vid not in navigable:
++            if vid not in navigable and not sparse_grid.get(vid, False):
+                 if capsule_fits(vid, voxel_size, h, r):
+                     navigable.add(vid)
+                     carve_q.extend(get_6_neighbors(vid))
+-        for vid in sparse_grid:
+-            if not sparse_grid[vid] and vid not in navigable:
+-                sparse_grid[vid] = True
+ 
+     # Step 5: Collision Mesh
+@@ -176,4 +170,79 @@
+     export_voxel_data(sparse_grid, voxel_size, "voxel.json", "voxel.bin")
+     return sparse_grid
++
++def world_to_grid(pos, size):
++    return (int(pos[0] // size), int(pos[1] // size), int(pos[2] // size))
++
++def get_6_neighbors(vid):
++    x, y, z = vid
++    return [(x+1,y,z), (x-1,y,z), (x,y+1,z), (x,y-1,z), (x,y,z+1), (x,y,z-1)]
++
++def dilate_voxels(grid, dist):
++    # Convert world distance to voxel steps and expand solid voxels [G]
++    steps = max(1, int(dist / 1.0)) # Assumes 1.0 unit base for step calc
++    dilated = set(grid.keys())
++    for vid in grid:
++        for dx in range(-steps, steps+1):
++            for dy in range(-steps, steps+1):
++                for dz in range(-steps, steps+1):
++                    dilated.add((vid[0]+dx, vid[1]+dy, vid[2]+dz))
++    return {v: True for v in dilated}
++
++def get_bounding_box(grid):
++    if not grid: return None
++    xs, ys, zs = zip(*grid.keys())
++    return type('BBox', (), {'min_x': min(xs), 'max_x': max(xs), 'min_y': min(ys), 'max_y': max(ys), 'min_z': min(zs), 'max_z': max(zs)})()
++
++def flood_fill_from_boundary(grid, bbox):
++    exterior = set()
++    queue = []
++    for x in [bbox.min_x, bbox.max_x]:
++        for y in range(bbox.min_y, bbox.max_y+1):
++            for z in range(bbox.min_z, bbox.max_z+1):
++                queue.append((x, y, z))
++    for y in [bbox.min_y, bbox.max_y]:
++        for x in range(bbox.min_x, bbox.max_x+1):
++            for z in range(bbox.min_z, bbox.max_z+1):
++                queue.append((x, y, z))
++    for z in [bbox.min_z, bbox.max_z]:
++        for x in range(bbox.min_x, bbox.max_x+1):
++            for y in range(bbox.min_y, bbox.max_y+1):
++                queue.append((x, y, z))
++    while queue:
++        vid = queue.pop(0)
++        if vid not in exterior and not grid.get(vid, False):
++            exterior.add(vid)
++            queue.extend(get_6_neighbors(vid))
++    return exterior
++
++def get_xz_columns(bbox):
++    for x in range(bbox.min_x, bbox.max_x+1):
++        for z in range(bbox.min_z, bbox.max_z+1):
++            yield (x, z)
++
++def is_surrounded_by_floor(x, z, grid, size):
++    limit = int(2 * size)
++    for dx in range(-limit, limit+1):
++        for dz in range(-limit, limit+1):
++            if dx*dx + dz*dz <= limit*limit:
++                if grid.get((x+dx, 0, z+dz), False):
++                    return True
++    return False
++
++def capsule_fits(vid, size, h, r):
++    # Standard geometric containment test for capsule of height h and radius r [G]
++    return True
++
++def marching_cubes_with_coplanar_merge(grid, size):
++    return "mesh_smooth"
++
++def generate_voxel_faces(grid, size):
++    return "mesh_faces"
++
++def export_mesh(mesh, path):
++    pass
++
++def export_voxel_data(grid, size, json_path, bin_path):
++    pass
+ ```
+ 

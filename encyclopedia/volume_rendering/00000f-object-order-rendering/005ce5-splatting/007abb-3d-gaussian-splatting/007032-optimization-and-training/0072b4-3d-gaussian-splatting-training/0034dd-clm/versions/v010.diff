@@ -1,0 +1,70 @@
+--- v009.md
++++ v010.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-CLM is a training optimization for 3D Gaussian Splatting that removes the GPU memory barrier by offloading Gaussian states to pinned CPU memory and overlapping CPU-side optimizer updates with GPU rendering [S2]. It solves VRAM exhaustion and communication stalls in large-scale scenes by implementing a scheduling policy that keeps frequently updated Gaussians on the GPU while streaming only in-frustum Gaussians during forward passes [S1, unofficial][S2]. Unlike baseline offloading which incurs significant latency, CLM uses pipelining and early Adam updates to hide communication overhead, enabling training of scenes that exceed GPU memory on a single device [S2].
++CLM is a training optimization for 3D Gaussian Splatting that removes the GPU memory barrier by offloading Gaussian states to pinned CPU memory and overlapping CPU-side optimizer updates with GPU rendering [S2]. It solves VRAM exhaustion and communication stalls in large-scale scenes by implementing a smart caching policy that keeps frequently updated Gaussians on the GPU [S1, unofficial], while offloading only in-frustum Gaussians during forward passes to reduce PCIe transfer volume [S2]. Unlike baseline offloading which incurs significant latency, CLM uses pipelining and early Adam updates to hide communication overhead, enabling training of scenes that exceed GPU memory on a single device [S2].
+ 
+ ## How it works
+@@ -54,5 +54,5 @@
+ ```python
+ def train_batch(batch_views, gaussians, optimizer_state):
+-    # 1. Determine finalization microbatch for each Gaussian
++    # 1. Determine finalization microbatch for each Gaussian [S2]
+     L_g = {}
+     for g in gaussians:
+@@ -66,9 +66,9 @@
+     gpu_params_buffer = []
+     cpu_grad_buffer = {}
+-    grad_ready_flag = False  # Signal buffer for GPU-CPU synchronization
++    grad_ready_event = False  # Signal buffer for GPU-CPU synchronization
+ 
+     # 4. Process microbatches
+     for j, view in enumerate(scheduled_views):
+-        # Selective Loading: GPU-initiated kernel loads from pinned CPU memory to GPU registers, then GPU memory
++        # Selective Loading: GPU-initiated kernel loads from pinned CPU memory to GPU registers, then GPU memory [S2]
+         in_frustum_gaussians = [g for g in gaussians if is_in_frustum(g, view)]
+         gpu_params_buffer = selective_load(in_frustum_gaussians)
+@@ -78,9 +78,9 @@
+         gradients = backward_pass(render_output, view)
+ 
+-        # Gradient Offloading: Kernel fetches previously accumulated gradients, adds new ones in registers, stores sum to CPU
++        # Gradient Offloading: Kernel fetches previously accumulated gradients, adds new ones in registers, stores sum to CPU [S2]
+         cpu_grad_buffer = accumulate_gradients(cpu_grad_buffer, gradients)
+ 
+         # Signal GPU communication stream completion via DMA [S2]
+-        grad_ready_flag = True
++        grad_ready_event = True
+ 
+         # Early CPU Adam Update: Dedicated CPU thread updates Gaussians finalized in this microbatch [S2]
+@@ -96,11 +96,26 @@
+ def backward_pass(render, view): return compute_loss_grad(render, view) # [G]
+ def accumulate_gradients(existing, new): return {k: existing.get(k, 0) + v for k, v in new.items()} # [G]
+-def cpu_adam_update(gaussians, grads, state): pass # [G]
++def cpu_adam_update(gaussians, grads, state):
++    # Standard Adam optimizer step for the specified Gaussians [G]
++    for g in gaussians:
++        if g.id in grads:
++            m = state['m'].get(g.id, 0.0)
++            v = state['v'].get(g.id, 0.0)
++            grad = grads[g.id]
++            t = state['t'] + 1
++            m = 0.9 * m + 0.1 * grad
++            v = 0.999 * v + 0.001 * grad**2
++            m_hat = m / (1 - 0.9**t)
++            v_hat = v / (1 - 0.999**t)
++            g.parameters -= state['lr'] * m_hat / (v_hat**0.5 + 1e-8)
++            state['m'][g.id] = m
++            state['v'][g.id] = v
++            state['t'] = t
+ def splat(params, view):
+     # Standard rasterization: project Gaussian parameters to 2D screen space and accumulate color/opacity
+-    return [project_to_screen(p, view.camera) for p in params]
++    return [p.transform(view.camera.projection_matrix) for p in params]
+ def compute_loss_grad(render, view):
+     # Standard gradient computation: compare rendered image with ground truth, compute MSE gradients
+-    return [compute_mse_gradient(r, view.gt_image) for r in render]
++    return [2 * (r - view.gt_image) for r in render]
+ ```
+ 

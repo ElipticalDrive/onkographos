@@ -1,0 +1,91 @@
+# mm_radix_sort_gpu
+
+[![CI](https://github.com/Mojo-Mania/mm_radix_sort_gpu/actions/workflows/ci.yml/badge.svg)](https://github.com/Mojo-Mania/mm_radix_sort_gpu/actions/workflows/ci.yml)
+
+A least-significant-digit radix sort for [Mojo](https://mojolang.org) that
+runs on the GPU. The device half of
+[mm_radix_sort](https://github.com/Mojo-Mania/mm_radix_sort).
+
+```mojo
+from max.gpu.host import DeviceContext
+from mm_radix_sort_gpu import gpu_radix_sort
+
+var ctx = DeviceContext()
+var keys = ctx.enqueue_create_buffer[DType.uint32](1 << 20)
+# ... fill ...
+gpu_radix_sort(ctx, keys, 1 << 20)
+ctx.synchronize()
+```
+
+Signed integers and floats sort correctly, negatives included, through the
+same order-preserving bit mapping the CPU package uses. The sort is stable and
+runs entirely on the device.
+
+## When to use it
+
+**Above about a quarter of a million elements.** Below that the CPU radix sort
+in `mm_radix_sort` is faster, and below a thousand or so a plain comparison
+sort is. The crossover measured on an Apple M4 Max is n ≈ 256 Ki. On the
+discrete laptop GPU measured further down it is between 256 Ki and 1 Mi for
+32- and 64-bit keys, and 16-bit floats are already ahead at 64 Ki, the
+smallest size measured.
+
+**The headline number is not the interesting one.** Against the stdlib's
+`sort` this is about 45x faster on 16 Mi `uint32`. Against a *tuned
+single-threaded radix sort on the same machine* it is about **2x** on the M4
+Max and about **4x** on the RTX 4050. Most of that 45x is radix beating
+comparison, which you can have on the CPU without a GPU at all.
+
+**Unified memory is why the crossover is so low.** There is no host-to-device
+transfer to amortise: on Apple silicon the buffer the GPU sorts is the same
+memory the CPU wrote. On a discrete GPU that transfer usually decides whether
+shipping a sort off the CPU is worth it at all. The RTX 4050 numbers below do
+not count that transfer, so they are a best case for a discrete GPU.
+
+**NaN is not handled.** A NaN has no place in a total order.
+
+## Install
+
+```toml
+[dependencies]
+mm_radix_sort_gpu = { git = "https://github.com/Mojo-Mania/mm_radix_sort_gpu.git" }
+```
+
+Needs the `max` package for `max.gpu`, and a device to run on. Developed
+against an Apple M4 Max through Metal; the kernels use nothing vendor-specific
+beyond threadgroup memory and barriers. They also run on NVIDIA
+through CUDA: all 17 tests pass on an RTX 4050 Laptop GPU. They have not been
+run on AMD hardware.
+
+## API
+
+```mojo
+gpu_radix_sort(ctx, keys, count)
+```
+
+Sorts the first `count` elements of the device buffer `keys` in ascending
+order, in place. Work is *enqueued*, not awaited — call `ctx.synchronize()`
+before reading the result.
+
+It allocates two scratch buffers: one the length of the keys, and one holding
+`ceil(count / 4096) * 16` counters twice over. It makes
+`ceil(bit_width_of[D]() / 4)` passes — 8 for a 32-bit type, 16 for a 64-bit
+one.
+
+## How it works
+
+A pass is three kernels: **histogram**, **scan**, **scatter**. That is the same
+shape as the CPU package's `lsb_radix_sort`, with the prefix sum split in two
+because blocks cannot see each other.
+
+1. **histogram** — each thread counts its own items into its own column of a
+   `BUCKETS × threads` table in threadgroup memory, then one thread per bucket
+   totals its row into `block_counts[block][bucket]`. No counter is shared, so
+   there is nothing to synchronise. Sixteen shared counters bumped atomically
+   would be simpler, but on CUDA that contention was 90% of the sort.
+2. **scan** — one block, one thread per bucket. Each thread totals its bucket
+   across every block, the totals are scanned to give each bucket its base in
+   the output, then each thread walks the blocks again handing out that
+   bucket's share. This is what tells block 7 where its share of bucket 3
+   begins.
+3. **scatter** — each block ranks its own elements and writes them out.

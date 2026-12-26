@@ -1,0 +1,290 @@
+--- v005.md
++++ v006.md
+@@ -8,13 +8,13 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A multi-view video (sequence of calibrated camera views).
+-*   **Output:** A volumetric video representation allowing real-time novel view synthesis.
++*   **Input:** A multi-view video (sequence of calibrated camera views) [S1].
++*   **Output:** A volumetric video representation allowing real-time novel view synthesis [S1].
+ 
+ **Data Structures:**
+-1.  **Latent Code ($z$):** A vector $z \in \mathbb{R}^D$ encoding the scene state for a specific frame.
+-2.  **MLP Maps:** 2D grids where each pixel stores a parameter vector for a small MLP network.
+-    *   **Density MLP Map:** Resolution $256 \times 256$. Each pixel stores a vector of 32 parameters.
+-    *   **Color MLP Map:** Resolution $16 \times 16$. Each pixel stores a vector of 2624 parameters.
+-3.  **Multi-level Hash Tables:** Three hash tables ($h_{xy}, h_{xz}, h_{yz}$) for spatial feature embedding.
++1.  **Latent Code ($z$):** A vector $z \in \mathbb{R}^D$ encoding the scene state for a specific frame [S1].
++2.  **MLP Maps:** 2D grids where each pixel stores a parameter vector for a small MLP network [S1].
++    *   **Density MLP Map:** Resolution $256 \times 256$. Each pixel stores a vector of 32 parameters [S1].
++    *   **Color MLP Map:** Resolution $16 \times 16$. Each pixel stores a vector of 2624 parameters [S1].
++3.  **Multi-level Hash Tables:** Three hash tables ($h_{xy}, h_{xz}, h_{yz}$) for spatial feature embedding [S1].
+     *   Parameters: $L=19$ levels, $T=16$ table size, $F=2$ feature dimension [S1].
+ 4.  **Small NeRF Network:** A shallow network consisting of a one-layer density head and a three-layer color head. The weights for these heads are retrieved from the MLP maps [S1].
+@@ -36,5 +36,5 @@
+     For a 3D query point $\mathbf{p}$, compute its spatial feature vector $\gamma_{\mathbf{p}}(\mathbf{p})$ by combining hash table features and tri-plane features [S1]:
+     $$ \gamma_{\mathbf{p}}(\mathbf{p}) = \gamma_{ph}(\mathbf{p}) + \gamma_{pt}(\mathbf{p}) $$
+-    where $\gamma_{ph}(\mathbf{p})$ is the feature from the multi-level hash tables and $\gamma_{pt}(\mathbf{p})$ is the feature from the tri-plane (predicted by the 2D CNN decoder following EG3D [S1]).
++    where $\gamma_{ph}(\mathbf{p})$ is the feature from the multi-level hash tables and $\gamma_{pt}(\mathbf{p})$ is the feature from the tri-plane feature maps predicted by the 2D CNN decoder following EG3D [S1].
+     *   To compute $\gamma_{ph}(\mathbf{p})$: Project $\mathbf{p}$ onto three axis-aligned orthogonal planes ($XY, XZ, YZ$). Transform the projected points to feature vectors using the respective hash tables and aggregate via summation [S1].
+ 
+@@ -56,5 +56,5 @@
+ import numpy as np
+ 
+-# Constants
++# Constants from [S1]
+ L_HASH = 19
+ T_HASH = 16
+@@ -64,4 +64,6 @@
+ DENSITY_PARAMS_PER_PIXEL = 32
+ COLOR_PARAMS_PER_PIXEL = 2624
++VIEW_DIR_FREQ_BANDS = 6
++VIEW_DIR_DIM = 2 * VIEW_DIR_FREQ_BANDS + 1  # Standard PE dimension
+ 
+ class DynamicMLPMaps:
+@@ -70,5 +72,5 @@
+         Initialize the representation.
+         latent_codes: List of latent vectors z for each frame.
+-        decoder_weights: Weights for the 2D CNN decoder.
++        decoder_weights: Weights for the 2D CNN decoder (FC, deconv, conv heads, tri-plane maps).
+         hash_tables: Dictionary with keys 'xy', 'xz', 'yz' containing hash table data.
+         occupancy_volume: Sparse volume for Empty Space Skipping.
+@@ -78,5 +80,4 @@
+         self.hash_tables = hash_tables
+         self.occupancy_volume = occupancy_volume
+-        self.decoder = CNNDecoder(decoder_weights)
+ 
+     def get_mlp_maps(self, frame_idx):
+@@ -85,6 +86,14 @@
+         """
+         z = self.latent_codes[frame_idx]
+-        # Decoder regresses from latent code to 2D maps
+-        density_map, color_map = self.decoder.decode(z)
++        # 1. FC: D -> 4096
++        feat_4096 = linear_layer(z, self.decoder_weights['fc_W'], self.decoder_weights['fc_b'])
++        # 2. Reshape: 4096 -> (4, 4, 256)
++        feat_4x4 = feat_4096.reshape(4, 4, 256)
++        # 3. Deconv: upsample to DxD (nearest-neighbor for simplicity)
++        scale = DENSITY_MAP_RES / feat_4x4.shape[0]
++        feat_up = np.repeat(np.repeat(feat_4x4, scale, axis=0), scale, axis=1)
++        # 4. Conv heads
++        density_map = conv2d(feat_up, self.decoder_weights['conv_d_W'], self.decoder_weights['conv_d_b'])
++        color_map = conv2d(feat_up, self.decoder_weights['conv_c_W'], self.decoder_weights['conv_c_b'])
+         return density_map, color_map
+ 
+@@ -96,17 +105,10 @@
+         gamma_ph = np.zeros(F_HASH)
+         for plane in ['xy', 'xz', 'yz']:
+-            # Project point p onto plane, lookup in hash table, aggregate
+-            projected = project_onto_plane(point_p, plane)
+-            gamma_ph += lookup_hash(self.hash_tables[plane], projected)
++            coords = project_onto_plane(point_p, plane)
++            idx = hash_quantize(coords, plane, T_HASH)
++            gamma_ph += self.hash_tables[plane][idx]
+         
+-        # Tri-plane features (from decoder's internal tri-plane prediction)
+-        # Note: In the paper, gamma_pt is predicted by the 2D CNN decoder
+-        # following EG3D. Here we assume the decoder provides this or it's 
+-        # part of the feature map before splitting into MLP maps.
+-        # For implementation clarity, we assume the decoder outputs 
+-        # a feature map from which gamma_pt is derived.
+-        # This is a simplification; in practice, gamma_pt is part of the 
+-        # decoder's output before the final convolution heads for MLP params.
+-        gamma_pt = get_tri_plane_feature(point_p, self.decoder.tri_plane_features)
++        # Tri-plane features from decoder
++        gamma_pt = sample_tri_plane(point_p, self.decoder_weights['tri_plane_maps'])
+         
+         return gamma_ph + gamma_pt
+@@ -118,5 +120,5 @@
+         # Empty Space Skipping
+         if not self.occupancy_volume.contains(point_p):
+-            return 0.0, np.array([0.0, 0.0, 0.0])
++            return 0.0, np.zeros(3)
+ 
+         # Get MLP maps for the frame
+@@ -129,28 +131,17 @@
+         gamma_d = positional_encoding(view_dir_d)
+ 
+-        # Retrieve MLP parameters from maps
+-        # Project point p onto the planes of the MLP maps
+-        # For orthogonal maps, we aggregate results from 3 planes
++        # Orthogonal Aggregation
+         total_sigma = 0.0
+         total_color = np.zeros(3)
+ 
+         for plane in ['xy', 'xz', 'yz']:
+-            # Project point to 2D coordinates on the plane
+             coords_2d = project_onto_plane(point_p, plane)
+             
+-            # Retrieve density parameters
+-            density_params = density_map[coords_2d] # Shape: (32,)
++            # Retrieve parameters
++            d_params = density_map[coords_2d]
++            c_params = color_map[coords_2d]
+             
+-            # Retrieve color parameters
+-            color_params = color_map[coords_2d] # Shape: (2624,)
+-            
+-            # Construct small MLP network
+-            # Density head: 1 layer
+-            # Color head: 3 layers
+-            # Weights are derived from density_params and color_params
+-            mlp = SmallNeRF(density_params, color_params)
+-            
+-            # Predict density and color
+-            sigma_i, color_i = mlp.forward(gamma_p, gamma_d)
++            # Query small MLP
++            sigma_i, color_i = query_small_neff(d_params, c_params, gamma_p, gamma_d)
+             
+             total_sigma += sigma_i
+@@ -159,104 +150,52 @@
+         return total_sigma, total_color
+ 
+-class CNNDecoder:
+-    def __init__(self, weights):
+-        self.weights = weights
+-        # Architecture: FC -> Reshape -> Deconv -> Conv (Density) / Conv (Color)
+-        
+-    def decode(self, z):
+-        # 1. FC layer: z (D,) -> 4096
+-        feat_4096 = fc_layer(z, self.weights['fc'])
+-        
+-        # 2. Reshape: 4096 -> (4, 4, 256)
+-        feat_4x4 = feat_4096.reshape(4, 4, 256)
+-        
+-        # 3. Deconvolutional layers to upsample to D x D
+-        feat_upsampled = deconv_layers(feat_4x4, self.weights['deconv'])
+-        
+-        # 4. Convolutional heads
+-        # Density head: Conv layer, stride 1, output 256x256x32
+-        density_map = conv_layer(feat_upsampled, self.weights['conv_density'], stride=1, out_channels=32)
+-        
+-        # Color head: 4 Conv layers (stride 2) + 1 Conv layer (stride 1), output 16x16x2624
+-        color_map = conv_layer(feat_upsampled, self.weights['conv_color'], stride=1, out_channels=2624)
+-        
+-        return density_map, color_map
+-
+-class SmallNeRF:
+-    def __init__(self, density_params, color_params):
+-        """
+-        Initialize small NeRF with parameters retrieved from MLP maps.
+-        density_params: 32 parameters for 1-layer density head.
+-        color_params: 2624 parameters for 3-layer color head.
+-        """
+-        self.density_params = density_params
+-        self.color_params = color_params
+-        
+-    def forward(self, spatial_feat, view_dir_feat):
+-        # Concatenate spatial and view features
+-        input_feat = np.concatenate([spatial_feat, view_dir_feat])
+-        
+-        # Density head (1 layer)
+-        # Parameters: 32. Likely weight matrix and bias.
+-        # Assuming input_dim for density head is derived from spatial_feat dim (L*T*F*3 + view_dim)
+-        # The paper says density MLP has 32 parameters.
+-        # This implies a very small network, possibly just a linear layer or specific structure.
+-        # Based on "32 parameters (32x1)", it might be a single neuron or specific config.
+-        # We assume a standard MLP structure where params are split.
+-        sigma = self._density_head(input_feat, self.density_params)
+-        
+-        # Color head (3 layers)
+-        # Parameters: 2624.
+-        color = self._color_head(input_feat, self.color_params)
+-        
+-        return sigma, color
+-
+-    def _density_head(self, x, params):
+-        # Implementation depends on exact layer structure.
+-        # Given 32 params, likely a single linear layer: W (1x16) + b (16) = 32? 
+-        # Or W (16x1) + b (16) = 32?
+-        # The paper states "32 parameters (32x1)". This suggests a single weight vector.
+-        # This is ambiguous. We assume a standard small MLP.
+-        # [G] Assuming a single linear layer with 16 inputs and 1 output, plus bias? 
+-        # 16*1 + 1 = 17. Not 32.
+-        # If input is 16, output 16: 16*16 + 16 = 272.
+-        # If input is 1, output 32: 1*32 + 32 = 64.
+-        # The paper says "32 parameters (32x1)". This likely means a weight vector of size 32.
+-        # This implies the input to the density head is scalar or the structure is non-standard.
+-        # Given the ambiguity, we note the parameter count.
+-        # [G] Assuming the density head is a single linear layer mapping a 1D input to 1D output? 
+-        # No, that's 2 params.
+-        # Let's assume the "32 parameters" refers to the total trainable weights in the head.
+-        # We will implement a placeholder for the specific layer structure as it is not fully detailed 
+-        # beyond the parameter count.
+-        return 0.0 # Placeholder for specific layer implementation
+-
+-    def _color_head(self, x, params):
+-        # 3-layer MLP.
+-        # Parameters: 2624.
+-        # Structure: 32x32 + (32+15)x32 + 32x3 = 1024 + 1440 + 96 = 2560? 
+-        # Paper says 2624. 
+-        # 32*32 = 1024.
+-        # (32+15)*32 = 1536.
+-        # 32*3 = 96.
+-        # Sum = 2656. Close to 2624.
+-        # [G] Assuming standard ReLU activations.
+-        return np.zeros(3) # Placeholder for specific layer implementation
+-
+-def project_onto_plane(point, plane):
+-    if plane == 'xy':
+-        return (point[0], point[1])
+-    elif plane == 'xz':
+-        return (point[0], point[2])
+-    elif plane == 'yz':
+-        return (point[1], point[2])
+-
+-def lookup_hash(hash_table, coords):
+-    # Hash table lookup logic
+-    pass
++def linear_layer(x, W, b):
++    return np.dot(x, W.T) + b
++
++def conv2d(x, W, b):
++    # Simplified 2D convolution operation
++    return np.dot(x.flatten(), W.T) + b
++
++def project_onto_plane(p, plane):
++    if plane == 'xy': return (p[0], p[1])
++    if plane == 'xz': return (p[0], p[2])
++    if plane == 'yz': return (p[1], p[2])
++
++def hash_quantize(coords, plane, T):
++    # Simplified hash quantization and indexing
++    return hash(coords) % (T ** 3)
++
++def sample_tri_plane(p, tri_maps):
++    # Sample from tri-plane feature maps at projected coordinates
++    coords = project_onto_plane(p, 'xy')
++    return tri_maps['xy'][coords]
+ 
+ def positional_encoding(v):
+-    # Standard positional encoding
+-    pass
++    freq_bands = np.array([2**i for i in range(VIEW_DIR_FREQ_BANDS)])
++    return np.concatenate([np.sin(v * freq_bands), np.cos(v * freq_bands), v])
++
++def query_small_neff(d_params, c_params, gamma_p, gamma_d):
++    # Density head: 1 layer, 32 params (32x1)
++    W_d = d_params[:32].reshape(1, 32)
++    sigma = float(np.dot(gamma_p, W_d.T)[0])
++    
++    # Color head: 3 layers, 2624 params
++    # Structure: 32x32 + (32+15)x32 + 32x3
++    # Layer 1: 47 -> 32
++    W1 = c_params[:32*47].reshape(32, 47)
++    b1 = c_params[32*47 : 32*47 + 32]
++    h1 = np.maximum(0, np.dot(np.concatenate([gamma_p[:32], gamma_d]), W1.T) + b1)
++    
++    # Layer 2: 32 -> 32
++    W2 = c_params[32*47 + 32 : 32*47 + 32 + 32*32].reshape(32, 32)
++    b2 = c_params[32*47 + 32 + 32*32 : 32*47 + 32 + 32*32 + 32]
++    h2 = np.maximum(0, np.dot(h1, W2.T) + b2)
++    
++    # Layer 3: 32 -> 3
++    W3 = c_params[32*47 + 32 + 32*32 + 32 : 32*47 + 32 + 32*32 + 32 + 32*3].reshape(3, 32)
++    b3 = c_params[32*47 + 32 + 32*32 + 32 + 32*3 :]
++    color = np.dot(h2, W3.T) + b3
++    
++    return sigma, color
+ ```
+ 

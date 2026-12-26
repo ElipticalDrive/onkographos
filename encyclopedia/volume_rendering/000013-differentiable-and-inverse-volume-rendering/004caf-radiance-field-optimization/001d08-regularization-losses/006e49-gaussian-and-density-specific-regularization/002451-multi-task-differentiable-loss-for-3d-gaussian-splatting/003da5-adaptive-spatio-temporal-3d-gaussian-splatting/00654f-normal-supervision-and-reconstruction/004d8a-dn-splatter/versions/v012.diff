@@ -1,0 +1,155 @@
+--- v011.md
++++ v012.md
+@@ -17,5 +17,5 @@
+ *   Opacity $\alpha_i \in \mathbb{R}$ [S2]
+ *   Color $c_i \in \mathbb{R}^3$ (represented as spherical harmonics coefficients in standard 3DGS, but simplified to RGB for loss calculation) [S2]
+-*   Normal vector $\mathbf{n}_i \in \mathbb{R}^3$ explicitly stored for each Gaussian [S2]
++*   Normal directions are extracted from the Gaussian geometry rather than explicitly stored [S2].
+ 
+ **Initialization:**
+@@ -35,5 +35,5 @@
+ 3.  **Normal Rendering:** Normal directions are extracted from the Gaussians and rendered via alpha compositing to align them with scene geometry [S2]. The rendered normal $\hat{\mathbf{n}}_{uv}$ is computed as:
+     $$ \hat{\mathbf{n}}_{uv} = \frac{\sum_{i \in M} \mathbf{n}_i \alpha_i \prod_{j=1}^{i-1} (1-\alpha_j)}{\sum_{i \in M} \alpha_i \prod_{j=1}^{i-1} (1-\alpha_j)} $$
+-    where $\mathbf{n}_i$ is the normal vector of Gaussian $i$ [S2].
++    where $\mathbf{n}_i$ is the normal direction extracted from the geometry of Gaussian $i$ [S2].
+ 
+ **Regularization Losses:**
+@@ -65,32 +65,30 @@
+ **Pseudocode:**
+ ```python
+-import numpy as np
+ import torch
++import torch.nn.functional as F
+ 
+ def back_project_depth(depth_map, pose, intrinsics):
+     h, w = depth_map.shape
+-    u, v = np.meshgrid(np.arange(w), np.arange(h))
++    u, v = torch.meshgrid(torch.arange(w), torch.arange(h), indexing='ij')
+     fx, fy, cx, cy = intrinsics
+     z = depth_map
+     x = (u - cx) * z / fx
+     y = (v - cy) * z / fy
+-    points_cam = np.stack([x, y, z], axis=-1)
++    points_cam = torch.stack([x, y, z], dim=-1)
+     points_world = (pose[:3, :3] @ points_cam.reshape(-1, 3).T).T + pose[:3, 3]
+     return points_world.reshape(h, w, 3)
+ 
+ def initialize_gaussians(points_3d, num_target=1000000):
+-    indices = np.random.choice(points_3d.shape[0] * points_3d.shape[1], num_target, replace=False)
+-    means = points_3d.reshape(-1, 3)[indices]
+-    scales = np.tile(np.log(0.1), (num_target, 3))
+-    quats = np.tile([1.0, 0.0, 0.0, 0.0], (num_target, 1))
+-    opacities = np.ones(num_target)
+-    colors = np.ones((num_target, 3))
+-    normals = np.tile([0.0, 0.0, 1.0], (num_target, 1))
+-    return {"means": torch.tensor(means, dtype=torch.float32, requires_grad=True),
+-            "scales": torch.tensor(scales, dtype=torch.float32, requires_grad=True),
+-            "quats": torch.tensor(quats, dtype=torch.float32, requires_grad=True),
+-            "opacities": torch.tensor(opacities, dtype=torch.float32, requires_grad=True),
+-            "colors": torch.tensor(colors, dtype=torch.float32, requires_grad=True),
+-            "normals": torch.tensor(normals, dtype=torch.float32, requires_grad=True)}
++    h, w, _ = points_3d.shape
++    flat_points = points_3d.reshape(-1, 3)
++    indices = torch.randperm(flat_points.shape[0])[:num_target]
++    means = flat_points[indices]
++    scales = torch.log(torch.tensor(0.1, dtype=torch.float32)).repeat(num_target, 3)
++    quats = torch.tensor([1.0, 0.0, 0.0, 0.0]).repeat(num_target, 1)
++    opacities = torch.ones(num_target)
++    colors = torch.ones((num_target, 3))
++    return {"means": means.requires_grad_(True), "scales": scales.requires_grad_(True),
++            "quats": quats.requires_grad_(True), "opacities": opacities.requires_grad_(True),
++            "colors": colors.requires_grad_(True)}
+ 
+ def render_gaussians(gaussians, pose, intrinsics, img_h, img_w):
+@@ -102,15 +100,15 @@
+     sorted_colors = gaussians["colors"][sort_idx]
+     
+-    color_acc = torch.zeros((img_h, img_w, 3))
+-    depth_acc = torch.zeros((img_h, img_w))
+-    transmittance = torch.ones((img_h, img_w))
++    color_acc = torch.zeros((img_h, img_w, 3), device=sorted_means.device)
++    depth_acc = torch.zeros((img_h, img_w), device=sorted_means.device)
++    transmittance = torch.ones((img_h, img_w), device=sorted_means.device)
+     
+     for i in range(len(sort_idx)):
+-        mu, mv = sorted_means[i, 0], sorted_means[i, 1]
+-        alpha = sorted_opacities[i].item()
++        mu = sorted_means[i]
++        alpha = sorted_opacities[i]
+         color = sorted_colors[i]
+-        d = sorted_means[i, 2]
+-        
+-        u, v = int(mu), int(mv)
++        d = mu[2]
++        
++        u, v = int(mu[0]), int(mu[1])
+         if 0 <= u < img_w and 0 <= v < img_h:
+             t = transmittance[v, u]
+@@ -120,5 +118,6 @@
+             transmittance[v, u] *= (1 - alpha)
+             
+-    return color_acc, depth_acc, transmittance
++    depth_norm = depth_acc / (transmittance + 1e-6)
++    return color_acc, depth_norm, transmittance
+ 
+ def render_normals(gaussians, pose, intrinsics, img_h, img_w):
+@@ -130,14 +129,14 @@
+     sorted_normals = gaussians["normals"][sort_idx]
+     
+-    n_acc = torch.zeros((img_h, img_w, 3))
+-    w_acc = torch.zeros((img_h, img_w))
+-    transmittance = torch.ones((img_h, img_w))
++    n_acc = torch.zeros((img_h, img_w, 3), device=sorted_means.device)
++    w_acc = torch.zeros((img_h, img_w), device=sorted_means.device)
++    transmittance = torch.ones((img_h, img_w), device=sorted_means.device)
+     
+     for i in range(len(sort_idx)):
+-        mu, mv = sorted_means[i, 0], sorted_means[i, 1]
+-        alpha = sorted_opacities[i].item()
++        mu = sorted_means[i]
++        alpha = sorted_opacities[i]
+         n = sorted_normals[i]
+         
+-        u, v = int(mu), int(mv)
++        u, v = int(mu[0]), int(mu[1])
+         if 0 <= u < img_w and 0 <= v < img_h:
+             t = transmittance[v, u]
+@@ -147,5 +146,5 @@
+             transmittance[v, u] *= (1 - alpha)
+             
+-    n_acc = torch.where(w_acc > 1e-6, n_acc / w_acc.unsqueeze(-1), n_acc)
++    n_acc = torch.where(w_acc.unsqueeze(-1) > 1e-6, n_acc / w_acc.unsqueeze(-1), n_acc)
+     return n_acc
+ 
+@@ -154,12 +153,12 @@
+     sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32).view(1, 1, 3, 3)
+     rgb = rgb_img.permute(2, 0, 1).unsqueeze(0)
+-    gx = torch.nn.functional.conv2d(rgb, sobel_x, padding=1)
+-    gy = torch.nn.functional.conv2d(rgb, sobel_y, padding=1)
++    gx = F.conv2d(rgb, sobel_x, padding=1)
++    gy = F.conv2d(rgb, sobel_y, padding=1)
+     return torch.sqrt(gx**2 + gy**2 + 1e-6)
+ 
+ def smoothness_loss(normals):
+-    kernel = torch.ones((1, 1, 3, 3)) / 9.0
++    kernel = torch.ones((1, 1, 3, 3), device=normals.device) / 9.0
+     n_flat = normals.permute(2, 0, 1).unsqueeze(0)
+-    local_mean = torch.nn.functional.conv2d(n_flat, kernel, padding=1).permute(0, 2, 3, 1)
++    local_mean = F.conv2d(n_flat, kernel, padding=1).permute(0, 2, 3, 1)
+     return torch.mean((normals - local_mean)**2)
+ 
+@@ -181,5 +180,5 @@
+     
+     for iteration in range(30000):
+-        idx = np.random.randint(len(training_images))
++        idx = torch.randint(len(training_images), (1,)).item()
+         rgb_gt = training_images[idx]
+         depth_gt = training_depths[idx]
+@@ -187,6 +186,5 @@
+         pose = camera_poses[idx]
+         
+-        rgb_pred, depth_pred_raw, transmittance = render_gaussians(gaussians, pose, intrinsics, *training_images[0].shape[:2])
+-        depth_pred = depth_pred_raw / (transmittance + 1e-6)
++        rgb_pred, depth_pred, transmittance = render_gaussians(gaussians, pose, intrinsics, *training_images[0].shape[:2])
+         
+         loss_rgb = torch.mean(torch.abs(rgb_pred - rgb_gt))

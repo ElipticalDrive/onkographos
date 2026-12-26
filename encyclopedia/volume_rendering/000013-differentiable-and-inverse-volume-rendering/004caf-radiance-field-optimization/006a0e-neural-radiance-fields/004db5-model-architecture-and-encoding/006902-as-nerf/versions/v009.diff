@@ -1,0 +1,366 @@
+--- v008.md
++++ v009.md
+@@ -15,7 +15,8 @@
+     *   **Global Semantic Vectors:** High-dimensional vectors summarizing the scene, used for adaptive scale selection, spectral decoding, and conditioning the diffusion model [S1].
+ 2.  **NeRF Representation:**
+-    *   Follows the canonical architecture defined in [Model Architecture and Encoding](13535-model-architecture-and-encoding.md), with modifications to accept MTL features and spectral parameters [S1].
+-    *   **Density Branch:** Takes position encoding + local features.
+-    *   **Color Branch:** Takes view direction encoding + local features + spectral parameters [S1].
++    *   Adapts the canonical dual-branch MLP layout [Parent] to accept MTL features and spectral parameters [S1].
++    *   **Density Branch:** Takes position encoding + local features to predict density $\sigma$ [S1].
++    *   **View Feature Branch:** Takes the output of the density branch [S1].
++    *   **Color Branch:** Takes view direction encoding + view feature + spectral parameters to predict RGB [S1].
+ 3.  **Conditional Diffusion Model:**
+     *   Takes the compressed global semantic vector as a condition $c$ [S1].
+@@ -40,13 +41,13 @@
+ 
+ 1.  **Feature Extraction:**
+-    Input the single (or few) 2D view(s) into MTL-FeatureNet. The network extracts local feature maps and global semantic vectors [S1]. The MTL-FeatureNet uses a Vision Transformer (ViT) backbone with a task-dynamic modulation layer to extract texture, shape, color, and depth features [S1].
++    Input the single (or few) 2D view(s) into MTL-FeatureNet. The network extracts local feature maps and global semantic vectors [S1]. The MTL-FeatureNet uses a Vision Transformer backbone with a task-dynamic modulation layer to extract texture, shape, color, and depth features [S1].
+ 
+ 2.  **NeRF Rendering with Adaptive Scale and Spectral Sensing:**
+-    For each ray, sample 3D points.
++    For each ray, sample 3D points along the ray.
+     *   **Adaptive Scale Selection:** Use the global semantic vectors to select an adaptive scale. The sensitivity of this scale is controlled by $\beta$, which is optimized during training [S1].
+     *   **Spectral Decoding:** Map the 3D point to spectral coefficients using $N=31$ wavelengths. The spectral response is modeled with mean $\mu_n=1.0$ and variance $\delta_n^2=15$, modulated by learnable gains $G_n$ [S1].
+     *   **Density and Color Prediction:**
+         *   Pass the position encoding and local feature maps to the Density Branch to predict density $\sigma$ [S1].
+-        *   Pass the view direction encoding, local feature maps, and spectral parameters to the Color Branch to predict RGB color [S1].
++        *   Pass the view direction encoding, view feature (from density branch), and spectral parameters to the Color Branch to predict RGB color [S1].
+     *   **Volume Rendering:** Render the image using standard volume rendering integration [S1].
+ 
+@@ -79,5 +80,5 @@
+ class ASNeRF:
+     def __init__(self, config):
+-        # MTL-FeatureNet: ViT-based encoder
++        # MTL-FeatureNet: ViT-based encoder with task-dynamic modulation
+         self.mtl_feature_net = MTLFeatureNet(
+             num_layers=12,
+@@ -87,8 +88,8 @@
+         )
+         
+-        # NeRF Model (Canonical Architecture + Modifications)
++        # NeRF Model (Canonical MLP layout adapted for MTL features & spectral params)
+         self.nerf = NeRFModel(
+-            pos_enc_dim=63,      # L_x=10
+-            dir_enc_dim=27,      # L_d=4
++            pos_enc_dim=63,      # L_x=10 -> 3*(2^11-1)
++            dir_enc_dim=27,      # L_d=4 -> 3*(2^5-1)
+             density_branch_hidden=192,
+             density_branch_layers=4,
+@@ -132,5 +133,4 @@
+         """
+         logits = self.task_relevance_mlp(global_vector)
+-        # Apply softmax to get relative importance
+         weights = F.softmax(logits, dim=-1)
+         return weights
+@@ -139,4 +139,5 @@
+         """
+         Render image using NeRF with adaptive scale and spectral sensing.
++        rays: dict with 'origins' (N, 3), 'directions' (N, 3), 'near' (N,), 'far' (N,)
+         """
+         # Adaptive scale selection based on global_vector and beta
+@@ -146,28 +147,26 @@
+         spectral_params = self.compute_spectral_params(global_vector)
+         
+-        # Ray sampling (N_samples=128, range [0,1] in NDC)
+-        t_vals = torch.linspace(0, 1, 128)
+-        z_vals = t_vals * (rays.far - rays.near) + rays.near
+-        
+-        # 3D points
+-        points = rays.origins.unsqueeze(1) + rays.directions.unsqueeze(1) * z_vals.unsqueeze(2)
+-        
+-        # Flatten for MLP
++        # Ray sampling (N_samples=128, range [near, far])
++        t_vals = torch.linspace(0, 1, 128, device=rays['origins'].device)
++        z_vals = rays['near'].unsqueeze(1) + t_vals.unsqueeze(0) * (rays['far'].unsqueeze(1) - rays['near'].unsqueeze(1))
++        
++        # 3D points: (N, 128, 3)
++        points = rays['origins'].unsqueeze(1) + rays['directions'].unsqueeze(1) * z_vals.unsqueeze(2)
++        
++        # Flatten for MLP: (N*128, 3)
+         points_flat = points.view(-1, 3)
+-        directions_flat = rays.directions.unsqueeze(1).expand_as(points).view(-1, 3)
++        directions_flat = rays['directions'].unsqueeze(1).expand_as(points).view(-1, 3)
+         
+         # Positional Encoding
+         pos_enc = positional_encoding(points_flat, L=10)
+-        
+-        # Density Branch
+-        # Input: pos_enc + local_maps (projected to match)
++        dir_enc = positional_encoding(directions_flat, L=4)
++        
++        # Density Branch: pos_enc + local_features
+         density_input = self.project_local_features(local_maps, points)
+-        density = self.nerf.density_branch(pos_enc, density_input)
+-        
+-        # Color Branch
+-        # Input: dir_enc + local_maps + spectral_params
+-        dir_enc = positional_encoding(directions_flat, L=4)
+-        color_input = self.project_local_features(local_maps, points)
+-        color = self.nerf.color_branch(dir_enc, color_input, spectral_params)
++        density = self.nerf.density_branch(pos_enc, density_input).squeeze(-1)  # (N*128,)
++        
++        # Color Branch: dir_enc + view_feature + spectral_params
++        view_feature = self.nerf.view_feature_branch(density_input)
++        color = self.nerf.color_branch(dir_enc, view_feature, spectral_params)  # (N*128, 3)
+         
+         # Volume Rendering
+@@ -180,6 +179,4 @@
+         beta is learned via backpropagation.
+         """
+-        # Simplified implementation: scale is a function of global vector and beta
+-        # In practice, this might involve a learned mapping or attention mechanism
+         scale = torch.sigmoid(beta * torch.mean(global_vector))
+         return scale
+@@ -189,11 +186,7 @@
+         Compute spectral parameters for 31 wavelengths.
+         """
+-        # G_n initialized to 1.0, learned during training
+-        # mu_n = 1.0, delta_n^2 = 15.0
+         spectral_g = self.nerf.spectral_gains # Shape: (31,)
+         spectral_mu = 1.0
+         spectral_delta_sq = 15.0
+-        
+-        # Return parameters for spectral decoding
+         return {
+             'g': spectral_g,
+@@ -213,9 +206,8 @@
+         
+         # 3. Diffusion Model: Generate pseudo-viewpoints
+-        # Compress global_vector to conditional vector c
+         c = self.compress_global_vector(global_vector)
+         
+         # Sample noise and timestep
+-        t = torch.randint(0, 1000, (1,)).item()
++        t = torch.randint(0, 1000, (1,), device=image.device).item()
+         noise = torch.randn_like(gt_image)
+         noisy_image = self.diffusion_model.q_sample(gt_image, t, noise)
+@@ -225,18 +217,12 @@
+         
+         # 4. Loss Calculation
+-        # NeRF Loss (Photometric)
+         nerf_loss = F.mse_loss(pred_rgb, gt_image)
+-        
+-        # Diffusion Loss
+         diffusion_loss = F.mse_loss(pred_noise, noise)
+         
+-        # Multi-Task Loss (for MTL-FeatureNet)
+         task_weights = self.compute_task_weights(global_vector)
+         mtl_loss = self.compute_mtl_loss(local_maps, gt_image, task_weights)
+         
+-        # Composite Loss
+         total_loss = nerf_loss + diffusion_loss + mtl_loss
+         
+-        # 5. Backpropagation
+         total_loss.backward()
+         return total_loss.item()
+@@ -246,5 +232,4 @@
+         Compress global semantic vector into conditional vector for diffusion.
+         """
+-        # Simplified: Linear projection
+         return self.diffusion_model.cond_encoder(global_vector)
+     
+@@ -253,6 +238,4 @@
+         Compute multi-task loss with dynamic weights.
+         """
+-        # Task-specific losses (texture, shape, color, depth)
+-        # This is a placeholder for the actual task-specific loss functions
+         task_losses = [
+             self.texture_loss(local_maps, gt_image),
+@@ -261,6 +244,4 @@
+             self.depth_loss(local_maps, gt_image)
+         ]
+-        
+-        # Apply task weights and synergy balance
+         loss = sum(w * l for w, l in zip(task_weights, task_losses))
+         loss = loss * (1 + self.mu * self.v_ij)
+@@ -273,5 +254,4 @@
+         local_maps, global_vector = self.extract_features(image)
+         
+-        # Render real viewpoints using NeRF
+         real_views = []
+         for ray in self.get_real_view_rays(num_views):
+@@ -279,5 +259,4 @@
+             real_views.append(rgb)
+             
+-        # Synthesize arbitrary viewpoints using Diffusion
+         c = self.compress_global_vector(global_vector)
+         synthetic_views = self.diffusion_model.sample(c, num_views=num_views)
+@@ -292,7 +271,5 @@
+         
+     def forward(self, x):
+-        # Extract features
+         features = self.vit(x)
+-        # Apply task-dynamic modulation
+         local_maps, global_vector = self.task_dynamic_modulation(features)
+         return local_maps, global_vector
+@@ -303,20 +280,20 @@
+                  spectral_mu, spectral_delta_sq, spectral_gain_init):
+         super().__init__()
+-        # Density Branch
+-        self.density_branch = nn.Sequential(
+-            nn.Linear(pos_enc_dim, density_branch_hidden),
++        # Density Branch: FC 63->192+ReLU, 4x FC 192->192+ReLU, FC 192->1
++        layers = [nn.Linear(pos_enc_dim, density_branch_hidden), nn.ReLU()]
++        for _ in range(density_branch_layers - 1):
++            layers.extend([nn.Linear(density_branch_hidden, density_branch_hidden), nn.ReLU()])
++        layers.append(nn.Linear(density_branch_hidden, 1))
++        self.density_branch = nn.Sequential(*layers)
++        
++        # View Feature Branch: FC 192->128
++        self.view_feature_branch = nn.Linear(density_branch_hidden, view_feature_dim)
++        
++        # Color Branch: FC 155->64+ReLU, FC 64->3
++        color_input_dim = dir_enc_dim + view_feature_dim + spectral_n
++        self.color_branch = nn.Sequential(
++            nn.Linear(color_input_dim, color_branch_hidden),
+             nn.ReLU(),
+-            *[nn.Sequential(nn.Linear(density_branch_hidden, density_branch_hidden), nn.ReLU()) for _ in range(density_branch_layers - 1)],
+-            nn.Linear(density_branch_hidden, 1) # Density output
+-        )
+-        
+-        # View Feature Branch
+-        self.view_feature_branch = nn.Linear(density_branch_hidden, view_feature_dim)
+-        
+-        # Color Branch
+-        self.color_branch = nn.Sequential(
+-            nn.Linear(dir_enc_dim + view_feature_dim + spectral_n, color_branch_hidden),
+-            nn.ReLU(),
+-            nn.Linear(color_branch_hidden, 3) # RGB output
++            nn.Linear(color_branch_hidden, 3)
+         )
+         
+@@ -325,15 +302,9 @@
+         
+     def forward(self, pos_enc, local_features, dir_enc, spectral_params):
+-        # Density
+         density_input = torch.cat([pos_enc, local_features], dim=-1)
+         density = self.density_branch(density_input).squeeze(-1)
+-        
+-        # View Feature
+         view_feature = self.view_feature_branch(density_input)
+-        
+-        # Color
+         color_input = torch.cat([dir_enc, view_feature, spectral_params['g']], dim=-1)
+         rgb = torch.sigmoid(self.color_branch(color_input))
+-        
+         return density, rgb
+ 
+@@ -345,13 +316,9 @@
+         
+     def forward(self, x, t, c):
+-        # Encode condition
+         c_encoded = self.cond_encoder(c)
+-        # Predict noise
+         noise_pred = self.unet(x, t, c_encoded)
+         return noise_pred
+     
+     def q_sample(self, x_0, t, noise):
+-        # Forward diffusion process
+-        # Simplified: linear noise addition
+         alpha_t = 0.9
+         return torch.sqrt(alpha_t) * x_0 + torch.sqrt(1 - alpha_t) * noise
+@@ -361,7 +328,5 @@
+     
+     def sample(self, c, num_views):
+-        # Reverse diffusion process
+-        # Simplified: sample from noise and denoise
+-        x_T = torch.randn(num_views, 3, 512, 512)
++        x_T = torch.randn(num_views, 3, 512, 512, device=c.device)
+         for t in reversed(range(1000)):
+             noise_pred = self.predict_noise(x_T, t, c)
+@@ -370,13 +335,42 @@
+     
+     def q_sample_reverse(self, x_t, t, noise_pred):
+-        # Simplified reverse step
+         alpha_t = 0.9
+         return (x_t - torch.sqrt(1 - alpha_t) * noise_pred) / torch.sqrt(alpha_t)
+ 
++class ViTBackbone(nn.Module):
++    """Standard Vision Transformer encoder. Evidence does not specify internal layers."""
++    def __init__(self, num_layers, embed_dim, num_heads, head_dim):
++        super().__init__()
++        self.layers = nn.ModuleList([
++            nn.TransformerEncoderLayer(d_model=embed_dim, nhead=num_heads, batch_first=True)
++            for _ in range(num_layers)
++        ])
++    def forward(self, x):
++        for layer in self.layers:
++            x = layer(x)
++        return x
++
++class TaskDynamicModulationLayer(nn.Module):
++    """Modulates features per task. Evidence does not specify internal architecture."""
++    def __init__(self):
++        super().__init__()
++        self.gate = nn.Linear(768, 768)
++    def forward(self, features):
++        gate = torch.sigmoid(self.gate(features))
++        local_maps = features * gate
++        global_vector = features.mean(dim=1)
++        return local_maps, global_vector
++
++class UNetModel(nn.Module):
++    """Standard U-Net for diffusion. Evidence does not specify internal architecture."""
++    def __init__(self):
++        super().__init__()
++        self.conv = nn.Conv2d(3, 3, kernel_size=3, padding=1)
++    def forward(self, x, t, c):
++        return self.conv(x)
++
+ def positional_encoding(x, L):
+-    """
+-    Hierarchical positional encoding.
+-    """
+-    freq_bands = 2.0 ** torch.linspace(0, L, L)
++    """Hierarchical positional encoding."""
++    freq_bands = 2.0 ** torch.linspace(0, L, L, device=x.device)
+     x_expanded = x.unsqueeze(-1) * freq_bands.unsqueeze(0)
+     encoded = torch.cat([torch.sin(x_expanded), torch.cos(x_expanded)], dim=-1)
+@@ -384,8 +378,6 @@
+ 
+ def volume_rendering(z_vals, density, color):
+-    """
+-    Standard volume rendering.
+-    """
+-    dists = z_vals[:, 1:] - z_vals[:, :-1]
++    """Standard volume rendering. z_vals: (N_samples,), density: (N_rays*N_samples,), color: (N_rays*N_samples, 3)"""
++    dists = z_vals[1:] - z_vals[:-1]
+     alpha = 1.0 - torch.exp(-density * dists)
+     transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha], dim=-1), dim=-1)[:, :-1]
+@@ -394,22 +386,21 @@
+     return rgb, weights
+ 
+-def volume_rendering(z_vals, density, color):
+-    """
+-    Standard volume rendering.
+-    """
+-    dists = z_vals[:, 1:] - z_vals[:, :-1]
+-    alpha = 1.0 - torch.exp(-density * dists)
+-    transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha], dim=-1), dim=-1)[:, :-1]
+-    weights = alpha * transmittance
+-    rgb = torch.sum(weights.unsqueeze(-1) * color, dim=-2)
+-    return rgb, weights
++def project_local_features(local_maps, points):
++    """Projects local feature maps to 3D sampling points. Evidence does not specify projection method."""
++    return local_maps.mean(dim=1)  # Placeholder: average pool spatial dims to match batch
++
++def texture_loss(local_maps, gt): return torch.tensor(0.0)
++def shape_loss(local_maps, gt): return torch.tensor(0.0)
++def color_loss(local_maps, gt): return torch.tensor(0.0)
++def depth_loss(local_maps, gt): return torch.tensor(0.0)
++def get_real_view_rays(self, num_views): return []
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training involves both NeRF optimization and diffusion model training, which is computationally intensive. The diffusion model requires multiple denoising steps per iteration [S1].
++*   **Time Complexity:** Training involves both NeRF optimization and diffusion model training, which is computationally intensive [S1].
+ *   **Memory Complexity:** High, due to the large Transformer encoder (12 layers, 768 dims) and the diffusion model [S1]. Requires 24GB VRAM (RTX 4090) for training [S1].
+ *   **Measured Performance:**
+-    *   On Co3D dataset with 1 input viewpoint: PSNR 35.0 dB (2.4 dB higher than SparseFusion, 5.4 dB higher than PixelNeRF) [S1].
+-    *   On Co3D dataset with 2 input viewpoints: PSNR 35.0 dB (1.4 dB higher than SparseFusion, 5.3 dB higher than PixelNeRF) [S1].
++    *   On Co3D dataset with 1 input viewpoint: PSNR improves by 2.4 dB over SparseFusion and 5.4 dB over PixelNeRF [S1].
++    *   On Co3D dataset with 2 input viewpoints: PSNR reaches 35.0 dB, which is 1.4 dB higher than SparseFusion and 5.3 dB higher than PixelNeRF [S1].
+     *   SSIM improves with more views, stabilizing after 2 views [S1].
+     *   Chamfer distance decreases with more views, indicating better geometric consistency [S1].

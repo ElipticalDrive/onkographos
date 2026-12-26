@@ -1,0 +1,122 @@
+--- v004.md
++++ v005.md
+@@ -1,5 +1,4 @@
+ # Differentiable Rendering
+ 
+-Also called: Differentiable Point-Based Rendering, Bi-directional EWA Splatting, Hardware-Aligned Splatting
+ 
+ ## Overview
+@@ -28,7 +27,7 @@
+         Discard points with $\varphi_j \ge 0$. Compute per-pixel opacity:
+         $$ \alpha_{i,j} = o_i \cdot \max\left(0, \frac{r_i(\theta_j) - \rho_j}{r_i(\theta_j)}\right)^{\sigma_i} $$
+-    *   For **Standard EWA** [S2]: Limit the support of $G$ by stopping if accumulated alpha reaches one grayscale level or if spatial decay exceeds cutoff. Remove top 3% outliers with highest variance, choose highest remaining variance $\sigma_{\max}$, and define cutoff radius $r = \lfloor 3 \sigma_{\max} \rfloor$. Maintain at most $k_d = 150$ front-most splat contributions per pixel [S2].
++    *   For **Standard EWA** [S2]: Limit the support of $G$ by stopping if accumulated alpha reaches one grayscale level or if spatial decay exceeds cutoff. Remove top 3% outliers with highest variance, choose highest remaining variance $\sigma_{\max}$, and define cutoff radius $r = \lfloor 3 \sigma_{\max} \rfloor$ [S2]. Maintain at most $k_d = 150$ front-most splat contributions per pixel [S2].
+ 3.  **Probabilistic Depth Testing:** Resolve depth conflicts between overlapping splats from different input views using a probabilistic depth test based on the distribution of depths from each reprojected view [S2].
+-4.  **Alpha Blending (Compositing):** Accumulate colors via front-to-back compositing. For a novel-view pixel $v$, let $N_n$ be the depth-ordered set of splats from input view $n$ overlapping $v$. The color $c_n$ is:
++4.  **Alpha Blending (Compositing):** Accumulate colors via front-to-back compositing [S2]. For a novel-view pixel $v$, let $N_n$ be the depth-ordered set of splats from input view $n$ overlapping $v$ [S2]. The color $c_n$ is:
+     $$ c_n = \sum_{i \in N_n} c_{n,i} \alpha_{n,i} \prod_{j=1}^{i-1} (1 - \alpha_{n,j}) $$
+     where $c_{n,i}$ and $\alpha_{n,i}$ are the color and opacity of the $i$-th splat [S2].
+@@ -66,24 +65,29 @@
+         self.covariance_2d = covariance_2d
+ 
+-def project_gaussian(prim, view, target):
+-    # Computes 2D covariance G using inverse Jacobian from view to 3D,
+-    # then forward Jacobian from 3D to target view.
+-    return {"covariance": prim.covariance, "position": prim.position}
++def project_gaussian(prim, jac_inv, jac_fwd):
++    # Computes 2D covariance G using inverse Jacobian from input view to 3D,
++    # then forward Jacobian from 3D to novel view [S2].
++    # G_2d = J_fwd @ (J_inv @ Sigma_3d @ J_inv^T) @ J_fwd^T
++    temp = [[0.0, 0.0], [0.0, 0.0]]
++    for r in range(2):
++        for c in range(2):
++            for k in range(2):
++                temp[r][c] += jac_inv[r][k] * prim.covariance[k][c]
++    G_cov = [[0.0, 0.0], [0.0, 0.0]]
++    for r in range(2):
++        for c in range(2):
++            for k in range(2):
++                G_cov[r][c] += jac_fwd[r][k] * temp[k][c]
++    return {"covariance": G_cov, "position": prim.position}
+ 
+-def is_within_cutoff(G, cutoff_r):
+-    return math.sqrt(G["covariance"][0][0]) < cutoff_r
+-
+-def compute_opacity(G, pixel, prim):
++def compute_opacity_eva(G, pixel, prim):
+     dx = pixel[0] - G["position"][0]
+     dy = pixel[1] - G["position"][1]
+     dist_sq = dx*dx + dy*dy
++    # Standard 2D Gaussian opacity
+     return prim.opacity * math.exp(-0.5 * dist_sq / G["covariance"][0][0])
+ 
+-def compute_gradients(loss, image):
+-    # Standard automatic differentiation call
+-    return [0.0] * len(image)
+-
+ def differentiable_splat_forward(primitives, cameras, target_view):
+-    # 1. Camera Selection (K-Maximum Coverage)
++    # 1. Camera Selection (K-Maximum Coverage) [S2]
+     selected_views = cameras[:3]  # Simplified selection for pseudocode
+     
+@@ -95,10 +99,11 @@
+     for view in selected_views:
+         for prim in primitives:
+-            G = project_gaussian(prim, view, target_view)
+-            if not is_within_cutoff(G, cutoff_r):
++            # Compute 2D covariance via bi-directional Jacobians [S2]
++            G = project_gaussian(prim, view.jac_inv, view.jac_fwd)
++            if math.sqrt(G["covariance"][0][0]) >= cutoff_r:
+                 continue
+             for px in range(target_view.width):
+                 for py in range(target_view.height):
+-                    alpha = compute_opacity(G, (px, py), prim)
++                    alpha = compute_opacity_eva(G, (px, py), prim)
+                     if alpha > 0.0:
+                         splat_list.append(Splat((px, py), alpha, prim.color, prim.depth, G))
+@@ -107,21 +112,24 @@
+     splat_list.sort(key=lambda s: s.depth)
+     
+-    # 4. Compositing
+-    image = [0.0] * (target_view.width * target_view.height)
+-    for px in range(target_view.width):
+-        for py in range(target_view.height):
+-            pixel_splats = [s for s in splat_list if s.pixel == (px, py)]
+-            acc_alpha = 0.0
+-            acc_color = [0.0, 0.0, 0.0]
+-            for s in pixel_splats:
+-                acc_color = [acc_color[i] + s.color[i] * s.alpha * (1 - acc_alpha) for i in range(3)]
+-                acc_alpha += s.alpha * (1 - acc_alpha)
+-            image[py * target_view.width + px] = acc_color
++    # 4. Compositing (Front-to-Back Alpha Blending) [S2]
++    image = [[0.0, 0.0, 0.0] for _ in range(target_view.width * target_view.height)]
++    transmittance = [1.0] * (target_view.width * target_view.height)
++    
++    for s in splat_list:
++        idx = s.pixel[1] * target_view.width + s.pixel[0]
++        T = transmittance[idx]
++        if T <= 1e-6:
++            continue
++        for c in range(3):
++            image[idx][c] += s.color[c] * s.alpha * T
++        transmittance[idx] *= (1.0 - s.alpha)
++        
+     return image, splat_list
+ 
+ def differentiable_splat_backward(loss, image, splat_list, primitives):
+-    d_image = compute_gradients(loss, image)
+-    # Backprop through compositing and projection using chain rule
+-    # Update primitives with gradient descent
++    # Gradients are computed via automatic differentiation through the forward pass [G].
++    # The chain rule propagates dL/dC and dL/dAlpha back to primitive parameters.
++    # For alpha blending: dC_n/dC_{n,i} = alpha_{n,i} * prod(1 - alpha_{n,j}) [S2]
++    # dC_n/dAlpha_{n,i} = C_{n,i} * prod(1 - alpha_{n,j}) - sum(...) [S2]
+     lr = 0.01
+     for prim in primitives:
+@@ -164,5 +172,5 @@
+ 
+ ## Background
+-Differentiable rendering has evolved from neural radiance fields (NeRFs) to explicit point-based and Gaussian splatting methods. Early work by Yifan et al. [YSW* 19] introduced forward EWA point splatting in a differentiable pipeline [S2]. Kopanas et al. extended this to bi-directional EWA splatting, allowing per-view optimization [S2]. ADOP (Approximate Differentiable One-Pixel Point Rendering) used dense point clouds for novel view synthesis [S1]. Recent developments include Fourier Splatting for generalized primitives [S4], hardware-aligned splatting for mobile devices [S5, unofficial], and 4D Gaussian Splatting for dynamic scenes [S6].
++Differentiable rendering has evolved from neural radiance fields (NeRFs) to explicit point-based and Gaussian splatting methods [S2][S6]. Early work by Yifan et al. [YSW* 19] introduced forward EWA point splatting in a differentiable pipeline [S2]. Kopanas et al. extended this to bi-directional EWA splatting, allowing per-view optimization [S2]. ADOP (Approximate Differentiable One-Pixel Point Rendering) used dense point clouds for novel view synthesis [S1]. Recent developments include Fourier Splatting for generalized primitives [S4], hardware-aligned splatting for mobile devices [S5, unofficial], and 4D Gaussian Splatting for dynamic scenes [S6].
+ 
+ ## Sources

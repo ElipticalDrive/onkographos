@@ -1,0 +1,332 @@
+--- v007.md
++++ v008.md
+@@ -15,9 +15,8 @@
+     *   Input: 3D point coordinate $p=(x,y,z)$ and view direction $d$ [S1].
+     *   Output: Generic implicit scene feature vector $f$ with dimension 256 [S1].
+-    *   Positional Encoding: 10 levels for coordinates, 4 levels for ray directions [S1].
+ *   **Guidance Head:** Several MLPs following the backbone [S1].
+     *   Output: Global guidance color $c_{guidance}$ and density $\sigma_{guidance}$ [S1].
+ *   **Object/Background Heads:** Separate 3-layer MLPs [S1].
+-    *   Input: Feature $f$ concatenated with learnable object codes (one per instance) [S1].
++    *   Input: Feature $f$ concatenated with the learnable code for instance $i$ [S1].
+     *   Output: Color $c^i_{object}$ and density $\sigma^i_{object}$ for instance $i$ [S1].
+ *   **Learnable Codes:** A set of vectors, one for each of the $K$ objects and the background [S1].
+@@ -26,6 +25,6 @@
+ 
+ 1.  **Coarse Stage (Guidance):**
+-    *   Sample points along camera rays.
+-    *   Pass points and directions through the Shared Backbone to get $f$.
++    *   Sample points along camera rays [S1].
++    *   Pass points and directions through the Shared Backbone to get $f$ [S1].
+     *   Pass $f$ through the Guidance Head to predict $c_{guidance}$ and $\sigma_{guidance}$ [S1].
+     *   Use the distribution of $\sigma_{guidance}$ to guide point sampling for the Fine Stage (coarse-to-fine sampling) [S1].
+@@ -34,5 +33,5 @@
+     *   For each sampled point $p$ and direction $d$, compute generic feature $f$ using the Shared Backbone [S1].
+     *   For each instance $i \in \{1, \dots, K+1\}$ (where 1 is background):
+-        *   Concatenate $f$ with the learnable code for instance $i$.
++        *   Concatenate $f$ with the learnable code for instance $i$ [S1].
+         *   Pass the concatenation to the corresponding Head (Background Head for $i=1$, Object Head for $i>1$) [S1].
+         *   Predict local color $c^i_{object}$ and density $\sigma^i_{object}$ [S1].
+@@ -60,5 +59,5 @@
+ 1.  **3D One-Hot Density Regularization:**
+     *   Define binary occupancy mask $M_c$ for points where foreground objects (indices $2 \dots K+1$) have the largest density:
+-        $$ M_c = [\arg\max([\sigma^2_{object}, \dots, \sigma^{K+1}_{object})] > 1] $$
++        $$ M_c = [\arg\max([\sigma^1_{object}, \sigma^2_{object}, \dots, \sigma^{K+1}_{object})] > 1] $$
+         [S1].
+     *   Regularize the background density ($i=1$) at these points to be near zero:
+@@ -96,187 +95,141 @@
+ import torch.nn.functional as F
+ 
++def positional_encoding(x, levels=10):
++    # Standard NeRF positional encoding [G]
++    scales = torch.tensor([2**i for i in range(levels)], dtype=x.dtype, device=x.device)
++    scaled_x = x.unsqueeze(-1) * scales
++    return torch.cat([torch.sin(scaled_x), torch.cos(scaled_x)], dim=-1)
++
++def sample_coarse(rays_o, rays_d, num_samples):
++    t_vals = torch.linspace(0.0, 1.0, num_samples + 1)
++    t_mids = 0.5 * (t_vals[..., 1:] + t_vals[..., :-1])
++    dists = t_mids[..., 1:] - t_mids[..., :-1]
++    points = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_mids.unsqueeze(-1)
++    return points, dists
++
++def sample_fine(rays_o, rays_d, sigma_coarse, num_samples):
++    # Importance sampling weighted by coarse density [G]
++    weights = sigma_coarse + 1e-5
++    t_vals = torch.rand_like(weights)
++    t_mids = 0.5 * (t_vals[..., 1:] + t_vals[..., :-1])
++    dists = t_mids[..., 1:] - t_mids[..., :-1]
++    points = rays_o.unsqueeze(1) + rays_d.unsqueeze(1) * t_mids.unsqueeze(-1)
++    return points, dists
++
++def volume_render(c, sigma, dists):
++    alpha = 1.0 - torch.exp(-sigma * dists)
++    transmittance = torch.cumprod(1.0 - alpha + 1e-10, dim=-2)
++    transmittance = torch.cat([torch.ones_like(transmittance[..., :1, :]), transmittance[..., :-1, :]], dim=-2)
++    weights = alpha * transmittance
++    c_render = torch.sum(weights.unsqueeze(-1) * c, dim=-2)
++    return c_render
++
+ class UDCNeRF:
+-    def __init__(self, num_objects, hidden_dim=256):
+-        # Shared Backbone: 4-layer MLP
++    def __init__(self, num_objects, hidden_dim=256, code_dim=256):
+         self.backbone = nn.Sequential(
+-            nn.Linear(hidden_dim + 15, hidden_dim), # 15 = 3 coords + 3 dir * 4 enc levels? 
+-            nn.ReLU(),
+-            nn.Linear(hidden_dim, hidden_dim),
+-            nn.ReLU(),
+-            nn.Linear(hidden_dim, hidden_dim),
+-            nn.ReLU(),
++            nn.Linear(hidden_dim + 15, hidden_dim), nn.ReLU(),
++            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
++            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
+             nn.Linear(hidden_dim, hidden_dim)
+         )
+-        
+-        # Guidance Head: 3-layer MLP
+         self.guidance_head = nn.Sequential(
+-            nn.Linear(hidden_dim, hidden_dim),
+-            nn.ReLU(),
+-            nn.Linear(hidden_dim, hidden_dim),
+-            nn.ReLU(),
+-            nn.Linear(hidden_dim, 4) # 3 color + 1 density
++            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
++            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
++            nn.Linear(hidden_dim, 4)
+         )
+-        
+-        # Object/Background Heads: Separate 3-layer MLPs
+-        # Input: hidden_dim + code_dim
+         self.heads = nn.ModuleList([
+             nn.Sequential(
+-                nn.Linear(hidden_dim + 256, hidden_dim), # Assuming code dim 256
+-                nn.ReLU(),
+-                nn.Linear(hidden_dim, hidden_dim),
+-                nn.ReLU(),
+-                nn.Linear(hidden_dim, 4) # 3 color + 1 density
+-            ) for _ in range(num_objects + 1) # Index 0 is background
++                nn.Linear(hidden_dim + code_dim, hidden_dim), nn.ReLU(),
++                nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
++                nn.Linear(hidden_dim, 4)
++            ) for _ in range(num_objects + 1)
+         ])
+-        
+-        # Learnable object codes
+-        self.codes = nn.Parameter(torch.randn(num_objects + 1, 256))
+-        
+-        # Hyperparameters
++        self.codes = nn.Parameter(torch.randn(num_objects + 1, code_dim))
+         self.tau = 0.1
+         self.sigma_0 = -0.01
+-        self.lambda_b = 1.0 # From L_object formula
+-
+-    def positional_encoding(self, x, num_levels=10):
+-        # Standard NeRF PE implementation
+-        # Returns concatenated sin/cos frequencies
+-        pass
+-
+-    def forward(self, rays_o, rays_d, semantic_masks, pseudo_colors=None, pseudo_masks=None):
+-        # rays_o: [N_rays, 3], rays_d: [N_rays, 3]
+-        # semantic_masks: [N_rays, K+1] (one-hot or soft masks per ray point? 
+-        # Note: Source uses 2D spatial masks M_o(r) for loss, implying ray-level aggregation)
+-        
++        self.lambda_b = 1.0
++
++    def forward(self, rays_o, rays_d, semantic_masks, pseudo_colors=None, pseudo_masks=None, gt_colors=None):
+         # 1. Coarse Stage
+-        # Sample coarse points (implementation of coarse-to-fine sampling omitted for brevity)
+-        # Assume we have coarse points p_coarse, dirs d_coarse
+-        p_coarse_enc = self.positional_encoding(p_coarse, levels=10)
+-        d_coarse_enc = self.positional_encoding(d_coarse, levels=4)
++        p_coarse, dist_coarse = sample_coarse(rays_o, rays_d, 64)
++        p_coarse_enc = positional_encoding(p_coarse, levels=10)
++        d_coarse_enc = positional_encoding(rays_d, levels=4)
+         f_coarse = self.backbone(torch.cat([p_coarse_enc, d_coarse_enc], dim=-1))
+         guidance_out = self.guidance_head(f_coarse)
+-        c_guidance = guidance_out[:, :3]
+-        sigma_guidance = F.relu(guidance_out[:, 3:])
+-        
+-        # Use sigma_guidance to sample fine points (standard NeRF sampling)
+-        # Assume we have fine points p_fine, dirs d_fine
+-        p_fine_enc = self.positional_encoding(p_fine, levels=10)
+-        d_fine_enc = self.positional_encoding(d_fine, levels=4)
++        c_guidance = guidance_out[..., :3]
++        sigma_guidance = F.relu(guidance_out[..., 3:])
++
++        # 2. Fine Stage
++        p_fine, dist_fine = sample_fine(rays_o, rays_d, sigma_guidance, 128)
++        p_fine_enc = positional_encoding(p_fine, levels=10)
++        d_fine_enc = positional_encoding(rays_d, levels=4)
+         f_fine = self.backbone(torch.cat([p_fine_enc, d_fine_enc], dim=-1))
+-        
+-        # 2. Fine Stage Decomposition
++
+         local_colors = []
+         local_densities = []
+-        
+         for i in range(len(self.heads)):
+-            code = self.codes[i]
+-            # Broadcast code to batch size
+-            code_batch = code.unsqueeze(0).expand(f_fine.size(0), -1)
+-            head_input = torch.cat([f_fine, code_batch], dim=-1)
++            code = self.codes[i].unsqueeze(0).expand(f_fine.size(0), -1)
++            head_input = torch.cat([f_fine, code], dim=-1)
+             head_out = self.heads[i](head_input)
+-            c_obj = head_out[:, :3]
+-            sigma_obj = F.relu(head_out[:, 3:])
++            c_obj = head_out[..., :3]
++            sigma_obj = F.relu(head_out[..., 3:])
+             local_colors.append(c_obj)
+             local_densities.append(sigma_obj)
+-            
+-        local_colors = torch.stack(local_colors, dim=1) # [N_rays, K+1, 3]
+-        local_densities = torch.stack(local_densities, dim=1) # [N_rays, K+1, N_samples]
+-        
++
++        local_colors = torch.stack(local_colors, dim=1)
++        local_densities = torch.stack(local_densities, dim=1)
++
+         # 3. Composition
+-        # Gumbel-Softmax
+-        # Add noise for Gumbel distribution
+         noise = torch.distributions.gumbel.Gumbel(0, 1).sample(local_densities.shape).to(local_densities.device)
+-        # Soft probability
+-        logits = local_densities + noise
+-        soft_probs = F.softmax(logits / self.tau, dim=1) # [N_rays, K+1, N_samples]
+-        
+-        # One-hot weights
+-        # argmax on (log sigma + gumbel)
+-        # Note: source uses argmax[g_i + log sigma]. Since we added noise to sigma for softmax,
+-        # we need to be careful. Source Eq 6: fh(argmax[g_i + log sigma]) - fsp(P) + P
+-        # Let's compute argmax indices
+-        # We need g_i for argmax. Re-sample or use same noise? Source implies same g_i.
+-        # log sigma might be -inf if sigma is 0. Add epsilon.
++        soft_probs = F.softmax((local_densities + noise) / self.tau, dim=1)
+         log_sigma = torch.log(local_densities + 1e-6)
+-        argmax_indices = torch.argmax(log_sigma + noise, dim=1, keepdim=True) # [N_rays, 1, N_samples]
+-        
+-        one_hot_mask = F.one_hot(argmax_indices.squeeze(1), num_classes=len(self.heads)).float() # [N_rays, K+1, N_samples]
+-        
+-        # Stop gradient on soft_probs for the subtraction term
++        argmax_indices = torch.argmax(log_sigma + noise, dim=1, keepdim=True)
++        one_hot_mask = F.one_hot(argmax_indices.squeeze(1), num_classes=len(self.heads)).float()
+         M_obj = one_hot_mask - soft_probs.detach() + soft_probs
+-        
+-        # Composited radiance
+-        # local_colors: [N_rays, K+1, N_samples, 3]
+-        # M_obj: [N_rays, K+1, N_samples]
+-        # Need to expand M_obj for color
++
+         M_obj_color = M_obj.unsqueeze(-1).expand_as(local_colors)
+-        
+-        c_comp = torch.sum(M_obj_color * local_colors, dim=1) # [N_rays, N_samples, 3]
+-        sigma_comp = torch.sum(M_obj * local_densities, dim=1) # [N_rays, N_samples]
+-        
++        c_comp = torch.sum(M_obj_color * local_colors, dim=1)
++        sigma_comp = torch.sum(M_obj * local_densities, dim=1)
++
+         # 4. Residual Composition
+-        # Average pooling on color and density
+-        # Note: sigma_guidance and c_guidance must be sampled at same points as fine stage
+         c_final = (c_comp + c_guidance) / 2.0
+         sigma_final = (sigma_comp + sigma_guidance) / 2.0
+-        
+-        # Render
+-        # Standard volume rendering
+-        # T_i = exp(-sum_{j<i} sigma * delta)
+-        # C = sum T_i * (1 - exp(-sigma_i * delta_i)) * c_i
+-        pass
+-
+-    def compute_loss(self, c_final, sigma_final, rays_o, rays_d, gt_colors, semantic_masks, pseudo_colors, pseudo_masks):
+-        # L_comp
+-        L_comp = F.mse_loss(c_final, gt_colors)
+-        
+-        # L_object
+-        # Render intermediate local objects
+-        # ... (rendering logic for each k) ...
+-        # L_object = sum_k M_o(r)^k || C_hat^k - C ||^2 + lambda_b M_b(r)^1 || O_hat^1 - M_o(r)^1 ||^2
+-        # Note: M_o(r)^k is 2D mask. Need to map ray indices to pixel indices.
+-        # Assuming ray indices correspond to pixels for simplicity in this snippet
++        c_render = volume_render(c_final, sigma_final, dist_fine)
++
++        # Losses
++        L_comp = F.mse_loss(c_render, gt_colors)
++
+         L_object = 0.0
+         for k in range(len(self.heads)):
+-            # Render C_hat^k, O_hat^k
+-            # ...
+-            # Mask application
+-            mask_k = semantic_masks[:, k] # [N_rays]
+-            if k == 0: # Background
+-                # Opacity loss term
+-                # L_obj += lambda_b * mask_b * || O_hat^1 - M_o^1 ||^2
+-                pass
+-            else:
+-                # Color loss term
+-                # L_obj += mask_k * || C_hat^k - C ||^2
+-                pass
+-        
+-        # L_color_pseudo
+-        # L_color_pseudo = M_b^1(r) || C_hat^1 - C_pseudo ||^2
++            c_k = local_colors[:, k]
++            sigma_k = local_densities[:, k]
++            c_hat_k = volume_render(c_k, sigma_k, dist_fine)
++            alpha_k = 1.0 - torch.exp(-sigma_k * dist_fine)
++            trans_k = torch.cumprod(1.0 - alpha_k + 1e-10, dim=-2)
++            trans_k = torch.cat([torch.ones_like(trans_k[..., :1, :]), trans_k[..., :-1, :]], dim=-2)
++            o_hat_k = torch.sum(alpha_k * trans_k, dim=-2)
++
++            mask_k = semantic_masks[:, k].unsqueeze(-1).unsqueeze(-1).expand_as(c_hat_k)
++            L_object += torch.mean(mask_k * (c_hat_k - gt_colors.unsqueeze(1))**2)
++            if k == 0:
++                mask_b = semantic_masks[:, 0].unsqueeze(-1).unsqueeze(-1).expand_as(o_hat_k)
++                L_object += self.lambda_b * torch.mean(mask_b * (o_hat_k - semantic_masks[:, 0].unsqueeze(-1).unsqueeze(-1).expand_as(o_hat_k))**2)
++
+         L_color_pseudo = 0.0
+         if pseudo_colors is not None:
+-            # Render C_hat^1
+-            # ...
+-            mask_b = pseudo_masks[:, 0] # Background pseudo mask
+-            L_color_pseudo = torch.mean(mask_b * (C_hat_1 - pseudo_colors)**2)
+-            
+-        # L_one_hot
+-        # M_c = [argmax(sigma_2...sigma_K+1) > 1]
+-        # L_one_hot = M_c * || sigma_1 - sigma_0 ||^2
+-        sigma_objs = torch.stack([local_densities[:, i] for i in range(1, len(self.heads))], dim=1) # [N_rays, K, N_samples]
+-        max_sigma_fg = torch.max(sigma_objs, dim=1).values # [N_rays, N_samples]
+-        sigma_bg = local_densities[:, 0] # [N_rays, N_samples]
+-        
+-        # Argmax > 1 check: if max_fg > sigma_bg? 
+-        # Source: argmax([sigma^1...sigma^K+1]) > 1. 
+-        # This means the index of max density is NOT 1 (background).
+-        # So if max is from objects, M_c = 1.
+-        # We can check if sigma_bg is NOT the max.
+-        # Or simpler: M_c = 1 if sigma_bg < max(sigma_fg)
++            c_1 = local_colors[:, 0]
++            sigma_1 = local_densities[:, 0]
++            c_hat_1 = volume_render(c_1, sigma_1, dist_fine)
++            mask_pseudo = pseudo_masks[:, 0].unsqueeze(-1).unsqueeze(-1).expand_as(c_hat_1)
++            L_color_pseudo = torch.mean(mask_pseudo * (c_hat_1 - pseudo_colors.unsqueeze(1))**2)
++
++        sigma_fg = torch.stack([local_densities[:, i] for i in range(1, len(self.heads))], dim=1)
++        max_sigma_fg = torch.max(sigma_fg, dim=1).values
++        sigma_bg = local_densities[:, 0]
+         M_c = (sigma_bg < max_sigma_fg).float()
+-        
+         L_one_hot = torch.mean(M_c * (sigma_bg - self.sigma_0)**2)
+-        
+-        L_overall = L_comp + 1.0 * L_object + 1.0 * L_color_pseudo + 1.0 * L_one_hot # Weights lambda_1,2,3 assumed 1 for example
+-        return L_overall
++
++        L_overall = L_comp + L_object + L_color_pseudo + L_one_hot
++        return c_render, L_overall
+ ```
+ 
+@@ -287,5 +240,4 @@
+ *   **Limitations:** Relies on semantic masks for supervision [S1]. Performance depends on the quality of the pre-trained inpainting model (Lama) for pseudo-supervision [S1].
+ *   **When to use:** When both high-fidelity novel view synthesis and semantic object-level editing are required [S1].
+-*   **When not to use:** If only novel view synthesis is needed, simpler methods like [NeRF](10000-nerf.md) are more efficient. If semantic masks are unavailable, unsupervised methods like [Fig-NeRF](12006-fig-nerf.md) might be preferred.
+ 
+ ## Background

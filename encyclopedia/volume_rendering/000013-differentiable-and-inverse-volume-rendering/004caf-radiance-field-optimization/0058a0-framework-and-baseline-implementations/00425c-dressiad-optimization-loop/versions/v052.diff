@@ -1,0 +1,245 @@
+--- v051.md
++++ v052.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-The DressiAD Optimization Loop is a define-and-run differentiable rendering optimization framework that constructs a computational graph, marks variables for gradient tracking, and executes forward/backward passes using Stochastic Gradient Descent (SGD) [S1]. It builds on the fundamental differentiable optimization loop [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) by integrating a reactive shader packing mechanism and Vulkan command execution to handle the backward pass [S1]. Unlike standard automatic differentiation libraries that rely on software-based graph traversal, DressiAD packs the backward graph into Vulkan stages and sub-stages for hardware-accelerated gradient computation [S1].
++The DressiAD Optimization Loop is a define-and-run differentiable rendering optimization framework that constructs a computational graph, marks variables for gradient tracking, and executes forward and backward passes using Stochastic Gradient Descent (SGD) [S1]. It builds on the fundamental differentiable optimization loop [Optimization Loops and Training Procedures](5622-optimization-loops-and-training-procedures.md) by packing the backward graph into Vulkan stages and executing commands via `VkQueueSubmit` [S1]. Unlike eager-execution libraries, it explicitly traverses the graph to generate backward passes and manages graph rebuilds via dirty flags and static counters [S1].
+ 
+ ## How it works
+@@ -56,12 +56,27 @@
+ 
+ ```python
+-# Data Structures
++# Constants
++FAST_REBUILD_COUNT = Not given in the sources.
++FULL_REBUILD_COUNT = Not given in the sources.
++
+ class Variable:
+-    def __init__(self, name, type, size):
++    def __init__(self, name, var_type, size):
+         self.name = name
+-        self.type = type
++        self.type = var_type
+         self.size = size
+         self.requires_grad = False
+         self.dirty = False
++        self.value = None
++        self.creator = None
++
++    def set_requires_grad_recursively(self):
++        self.requires_grad = True
++        if self.creator:
++            self.creator.set_requires_grad_recursively()
++
++    def set_dirty_recursively(self, val):
++        self.dirty = val
++        if self.creator:
++            self.creator.set_dirty_recursively(val)
+ 
+ class CpuImage:
+@@ -70,4 +85,13 @@
+         self.width = width
+         self.height = height
++
++def sum_pixel_wise(grad_vars):
++    # Sums a list of gradient variables pixel-wise
++    if not grad_vars:
++        return Variable("zero", "FLOAT", 1)
++    result = grad_vars[0]
++    for g in grad_vars[1:]:
++        result.value = result.value + g.value
++    return result
+ 
+ class DressiAD:
+@@ -90,28 +114,31 @@
+ 
+     def build_backward(self, loss_var):
+-        # Mapping from forward variable to backward gradient variables
+         fwd_bwds_map = {}
+-        # Function queue keeping order of use
+         func_queue = []
+-        
+-        # Set loss as starting point with gradient 1.0
+         fwd_bwds_map[loss_var] = [Variable("one", "FLOAT", 1)] # F::Float(1.f)
+-        func_queue.append(loss_var.get_creator())
+-        
++        func_queue.append(loss_var.creator)
++
+         if self.m_init_status <= "BACKWARD":
+-            # Traverse forward graph and generate backward graph
+-            # This involves calling Function::build_bwd() for each function
+-            # and registering new gradients
+-            pass # Implementation details omitted in source, assumed standard AD traversal
+-        
++            # Traverse forward graph and generate backward graph by Function::build_bwd()
++            while func_queue:
++                func = func_queue.pop()
++                if not func: continue
++                grads = func.build_bwd(fwd_bwds_map)
++                for x, gx in grads:
++                    if x not in fwd_bwds_map:
++                        fwd_bwds_map[x] = []
++                    fwd_bwds_map[x].append(gx)
++                    if x.creator:
++                        func_queue.append(x.creator)
++
+         # Execute command buffer
+-        # VkQueueSubmit(m_vk_cmd_buf)
+-        
++        # VkQueueSubmit(self.m_vk_cmd_buf)
++
+         # Mark as clean recursively
+         for v in self.m_input_vars:
+             v.set_dirty_recursively(False)
+-            
++
+         self.m_init_status = "FINISHED"
+-        
++
+         # Collect input and gradient variables
+         input_vars = []
+@@ -119,32 +146,24 @@
+         for x, gxs in fwd_bwds_map.items():
+             input_vars.append(x)
+-            # Sum pixel-wise gradients
+             input_grad_vars.append(sum_pixel_wise(gxs))
+-            
+         return input_vars, input_grad_vars
+ 
+     def exec_step(self):
+-        # Check dirty flags
+-        if is_any_variable_dirty_changed(self.m_input_vars):
++        if any(v.dirty for v in self.m_input_vars):
+             self.m_graph_static_cnt = 0
+-            
+-        # Check rebuild conditions
++
+         if self.m_graph_static_cnt == FAST_REBUILD_COUNT:
+             self.m_init_status = "STAGE"
+         elif self.m_graph_static_cnt == FULL_REBUILD_COUNT:
+             self.m_init_status = "SUBSTAGE"
+-            
+-        # Build backward pass
++
+         input_vars, input_grad_vars = self.build_backward(self.loss_var)
+-        
+-        # Apply optimizer
++
+         if self.optimizer_func:
+             updated_vars = self.optimizer_func(input_vars, input_grad_vars)
+-            # Update variables in place or replace references
+             for i, var in enumerate(input_vars):
+                 var.value = updated_vars[i].value
+-                
+-        # Increment static counter if no changes
+-        if not is_any_variable_dirty_changed(self.m_input_vars):
++
++        if not any(v.dirty for v in self.m_input_vars):
+             self.m_graph_static_cnt += 1
+ 
+@@ -157,10 +176,8 @@
+ 
+     def load_scene(self, scene_file, target_img_file):
+-        # Load scene data into CpuImage structures
+-        # Parse GLTF and PNG files
++        # Parse GLTF and PNG files into CpuImage structures
+         pass
+ 
+     def build_graph(self, K, r, sigma, delta, lr):
+-        # Build rendering computational graph
+         rendered_img = build_basic_render_graph(
+             self.var_map["vtx_pos"], self.var_map["vtx_uv"], self.var_map["faces"],
+@@ -171,20 +188,20 @@
+             self.var_map["background"], K, r, sigma, delta
+         )
+-        
+-        # Compute L1 loss
+-        # loss = Mean(Abs(target - rendered_img))
+-        loss = mean(abs(self.var_map["target"] - rendered_img))
+-        
+-        # Set loss and optimizer
++
++        # Compute L1 loss: Mean(Abs(target - rendered_img))
++        diff = Variable("diff", "VEC4", rendered_img.size)
++        diff.value = abs(self.var_map["target"].value - rendered_img.value)
++        loss = Variable("loss", "FLOAT", 1)
++        loss.value = sum(diff.value.flatten()) / diff.value.size
++        loss.creator = None
++
+         self.dressi_ad.set_loss_var(loss)
+-        
+-        # SGD Optimizer
++
+         def sgd_optimizer(xs, gxs):
+             updated_xs = []
+             for i in range(len(xs)):
+-                # xs[i] - gxs[i] * lr
+                 updated_xs.append(xs[i] - gxs[i] * lr)
+             return updated_xs
+-            
++
+         self.dressi_ad.set_optimizer(sgd_optimizer)
+ 
+@@ -193,11 +210,10 @@
+ 
+     def exec_step(self):
+-        # Send CPU images to GPU if needed
+         if not self.is_sent:
+             for name, var in self.var_map.items():
+-                if var.type in IMAGE_TYPES:
+-                    send_img(var, self.img_map[name])
++                if name in self.img_map:
++                    # SendHostImageToDevice(self.img_map[name], var)
++                    pass
+             self.is_sent = True
+-            
+         self.dressi_ad.exec_step()
+ 
+@@ -206,9 +222,8 @@
+         pass
+ 
+-# Main Execution
+ def optimize_vertex_position_and_normal_texture():
+     renderer = DressiBasicRenderer()
+     renderer.load_scene("initial_scene.gltf", "target_img.png")
+-    
++
+     K = 2
+     r = 0.01
+@@ -216,12 +231,12 @@
+     delta = r
+     lr = 0.01
+-    
++
+     renderer.build_graph(K, r, sigma, delta, lr)
+     renderer.set_requires_grad("vtx_pos")
+     renderer.set_requires_grad("normal")
+-    
+-    for iter in range(1000):
++
++    for _ in range(1000):
+         renderer.exec_step()
+-        
++
+     renderer.save_scene("optimized_scene.gltf")
+ ```
+@@ -230,13 +245,11 @@
+ *   **Dirty Flags**: The system relies on dirty flags to detect changes in input variables. If input variables change, the static graph counter is reset, triggering a rebuild of the Vulkan command buffers [S1].
+ *   **Rebuild Counts**: The system uses `FAST_REBUILD_COUNT` and `FULL_REBUILD_COUNT` to manage the frequency of graph rebuilds. These constants determine when to perform fast or full rebuilds of the Vulkan stages [S1].
+-*   **Precision**: The use of fixed-point or specific floating-point types in Vulkan shaders may affect gradient precision. The source does not specify the exact floating-point precision used in the GLSL code [S1].
+-*   **Memory Management**: `CpuImage` structures are used to store scene data. Efficient transfer between CPU and GPU is managed by `send_img` and `recv_img` functions, which check for dirty flags to avoid unnecessary transfers [S1].
++*   **Define-and-Run Constraint**: The explicit graph construction and traversal required by the define-and-run model may reduce flexibility compared to eager execution models [S1].
+ 
+ ## Operating characteristics
+-*   **Time Complexity**: The time complexity is dominated by the forward and backward passes of the differentiable renderer. The backward pass involves traversing the computational graph and executing Vulkan commands, which is hardware-accelerated [S1].
+-*   **Memory Complexity**: Memory usage depends on the size of the computational graph and the number of variables. The `Variable` structures and `Function` objects consume memory proportional to the scene complexity [S1].
+-*   **Performance**: The use of Vulkan for executing the backward pass allows for hardware-accelerated gradient computation, potentially offering performance benefits over software-based AD libraries [S1].
+-*   **Strengths**: Hardware-agnostic design, reactive shader packing, and integration with Vulkan for efficient gradient computation [S1].
+-*   **Limitations**: The define-and-run nature requires explicit graph construction, which may be less flexible than eager execution models. The reliance on Vulkan limits portability to non-Vulkan platforms [S1].
++*   **Time Complexity**: Not given in the sources.
++*   **Memory Complexity**: Not given in the sources.
++*   **Strengths**: Hardware-agnostic design, reactive shader packing, and integration with Vulkan for command execution [S1].
++*   **Limitations**: The define-and-run nature requires explicit graph construction, which may be less flexible than eager execution models [S1].
+ 
+ ## Background

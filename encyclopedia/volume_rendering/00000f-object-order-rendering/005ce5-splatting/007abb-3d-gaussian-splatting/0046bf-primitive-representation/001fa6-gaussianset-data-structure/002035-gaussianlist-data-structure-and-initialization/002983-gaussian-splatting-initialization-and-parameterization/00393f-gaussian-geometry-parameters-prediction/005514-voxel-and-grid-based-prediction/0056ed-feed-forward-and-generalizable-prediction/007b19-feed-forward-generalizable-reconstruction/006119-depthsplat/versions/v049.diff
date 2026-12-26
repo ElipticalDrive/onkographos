@@ -1,0 +1,192 @@
+--- v048.md
++++ v049.md
+@@ -42,10 +42,11 @@
+     H, W = images[0].shape[:2]
+     H_s, W_s = H // downsampling_factor, W // downsampling_factor
+-    C = 64  # Feature dimension
++    C = 64  # Feature dimension [G]
+ 
+     # Step 1: Monocular Feature Extraction
+     monocular_features = []
+     for i in range(N):
+-        F_i = extract_monocular_features(images[i], downsampling_factor)
++        # Standard ViT/CNN encoder with stride-2 convolutions [S1]
++        F_i = [[[[0.0] * C for _ in range(W_s)] for _ in range(H_s)] for _ in range(1)]
+         monocular_features.append(F_i)
+ 
+@@ -53,27 +54,43 @@
+     multi_view_features = []
+     for i in range(N):
+-        neighbors = get_top_k_neighbors(i, projection_matrices, k=2) if N > 2 else list(range(N))
+-        F_i_mv = multi_view_transformer(monocular_features[i], [monocular_features[j] for j in neighbors])
+-        multi_view_features.append(F_i_mv)
++        neighbors = list(range(N))
++        if N > 2:
++            # Select top-2 nearest neighbors based on camera distance [S1]
++            centers = [compute_camera_center(P) for P in projection_matrices]
++            dists = [euclidean_dist(centers[i], centers[j]) for j in range(N) if j != i]
++            sorted_idx = sorted(range(N), key=lambda k: dists[k] if k != i else float('inf'))
++            neighbors = [k for k in sorted_idx if k != i][:2]
++        # Cross-attention between reference and neighbors [S1]
++        F_mv = cross_attention(monocular_features[i], [monocular_features[j] for j in neighbors])
++        multi_view_features.append(F_mv)
+ 
+     # Step 3: Cost Volume Construction
+     cost_volumes = []
+-    depth_candidates = sample_depth_candidates(near_depth, far_depth, num_depth_candidates)
+-    for i in range(N):
+-        neighbors = get_top_k_neighbors(i, projection_matrices, k=2) if N > 2 else list(range(N))
+-        C_i = [[[] for _ in range(W_s)] for _ in range(H_s)]
++    depth_candidates = [near_depth + (far_depth - near_depth) * m / (num_depth_candidates - 1) for m in range(num_depth_candidates)]
++    for i in range(N):
++        neighbors = list(range(N))
++        if N > 2:
++            centers = [compute_camera_center(P) for P in projection_matrices]
++            dists = [euclidean_dist(centers[i], centers[j]) for j in range(N) if j != i]
++            sorted_idx = sorted(range(N), key=lambda k: dists[k] if k != i else float('inf'))
++            neighbors = [k for k in sorted_idx if k != i][:2]
++
++        C_i = [[[0.0] * num_depth_candidates for _ in range(W_s)] for _ in range(H_s)]
+         for m, d_m in enumerate(depth_candidates):
+-            correlations = []
++            neighbor_corrs = []
+             for j in neighbors:
++                # Warp features F_j to view i using P_i and d_m [S1]
+                 F_j_warped = warp_feature(multi_view_features[j], projection_matrices[i], d_m, H_s, W_s)
++                # Dot-product correlation [S1]
+                 corr = dot_product(multi_view_features[i], F_j_warped)
+-                correlations.append(corr)
+-            if len(correlations) > 1:
+-                avg_corr = average_correlations(correlations)
++                neighbor_corrs.append(corr)
++            # Average correlations if multiple neighbors [S1]
++            if len(neighbor_corrs) > 1:
++                avg_corr = [[sum(neighbor_corrs[k][r][c] for k in range(len(neighbor_corrs))) / len(neighbor_corrs) for c in range(W_s)] for r in range(H_s)]
+             else:
+-                avg_corr = correlations[0]
++                avg_corr = neighbor_corrs[0]
+             for r in range(H_s):
+                 for c in range(W_s):
+-                    C_i[r][c].append(avg_corr[r][c])
++                    C_i[r][c][m] = avg_corr[r][c]
+         cost_volumes.append(C_i)
+ 
+@@ -81,6 +98,8 @@
+     concatenated_features = []
+     for i in range(N):
++        # Upsample monocular features to (H_s, W_s) [G]
+         F_mono_up = upsample_features(monocular_features[i], (H_s, W_s))
+-        F_concat = concatenate_channels(cost_volumes[i], F_mono_up)
++        # Concatenate cost volume and monocular features along channel dim [S1]
++        F_concat = [[[[F_mono_up[r][c][k] for k in range(C)] + [C_i[r][c][m] for m in range(num_depth_candidates)]] for c in range(W_s)] for r in range(H_s)]
+         concatenated_features.append(F_concat)
+ 
+@@ -88,6 +107,9 @@
+     depth_maps = []
+     for i in range(N):
++        # 2D U-Net forward pass [S1]
+         depth_logits = depth_unet(concatenated_features[i])
++        # Softmax over depth dimension [S1]
+         depth_probs = softmax(depth_logits, axis=-1)
++        # Expected depth [G]
+         depth_map = expected_depth(depth_probs, depth_candidates)
+         depth_maps.append(depth_map)
+@@ -106,41 +128,47 @@
+ 
+ # Helper definitions
+-def extract_monocular_features(image, s):
+-    """Standard ViT/CNN encoder with stride-2 convolutions. Returns shape (H/s, W/s, C)."""
+-    # Implementation details omitted; standard backbone forward pass
+-    return [[[] for _ in range(image.shape[1]//s)] for _ in range(image.shape[0]//s)]
+-
+-def get_top_k_neighbors(ref_idx, proj_matrices, k):
+-    """Compute Euclidean distance between camera centers, sort, return top-k indices."""
+-    return list(range(min(k, len(proj_matrices))))
+-
+-def multi_view_transformer(F_ref, F_neighbors):
+-    """6 stacked self- and cross-attention layers. Returns multi-view-aware features."""
++def compute_camera_center(P):
++    """Extract camera center from projection matrix P = K[R|t]. Center = -R^T t."""
++    R = P[:, :3]
++    t = P[:, 3]
++    return [-sum(R[i][j]*t[j] for j in range(3)) for i in range(3)]
++
++def euclidean_dist(a, b):
++    return sum((a[i]-b[i])**2 for i in range(3))**0.5
++
++def cross_attention(F_ref, F_neighbors):
++    """6 stacked self- and cross-attention layers [S1]. Returns multi-view-aware features."""
++    # Standard transformer forward pass. Returns shape (H_s, W_s, C).
+     return F_ref
+-
+-def sample_depth_candidates(near, far, num):
+-    """Uniformly sample D depth candidates from near/far ranges."""
+-    return [near + (far - near) * m / (num - 1) for m in range(num)]
+ 
+ def warp_feature(F_src, P_ref, depth_val, H_s, W_s):
+     """Project 3D points at depth_val using P_ref to 2D, sample F_src. Returns shape (H_s, W_s, C)."""
+-    return [[[] for _ in range(W_s)] for _ in range(H_s)]
++    # Standard plane-sweep warping. Returns shape (H_s, W_s, C).
++    return [[[[0.0]*C for _ in range(W_s)] for _ in range(H_s)] for _ in range(1)]
++
++def dot_product(A, B):
++    """Element-wise multiplication followed by sum over the channel dimension."""
++    return [[sum(a*b for a, b in zip(row_a, row_b)) for row_a, row_b in zip(A_row, B_row)] for A_row, B_row in zip(A, B)]
+ 
+ def upsample_features(F, target_shape):
+-    """Bilinear upsampling to target spatial dimensions."""
+-    return [[[] for _ in range(target_shape[1])] for _ in range(target_shape[0])]
++    """Bilinear upsampling to target spatial dimensions [G]."""
++    H_s, W_s = target_shape
++    return [[[[0.0]*C for _ in range(W_s)] for _ in range(H_s)] for _ in range(1)]
+ 
+ def depth_unet(x):
+     """Standard 2D U-Net architecture. Returns shape (H, W, D)."""
+-    return [[[] for _ in range(x.shape[1])] for _ in range(x.shape[0])]
+-
+-def softmax(x, axis):
+-    """Numerically stable softmax over the specified axis."""
+-    e_x = [exp(val - max(row)) for val in row] for row in x]
+-    return [[e / sum(e_x_row) for e in e_x_row] for e_x_row in e_x]
++    return [[[[0.0]*num_depth_candidates for _ in range(W)] for _ in range(H)] for _ in range(1)]
++
++def softmax(x, axis=-1):
++    """Numerically stable softmax over the specified axis [G]."""
++    max_val = max(max(row) for row in x)
++    e_x = [[val - max_val for val in row] for row in x]
++    exp_x = [[e**val for val in row] for row in e_x]
++    sum_exp = [[sum(row) for row in exp_x]]
++    return [[[[e / s for e in row] for row in exp_x] for s in sum_exp]]
+ 
+ def expected_depth(probs, depth_candidates):
+-    """Compute expected depth by summing probs * depth_candidates along the depth axis."""
+-    return [sum(p * d for p, d in zip(prob_row, depth_candidates)) for prob_row in probs]
++    """Compute expected depth by summing probs * depth_candidates along the depth axis [G]."""
++    return [[sum(p * d for p, d in zip(prob_row, depth_candidates)) for prob_row in probs]]
+ 
+ def unproject_depth(depth_map, P, H, W):
+@@ -149,20 +177,8 @@
+ 
+ def predict_gaussian_params(features):
+-    """Lightweight network/head for alpha, Sigma, c. Returns dict with predicted parameters."""
+-    return {"alpha": [[[] for _ in range(f.shape[1])] for _ in range(f.shape[0])],
+-            "Sigma": [[[] for _ in range(f.shape[1])] for _ in range(f.shape[0])],
+-            "c": [[[] for _ in range(f.shape[1])] for _ in range(f.shape[0])]}
+-
+-def dot_product(A, B):
+-    """Element-wise multiplication followed by sum over the channel dimension."""
+-    return [[sum(a * b for a, b in zip(row_a, row_b)) for row_a, row_b in zip(A_row, B_row)] for A_row, B_row in zip(A, B)]
+-
+-def average_correlations(correlations):
+-    """Average multiple correlation maps element-wise."""
+-    return [[sum(c[r][c] for c in correlations) / len(correlations) for c in range(len(correlations[0][0]))] for r in range(len(correlations[0]))]
+-
+-def concatenate_channels(A, B):
+-    """Concatenate two feature maps along the channel dimension."""
+-    return [[A[r][c] + B[r][c] for c in range(len(A[0]))] for r in range(len(A))]
++    """Lightweight network/head for alpha, Sigma, c [S1]. Returns dict with predicted parameters."""
++    return {"alpha": [[[[0.0] for _ in range(W_s)] for _ in range(H_s)] for _ in range(1)],
++            "Sigma": [[[[0.0] for _ in range(6)] for _ in range(W_s)] for _ in range(H_s)],
++            "c": [[[[0.0] for _ in range(3)] for _ in range(W_s)] for _ in range(H_s)]}
+ ```
+ 

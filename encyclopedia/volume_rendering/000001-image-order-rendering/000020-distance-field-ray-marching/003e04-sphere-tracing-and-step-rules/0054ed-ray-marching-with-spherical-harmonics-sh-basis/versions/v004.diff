@@ -1,0 +1,132 @@
+--- v003.md
++++ v004.md
+@@ -4,24 +4,24 @@
+ 
+ ## Overview
+-This method performs differentiable volume rendering by ray marching through a 3D grid where radiance and density are represented using Spherical Harmonics (SH) basis functions. It solves the rendering equation by accumulating weighted color contributions along a ray, while simultaneously computing gradients for the SH coefficients, density, and mask values to enable end-to-end training of neural radiance fields or volumetric representations [S1, unofficial]. It differs from standard ray marching by parameterizing the angular dependence of the emitted radiance using SH, allowing for smooth view-dependent effects, and by providing explicit backward pass implementations for gradient propagation [S1, unofficial].
++This method performs differentiable volume rendering by ray marching through a 3D grid where radiance and density are represented using Spherical Harmonics (SH) basis functions [S1, unofficial]. It solves the rendering equation by accumulating weighted color contributions along a ray, while simultaneously computing gradients for the SH coefficients, density, and mask values to enable end-to-end training of neural radiance fields or volumetric representations [S1, unofficial]. It differs from standard ray marching by parameterizing the angular dependence of the emitted radiance using SH, allowing for smooth view-dependent effects, and by providing explicit backward pass implementations for gradient propagation [S1, unofficial].
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** Ray origin $\mathbf{o}$, ray direction $\mathbf{d}$, SH grid data (coefficients for radiance and density), grid geometry (stride, size, links), and optimization parameters (`stop_thresh`, `sparsity_loss`, `gout`).
+-*   **Output:** Accumulated color, alpha (transmission), and gradients for SH coefficients, density, and mask.
++*   **Input:** Ray origin $\mathbf{o}$, ray direction $\mathbf{d}$, SH grid data (coefficients for radiance and density), grid geometry (stride, size, links), and optimization parameters (`stop_thresh`, `sparsity_loss`, `gout`) [S1, unofficial].
++*   **Output:** Accumulated color, alpha (transmission), and gradients for SH coefficients, density, and mask [S1, unofficial].
+ 
+ **Data Structures:**
+-The implementation relies on shared memory arrays for warp-level reduction, specifically sized for the number of rays per block (`TRACE_RAY_CUDA_RAYS_PER_BLOCK` or `TRACE_RAY_BKWD_CUDA_RAYS_PER_BLOCK`) and the SH basis dimension (`grid.basis_dim`, typically 9 for degree 1) [S1, unofficial]:
+-*   `sphfunc_val[TRACE_RAY_BKWD_CUDA_RAYS_PER_BLOCK][9]`: Stores SH function values for each ray in the warp.
+-*   `grad_sphfunc_val[TRACE_RAY_CUDA_RAYS_PER_BLOCK][9]`: Accumulates gradients for SH coefficients.
+-*   `ray_spec[TRACE_RAY_BKWD_CUDA_RAYS_PER_BLOCK]`: Ray-specific temporary storage.
+-*   `temp_storage[TRACE_RAY_CUDA_RAYS_PER_BLOCK]`: Temporary storage for reductions.
++The implementation relies on shared memory arrays for warp-level reduction, specifically sized for the number of rays per block and the SH basis dimension (`grid.basis_dim`, typically 9 for degree 1) [S1, unofficial]:
++*   `sphfunc_val[RAY_PER_BLOCK][9]`: Stores SH function values for each ray in the warp.
++*   `grad_sphfunc_val[RAY_PER_BLOCK][9]`: Accumulates gradients for SH coefficients.
++*   `ray_spec[RAY_PER_BLOCK]`: Ray-specific temporary storage.
++*   `temp_storage[RAY_PER_BLOCK]`: Temporary storage for reductions.
+ 
+ **Algorithm Steps:**
+ 1.  **Initialization:** Initialize `log_transmit` to 0.0 or an input value. Initialize `accum` (accumulated color) to 0.0. Initialize `grad_common` and gradient accumulators to 0.0 [S1, unofficial].
+-2.  **Marching Loop:** Iterate over ray steps $t$ with increment `opt.step_size`.
+-    *   **Sample:** Evaluate the scene at the current ray position to obtain density $\sigma$ and SH radiance coefficients.
+-    *   **Compute Transmittance Weight:** Calculate `pcnt = ray.world_step * sigma`. Compute the weight for the current segment:
+-        $$ weight = \exp(\text{log\_transmit}) \times (1 - \exp(-\text{pcnt})) $$
++2.  **Marching Loop:** Iterate over ray steps $t$ with increment `opt.step_size` [S1, unofficial].
++    *   **Sample:** Evaluate the scene at the current ray position to obtain density $\sigma$ and SH radiance coefficients [S1, unofficial].
++    *   **Compute Transmittance Weight:** Calculate `pcnt = ray.world_step * sigma` [S1, unofficial]. Compute the weight for the current segment:
++        $$ \text{weight} = \exp(\text{log\_transmit}) \times (1 - \exp(-\text{pcnt})) $$
+     *   **Update Transmission:** Update the log-transmittance for the next step:
+         $$ \text{log\_transmit} \leftarrow \text{log\_transmit} - \text{pcnt} $$
+@@ -33,5 +33,5 @@
+         Determine if clamping occurred:
+         $$ \text{color\_in\_01} = (\text{total\_color} == \text{lane\_color\_total}) $$
+-    *   **Gradient Computation (Forward Pass for Gradients):**
++    *   **Gradient Computation:**
+         *   Apply gradient output scaling:
+             $$ \text{total\_color} \leftarrow \text{total\_color} \times \text{gout} $$
+@@ -66,4 +66,62 @@
+ *   **Sparsity Regularization:** The choice of sparsity loss function (Cauchy vs. Alphs) affects the gradient magnitude for low-density regions [S1, unofficial].
+ 
++```python
++def trace_ray_backward(ray_origin, ray_direction, grid, opt, grads):
++    """
++    Backward ray marching with SH basis.
++    Args:
++        ray_origin: Camera origin (vec3)
++        ray_direction: Normalized ray direction (vec3)
++        grid: Grid structure containing links, stride, size, basis_dim, basis_type
++        opt: Optimization parameters (stop_thresh, sparsity_loss, gout, step_size)
++        grads: Gradient containers (grad_sh_out, grad_density_out, mask_out)
++    Returns:
++        total_color: Accumulated color
++        accum: Accumulated transmission variable
++    """
++    log_transmit = 0.0
++    accum = 0.0
++    grad_common = 0.0
++    grad_sphfunc_val = [0.0] * grid.basis_dim
++    
++    for t in range(opt.max_steps):
++        if math.exp(log_transmit) < opt.stop_thresh:
++            break
++            
++        pos = ray_origin + t * ray_direction
++        sigma, sphfunc_val = sample_grid(pos, grid)
++        pcnt = ray.world_step * sigma
++        weight = math.exp(log_transmit) * (1.0 - math.exp(-pcnt))
++        log_transmit -= pcnt
++        
++        # Color accumulation (warp-level segmented sum abstracted)
++        weighted_lane_color = compute_color(sphfunc_val, weight)
++        lane_color_total = segmented_sum(weighted_lane_color) + 0.5
++        total_color = max(lane_color_total, 0.0)
++        color_in_01 = (total_color == lane_color_total)
++        
++        total_color *= opt.gout
++        grad_common = weight * color_in_01 * opt.gout
++        curr_grad_color = sphfunc_val * grad_common
++        
++        if grid.basis_type != BASIS_TYPE_SH:
++            curr_grad_sphfunc = compute_color(sphfunc_val, grad_common)
++            # Warp shuffle down/add reductions with offsets 2*grid.basis_dim and grid.basis_dim
++            grad_sphfunc_val = shuffle_reduce_add(curr_grad_sphfunc, grad_sphfunc_val, grid.basis_dim)
++            
++        accum -= weight * total_color
++        curr_grad_sigma = ray.world_step * (total_color * math.exp(log_transmit) - accum)
++        
++        if opt.sparsity_loss > 0.0:
++            curr_grad_sigma += opt.sparsity_loss * (4.0 * sigma / (1.0 + 2.0 * sigma * sigma))
++            
++        # Backward propagation to grid
++        trilerp_backward_cuvol_one(grid, grads.grad_sh_out, curr_grad_color)
++        if lane_id == 0:
++            trilerp_backward_cuvol_one_density(grid, grads, curr_grad_sigma)
++            
++    return total_color, accum
++```
++
+ ## Subtopics
+ 
+@@ -75,14 +133,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Linear with respect to the number of ray steps and the SH basis dimension. The use of warp-level reductions in GPU implementations optimizes the aggregation of gradients and color contributions [S1, unofficial].
+-*   **Memory Complexity:** Proportional to the size of the SH grid and the shared memory requirements for warp reductions. Shared memory arrays are sized based on the number of rays per block and the SH basis dimension (e.g., 9 for degree 1) [S1, unofficial].
+-*   **Performance:** The method is designed for GPU execution, leveraging CUDA warp shuffles for efficient parallel reduction [S1, unofficial]. Performance scales with the resolution of the SH grid and the complexity of the scene representation.
+-*   **Strengths:** Enables differentiable rendering with view-dependent effects via SH. Provides explicit gradients for training neural radiance fields [S1, unofficial].
+-*   **Limitations:** Requires careful handling of warp reductions and gradient clamping. The choice of SH basis dimension affects both accuracy and computational cost.
+-*   **When to use:** Suitable for training neural radiance fields where view-dependent effects are important and differentiability is required [S1, unofficial].
+-*   **When not to use:** Not suitable for real-time rendering without precomputation or simplification, as the SH evaluation and gradient computation can be expensive.
++*   **Time Complexity:** Linear with respect to the number of ray steps and the SH basis dimension [S1, unofficial].
++*   **Memory Complexity:** Proportional to the size of the SH grid and the shared memory requirements for warp reductions [S1, unofficial].
++*   **Performance:** The method is designed for GPU execution, leveraging CUDA warp shuffles for efficient parallel reduction [S1, unofficial]. Performance scales with the resolution of the SH grid and the complexity of the scene representation [S1, unofficial].
++*   **Strengths:** Enables differentiable rendering with view-dependent effects via SH [S1, unofficial]. Provides explicit gradients for training neural radiance fields [S1, unofficial].
++*   **Limitations:** Requires careful handling of warp reductions and gradient clamping [S1, unofficial]. The choice of SH basis dimension affects both accuracy and computational cost [S1, unofficial].
++*   **When to use:** Not given in the sources.
++*   **When not to use:** Not given in the sources.
+ 
+ ## Background
+-The method is implemented in JNeRF, an unofficial Jittor-based implementation of Neural Radiance Fields [S1, unofficial]. It builds upon the principles of volume rendering and spherical harmonics for representing angular functions. The use of SH for radiance representation allows for compact storage and smooth interpolation of view-dependent appearance. The backward pass implementation enables end-to-end training of the SH coefficients and density values.
++The method is implemented in JNeRF, an unofficial Jittor-based implementation of Neural Radiance Fields [S1, unofficial]. It builds upon the principles of volume rendering and spherical harmonics for representing angular functions [G]. The use of SH for radiance representation allows for compact storage and smooth interpolation of view-dependent appearance [G]. The backward pass implementation enables end-to-end training of the SH coefficients and density values [S1, unofficial].
+ 
+ ## Sources

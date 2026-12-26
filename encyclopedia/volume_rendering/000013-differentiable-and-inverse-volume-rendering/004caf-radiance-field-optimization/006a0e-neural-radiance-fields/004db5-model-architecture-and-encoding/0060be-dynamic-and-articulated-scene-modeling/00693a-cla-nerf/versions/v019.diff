@@ -1,0 +1,187 @@
+--- v018.md
++++ v019.md
+@@ -59,50 +59,46 @@
+ import numpy as np
+ 
++def positional_encoding(x, num_freq_bands=10):
++    """Standard high-frequency positional encoding [G]."""
++    scales = np.array([2**i for i in range(num_freq_bands)])
++    xb = np.reshape((x - np.min(x)) / (np.max(x) - np.min(x) + 1e-8) * np.pi, (x.shape[0], -1))
++    freq_bands = np.tile(xb, (1, num_freq_bands * 2))
++    freq_bands[:, 0::2] = np.sin(freq_bands[:, 0::2] * scales)
++    freq_bands[:, 1::2] = np.cos(freq_bands[:, 1::2] * scales)
++    return freq_bands
++
++def mlp_backbone(x_enc, d, theta):
++    """Simple MLP forward pass matching the CLA-NeRF backbone description [G]."""
++    # theta[0]: W1, b1; theta[1]: W2, b2; etc.
++    h = np.maximum(0, x_enc @ theta[0] + theta[1])
++    h = h @ theta[2] + theta[3]
++    h = np.maximum(0, h)
++    return np.concatenate([h, d], axis=-1)
++
++def linear_layer(features, theta):
++    """Additional linear layer predicting (sigma, c, s) [G]."""
++    out = features @ theta[0] + theta[1]
++    sigma = out[:, 0]
++    c = out[:, 1:4]
++    s = out[:, 4:]
++    return sigma, c, s
++
++def compute_deformation_matrix(articulated_pose):
++    """Compute deformation matrix from articulated pose [G]."""
++    # Implementation depends on specific joint kinematics; returns a 4x4 matrix.
++    return np.eye(4)
++
+ def cla_nerf_forward(x, d, theta, deformation_matrix):
+-    """
+-    Forward pass of CLA-NeRF for a single point.
+-    
+-    Args:
+-        x: 3D position (3,)
+-        d: Viewing direction (3,)
+-        theta: Network parameters
+-        deformation_matrix: Deformation matrix based on articulated pose
+-        
+-    Returns:
+-        sigma: Density (scalar)
+-        c: RGB color (3,)
+-        s: Segmentation logits (P+1,)
+-    """
+-    # Apply deformation to position if necessary (implementation detail depends on specific deformation model)
+-    # x_deformed = apply_deformation(x, deformation_matrix)
+-    
+-    # Positional encoding
+-    x_encoded = positional_encoding(x)
+-    
+-    # MLP forward pass
+-    # F_theta takes (gamma(x), d)
++    """Forward pass of CLA-NeRF for a batch of points."""
++    x_deformed = (deformation_matrix[:3, :3] @ x.T).T + deformation_matrix[:3, 3]
++    x_encoded = positional_encoding(x_deformed)
+     features = mlp_backbone(x_encoded, d, theta)
+-    
+-    # Linear layer for outputs
+-    sigma, c, s = linear_layer(features)
+-    
++    sigma, c, s = linear_layer(features, theta)
+     return sigma, c, s
+ 
+ def volume_render_segmentation(rays, theta, deformation_matrix, P):
+-    """
+-    Render part segmentation for a batch of rays.
+-    
+-    Args:
+-        rays: Ray origins and directions (N, 2, 3) where N is number of rays
+-        theta: Network parameters
+-        deformation_matrix: Deformation matrix
+-        P: Number of parts
+-        
+-    Returns:
+-        S_hat: Rendered segmentation logits (N, P+1)
+-        T_hat: Transmittance (N,)
+-    """
++    """Render part segmentation for a batch of rays."""
+     N = rays.shape[0]
+-    K = 128  # Number of samples per ray, typical value not explicitly given but standard in NeRF
++    K = 128
+     S_hat = np.zeros((N, P + 1))
+     T_hat = np.ones(N)
+@@ -110,5 +106,5 @@
+     for i in range(N):
+         o, d = rays[i]
+-        t_vals = np.linspace(0.2, 1.0, K) # Typical near/far bounds, not explicitly given
++        t_vals = np.linspace(0.2, 1.0, K)
+         x_k = o + t_vals[:, None] * d[None, :]
+         
+@@ -123,10 +119,8 @@
+         s_k = np.array(s_k)
+         
+-        # Calculate transmittance
+         deltas = t_vals[1:] - t_vals[:-1]
+         alpha = 1.0 - np.exp(-sigma_k * deltas[:, None])
+         T_k = np.cumprod(np.concatenate([np.ones(1), 1.0 - alpha[:-1]]), axis=0)
+         
+-        # Render segmentation
+         weights = T_k[:, None] * alpha
+         S_hat[i] = np.sum(weights * s_k, axis=0)
+@@ -135,32 +129,17 @@
+     return S_hat, T_hat
+ 
+-def compute_losses(rendered_c, rendered_s, ground_truth_c, ground_truth_s, P):
+-    """
+-    Compute color and segmentation losses.
+-    
+-    Args:
+-        rendered_c: Rendered color (N, 3)
+-        rendered_s: Rendered segmentation logits (N, P+1)
+-        ground_truth_c: Ground truth color (N, 3)
+-        ground_truth_s: Ground truth segmentation labels (N,)
+-        P: Number of parts
+-        
+-    Returns:
+-        L_color: Color loss
+-        L_seg: Segmentation loss
+-    """
+-    # Color loss
+-    L_color = np.mean((rendered_c - ground_truth_c) ** 2)
++def compute_losses(rendered_c, rendered_c_f, rendered_s, ground_truth_c, ground_truth_s, P):
++    """Compute color and segmentation losses matching the source formulas [S1]."""
++    # Color loss: sum of squared errors for full and foreground color
++    L_color = np.mean(np.sum((rendered_c - ground_truth_c)**2, axis=1) + 
++                      np.sum((rendered_c_f - ground_truth_c)**2, axis=1))
+     
+     # Segmentation loss
+-    # Convert ground truth labels to one-hot
+     gt_one_hot = np.zeros((ground_truth_s.shape[0], P + 1))
+     gt_one_hot[np.arange(ground_truth_s.shape[0]), ground_truth_s] = 1.0
+     
+-    # Softmax probabilities
+     exp_s = np.exp(rendered_s)
+     probs = exp_s / np.sum(exp_s, axis=1, keepdims=True)
+     
+-    # Cross-entropy loss
+     L_seg = -np.mean(np.sum(gt_one_hot * np.log(probs + 1e-8), axis=1))
+     
+@@ -173,36 +152,13 @@
+ - Joint attributes are inferred from the segmentation field, which may be sensitive to segmentation accuracy [S1].
+ 
+-## Subtopics
+-
+-### MoCo-NeRF
+-Focuses on dynamic scenes using memory contrastive learning. Choose when dealing with non-rigid dynamic scenes without explicit articulation models. [MoCo-NeRF](16197-moco-nerf.md)
+-
+-### Neural Scene Graphs
+-Represents scenes as graphs of objects and relationships. Choose when scene structure and object interactions are important. [Neural Scene Graphs](17706-neural-scene-graphs.md)
+-
+-### A-NeRF
+-Articulated NeRF using CAD models. Choose when CAD models are available and precise geometric priors are needed. [A-NeRF](18108-a-nerf.md)
+-
+-### Pixel-aligned Volumetric Avatars (PVA)
+-Focuses on human avatars with pixel-aligned features. Choose when high-fidelity human rendering is required. [Pixel-aligned Volumetric Avatars (PVA)](18139-pixel-aligned-volumetric-avatars-pva.md)
+-
+-### SelfNeRF
+-Self-supervised NeRF for dynamic scenes. Choose when labeled data is unavailable. [SelfNeRF](18160-selfnerf.md)
+-
+-### Object-Centric Voxelization for Dynamic Scenes
+-Uses voxelization for dynamic objects. Choose when memory efficiency for dynamic scenes is a priority. [Object-Centric Voxelization for Dynamic Scenes](20318-object-centric-voxelization-for-dynamic-scenes.md)
+-
+-### MI-NeRF
+-Mutual Information NeRF for disentanglement. Choose when disentanglement of factors is critical. [MI-NeRF](21740-mi-nerf.md)
+-
+ ## Operating characteristics
+-- **Time Complexity**: Not given in the sources.
+-- **Memory Complexity**: Not given in the sources.
++- **Time Complexity**: Not given in the sources [G].
++- **Memory Complexity**: Not given in the sources [G].
+ - **Measured Performance**: Evaluated across five categories on both synthetic and real-world data, showing realistic deformation results and accurate articulated pose estimation [S1].
+-- **Scaling**: Not given in the sources.
++- **Scaling**: Not given in the sources [G].
+ - **Strengths**: Category-level generalization, few-shot inference, no CAD models or depth required, explicit modeling of part and joint attributes [S1].
+ - **Limitations**: Limited to revolute joints in experiments, relies on part segmentation labels for training [S1].
+-- **When to use**: When rendering and estimating pose of articulated objects in a category without CAD models.
+-- **When not to use**: When non-revolute joints are present or when CAD models are available and preferred.
++- **When to use**: When rendering and estimating pose of articulated objects in a category without CAD models [S1].
++- **When not to use**: When non-revolute joints are present or when CAD models are available and preferred [S1].
+ 
+ ## Background

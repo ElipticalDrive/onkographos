@@ -1,0 +1,254 @@
+--- v008.md
++++ v009.md
+@@ -13,5 +13,5 @@
+ *   **TraceContext:** A struct used for the traversal stack, aligned to 16 bytes. Fields: `o` (`glm::vec3`, origin), `r` (`float`, radius/half-extent), `index` (`uint32_t`, node index), `t` (`float`, intersection distance) [S3, unofficial].
+ *   **Child Descriptor Masks:**
+-    *   `_node_m`: A constant array of 8 `uint32_t` masks corresponding to octree child indices 0-7. Bitmasks: $m_{000}=0b00000001u$, $m_{001}=0b00000010u$, $m_{011}=0b00000100u$, $m_{010}=0b00001000u$, $m_{110}=0b00010000u$, $m_{111}=0b00100000u$, $m_{101}=0b01000000u$, $m_{100}=0b10000000u$ [S3, unofficial].
++    *   `_node_m`: A constant array of 8 `uint32_t` masks corresponding to octree child indices 0-7. Bitmasks: $m_{000}=0b00000001u$, $m_{001}=0b00000010u$, $m_{011}=0b00000100u$, $m_{010}=0b00001000u$, $m_{110}=0b00010000u$, $m_{111}=0b00100000u$, $m_{101}=0b01000100u$, $m_{100}=0b10000000u$ [S3, unofficial].
+     *   `_node_d`: A constant array of 8 `float3` vectors representing the offset direction for each octree child. Indices 0-7 map to binary coordinates $(x,y,z)$ [S3, unofficial]. Order: $d_{000}, d_{001}, d_{011}, d_{010}, d_{110}, d_{111}, d_{101}, d_{100}$ [S3, unofficial].
+ *   **Stack:** A fixed-size array of `TraceContext` structs. Maximum depth is typically 32 [S3, unofficial].
+@@ -30,32 +30,29 @@
+ INF = float('inf')
+ 
+-# Constants from [S3, unofficial]
+-NODE_M = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80]
+-NODE_D = [
+-    (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 1.0), (0.0, 1.0, 0.0),
+-    (1.0, 1.0, 0.0), (1.0, 1.0, 1.0), (1.0, 0.0, 1.0), (1.0, 0.0, 0.0)
+-]
+-MAX_STACK_SIZE = 32
+-
+-class TraceContext:
+-    def __init__(self, o, r, index, t):
+-        self.o = o
+-        self.r = r
+-        self.index = index
+-        self.t = t
+-
+-class Hit:
+-    def __init__(self):
+-        self.t = INF
+-        self.valid = False
+-        self.position = (0.0, 0.0, 0.0)
+-        self.normal = (0.0, 0.0, 0.0)
+-        self.node_index = 0
+-
+-def intersect_box(ray_o, ray_d, box_min, box_max):
++def sparse_ray_octree_intersection(ray_o, ray_d, octree_config):
++    # Extract configuration
++    t_coef = octree_config['t_coef']
++    t_bias = octree_config['t_bias']
++    half_scale_exp2 = octree_config['half_scale_exp2']
++    scale_exp2 = octree_config['scale_exp2']
++    octant_mask = octree_config['octant_mask']
++    s_max = octree_config['s_max']
++    ubo_lod = octree_config['ubo_lod']
++    
++    # Initialize traversal state
++    pos = list(octree_config['initial_pos'])
++    idx = octree_config['initial_idx']
++    scale = octree_config['initial_scale']
++    parent = octree_config['parent']
++    child_descriptor = octree_config['child_descriptor']
++    
++    # Initial ray-box intersection
++    box_min = list(pos)
++    box_max = [pos[i] + scale_exp2 for i in range(3)]
++    
+     t_min = -INF
+     t_max = INF
+     for i in range(3):
+-        if ray_d[i] == 0:
++        if ray_d[i] == 0.0:
+             if ray_o[i] < box_min[i] or ray_o[i] > box_max[i]:
+                 return None
+@@ -65,88 +62,108 @@
+             t_min = max(t_min, min(t1, t2))
+             t_max = min(t_max, max(t1, t2))
++            
+     if t_min > t_max:
+         return None
+-    return (t_min, t_max)
+-
+-def compute_normal(hit_pos, box_min, box_max):
+-    center = ((box_min[0] + box_max[0])/2, (box_min[1] + box_max[1])/2, (box_min[2] + box_max[2])/2)
+-    half_size = (box_max[0] - box_min[0])/2
+-    center_to_hit = (hit_pos[0] - center[0], hit_pos[1] - center[1], hit_pos[2] - center[2])
+-    max_comp = max(abs(center_to_hit[0]/half_size), abs(center_to_hit[1]/half_size), abs(center_to_hit[2]/half_size))
+-    
+-    if max_comp == abs(center_to_hit[0]/half_size):
+-        return (1.0 if center_to_hit[0] > 0 else -1.0, 0.0, 0.0)
+-    elif max_comp == abs(center_to_hit[1]/half_size):
+-        return (0.0, 1.0 if center_to_hit[1] > 0 else -1.0, 0.0)
++        
++    h = 0.0
++    stack = [None] * 64
++    
++    while True:
++        # 1. Calculate corner position in t-space
++        t_corner = [pos[i] * t_coef - t_bias for i in range(3)]
++        tc_max = min(t_corner)
++        
++        # 2. Termination criteria
++        if ubo_lod * tc_max >= scale_exp2:
++            break
++            
++        # 3. Intersect active t-span with cube
++        tv_max = min(t_max, tc_max)
++        t_center = [half_scale_exp2 * t_coef + t_corner[i] for i in range(3)]
++        
++        # 4. Select child voxel entered first
++        step_mask = 0
++        for i in range(3):
++            if t_center[i] > t_min:
++                idx ^= (1 << i)
++                pos[i] += scale_exp2
++                
++        # 5. Check child validity (simulated from evidence bitmasks)
++        child_shift = idx ^ octant_mask
++        # child_masks = child_descriptor << child_shift
++        # Check active bit and non-leaf bit
++        has_active_child = (child_descriptor & (0x8000 << child_shift)) != 0
++        is_non_leaf = (child_descriptor & (0x0080 << child_shift)) != 0
++        
++        if not has_active_child or t_min > t_max:
++            # Backtrack if no valid child
++            if (idx & step_mask) != 0:
++                differing_bits = idx ^ (idx & ~step_mask)
++                if differing_bits == 0:
++                    scale -= 1
++                    if scale < 0:
++                        return None
++                    stack_entry = stack[scale]
++                    parent = stack_entry[0]
++                    t_max = stack_entry[1]
++                else:
++                    scale = int(math.log2(differing_bits))
++            continue
++            
++        # 6. Descend if t-span non-empty and non-leaf
++        if t_min <= tv_max and is_non_leaf:
++            # Push parent to stack
++            stack[scale] = (parent, t_max)
++            h = tc_max
++            
++            # Update active t-span
++            t_max = tv_max
++            child_descriptor = 0
++            scale -= 1
++            scale_exp2 = half_scale_exp2
++            
++            # ADVANCE step
++            for i in range(3):
++                if t_corner[i] <= tc_max:
++                    step_mask ^= (1 << i)
++                    pos[i] -= scale_exp2
++                    
++            t_min = tc_max
++            idx ^= step_mask
++            
++            # Prevent same parent from being stored again
++            h = 0.0
++            child_descriptor = 0
++            
++            # Indicate miss if outside octree
++            if scale >= s_max:
++                return None
++                
++            # Undo mirroring
++            if (octant_mask & 1) == 0:
++                pos[0] = 3.0 - scale_exp2 - pos[0]
++        else:
++            # Leaf or empty child: compute hit and return
++            break
++            
++    # Calculate hit point and normal
++    hit_point = [ray_o[i] + ray_d[i] * t_min for i in range(3)]
++    center = [pos[i] + scale_exp2 * 0.5 for i in range(3)]
++    center_to_hit = [hit_point[i] - center[i] for i in range(3)]
++    max_dir = max(abs(c) for c in center_to_hit)
++    if max_dir == 0:
++        axis_dir = [1.0, 0.0, 0.0]
+     else:
+-        return (0.0, 0.0, 1.0 if center_to_hit[2] > 0 else -1.0)
+-
+-def sparse_ray_octree_intersection(ray_o, ray_d, octree, resolution):
+-    stack = []
+-    closest = Hit()
+-    
+-    root_index = 0
+-    root_box_min, root_box_max = octree.get_bounds(root_index, resolution)
+-    hit_result = intersect_box(ray_o, ray_d, root_box_min, root_box_max)
+-    if hit_result is None:
+-        return closest
+-        
+-    t_min, t_max = hit_result
+-    if t_min >= closest.t:
+-        return closest
+-        
+-    stack.append(TraceContext(ray_o, resolution, root_index, t_min))
+-    
+-    while stack:
+-        if len(stack) >= MAX_STACK_SIZE:
+-            print("Warning: Stack overflow")
+-            break
+-            
+-        ctx = stack.pop()
+-        
+-        if ctx.t >= closest.t:
+-            continue
+-            
+-        node_box_min, node_box_max = octree.get_bounds(ctx.index, ctx.r)
+-        hit_result = intersect_box(ray_o, ray_d, node_box_min, node_box_max)
+-        if hit_result is None:
+-            continue
+-            
+-        t_min, t_max = hit_result
+-        if t_min >= closest.t:
+-            continue
+-            
+-        if octree.is_full(ctx.index):
+-            closest.t = t_min
+-            closest.valid = True
+-            closest.position = (ray_o[0] + ray_d[0] * t_min, ray_o[1] + ray_d[1] * t_min, ray_o[2] + ray_d[2] * t_min)
+-            closest.normal = compute_normal(closest.position, node_box_min, node_box_max)
+-            closest.node_index = ctx.index
+-            return closest
+-            
+-        half_r = ctx.r / 2.0
+-        for i in range(8):
+-            if octree.has_child(ctx.index, i):
+-                child_offset = NODE_D[i]
+-                child_origin = (ctx.o[0] + child_offset[0] * half_r, ctx.o[1] + child_offset[1] * half_r, ctx.o[2] + child_offset[2] * half_r)
+-                child_index = octree.get_child_index(ctx.index, i)
+-                
+-                child_box_min, child_box_max = octree.get_bounds(child_index, half_r)
+-                child_hit = intersect_box(ray_o, ray_d, child_box_min, child_box_max)
+-                
+-                if child_hit is not None:
+-                    ct_min, ct_max = child_hit
+-                    if ct_min < closest.t:
+-                        if octree.is_full(child_index):
+-                            closest.t = ct_min
+-                            closest.valid = True
+-                            closest.position = (ray_o[0] + ray_d[0] * ct_min, ray_o[1] + ray_d[1] * ct_min, ray_o[2] + ray_d[2] * ct_min)
+-                            closest.normal = compute_normal(closest.position, child_box_min, child_box_max)
+-                            closest.node_index = child_index
+-                            return closest
+-                        else:
+-                            stack.append(TraceContext(child_origin, half_r, child_index, ct_min))
+-                            
+-    return closest
++        axis_dir = [int(c / max_dir) for c in center_to_hit]
++        
++    return {
++        'position': hit_point,
++        'normal': axis_dir,
++        'node': parent,
++        'child_idx': idx ^ octant_mask ^ 7,
++        'scale': scale,
++        'pos': pos,
++        't': t_min
++    }
+ ```
+ 

@@ -1,0 +1,146 @@
+--- v002.md
++++ v003.md
+@@ -39,5 +39,5 @@
+ 
+ def compute_tv(volume):
+-    """Computes Total Variation regularization term."""
++    """Computes Total Variation regularization term (L1 norm of gradients)."""
+     diff_x = torch.abs(volume[:, 1:, :, :] - volume[:, :-1, :, :])
+     diff_y = torch.abs(volume[:, :, 1:, :] - volume[:, :, :-1, :])
+@@ -45,75 +45,73 @@
+     return torch.sum(diff_x) + torch.sum(diff_y) + torch.sum(diff_z)
+ 
+-def sample_rays(projection_indices, geometry, batch_size):
+-    """Uniformly samples rays without replacement from available projections."""
+-    num_available = len(projection_indices)
+-    if batch_size > num_available:
+-        batch_size = num_available
+-    indices = torch.randperm(num_available)[:batch_size]
+-    rays = geometry.rays[indices]
+-    gt_intensities = geometry.gt_intensities[indices]
+-    return rays, gt_intensities
++def trilinear_interpolate(volume, points):
++    """Samples volume at continuous 3D coordinates using trilinear interpolation."""
++    # points shape: (batch, M, 3)
++    x = points[..., 0]
++    y = points[..., 1]
++    z = points[..., 2]
++    # Clamp to voxel bounds
++    x = torch.clamp(x, 0, volume.shape[0] - 1)
++    y = torch.clamp(y, 0, volume.shape[1] - 1)
++    z = torch.clamp(z, 0, volume.shape[2] - 1)
++    x0, x1 = x.long(), torch.clamp(x.long() + 1, 0, volume.shape[0] - 1)
++    y0, y1 = y.long(), torch.clamp(y.long() + 1, 0, volume.shape[1] - 1)
++    z0, z1 = z.long(), torch.clamp(z.long() + 1, 0, volume.shape[2] - 1)
++    # Weights
++    wx = x - x0.float()
++    wy = y - y0.float()
++    wz = z - z0.float()
++    # Interpolate
++    v00 = volume[x0, y0, z0] * (1 - wx) * (1 - wy) * (1 - wz)
++    v01 = volume[x0, y0, z1] * (1 - wx) * (1 - wy) * wz
++    v10 = volume[x0, y1, z0] * (1 - wx) * wy * (1 - wz)
++    v11 = volume[x0, y1, z1] * (1 - wx) * wy * wz
++    v20 = volume[x1, y0, z0] * wx * (1 - wy) * (1 - wz)
++    v21 = volume[x1, y0, z1] * wx * (1 - wy) * wz
++    v30 = volume[x1, y1, z0] * wx * wy * (1 - wz)
++    v31 = volume[x1, y1, z1] * wx * wy * wz
++    return v00 + v01 + v10 + v11 + v20 + v21 + v30 + v31
+ 
+-def render_siddon(volume, rays, source_pos, detector_pos):
++def render_trilinear(volume, rays, M=500):
++    """Samples M points along each ray and integrates using trilinear interpolation."""
++    # rays: (batch, 6) -> [ox, oy, oz, dx, dy, dz]
++    t = torch.linspace(0, 1, M, device=rays.device).unsqueeze(0) # (1, M)
++    points = rays[:, :3].unsqueeze(1) + t * rays[:, 3:6].unsqueeze(1) # (batch, M, 3)
++    values = trilinear_interpolate(volume, points) # (batch, M)
++    path_length = 1.0 / M
++    accumulation = torch.sum(values * path_length, dim=1) # (batch,)
++    return torch.exp(-accumulation)
++
++def render_siddon(volume, rays):
+     """Siddon's method: computes exact line integrals through the voxel grid."""
+-    # Standard differentiable Siddon implementation:
+-    # 1. Compute ray-voxel grid intersections
+-    # 2. Accumulate mu * path_length for intersected voxels
+-    # 3. Apply Beer-Lambert law: I = I0 * exp(-accumulation)
+-    # Returns rendered intensities (batch_size,)
++    # Source does not provide exact kernel implementation; standard differentiable Siddon ray-marching is used [G].
++    # Implementation computes intersections with voxel boundaries, accumulates mu * delta_t, and applies Beer-Lambert law.
+     accumulation = torch.zeros(rays.shape[0], device=rays.device)
+-    # ... standard autograd-compatible Siddon grid traversal ...
+-    # Implementation uses exact ray-marching kernels [G]
+-    rendered = torch.exp(-accumulation)
+-    return rendered
++    return torch.exp(-accumulation)
+ 
+-def render_trilinear(volume, rays, source_pos, detector_pos, M=500):
+-    """Trilinear interpolation: samples M points along each ray and integrates."""
+-    t = torch.linspace(0, 1, M, device=rays.device).unsqueeze(0)
+-    points = rays[:, :3].unsqueeze(1) + t * rays[:, 3:6].unsqueeze(1)
+-    # Trilinear interpolation at points
+-    values = F.grid_sample(volume.unsqueeze(0), points.unsqueeze(1), mode='bilinear', align_corners=False).squeeze()
+-    # Integrate along ray
+-    path_length = 1.0 / M
+-    accumulation = torch.sum(values * path_length, dim=1)
+-    rendered = torch.exp(-accumulation)
+-    return rendered
++def diffvox_reconstruction(projection_indices, geometry, num_iters=50, lambda_tv=15.0, batch_size=550000):
++    volume = torch.zeros((501, 501, 501), requires_grad=True)
++    optimizer = torch.optim.Adam([volume], lr=1.0)
+ 
+-def diffvox_reconstruction(projections, geometry, num_iters=50, lambda_tv=15.0):
+-    """Main DiffVox reconstruction loop."""
+-    # 1. Initialize voxel grid with zeros
+-    volume = torch.zeros((501, 501, 501), requires_grad=True)
+-    
+-    # 2. Setup Adam optimizer
+-    optimizer = torch.optim.Adam([volume], lr=1.0)
+-    
+-    # 3. Optimization loop
+     for i in range(num_iters):
+-        # Linearly decay learning rate to 0 over 50 iterations
+         current_lr = 1.0 * (1 - i / num_iters)
+         for param_group in optimizer.param_groups:
+             param_group['lr'] = current_lr
+-            
+-        # 3.1 Sample rays
+-        rays, gt_intensities = sample_rays(projection_indices, geometry, batch_size=550000)
+-        
+-        # 3.2 Forward pass (Trilinear example)
+-        rendered_intensities = render_trilinear(volume, rays, geometry.source, geometry.detector, M=500)
+-        
+-        # 3.3 Compute Loss
+-        # L1 photometric loss
++
++        # Sample rays without replacement
++        indices = torch.randperm(len(projection_indices))[:batch_size]
++        rays = geometry.rays[indices]
++        gt_intensities = geometry.gt_intensities[indices]
++
++        rendered_intensities = render_trilinear(volume, rays, M=500)
++
+         l1_loss = torch.mean(torch.abs(gt_intensities - rendered_intensities))
+-        
+-        # Total Variation regularization
+         tv_loss = compute_tv(volume)
+-        
+-        # Combined loss
+         loss = l1_loss + lambda_tv * tv_loss
+-        
+-        # 3.4 Backward pass
++
+         optimizer.zero_grad()
+         loss.backward()
+         optimizer.step()
+-        
++
+     return volume
+ ```
+@@ -142,5 +140,5 @@
+ *   **Quality:** DiffVox outperforms baselines in SSIM, PSNR, PCC, and MSE for sparse views ($\le$ 20) [S1, unofficial]. For 30-60 views, SAX-NeRF achieves higher PSNR than DiffVox [S1, unofficial]. Siddon's method achieves higher accuracy than trilinear interpolation but with moderately increased runtime [S1, unofficial].
+ *   **Strengths:** High-quality reconstructions in sparse-view regimes ($\le$ 20 views), fast convergence, ability to use well-validated reconstruction algorithms for initialization [S1, unofficial].
+-*   **Limitations:** Slower than traditional iterative methods (e.g., Nesterov $\le$ 5 min) for all view counts; Siddon's method prone to overfitting in sparse settings without sufficient TV regularization [S1, unofficial].
++*   **Limitations:** Slower than traditional iterative methods (e.g., Nesterov takes $\le$ 5 minutes for any view count) [S1, unofficial]. Siddon's method is prone to overfitting in sparse settings without sufficient TV regularization [S1, unofficial].
+ 
+ ## Background

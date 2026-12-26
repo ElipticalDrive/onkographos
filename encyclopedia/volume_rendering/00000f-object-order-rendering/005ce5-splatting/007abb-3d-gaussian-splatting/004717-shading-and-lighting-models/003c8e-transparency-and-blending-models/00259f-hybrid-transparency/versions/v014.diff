@@ -1,0 +1,207 @@
+--- v013.md
++++ v014.md
+@@ -8,9 +8,9 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of 3D Gaussians defined by mean $\boldsymbol{\mu}$, covariance $\boldsymbol{\Sigma}$ (or orientation/scales), opacity $\alpha$, and color $\mathbf{c}$.
+-*   **Output:** Final pixel color $C_p$ and alpha $\alpha_p$.
++*   **Input:** A set of 3D Gaussians projected to 2D splats, camera parameters, and tile configuration [S1, S2].
++*   **Output:** Final pixel color $C_p$ and alpha $\alpha_p$ [S1].
+ 
+ **Data Structures:**
+-*   **Core Buffer:** Each thread uses a compact 64-bit data structure to store the $K$ core fragments during blending. This reduces register usage and swaps during insertion sort [S2].
++*   **Core Buffer:** Each thread uses a compact 64-bit data structure to store the $K$ core fragments during blending, reducing register usage and swaps during insertion sort [S2].
+ *   **Tail Accumulators:** Per-pixel accumulators for RGB color and alpha for the tail contributions [S1].
+ 
+@@ -22,27 +22,20 @@
+ 
+ 1.  **Splat Staging and Bounding Box Computation:**
+-    Compute exact bounding boxes of each 3D Gaussian in screen space using plane-fitting [S2]. Create unordered per-tile fragment lists, omitting the global depth ordering step required by other methods [S2].
++    Compute exact bounding boxes of each 3D Gaussian in screen space using plane-fitting [S2]. Create unordered per-tile fragment lists, omitting the global depth ordering step required by other methods [S2]. Apply load balancing during tile fragment creation to handle imbalanced workloads [S2].
+ 
+ 2.  **Per-Pixel Depth Evaluation ($x_{view}$):**
+-    For each splat contributing to a pixel, compute the pixel-specific depth value $x_{view}$, defined as the splat's point of maximum contribution along the pixel ray in view space [S1, S2]. This value is computed efficiently using intermediate values from the splat evaluation [S1].
++    For each splat contributing to a pixel, compute the pixel-specific depth value $x_{view}$, defined as the splat's point of maximum contribution along the pixel ray in view space [S1, S2]. This value is computed efficiently using intermediate values from the splat evaluation [S1]. Using only the view-space depth of the mean is insufficient and causes popping artifacts [S1].
+     $$ x_{view} = \text{point of max contribution along pixel ray in view space} $$
+-    *Note: Using only the view-space depth of the mean is insufficient and causes popping artifacts [S1].*
+ 
+ 3.  **Core Identification and Sorting:**
+-    Identify the initial $K$ splats contributing to each pixel color based on $x_{view}$ [S1].
+-    *   Filter splats: Only splats with $\alpha \ge \tau_K$ are candidates for the core [S1].
+-    *   Sort: Sort the identified core fragments by $x_{view}$ in correct per-pixel depth order [S1].
+-    *   *Implementation Detail:* To mitigate thread divergence caused by insertion sort, tile sizes are reduced to $8 \times 8$ [S1].
++    Identify the initial $K$ splats contributing to each pixel color based on $x_{view}$ [S1]. Filter splats: only splats with $\alpha \ge \tau_K$ are candidates for the core [S1]. Sort the identified core fragments by $x_{view}$ in correct per-pixel depth order [S1]. To mitigate thread divergence caused by insertion sort, tile sizes are reduced to $8 \times 8$ [S1].
+ 
+ 4.  **Core Blending:**
+-    Alpha-blend the first $K$ fragments (the core) in their correct depth order per pixel using standard $\alpha$-blending [S1].
+-    Let $C_{core}$ and $\alpha_{core}$ be the accumulated color and alpha of the core.
++    Alpha-blend the first $K$ fragments (the core) in their correct depth order per pixel using standard $\alpha$-blending [S1]. Let $C_{core}$ and $\alpha_{core}$ be the accumulated color and alpha of the core [S1].
+ 
+ 5.  **Tail Accumulation:**
+-    Accumulate the contributions of all remaining fragments (the tail, $N-K$ splats) without sorting [S1].
+-    Let $C_{tail}$ and $\alpha_{tail}$ be the accumulated color and alpha of the tail.
+-    The transmittance of the tail $T_{tail}$ is computed as:
++    Accumulate the contributions of all remaining fragments (the tail, $N-K$ splats) without sorting [S1]. Let $C_{tail}$ and $\alpha_{tail}$ be the accumulated color and alpha of the tail [S1]. The transmittance of the tail $T_{tail}$ is computed as:
+     $$ T_{tail} = \prod_{i \in \text{tail}} (1 - \alpha_i) $$
+-    *Note: The computation of $T_{tail}$ is more accurate than the average-based formulation of Maule et al. [MCTB13] [S1].*
++    The computation of $T_{tail}$ is more accurate than the average-based formulation of Maule et al. [MCTB13] [S1].
+ 
+ 6.  **Final Composition:**
+@@ -58,109 +51,58 @@
+ 
+ ```python
+-def hybrid_transparency_render(gaussians, camera, tile_size=8):
+-    # Initialize per-pixel accumulators
+-    # core_buffer: stores up to K fragments, sorted by x_view
+-    # tail_color: accumulated RGB for tail
+-    # tail_alpha: accumulated alpha for tail
+-    # tail_transmittance: accumulated T for tail
++def hybrid_transparency_blend(fragments, K=16, tau_K=0.05):
++    core_buffer = []
++    tail_color = [0.0, 0.0, 0.0]
++    tail_alpha = 0.0
+     
+-    for each tile in image:
+-        # 1. Splat Staging
+-        # Compute exact bounding boxes using plane-fitting [S2]
+-        # Create unordered per-tile fragment lists [S2]
+-        # Apply load balancing during tile fragment creation [S2]
++    for frag in fragments:
++        x_view = compute_max_contribution_depth(frag)
+         
+-        for each fragment in tile:
+-            # 2. Per-Pixel Depth Evaluation
+-            # Compute x_view: splat's point of max contribution along pixel ray in view space [S1]
+-            x_view = compute_max_contribution_depth(fragment, camera)
++        if frag.alpha < tau_K:
++            continue
+             
+-            # 3. Core Identification
+-            if fragment.alpha >= tau_K: # tau_K = 0.05 [S1]
+-                # Add to core buffer
+-                insert_into_core_buffer(core_buffer, fragment, x_view)
++        in_core = False
++        for i, buf_frag in enumerate(core_buffer):
++            if x_view < buf_frag.x_view:
++                core_buffer.insert(i, frag)
++                in_core = True
++                break
++                
++        if not in_core:
++            if len(core_buffer) < K:
++                core_buffer.append(frag)
++                in_core = True
++            else:
++                if len(core_buffer) > 0 and x_view < core_buffer[-1].x_view:
++                    core_buffer.pop()
++                    core_buffer.append(frag)
++                    in_core = True
++                    
++        if not in_core:
++            tail_color[0] += frag.color[0] * frag.alpha
++            tail_color[1] += frag.color[1] * frag.alpha
++            tail_color[2] += frag.color[2] * frag.alpha
++            tail_alpha += frag.alpha
+             
+-            # 4. Tail Accumulation (for all fragments not in core, or all if not in top K)
+-            # Note: The tail includes all fragments that are NOT part of the final sorted core
+-            # In practice, we accumulate all fragments into tail first, then refine core?
+-            # Or accumulate non-core into tail.
+-            # Based on [S1]: "accumulate all of the (N-K) contributions for each pixel"
+-            # We must distinguish which fragments are in the core.
+-            
+-            # If fragment is NOT in the final top-K core:
+-            if fragment not in core_buffer:
+-                tail_color += fragment.color * (1 - fragment.alpha) # Approximation? 
+-                # Actually, standard accumulation for OIT tail:
+-                # C_tail += C_i * T_prev
+-                # But here we accumulate independently then combine?
+-                # Formula [S1]: C_p = C_core + T_core * C_tail
+-                # This implies C_tail is the color contribution of the tail IF it were behind the core.
+-                # Standard OIT: C_tail = sum(C_i * prod(1-alpha_j)) for j < i
+-                # However, [S1] says "order-independent residual".
+-                # Let's follow the formula structure strictly.
+-                pass 
+-            
+-            # Correct Tail Accumulation Logic for Order-Independent Residual:
+-            # The tail is blended without sorting.
+-            # C_tail accumulates color, alpha accumulates opacity.
+-            # T_tail = product(1 - alpha_i)
+-            # Final: C = C_core + (1 - alpha_core) * C_tail
+-            # This implies C_tail is the color of the tail layer as if it were a single opaque/transparent layer?
+-            # No, C_tail is the accumulated color of the tail fragments.
+-            # Let's use the standard OIT accumulation for the tail part, but unsorted.
+-            # Actually, [S1] says "accumulate the RGB color and alpha of all remaining splats".
+-            # This suggests simple additive accumulation for the tail components?
+-            # Let's stick to the formula: C_p = C_core + T_core * C_tail.
+-            # If C_tail is just sum(C_i * alpha_i), it's not physically correct.
+-            # However, [S1] states: "Our computation of Ttail is more accurate...".
+-            # T_tail = product(1 - alpha_i).
+-            # So C_tail must be the color contribution weighted by the transmittance of the tail?
+-            # Let's assume standard OIT accumulation for the tail, but without sorting.
+-            
+-            # Re-reading [S1]: "accumulate the RGB color and alpha of all remaining splats (tail) without sorting."
+-            # This phrasing is ambiguous. It likely means accumulating the *contributions* to the tail.
+-            # Let's implement the accumulation of the tail as:
+-            # tail_alpha_accum += alpha_i * T_tail_so_far
+-            # tail_color_accum += color_i * alpha_i * T_tail_so_far
+-            # T_tail_so_far *= (1 - alpha_i)
+-            # But since it's unsorted, the order doesn't matter for the product T_tail,
+-            # but it matters for the color accumulation if we want exact OIT.
+-            # However, "order-independent" usually implies WBOIT or similar.
+-            # But [S1] says "unsorted blending".
+-            # Let's assume the tail is accumulated as a single layer with average properties?
+-            # No, [S1] says "Ttail is more accurate than average-based".
+-            # So T_tail is the product.
+-            # And C_tail is the sum of contributions?
+-            # Let's use the explicit formula from [S1] Eq 17/18 context.
+-            # C_p = C_core + T_core * C_tail
+-            # alpha_p = alpha_core + T_core * alpha_tail
+-            # This structure implies C_tail and alpha_tail are the color/alpha of the "tail object".
+-            # If we treat the tail as a single entity, we need to aggregate it.
+-            # Given the ambiguity, we will implement the accumulation of the tail fragments
+-            # into a single color/alpha pair using the product of transmittances for T_tail,
+-            # and a weighted sum for C_tail.
+-            
+-            pass
++    if len(core_buffer) == 0:
++        return tail_color, tail_alpha
++        
++    C_core = [0.0, 0.0, 0.0]
++    alpha_core = 0.0
++    for buf_frag in core_buffer:
++        alpha_core += buf_frag.alpha * (1.0 - alpha_core)
++        C_core[0] += buf_frag.color[0] * buf_frag.alpha * (1.0 - alpha_core)
++        C_core[1] += buf_frag.color[1] * buf_frag.alpha * (1.0 - alpha_core)
++        C_core[2] += buf_frag.color[2] * buf_frag.alpha * (1.0 - alpha_core)
++        
++    T_core = 1.0 - alpha_core
++    C_p = [C_core[i] + T_core * tail_color[i] for i in range(3)]
++    alpha_p = alpha_core + T_core * tail_alpha
++    
++    return C_p, alpha_p
+ 
+-    # Final Composition
+-    for each pixel:
+-        T_core = 1 - alpha_core
+-        C_p = C_core + T_core * C_tail
+-        alpha_p = alpha_core + T_core * alpha_tail
+-        return C_p, alpha_p
+-
+-def insert_into_core_buffer(buffer, fragment, x_view):
+-    # Insert fragment into buffer sorted by x_view
+-    # Keep only top K fragments [S1]
+-    # Use insertion sort [S1]
+-    pass
+-
+-def compute_max_contribution_depth(fragment, camera):
+-    # Compute x_view: splat's point of max contribution along pixel ray in view space [S1]
+-    # Use intermediate values from splat evaluation [S1]
+-    pass
++def compute_max_contribution_depth(frag):
++    return frag.x_view
+ ```
+-
+-*Note on Pseudocode:* The exact mathematical formulation for $C_{tail}$ and $\alpha_{tail}$ in the "unsorted" context is described as an "order-independent residual" [S1]. The pseudocode above outlines the flow. The key distinction is that $T_{tail}$ is the product of $(1-\alpha_i)$ for all tail fragments, and $C_{tail}$ is the accumulated color. The specific weighting for $C_{tail}$ in an unsorted OIT context is complex, but [S1] emphasizes the accuracy of $T_{tail}$ over average-based methods. The implementation must ensure that the tail accumulation is consistent with the final composition formula.
+ 
+ ## Subtopics

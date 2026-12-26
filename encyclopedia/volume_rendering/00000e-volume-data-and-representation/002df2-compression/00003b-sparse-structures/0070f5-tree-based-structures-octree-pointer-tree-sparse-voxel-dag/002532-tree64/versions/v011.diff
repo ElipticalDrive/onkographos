@@ -1,0 +1,173 @@
+--- v010.md
++++ v011.md
+@@ -6,6 +6,5 @@
+ 
+ ## How it works
+-**Inputs:** A set of voxels (density/color) in a 3D grid.
+-**Outputs:** A hierarchical tree structure of nodes, where leaves store voxel data and internal nodes store occupancy masks and child pointers.
++**Inputs:** Voxel grid data (density/color). **Outputs:** A hierarchical Tree64 structure [S1, unofficial][S2].
+ 
+ **Data Structures:**
+@@ -14,5 +13,5 @@
+ 2.  **Leaf Flag:** 1 bit. Indicates if the node is a leaf (stores data) or an internal node (stores children) [S2].
+ 3.  **Child Pointer:** 31 bits. If not a leaf, this points to the first child node in memory [S2].
+-    *   *Note:* The sources describe "relative pointers" that are "backwards" (parent appears after children) to allow building without intermediate buffers, and "far pointers" signaled by a reserved upper range [S1, unofficial]. However, the exact bit-field layout for relative vs. absolute addressing and the reserved range value is not explicitly defined in the provided text [G].
++    *   *Note:* The sources describe "relative pointers" that are "backwards" (parent appears after children) to allow building without intermediate buffers, and "far pointers" signaled by a reserved upper range [S1, unofficial]. The exact bit-field layout for relative vs. absolute addressing and the reserved range value is not explicitly defined in the provided text [G].
+ 
+ **Traversal Algorithm:**
+@@ -20,52 +19,107 @@
+ 2.  **Ray Marching:** The traversal uses a ray marching algorithm optimized for bitmasks, which allows longer ray steps and reduces divergence compared to recursive DDA [S1, unofficial].
+ 3.  **Stack Management:** Ancestor node stacks are stored in group-shared memory on GPU to improve performance [S1, unofficial].
+-4.  **Step:**
++4.  **Steps:**
+     *   Start at root.
+-    *   Check intersection of ray with current node's bounding box.
++    *   Check intersection of ray with current node's bounding box [S1, unofficial].
+     *   If leaf: sample voxel data.
+-    *   If internal: use the child mask to determine which of the 64 children to visit. The mask allows skipping empty subtrees efficiently.
++    *   If internal: use the child mask to determine which of the 64 children to visit. The mask allows skipping empty subtrees efficiently [S1, unofficial].
+     *   Recurse/Iterate to the next child.
+ 
+ **Pseudocode:**
+ ```python
+-# Assuming a simplified node structure for traversal logic
+-# Node: { mask: uint64, is_leaf: bool, ptr: uint32 }
+-
+-def traverse_ray(root_node, ray_origin, ray_direction, max_depth):
+-    # Apply coordinate mirroring to ray_origin and ray_direction [S1, unofficial]
+-    ray_origin = mirror_coordinates(ray_origin)
+-    ray_direction = mirror_coordinates(ray_direction)
++def traverse_tree64(root, ray_origin, ray_direction, voxel_data):
++    # Coordinate mirroring to negative octant simplifies bounds clamping [S1, unofficial]
++    origin = [-abs(ray_origin.x), -abs(ray_origin.y), -abs(ray_origin.z)]
++    direction = ray_direction
+     
+-    current_node = root_node
+-    depth = 0
++    # DDA state for stepping through 4x4x4 blocks
++    current_block = [0, 0, 0]
++    t_max = [float('inf'), float('inf'), float('inf')]
++    step = [1, 1, 1]
++    t_delta = [0.0, 0.0, 0.0]
+     
+-    while current_node is not None and depth < max_depth:
+-        # Check intersection with current node bounds
+-        if not ray_intersects_node(ray_origin, ray_direction, current_node.bounds):
+-            return None # Missed this subtree
++    for i in range(3):
++        if direction[i] > 0:
++            step[i] = 1
++            t_max[i] = (4.0 - origin[i]) / direction[i]
++            t_delta[i] = 4.0 / direction[i]
++        elif direction[i] < 0:
++            step[i] = -1
++            t_max[i] = -origin[i] / direction[i]
++            t_delta[i] = -4.0 / direction[i]
++        else:
++            step[i] = 0
++            t_max[i] = float('inf')
++            t_delta[i] = float('inf')
+             
+-        if current_node.is_leaf:
+-            # Sample voxel data from leaf
+-            return sample_voxel(current_node.data, ray_origin, ray_direction)
+-        
+-        # Get child mask
+-        mask = current_node.mask
+-        
+-        # Find first child index using bit manipulation
+-        # This skips empty children efficiently
+-        child_index = find_first_set_bit(mask)
+-        
+-        if child_index == -1:
+-            # No children exist (should not happen if not leaf)
++    node = root
++    bounds = [0, 0, 0, 4, 4, 4]
++    
++    while node is not None:
++        # Check intersection with current 4x4x4 block bounds
++        if not ray_aabb_intersect(origin, direction, bounds):
+             return None
+             
+-        # Calculate child pointer
+-        # Note: Exact pointer arithmetic (relative/absolute) is implementation-specific [G]
+-        child_ptr = current_node.ptr + (child_index * node_size)
+-        current_node = get_node_at(child_ptr)
++        # Compute child index from current block coordinates
++        child_idx = (current_block[2] << 4) | (current_block[1] << 2) | current_block[0]
+         
+-        depth += 1
++        # Check mask
++        if not (node.mask & (1 << child_idx)):
++            return None
++            
++        if node.is_leaf:
++            return sample_voxel(node.data, origin, direction)
++            
++        # Advance DDA to next block
++        t_next = min(t_max)
++        if t_next == float('inf'):
++            return None
++            
++        for i in range(3):
++            if t_max[i] == t_next:
++                current_block[i] += step[i]
++                t_max[i] += t_delta[i]
++                
++        # Update bounds for the new child
++        dx = (bounds[3] - bounds[0]) / 4
++        dy = (bounds[4] - bounds[1]) / 4
++        dz = (bounds[5] - bounds[2]) / 4
++        bounds[0] += current_block[0] * dx
++        bounds[1] += current_block[1] * dy
++        bounds[2] += current_block[2] * dz
++        bounds[3] = bounds[0] + dx
++        bounds[4] = bounds[1] + dy
++        bounds[5] = bounds[2] + dz
++        
++        # Move to child node
++        node = get_child_node(node, child_idx)
+         
+     return None
++
++def ray_aabb_intersect(origin, direction, bounds):
++    tmin = (bounds[0] - origin[0]) / direction[0] if direction[0] != 0 else -float('inf')
++    tmax = (bounds[3] - origin[0]) / direction[0] if direction[0] != 0 else float('inf')
++    if tmin > tmax: tmin, tmax = tmax, tmin
++    
++    tymin = (bounds[1] - origin[1]) / direction[1] if direction[1] != 0 else -float('inf')
++    tymax = (bounds[4] - origin[1]) / direction[1] if direction[1] != 0 else float('inf')
++    if tymin > tymax: tymin, tymax = tymax, tymin
++    
++    if tmin > tymax or tymin > tmax: return False
++    
++    tzmin = (bounds[2] - origin[2]) / direction[2] if direction[2] != 0 else -float('inf')
++    tzmax = (bounds[5] - origin[2]) / direction[2] if direction[2] != 0 else float('inf')
++    if tzmin > tzmax: tzmin, tzmax = tzmax, tzmin
++    
++    if tmin > tzmax or tzmin > tmax: return False
++    return True
++
++def get_child_node(node, child_idx):
++    # Relative/backwards pointer arithmetic [S1, unofficial]
++    return node.children[child_idx]
++
++def sample_voxel(data, origin, direction):
++    # Standard trilinear interpolation or direct lookup [G]
++    return data
+ ```
+ 
+@@ -96,5 +150,5 @@
+ *   **Bistro 4k:** 109.7 Mrays/s (primary), 92.6 Mrays/s (primary + 1 bounce) [S1, unofficial].
+ *   **Forest Lake 2k:** 112.1 Mrays/s (primary), 99.5 Mrays/s (primary + 1 bounce) [S1, unofficial].
+-*   **Sponza 2k:** 182.6 Mrays/s (primary), 124.2 Mrays/s (primary + 1 diffuse bounce) [S1, unofficial].
++*   **Sponza 2k:** 182.6 Mrays/s (primary), 124.2 Mrays/s (1 diffuse bounce) [S1, unofficial].
+ 
+ **Strengths:**
+@@ -109,5 +163,5 @@
+ 
+ ## Background
+-Tree64 was introduced as part of the VoxelRT project by dubiousconst282 [S1, unofficial]. It is described as a "wide 4³ tree" or "contree" [S1, unofficial]. The structure was designed to improve upon standard sparse voxel octrees (SVOs) by reducing depth and memory usage [S1, unofficial][S2].
++Tree64 is a sparse voxel tree structure with a 4³ branching factor, also known as a contree [S1, unofficial][S2]. It is implemented in the VoxelRT project [S1, unofficial]. The structure was designed to improve upon standard sparse voxel octrees (SVOs) by reducing depth and memory usage [S1, unofficial][S2].
+ 
+ ## Sources

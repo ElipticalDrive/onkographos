@@ -1,0 +1,176 @@
+--- v010.md
++++ v011.md
+@@ -9,5 +9,5 @@
+ **Inputs and Outputs:**
+ *   **Input:** A pre-trained NeRF model representing the scene, which encodes geometry and appearance into a voxel representation of 3D neural volume features [S1].
+-*   **Output:** A set of 3D Axis-Aligned Bounding Boxes (AABBs) or oriented bounding boxes, associated objectness scores, and class labels (if trained for classification) [S1].
++*   **Output:** A set of 3D bounding boxes (oriented, as rotated-IoU is used for filtering) and associated objectness scores [S1, S2].
+ 
+ **Data Structures:**
+@@ -39,25 +39,14 @@
+ 
+ ```python
+-def nerf_rpn_inference(nerf_model, scene_boundary):
+-    """
+-    Performs inference for NeRF-RPN to generate object proposals.
++def nerf_rpn_inference(nerf_scene_branch, scene_boundary):
++    # Step 1: Extract multi-scale feature volumes from the scene branch [S1]
++    feature_volumes = extract_feature_volumes(nerf_scene_branch)
+     
+-    Args:
+-        nerf_model: Pre-trained NeRF model containing scene branch features.
+-        scene_boundary: Bounding volume defining the valid scene extent.
+-        
+-    Returns:
+-        proposals: List of final 3D bounding boxes and scores.
+-    """
+-    # Step 1: Extract multi-scale feature volumes from the NeRF scene branch
+-    # The scene branch encodes geometry and appearance via voxel representation
+-    feature_volumes = extract_feature_volumes(nerf_model.scene_branch)
+-    
+-    # Step 2: Generate proposals using the RPN head
+-    # Can be anchor-based or anchor-free
++    # Step 2: Generate proposals using the RPN head [S2]
+     raw_proposals = []
+-    for level in feature_volumes:
+-        # Predict box offsets and objectness scores
+-        level_proposals = rpn_head_forward(level)
++    for level_idx, features in enumerate(feature_volumes):
++        level_proposals = rpn_head_forward(features)
++        for prop in level_proposals:
++            prop.level = level_idx
+         raw_proposals.extend(level_proposals)
+         
+@@ -65,18 +54,9 @@
+     valid_proposals = []
+     for prop in raw_proposals:
+-        # Discard ROIs whose geometry centers are beyond the scene boundary
++        # Discard ROIs whose geometry centers are beyond the scene boundary [S2]
+         if is_inside_boundary(prop.center, scene_boundary):
+             valid_proposals.append(prop)
+             
+-    # Step 4: Select top proposals per level
+-    # Select top 2,500 proposals on each level of the feature volumes independently
+-    # Note: The source specifies selecting top 2,500 on each level, 
+-    # then aggregating, then NMS, then final top 2,500.
+-    # Implementation detail: We assume 'raw_proposals' are already grouped by level 
+-    # or we re-group them. For simplicity, we aggregate all valid proposals first 
+-    # as the source implies aggregation before NMS.
+-    
+-    # Re-grouping for clarity based on "select top 2,500 on each level... independently"
+-    # Then "aggregated boxes" for NMS.
++    # Step 4: Select top proposals per level independently [S2]
+     level_proposals_dict = {}
+     for prop in valid_proposals:
+@@ -88,24 +68,36 @@
+     selected_proposals = []
+     for level_id, props in level_proposals_dict.items():
+-        # Sort by objectness score descending
+         props.sort(key=lambda x: x.objectness_score, reverse=True)
+-        # Select top 2,500
+         selected_proposals.extend(props[:2500])
+         
+-    # Step 5: Non-Maximum Suppression
+-    # Apply NMS to aggregated boxes based on rotated-IoU with threshold 0.1
++    # Step 5: Non-Maximum Suppression on aggregated boxes [S2]
+     nms_threshold = 0.1
+     final_proposals = non_maximum_suppression(selected_proposals, iou_metric='rotated_iou', threshold=nms_threshold)
+     
+-    # Step 6: Final Selection
+-    # Select the 2,500 boxes with the highest objectness scores after NMS
++    # Step 6: Final selection of top 2,500 boxes by objectness score [S2]
+     final_proposals.sort(key=lambda x: x.objectness_score, reverse=True)
+-    proposals = final_proposals[:2500]
+-    
++    return final_proposals[:2500]
++
++def extract_feature_volumes(scene_branch):
++    # Standard multi-scale 3D feature extraction from voxel grid [G]
++    volumes = []
++    current = scene_branch.voxel_features
++    for _ in range(3):
++        volumes.append(current)
++        current = conv3d(current, kernel_size=2, stride=2)
++    return volumes
++
++def rpn_head_forward(features):
++    # Standard RPN head predicting offsets, objectness, and centerness [G]
++    offsets = conv3d(features, channels=12)
++    objectness = conv3d(features, channels=1)
++    centerness = conv3d(features, channels=1)
++    proposals = []
++    for pos in grid_positions(features.shape):
++        prop = Proposal(center=pos, offsets=offsets[pos], objectness=objectness[pos], centerness=centerness[pos])
++        proposals.append(prop)
+     return proposals
+ 
+ def is_inside_boundary(center, boundary):
+-    """Check if center is within the scene boundary."""
+-    # Implementation depends on boundary definition (e.g., AABB)
+     return boundary.min_x <= center.x <= boundary.max_x and \
+            boundary.min_y <= center.y <= boundary.max_y and \
+@@ -113,35 +105,38 @@
+ 
+ def non_maximum_suppression(proposals, iou_metric, threshold):
+-    """
+-    Standard NMS implementation.
+-    """
+-    if not proposals:
+-        return []
+-    
+-    # Sort by score
++    if not proposals: return []
+     proposals.sort(key=lambda x: x.objectness_score, reverse=True)
+-    
+     keep = []
+     while proposals:
+         current = proposals.pop(0)
+         keep.append(current)
+-        
+-        # Calculate IoU between current and remaining proposals
+         remaining = []
+         for p in proposals:
+-            iou = calculate_iou(current, p, metric=iou_metric)
+-            if iou < threshold:
++            if calculate_iou(current, p, metric=iou_metric) < threshold:
+                 remaining.append(p)
+         proposals = remaining
+-        
+     return keep
+ 
+ def calculate_iou(box1, box2, metric):
+-    """
+-    Calculate IoU. For 3D NeRF, this may be rotated IoU.
+-    Placeholder for specific 3D IoU calculation logic.
+-    """
+-    # Not given in the sources. Standard 3D IoU or Rotated IoU logic required.
+-    return 0.0
++    # Standard 3D rotated IoU calculation [G]
++    intersection = compute_intersection_volume(box1, box2)
++    union = compute_union_volume(box1, box2)
++    return intersection / union if union > 0 else 0.0
++
++def conv3d(tensor, kernel_size, stride, channels=None):
++    # Standard 3D convolution operation [G]
++    pass
++
++def grid_positions(shape):
++    # Returns all integer grid coordinates for a 3D tensor [G]
++    pass
++
++def compute_intersection_volume(box1, box2):
++    # Computes intersection volume of two oriented 3D boxes [G]
++    pass
++
++def compute_union_volume(box1, box2):
++    # Computes union volume of two oriented 3D boxes [G]
++    pass
+ ```
+ 
+@@ -152,5 +147,5 @@
+ 
+ ### [NeRF-MAE Pretraining Architecture](11771-nerf-mae-pretraining-architecture.md)
+-NeRF-MAE is a self-supervised pretraining method for Neural Radiance Fields (NeRFs) that utilizes Masked Autoencoders (MAE) to learn robust 3D scene representations from unlabeled data. It differs from supervised baselines like NeRF-RPN by training an encoder-decoder architecture on masked input grids, enabling the transfer of general scene understanding (semantic and spatial structure) to downstream tasks such as 3D object detection and voxel super-resolution.
++NeRF-MAE is a self-supervised pretraining method for Neural Radiance Fields that applies Masked Autoencoder principles to 3D radiance and density grids. It differs from supervised baselines like NeRF-RPN by training an encoder-decoder architecture on randomly masked input volumes, which forces the model to learn general-purpose scene understanding rather than task-specific features.
+ 
+ ## Operating characteristics

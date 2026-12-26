@@ -1,0 +1,192 @@
+--- v001.md
++++ v002.md
+@@ -4,9 +4,7 @@
+ 
+ ## Overview
+-Differentiable Advection Gradients provide the backward pass for semi-Lagrangian (SL) advection operators used in differentiable volume rendering and fluid reconstruction. They solve the problem of computing gradients of the advected field with respect to both the input scalar field (e.g., density) and the velocity field, enabling end-to-end optimization via automatic differentiation. Unlike implicit differentiation methods that solve linear systems for sphere tracing [2012-implicit-differentiation-for-sphere-tracing.md], this method relies on explicit gradient scattering and component-wise multiplication, leveraging the structure of the interpolation kernel.
++Differentiable Advection Gradients compute the backward pass for semi-Lagrangian (SL) advection operators in differentiable fluid reconstruction [S1]. They solve the problem of computing gradients of the advected field with respect to both the input scalar field (density) and the velocity field, enabling end-to-end optimization via automatic differentiation [S1].
+ 
+ ## How it works
+-The method computes the gradients $\nabla \rho_t^A = \frac{\partial A(\rho_t, u_t)}{\partial \rho_t}$ and $\nabla u_t^A = \frac{\partial A(\rho_t, u_t)}{\partial u_t}$ required for back-propagation through the advection operator $A$. The implementation is typically provided as a custom CUDA operation (e.g., for TensorFlow) to handle the non-differentiable nature of standard grid lookups [S1].
+-
+ **Inputs:**
+ - $\rho_t$: Input scalar field (density) on a 3D grid.
+@@ -20,94 +18,110 @@
+ **Data Structures:**
+ - Grids are stored as dense 3D arrays.
+-- Interpolation uses bilinear or trilinear weights $w_i$ associated with the 8 neighboring grid cells for each particle trace.
++- Interpolation uses trilinear weights $w_i$ associated with the 8 neighboring grid cells for each particle trace [G].
+ 
+ **Algorithm Steps:**
+ 
+-1. **Forward Trace:** For each grid cell $(i,j,k)$ in the output domain, trace the particle backward using $u_t$ to find the source position $p$ in the $\rho_t$ grid.
+-2. **Interpolation Weights:** Compute the interpolation weights $w_0, \dots, w_7$ based on the fractional part of $p$.
+-3. **Compute $\nabla u_t^A$:**
+-   - Compute the spatial gradient of the scalar field $\nabla \rho_t$ at the source positions. This is done by applying the same interpolation weights to the gradient of the loss with respect to the output, but specifically for the velocity term.
+-   - The formula is:
+-     $$ \nabla u_t^A = A(\nabla \rho_t, u_t) $$
+-     In practice, this means the gradient flowing back to the velocity is the advected spatial gradient of the density. Specifically, the gradient $\nabla \rho_{t+1}^A$ is multiplied component-wise with the advected spatial gradients of $\rho_t$ [S1].
+-4. **Compute $\nabla \rho_t^A$:**
+-   - Scatter the gradient $\nabla \rho_{t+1}^A$ back to the source grid positions.
+-   - For each output cell, distribute $\nabla \rho_{t+1}^A$ to the 8 neighboring source cells, scaled by the corresponding interpolation weight $w_i$.
+-   - Formula:
+-     $$ \nabla \rho_t^A = \sum_{i=0}^{7} w_i \cdot \nabla \rho_{t+1}^A $$
+-     The gradients are scattered to the grid positions used for interpolation in the forward step, multiplied by interpolation weights [S1].
++1. **Forward Trace:** For each output voxel $(d, i, j)$ in the domain, trace the particle backward using $u_t$ to find the continuous source position $p$ in the $\rho_t$ grid. Store $p$ and the 8 trilinear interpolation weights $w_i$.
++2. **Compute $\nabla \rho_t^A$:** Scatter $\nabla \rho_{t+1}^A$ back to the 8 neighboring grid cells of $p$, scaled by $w_i$. This implements $\partial A(s, u)/\partial s$, where gradients are scattered to the grid positions used for interpolation in the forward step, multiplied by interpolation weights [S1].
++3. **Compute $\nabla u_t^A$:** Compute the spatial gradient $\nabla \rho_t$ at the source positions. Advect $\nabla \rho_t$ using $u_t$ to obtain $A(\nabla \rho_t, u_t)$. Multiply component-wise with $\nabla \rho_{t+1}^A$. This implements $\partial A(s, u)/\partial u = A(\nabla s, u)$, where gradients are multiplied component-wise with the advected spatial gradients of the scalar grid $s$ [S1].
+ 
+ **Pseudocode:**
+ 
+ ```python
+-def differentiable_sl_advection_backward(
+-    rho_t: Tensor, 
+-    u_t: Tensor, 
+-    grad_output: Tensor, 
+-    grid_size: Tuple[int, int, int]
+-) -> Tuple[Tensor, Tensor]:
+-    """
+-    Computes gradients for differentiable semi-Lagrangian advection.
++def differentiable_sl_advection_backward(rho_t, u_t, grad_out, grid_shape):
++    D, H, W = grid_shape
++    grad_rho = np.zeros_like(rho_t)
++    grad_u = np.zeros_like(u_t)
+     
+-    Args:
+-        rho_t: Input density field [D, H, W, C]
+-        u_t: Input velocity field [D, H, W, 3]
+-        grad_output: Gradient of loss w.r.t. advected output [D, H, W, C]
+-        grid_size: Spatial dimensions (D, H, W)
++    # 1. Forward trace: compute source positions and trilinear weights
++    source_pos = np.zeros((D, H, W, 3))
++    weights = np.zeros((D, H, W, 8))
++    for d in range(D):
++        for i in range(H):
++            for j in range(W):
++                # Backward trace: p = (i, j, k) - u_t[d, i, j, :]
++                p = np.array([i, j, k]) - u_t[d, i, j, :]
++                source_pos[d, i, j] = p
++                # Trilinear weights for 8 neighbors
++                fx, fy, fz = p - np.floor(p)
++                weights[d, i, j] = [
++                    (1-fx)*(1-fy)*(1-fz), fx*(1-fy)*(1-fz),
++                    (1-fx)*fy*(1-fz), fx*fy*(1-fz),
++                    (1-fx)*(1-fy)*fz, fx*(1-fy)*fz,
++                    (1-fx)*fy*fz, fx*fy*fz
++                ]
++                
++    # 2. Backward pass for scalar field rho_t
++    for d in range(D):
++        for i in range(H):
++            for j in range(W):
++                p = source_pos[d, i, j]
++                w = weights[d, i, j]
++                g = grad_out[d, i, j]
++                # Scatter gradient to 8 neighboring grid cells scaled by weights
++                for idx in range(8):
++                    nx = int(np.floor(p[0])) + ((idx >> 0) & 1)
++                    ny = int(np.floor(p[1])) + ((idx >> 1) & 1)
++                    nz = int(np.floor(p[2])) + ((idx >> 2) & 1)
++                    # Clamp to boundaries
++                    nx = max(0, min(nx, W - 1))
++                    ny = max(0, min(ny, H - 1))
++                    nz = max(0, min(nz, D - 1))
++                    grad_rho[d, nz, ny, nx] += w[idx] * g
++                    
++    # 3. Backward pass for velocity field u_t
++    # Compute spatial gradient of rho_t using central differences [G]
++    def compute_gradient(field):
++        gx = np.zeros_like(field)
++        gy = np.zeros_like(field)
++        gz = np.zeros_like(field)
++        gx[:, 1:-1, 1:-1] = (field[:, 1:-1, 2:] - field[:, 1:-1, :-2]) / 2.0
++        gy[:, 1:-1, 1:-1] = (field[:, 2:, 1:-1] - field[:, :-2, 1:-1]) / 2.0
++        gz[1:-1, :, 1:-1] = (field[2:, :, 1:-1] - field[:-2, :, 1:-1]) / 2.0
++        return np.stack([gx, gy, gz], axis=-1)
+         
+-    Returns:
+-        grad_rho: Gradient w.r.t. input density
+-        grad_u: Gradient w.r.t. input velocity
+-    """
+-    # Initialize gradients
+-    grad_rho = torch.zeros_like(rho_t)
+-    grad_u = torch.zeros_like(u_t)
++    grad_rho_spatial = compute_gradient(rho_t)
+     
+-    # 1. Trace particles backward to find source positions
+-    # This step is identical to the forward pass but accumulates gradients
+-    source_positions, weights = trace_backward(u_t, grid_size)
+-    
+-    # 2. Compute grad_rho: Scatter grad_output back to source positions
+-    # For each output voxel, scatter grad_output * weight to the 8 neighbors
+-    for voxel in output_voxels:
+-        pos = source_positions[voxel]
+-        w = weights[voxel]
+-        # Scatter operation: add w * grad_output to the 8 neighboring grid cells
+-        scatter_add(grad_rho, pos, w * grad_output[voxel])
+-        
+-    # 3. Compute grad_u: Multiply grad_output with advected spatial gradients of rho
+-    # First, compute spatial gradient of rho_t (e.g., using finite differences or autograd)
+-    grad_rho_spatial = compute_spatial_gradient(rho_t)
+-    
+-    # The gradient w.r.t. velocity is the advection of the spatial gradient of density
+-    # Formula: grad_u = A(grad_rho_spatial, u_t)
+-    # This involves tracing grad_rho_spatial with u_t and interpolating
+-    advected_grad_rho = advect_field(grad_rho_spatial, u_t, grid_size)
+-    
+-    # Component-wise multiplication with the gradient of the output
+-    # Note: The source states "multiplied component wise with the advected spatial gradients"
+-    # This implies the gradient flow to u is driven by how changes in u affect the advection of grad_rho
+-    grad_u = advected_grad_rho * grad_output # Element-wise
+-    
++    # Advect grad_rho_spatial using u_t
++    advected_grad_rho = np.zeros_like(grad_rho_spatial)
++    for d in range(D):
++        for i in range(H):
++            for j in range(W):
++                p = source_pos[d, i, j]
++                w = weights[d, i, j]
++                for idx in range(8):
++                    nx = int(np.floor(p[0])) + ((idx >> 0) & 1)
++                    ny = int(np.floor(p[1])) + ((idx >> 1) & 1)
++                    nz = int(np.floor(p[2])) + ((idx >> 2) & 1)
++                    nx = max(0, min(nx, W - 1))
++                    ny = max(0, min(ny, H - 1))
++                    nz = max(0, min(nz, D - 1))
++                    advected_grad_rho[d, i, j] += w[idx] * grad_rho_spatial[d, nz, ny, nx]
++                    
++    # Component-wise multiplication: grad_u = A(grad_rho_spatial, u_t) * grad_out
++    grad_u = advected_grad_rho * grad_out
+     return grad_rho, grad_u
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+-- **Boundary Handling:** Open boundaries are used. Velocities at boundaries are unconstrained. Look-ups falling outside the volume are clamped to the boundary values. Gradients are accumulated at the boundaries accordingly [S1].
+-- **Precision:** The scattering operation must handle overlapping contributions from multiple output voxels tracing to the same source voxel correctly (additive accumulation).
++- **Boundary Handling:** Open boundaries are used for both density and velocity [S1]. Velocities at the boundaries are not constrained. Look-ups that fall outside of the volume are clamped to the boundary values, and their gradients are accumulated at the boundaries accordingly [S1].
++- **Precision:** The scattering operation must handle overlapping contributions from multiple output voxels tracing to the same source voxel correctly via additive accumulation.
+ 
+ ## Subtopics
+ 
+ ### [Physical Prior / Transport Losses](20694-physical-prior-transport-losses.md)
+-Uses these gradients to enforce physical fluid motion constraints between frames.
++Enforces temporal coherence and physical plausibility in fluid reconstruction by minimizing the discrepancy between predicted and observed states using a differentiable transport operator. Unlike standard temporal smoothing, it explicitly incorporates the Navier-Stokes equations as a physical prior, ensuring reconstructed velocity and density fields adhere to incompressible fluid dynamics. It builds on Differentiable Advection Gradients by providing the gradient signal necessary to update velocity fields from sparse or noisy observations.
++
++### [Symplectic Integration for Derivative Tracing](23226-symplectic-integration-for-derivative-tracing.md)
++Computes the Jacobians $\frac{\partial \mathbf{x}_{s^}}{\partial \mathbf{v}_0}$ and $\frac{\partial \mathbf{v}_{s^}}{\partial \mathbf{v}_0}$ required for the gradient of the loss function in Type-1 direct connections. It sets itself apart by using a symplectic integrator to propagate both the ray state and its sensitivity to the initial velocity, ensuring numerical stability and energy conservation during the optimization of initial conditions.
+ 
+ ## Operating characteristics
+-- **Time Complexity:** Linear with respect to the number of grid cells and particles traced. The backward pass requires a second trace (for velocity gradient) and a scatter operation.
+-- **Memory Complexity:** Requires storing the forward pass intermediate values (source positions, weights) or recomputing them, plus gradients for $\rho$ and $u$.
+-- **Strengths:** Efficient implementation via CUDA kernels; compatible with standard automatic differentiation frameworks when wrapped as a custom op.
+-- **Limitations:** Relies on the differentiability of the interpolation kernel; open boundaries may introduce artifacts if not handled carefully.
++- **Time Complexity:** Linear with respect to the number of grid cells and particles traced [S1]. The backward pass requires a second trace (for velocity gradient) and a scatter operation.
++- **Memory Complexity:** Requires storing the forward pass intermediate values (source positions, weights) or recomputing them, plus gradients for $\rho$ and $u$ [G].
++- **Strengths:** Efficient implementation via custom CUDA kernels; compatible with standard automatic differentiation frameworks when wrapped as a custom operation [S1].
++- **Limitations:** Relies on the differentiability of the interpolation kernel; open boundaries may introduce artifacts if not handled carefully [S1].
+ 
+ ## Background
+-The method was introduced in the context of global transport for fluid reconstruction with learned self-supervision [S1]. It enables the optimization of both density and velocity fields in differentiable fluid simulations by providing explicit gradients for the semi-Lagrangian advection step, which is otherwise non-differentiable due to grid lookups.
++The method is implemented as a custom TensorFlow CUDA operation to handle the non-differentiable nature of grid lookups in semi-Lagrangian advection [S1]. It enables the optimization of both density and velocity fields in differentiable fluid simulations by providing explicit gradients for the advection step.
+ 
+ ## Sources

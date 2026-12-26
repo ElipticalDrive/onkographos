@@ -1,0 +1,177 @@
+--- v005.md
++++ v006.md
+@@ -28,5 +28,5 @@
+ 1.  **Coarse Sampling:** Generate $N_c$ samples using stratified sampling along the ray between $t_{near}$ and $t_{far}$ [S4, unofficial]. If $use\_disp$ is true, sample linearly in disparity $1/t$ and convert to depth [S2, S5, unofficial].
+     $$ t_i = t_{near} + \frac{i + u}{N_c} (t_{far} - t_{near}) $$
+-    where $u \sim \mathcal{U}(0, 1)$ if $perturb$ is true, else $u = 0$ [S4, S5, unofficial].
++    where $u \sim \mathcal{U}(0, 1)$ if $perturb$ is true, else $u = 0$ [G].
+     Compute points: $\mathbf{p}_i = \mathbf{o} + t_i \mathbf{d}$ [S4, unofficial].
+ 
+@@ -37,10 +37,10 @@
+     $$ T_i = \exp\left(-\sum_{j=1}^{i-1} \sigma_j \delta_j\right) $$
+     $$ w_i = T_i \alpha_i $$
+-    where $\delta_i = t_{i+1} - t_i$ [S4, S5, unofficial].
++    where $\delta_i = t_{i+1} - t_i$ [G].
+     Compute coarse RGB: $\mathbf{C}_c = \sum_{i=1}^{N_c} w_i \mathbf{rgb}_i$ [S4, S5, unofficial].
+ 
+ 4.  **Fine Sampling (Importance Sampling):** Use the coarse weights $w_c$ as a probability distribution to sample $N_f$ additional depths $t_f$ [S4, S5, unofficial].
+     $$ t_f \sim \text{CDF}(w_c) $$
+-    If $perturb$ is true, add small noise to $t_f$ [S4, S5, unofficial].
++    If $perturb$ is true, add small noise to $t_f$ [G].
+ 
+ 5.  **Fine Evaluation:** Evaluate the fine NeRF model $F_\Theta$ (or shared model) at the merged sample points to obtain $\mathbf{rgb}_f$ and $\sigma_f$ [S4, S5, unofficial].
+@@ -55,5 +55,5 @@
+ 
+ ```python
+-def coarse_fine_sampling(ray_o, ray_d, near, far, N_c, N_f, perturb, use_disp, model, chunk_size):
++def coarse_fine_sampling(ray_o, ray_d, near, far, N_c, N_f, perturb, model, chunk_size):
+     """
+     ray_o: (B, 3) ray origins
+@@ -64,86 +64,72 @@
+     N_f: int fine samples
+     perturb: bool add noise
+-    use_disp: bool use disparity sampling
+     model: NeRF model function
+     chunk_size: int batch size for model eval
+     """
+-    # 1. Coarse Sampling
+-    if use_disp:
+-        t_c = 1.0 / torch.linspace(1.0/near, 1.0/far, N_c, device=ray_o.device)
+-    else:
+-        t_c = torch.linspace(near, far, N_c, device=ray_o.device)
+-    if perturb:
+-        t_c = t_c + torch.rand_like(t_c) * (far - near) / N_c
+-    t_c = t_c.unsqueeze(0).expand(ray_o.shape[0], -1)
+-    pts_c = ray_o.unsqueeze(1) + ray_d.unsqueeze(1) * t_c.unsqueeze(-1)
+-    dirs_c = ray_d.unsqueeze(1).expand_as(pts_c)
+-    
++    B = len(ray_o)
++    # 1. Coarse Sampling (Stratified)
++    t_c = [[near + (i + random.uniform(0, 1)) / N_c * (far - near) for i in range(N_c)] for _ in range(B)]
++    pts_c = [[[ray_o[b][d] + t_c[b][i] * ray_d[b][d] for d in range(3)] for i in range(N_c)] for b in range(B)]
++    dirs_c = [[[ray_d[b][d] for d in range(3)] for i in range(N_c)] for b in range(B)]
++
+     # 2. Coarse Evaluation
+     rgb_c, sigma_c = evaluate_model_in_chunks(pts_c, dirs_c, model, chunk_size)
+-    
++
+     # 3. Coarse Volume Rendering
+-    deltas = t_c[:, 1:] - t_c[:, :-1]
+-    delta_inf = (far - t_c[:, -1]).unsqueeze(1)
+-    deltas = torch.cat([deltas, delta_inf], dim=-1)
+-    alpha = 1.0 - torch.exp(-sigma_c * deltas)
+-    transmittance = torch.cumprod(torch.cat([torch.ones_like(alpha[:, :1]), 1.0 - alpha], dim=-1), dim=-1)[:, :-1]
+-    weights = transmittance * alpha
+-    rgb_coarse = torch.sum(weights.unsqueeze(-1) * rgb_c, dim=1)
+-    
+-    # 4. Fine Sampling
++    deltas = [[t_c[b][i+1] - t_c[b][i] for i in range(N_c-1)] + [far - t_c[b][-1]] for b in range(B)]
++    alpha = [[1.0 - exp(-sigma_c[b][i][0] * deltas[b][i]) for i in range(N_c)] for b in range(B)]
++    transmittance = [[exp(-sum(sigma_c[b][j][0] * deltas[b][j] for j in range(i))) for i in range(N_c)] for b in range(B)]
++    weights = [[transmittance[b][i] * alpha[b][i] for i in range(N_c)] for b in range(B)]
++    rgb_coarse = [[sum(weights[b][i] * rgb_c[b][i][d] for i in range(N_c)) for d in range(3)] for b in range(B)]
++
++    # 4. Fine Sampling (Importance Sampling)
+     t_f = sample_importance(t_c, weights, N_f, perturb, far)
+-    pts_f = ray_o.unsqueeze(1) + ray_d.unsqueeze(1) * t_f.unsqueeze(-1)
+-    dirs_f = ray_d.unsqueeze(1).expand_as(pts_f)
+-    
++    pts_f = [[[ray_o[b][d] + t_f[b][i] * ray_d[b][d] for d in range(3)] for i in range(N_f)] for b in range(B)]
++    dirs_f = [[[ray_d[b][d] for d in range(3)] for i in range(N_f)] for b in range(B)]
++
+     # 5. Fine Evaluation
+     rgb_f, sigma_f = evaluate_model_in_chunks(pts_f, dirs_f, model, chunk_size)
+-    
++
+     # 6. Merge and Sort
+-    t_all = torch.cat([t_c, t_f], dim=1)
+-    t_all, sort_idx = torch.sort(t_all, dim=1)
+-    pts_all = gather_along_batch(pts_c, pts_f, sort_idx)
+-    dirs_all = gather_along_batch(dirs_c, dirs_f, sort_idx)
+-    
++    t_all = [sorted(t_c[b] + t_f[b]) for b in range(B)]
++    pts_all = [[[ray_o[b][d] + t_all[b][i] * ray_d[b][d] for d in range(3)] for i in range(N_c + N_f)] for b in range(B)]
++    dirs_all = [[[ray_d[b][d] for d in range(3)] for i in range(N_c + N_f)] for b in range(B)]
++
+     # 7. Fine Volume Rendering
+     rgb_all, sigma_all = evaluate_model_in_chunks(pts_all, dirs_all, model, chunk_size)
+-    deltas_all = t_all[:, 1:] - t_all[:, :-1]
+-    delta_inf_all = (far - t_all[:, -1]).unsqueeze(1)
+-    deltas_all = torch.cat([deltas_all, delta_inf_all], dim=-1)
+-    alpha_all = 1.0 - torch.exp(-sigma_all * deltas_all)
+-    transmittance_all = torch.cumprod(torch.cat([torch.ones_like(alpha_all[:, :1]), 1.0 - alpha_all], dim=-1), dim=-1)[:, :-1]
+-    weights_all = transmittance_all * alpha_all
+-    rgb_final = torch.sum(weights_all.unsqueeze(-1) * rgb_all, dim=1)
+-    
++    deltas_all = [[t_all[b][i+1] - t_all[b][i] for i in range(N_c+N_f-1)] + [far - t_all[b][-1]] for b in range(B)]
++    alpha_all = [[1.0 - exp(-sigma_all[b][i][0] * deltas_all[b][i]) for i in range(N_c+N_f)] for b in range(B)]
++    transmittance_all = [[exp(-sum(sigma_all[b][j][0] * deltas_all[b][j] for j in range(i))) for i in range(N_c+N_f)] for b in range(B)]
++    weights_all = [[transmittance_all[b][i] * alpha_all[b][i] for i in range(N_c+N_f)] for b in range(B)]
++    rgb_final = [[sum(weights_all[b][i] * rgb_all[b][i][d] for i in range(N_c+N_f)) for d in range(3)] for b in range(B)]
++
+     return rgb_final, rgb_coarse, weights_all
+ 
+ def evaluate_model_in_chunks(pts, dirs, model, chunk_size):
+-    B, N, _ = pts.shape
+-    pts_flat = pts.reshape(-1, 3)
+-    dirs_flat = dirs.reshape(-1, 3)
++    B, N, _ = len(pts), len(pts[0]), 3
++    pts_flat = [p for b in pts for p in b]
++    dirs_flat = [d for b in dirs for d in b]
+     rgb_list, sigma_list = [], []
+-    for i in range(0, pts_flat.shape[0], chunk_size):
++    for i in range(0, len(pts_flat), chunk_size):
+         rgb_chunk, sigma_chunk = model(pts_flat[i:i+chunk_size], dirs_flat[i:i+chunk_size])
+         rgb_list.append(rgb_chunk)
+         sigma_list.append(sigma_chunk)
+-    return torch.cat(rgb_list, dim=0).reshape(B, N, 3), torch.cat(sigma_list, dim=0).reshape(B, N, 1)
++    return reshape(concat(rgb_list, dim=0), (B, N, 3)), reshape(concat(sigma_list, dim=0), (B, N, 1))
+ 
+ def sample_importance(t_c, weights, N_f, perturb, far):
+-    B, N_c = weights.shape
+-    cdf = torch.cumsum(weights, dim=-1)
+-    cdf = torch.cat([torch.zeros_like(cdf[:, :1]), cdf], dim=-1)
+-    u = torch.rand(B, N_f, device=weights.device)
+-    indices = torch.searchsorted(cdf, u, side='right').clamp(0, N_c - 1)
+-    t_low = t_c.gather(1, indices)
+-    t_high = torch.where(indices < N_c - 1, t_c.gather(1, indices + 1), torch.full((B, N_f), far, device=weights.device))
+-    u_norm = (u - cdf.gather(1, indices)) / (cdf.gather(1, indices + 1) - cdf.gather(1, indices) + 1e-8)
+-    t_f = t_low + u_norm * (t_high - t_low)
++    B, N_c = len(t_c), len(t_c[0])
++    cdf = [[sum(weights[b][j] for j in range(i+1)) for i in range(N_c)] for b in range(B)]
++    cdf = [[0.0] + c for c in cdf]
++    t_f = []
++    for b in range(B):
++        u = [random.uniform(0, 1) for _ in range(N_f)]
++        indices = [searchsorted(cdf[b], val) for val in u]
++        t_low = [t_c[b][idx] for idx in indices]
++        t_high = [t_c[b][idx+1] if idx < N_c-1 else far for idx in indices]
++        u_norm = [(u_val - cdf[b][idx]) / (cdf[b][idx+1] - cdf[b][idx] + 1e-8) for u_val, idx in zip(u, indices)]
++        t_f.append([t_low[i] + u_norm[i] * (t_high[i] - t_low[i]) for i in range(N_f)])
+     if perturb:
+-        t_f = t_f + torch.rand_like(t_f) * (t_high - t_low) / N_f
++        t_f = [[[t_f[b][i] + random.uniform(0, 1) * (t_high[b][i] - t_low[b][i]) / N_f for i in range(N_f)] for b in range(B)]]
+     return t_f
+-
+-def gather_along_batch(pts_c, pts_f, sort_idx):
+-    B, N, _ = pts_c.shape
+-    pts_cat = torch.cat([pts_c, pts_f], dim=1)
+-    return pts_cat.gather(1, sort_idx.unsqueeze(-1).expand_as(pts_cat))
+ ```
+ 
+@@ -156,12 +142,12 @@
+ *   **Time Complexity:** $O((N_c + N_f) \cdot B)$ where $B$ is the batch size (number of rays) [G]. The fine pass adds overhead but reduces the total samples needed for high quality compared to uniform sampling at high resolution [S4, S5, unofficial].
+ *   **Memory Complexity:** $O((N_c + N_f) \cdot B \cdot C)$ where $C$ is the channel size [G]. Chunking is required to avoid OOM errors during model evaluation [S4, S5, unofficial].
+-*   **Performance:** Typically uses $N_c=64$ and $N_f=128$, totaling 192 samples per ray [S1][S2, S4, S5, unofficial]. This provides a good balance between speed and detail, significantly outperforming single-pass uniform sampling with similar sample counts in terms of PSNR [S1][S5, unofficial].
++*   **Performance:** Typically uses $N_c=64$ and $N_f=128$, totaling 192 samples per ray [S1][S2, S4, S5, unofficial]. This provides a balance between speed and detail for standard NeRF training [S1][S4, S5, unofficial].
+ *   **Strengths:** Concentrates samples closer to the object surface to improve geometric accuracy [S1]. Simple to implement and relies on standard importance sampling rather than learned proposal networks [S4, S5, unofficial].
+-*   **Limitations:** The coarse pass must be accurate enough to guide the fine pass; if the coarse model is poor, importance sampling may miss important regions [S5, unofficial]. Still requires multiple forward passes per ray (coarse and fine) [S4, unofficial].
++*   **Limitations:** Still requires multiple forward passes per ray (coarse and fine) [S4, unofficial].
+ *   **When to use:** Standard NeRF training and rendering where high quality is needed and computational resources allow for two passes per ray [S1][S4, S5, unofficial].
+ *   **When not to use:** Real-time applications requiring single-pass rendering [G].
+ 
+ ## Background
+-Coarse-Fine Sampling was introduced in the original Neural Radiance Fields (NeRF) paper by Mildenhall et al. (2020) [S1][S5, unofficial]. It was designed to address the inefficiency of uniform sampling in large empty spaces and the inability of fixed samples to capture thin geometry [S1][S5, unofficial]. The method has become a standard component in NeRF-based pipelines [S2, S4, S5, S6, unofficial].
++Coarse-Fine Sampling was introduced in the original Neural Radiance Fields (NeRF) paper by Mildenhall et al. (2020) [S1][S5, unofficial]. It was designed to address the inefficiency of uniform sampling in large empty spaces and the inability of fixed samples to capture thin geometry [S1][S5, unofficial].
+ 
+ ## Sources

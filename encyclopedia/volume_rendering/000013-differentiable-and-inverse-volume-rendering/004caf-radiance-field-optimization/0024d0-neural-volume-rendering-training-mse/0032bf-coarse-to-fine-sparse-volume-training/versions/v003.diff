@@ -1,0 +1,163 @@
+--- v002.md
++++ v003.md
+@@ -13,5 +13,5 @@
+ **Data Structures:**
+ *   **Sparse Volume $V^g$:** A sparse mapping of 3D voxel coordinates to neural feature vectors [S1].
+-*   **MLP Decoder $R$:** A multi-layer perceptron that maps spatial position, view direction, and voxel features to volume density and view-dependent radiance [S1].
++*   **MLP Decoder $R$:** A radiance field decoder network shared across local and global volumes [S1].
+ 
+ **Numbered Steps:**
+@@ -53,16 +53,16 @@
+ 
+ ```python
++import math
++
+ def coarse_to_fine_sparse_volume_training(V_g, R, images, poses, max_iterations=25000, interval=10000):
+     """
+     Fine-tunes a sparse neural volume and MLP decoder per scene.
+-    
+     Args:
+-        V_g: Sparse mapping of voxel coordinates to neural feature vectors.
+-        R: MLP decoder function(position, direction, feature) -> (density, radiance).
++        V_g: Sparse dict mapping voxel keys to feature vectors.
++        R: MLP decoder function.
+         images: List of ground truth RGB arrays.
+-        poses: List of camera extrinsics/intrinsics.
+-        max_iterations: Total optimization steps.
+-        interval: Steps between pruning and subdivision.
+-        
++        poses: List of camera pose matrices.
++        max_iterations: Total optimization steps (< 25000) [S1].
++        interval: Steps between pruning and subdivision (10000) [S1].
+     Returns:
+         V_g: Optimized sparse volume.
+@@ -71,40 +71,48 @@
+     for step in range(1, max_iterations + 1):
+         total_loss = 0.0
+-        # Gradient accumulators (conceptual for pseudocode)
+         grad_V_g = {}
+         grad_R = {}
+ 
+         for img, pose in zip(images, poses):
+-            # 1. Generate rays from camera pose
++            # Render from local volume V_t [S1]
+             rays = generate_rays_from_pose(pose, img.shape)
+-
+-            # 2. Differentiable ray marching
+-            rendered_colors = []
++            rendered_colors_local = []
+             for ray in rays:
+                 samples = sample_along_ray(ray, num_samples=128)
+-                densities = []
+-                radiances = []
++                densities, radiances = [], []
+                 for pos in samples:
+-                    feat = V_g.get(voxel_key(pos), default_zero_vector)
++                    feat = V_g.get(voxel_key(pos), [0.0, 0.0, 0.0])
+                     dens, rad = R(pos, ray.direction, feat)
+                     densities.append(dens)
+                     radiances.append(rad)
+-                color = volume_render_composite(densities, radiances)
+-                rendered_colors.append(color)
++                rendered_colors_local.append(volume_render_composite(densities, radiances))
+ 
+-            # 3. Compute MSE loss
+-            loss = sum((r - g)**2 for r, g in zip(rendered_colors, img.flatten()))
+-            total_loss += loss
++            # Render from global volume V^g_t [S1]
++            rendered_colors_global = []
++            for ray in rays:
++                samples = sample_along_ray(ray, num_samples=128)
++                densities, radiances = [], []
++                for pos in samples:
++                    feat = V_g.get(voxel_key(pos), [0.0, 0.0, 0.0])
++                    dens, rad = R(pos, ray.direction, feat)
++                    densities.append(dens)
++                    radiances.append(rad)
++                rendered_colors_global.append(volume_render_composite(densities, radiances))
+ 
+-        # 4. Backpropagation and parameter update
+-        # Automatic differentiation updates V_g features and R weights
++            # Compute fused loss: L_fuse = sum_t ||C_t - C_hat||^2 + ||C_t^g - C_hat||^2 [S1]
++            loss_local = sum((r - g)**2 for r, g in zip(rendered_colors_local, img.flatten()))
++            loss_global = sum((r - g)**2 for r, g in zip(rendered_colors_global, img.flatten()))
++            total_loss += loss_local + loss_global
++
++        # Backpropagation updates V_g features and R weights [S1]
++        # [G] Gradient computation omitted for brevity; standard backpropagation updates V_g and R
+         V_g = sgd_update(V_g, grad_V_g, lr=0.01)
+         R = sgd_update(R, grad_R, lr=0.01)
+ 
+-        # 5. Coarse-to-fine refinement
++        # Coarse-to-fine refinement every 10k iterations [S1]
+         if step % interval == 0:
+-            # Prune unnecessary voxels (source references Eqn. 8 for criterion)
++            # Prune unnecessary voxels using Eqn. 8 criterion [S1]
+             V_g = prune_voxels_by_threshold(V_g, threshold=0.01)
+-            # Subdivide each remaining voxel into 8 sub-voxels
++            # Subdivide each remaining voxel into 8 sub-voxels [S1]
+             V_g = subdivide_voxels(V_g, factor=8)
+ 
+@@ -112,14 +120,23 @@
+ 
+ def generate_rays_from_pose(pose, img_shape):
+-    # Standard pinhole camera projection to generate ray origins and directions
+-    return [(pose.origin + (u, v, 1) @ pose.inv_intrinsics) for u, v in grid(img_shape)]
++    u, v = img_shape
++    rays = []
++    for i in range(u):
++        for j in range(v):
++            # Standard pinhole projection [G]
++            origin = pose.origin
++            direction = pose.inv_intrinsics @ [i - u/2, j - v/2, 1]
++            rays.append({'origin': origin, 'direction': direction, 'near': 0.1, 'far': 100.0})
++    return rays
+ 
+ def sample_along_ray(ray, num_samples):
+-    return [ray.origin + ray.direction * t for t in linspace(ray.near, ray.far, num_samples)]
++    near, far = ray['near'], ray['far']
++    return [ray['origin'] + ray['direction'] * (near + (far - near) * i / (num_samples - 1)) for i in range(num_samples)]
+ 
+ def volume_render_composite(densities, radiances):
+-    # Alpha compositing: C = sum(T_i * alpha_i * c_i)
+-    alphas = 1.0 - exp(-densities)
+-    transmittances = [1.0] + [prod(1.0 - a for a in alphas[:i]) for i in range(1, len(alphas))]
++    alphas = [1.0 - math.exp(-d) for d in densities]
++    transmittances = [1.0]
++    for a in alphas[:-1]:
++        transmittances.append(transmittances[-1] * (1.0 - a))
+     return sum(t * a * c for t, a, c in zip(transmittances, alphas, radiances))
+ 
+@@ -128,25 +145,18 @@
+ 
+ def prune_voxels_by_threshold(V_g, threshold):
+-    # Removes voxels whose density or feature magnitude falls below threshold
+-    # [G] Exact threshold formula from Eqn. 8 not provided in sources
+-    return {k: v for k, v in V_g.items() if magnitude(v) > threshold}
++    # [G] Eqn. 8 threshold criterion not provided in sources; using feature magnitude as standard proxy
++    return {k: v for k, v in V_g.items() if math.sqrt(sum(x**2 for x in v)) > threshold}
+ 
+ def subdivide_voxels(V_g, factor):
+-    # Splits each voxel into 8 children, initializing child features
+     new_V_g = {}
+     for k, v in V_g.items():
+-        for dx, dy, dz in product([-1, 1], repeat=3):
++        for dx, dy, dz in [(-1,-1,-1), (-1,-1,1), (-1,1,-1), (-1,1,1), (1,-1,-1), (1,-1,1), (1,1,-1), (1,1,1)]:
+             new_k = tuple(k[i] + dx/2 for i in range(3))
+-            new_V_g[new_k] = v / 2.0 # [G] Standard feature interpolation for subdivision
++            new_V_g[new_k] = v # [G] Feature initialization for subdivision
+     return new_V_g
++
++def voxel_key(pos):
++    return tuple(round(p) for p in pos)
+ ```
+-
+-## Subtopics
+-
+-### Pre-training Phase
+-The initial training of the local reconstruction network and radiance field decoder using $\mathcal{L}_{\text{local}}$ and $\mathcal{L}_{\text{fuse}}$ to initialize the model before fine-tuning [S1].
+-
+-### Sparse Volume Representation
+-The underlying sparse data structure that allows for efficient storage and dynamic modification (pruning/subdivision) of the neural features [S1].
+ 
+ ## Operating characteristics

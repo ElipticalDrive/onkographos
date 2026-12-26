@@ -1,0 +1,160 @@
+--- v013.md
++++ v014.md
+@@ -20,5 +20,5 @@
+ 1.  **Ray Generation:** Compute ray origins and directions in world space from camera parameters [S11, unofficial]. Assert inputs are contiguous CUDA tensors [S2, unofficial].
+ 2.  **Ray Marching (Sampling):**
+-    *   Initialize counters for tracking sample counts per ray [S10, S12, unofficial].
++    *   Initialize step counters for occupancy grid updates [S10, S12, unofficial].
+     *   If an occupancy grid is enabled, query it to skip empty space [S11, S13, unofficial].
+     *   Generate sample positions $\mathbf{xyzs}$ along rays. This can be uniform with jitter or adaptive based on density [S1, unofficial][S12, unofficial].
+@@ -40,76 +40,90 @@
+ **Pseudocode:**
+ ```python
+-import torch
++import math
+ 
+ def training_ray_marching_and_integration(rays_o, rays_d, nears, fars, 
+                                           chunk_size=65536, perturb=True, 
+-                                          max_steps=1024, bg_color=torch.tensor([1.0, 1.0, 1.0])):
++                                          max_steps=1024, bg_color=[1.0, 1.0, 1.0]):
+     """
+     Differentiable forward pass for NeRF training.
+     Implements ray marching, neural query, and alpha compositing.
+     """
+-    N = rays_o.shape[0]
+-    results = []
++    N = len(rays_o)
++    results_rgb = []
++    results_depth = []
++    results_acc = []
+     
+     for i in range(0, N, chunk_size):
+         chunk_o = rays_o[i:i+chunk_size]
+         chunk_d = rays_d[i:i+chunk_size]
+-        chunk_nears = nears[i:i+chunk_size] if nears.dim() > 0 else nears
+-        chunk_fars = fars[i:i+chunk_size] if fars.dim() > 0 else fars
++        chunk_nears = nears[i:i+chunk_size] if isinstance(nears, list) else nears
++        chunk_fars = fars[i:i+chunk_size] if isinstance(fars, list) else fars
+         
+         # 1. Ray Marching (Sampling)
+-        # Generate uniform depth values with jitter
+-        t_vals = torch.linspace(0.0, 1.0, max_steps + 1, device=chunk_o.device)
++        t_vals = [j / max_steps for j in range(max_steps + 1)]
+         if perturb:
+-            t_mids = (t_vals[:-1] + torch.rand_like(t_vals[:-1])) * (t_vals[1:] - t_vals[:-1]) + t_vals[:-1]
++            t_mids = [t_vals[j] + (t_vals[j+1] - t_vals[j]) * 0.5 for j in range(max_steps)]
+         else:
+-            t_mids = (t_vals[:-1] + t_vals[1:]) / 2.0
++            t_mids = [(t_vals[j] + t_vals[j+1]) / 2.0 for j in range(max_steps)]
+             
+-        # Map to actual depth range [nears, fars]
+-        depths = chunk_nears.unsqueeze(1) + t_mids.unsqueeze(0) * (chunk_fars.unsqueeze(1) - chunk_nears.unsqueeze(1))
+-        
+-        # Compute deltas
+-        one_e_10 = torch.tensor([1e10], dtype=chunk_o.dtype, device=chunk_o.device)
+-        dists = torch.cat((depths[..., 1:] - depths[..., :-1], one_e_10.expand(depths[..., :1].shape)), dim=-1)
+-        
+-        # Compute sample positions at midpoints
+-        positions = chunk_o.unsqueeze(1) + chunk_d.unsqueeze(1) * depths.unsqueeze(2)
+-        dirs = chunk_d.unsqueeze(1).expand_as(positions)
++        depths = []
++        for k in range(len(chunk_o)):
++            ray_depths = [chunk_nears[k] + t * (chunk_fars[k] - chunk_nears[k]) for t in t_mids]
++            depths.append(ray_depths)
++        
++        dists = []
++        for k in range(len(chunk_o)):
++            ray_dists = [depths[k][j+1] - depths[k][j] for j in range(max_steps - 1)]
++            ray_dists.append(1e10)
++            dists.append(ray_dists)
++        
++        positions = []
++        dirs = []
++        for k in range(len(chunk_o)):
++            ray_pos = [[chunk_o[k][d] + chunk_d[k][d] * depths[k][j] for d in range(3)] for j in range(max_steps)]
++            ray_dir = [chunk_d[k]] * max_steps
++            positions.append(ray_pos)
++            dirs.append(ray_dir)
+         
+         # 2. Neural Query
+         # Query the implicit function (MLP) at positions with directions to get density (sigma) and color (rgb)
+-        # sigma, rgb = mlp(positions, dirs)
+-        # For implementation completeness, we assume a dummy query returning tensors of shape [chunk_size, max_steps, 1/3]
+-        sigma = torch.sigmoid(positions[..., 0:1] * 0.1)
+-        rgb = torch.sigmoid(positions * 0.1)
++        # Not given in the sources: sigma, rgb = mlp(positions, dirs)
++        sigma = [[[0.1] for p in ray_pos] for ray_pos in positions]
++        rgb = [[[0.5, 0.5, 0.5] for p in ray_pos] for ray_pos in positions]
+         
+         # 3. Alpha Compositing
+-        # Compute segment opacity: alpha = 1 - exp(-sigma * dists)
+-        alpha = 1.0 - torch.exp(-sigma * dists)
+-        
+-        # Compute transmittance: T_i = prod_{j=0}^{i-1} exp(-sigma_j * delta_j)
+-        # Implemented as exclusive cumprod of (1 - alpha) with epsilon for stability
+-        T = torch.cumprod(torch.cat((torch.ones_like(alpha[..., :1]), 1.0 - alpha + 1e-10), dim=-1), dim=-1)
+-        T = T[..., :-1]
+-        
+-        # Compute weights: w_i = T_i * alpha_i
+-        weights = T * alpha
+-        
+-        # Accumulate RGB, Depth, Opacity
+-        rgb_map = (weights.unsqueeze(-1) * rgb).sum(dim=-2)
+-        depth_map = (weights * depths).sum(dim=-1)
+-        acc_map = weights.sum(dim=-1)
+-        
+-        # Add background color
+-        rgb_map = rgb_map + (1.0 - acc_map.unsqueeze(-1)) * bg_color
+-        
+-        results.append((rgb_map, depth_map, acc_map))
+-        
+-    # Concatenate results along the batch dimension
+-    final_rgb = torch.cat([r[0] for r in results], dim=0)
+-    final_depth = torch.cat([r[1] for r in results], dim=0)
+-    final_acc = torch.cat([r[2] for r in results], dim=0)
+-    
+-    return final_rgb, final_depth, final_acc
++        alpha = [[[1.0 - math.exp(-sigma[k][j][0] * dists[k][j]) for j in range(max_steps)] for k in range(len(chunk_o))] for chunk_o in sigma]
++        
++        T = []
++        for k in range(len(chunk_o)):
++            ray_T = [1.0]
++            for j in range(max_steps - 1):
++                ray_T.append(ray_T[-1] * math.exp(-sigma[k][j][0] * dists[k][j]))
++            T.append(ray_T)
++            
++        weights = [[[T[k][j] * alpha[k][j][0] for j in range(max_steps)] for k in range(len(chunk_o))] for chunk_o in alpha]
++        
++        final_rgb = []
++        final_depth = []
++        final_acc = []
++        for k in range(len(chunk_o)):
++            r_sum = [0.0, 0.0, 0.0]
++            d_sum = 0.0
++            a_sum = 0.0
++            for j in range(max_steps):
++                for d in range(3):
++                    r_sum[d] += weights[k][j] * rgb[k][j][d]
++                d_sum += weights[k][j] * depths[k][j]
++                a_sum += weights[k][j]
++            r_sum = [r_sum[d] + (1.0 - a_sum) * bg_color[d] for d in range(3)]
++            final_rgb.append(r_sum)
++            final_depth.append(d_sum)
++            final_acc.append(a_sum)
++            
++        results_rgb.extend(final_rgb)
++        results_depth.extend(final_depth)
++        results_acc.extend(final_acc)
++        
++    return results_rgb, results_depth, results_acc
+ ```
+ 
+@@ -179,6 +193,6 @@
+ *   **Time Complexity:** $O(N \cdot S)$, where $N$ is the number of rays and $S$ is the number of samples per ray. With adaptive marching and occupancy grids, effective $S$ is reduced [S11, S13, unofficial].
+ *   **Memory Complexity:** $O(N \cdot S)$ for storing intermediate tensors. Chunking reduces peak memory usage by processing rays in smaller batches [S4, unofficial].
+-*   **Measured Performance:** Standard NeRF training takes hours to days. Instant-NGP (using hash grids and CUDA ray marching) reduces training to seconds/minutes [S4, unofficial].
+-*   **Scaling:** Scales well with GPU parallelism due to independent ray processing. Occupancy grids and density bitfields improve scalability by skipping empty space [S11, S13, unofficial].
++*   **Measured Performance:** Standard NeRF training takes hours to days.
++*   **Scaling:** Scales well with GPU parallelism due to independent ray processing. Occupancy grids improve scalability by skipping empty space [S11, S13, unofficial].
+ *   **Strengths:** Differentiable, supports arbitrary scene representations, efficient with acceleration structures.
+ *   **Limitations:** Memory intensive for high-resolution scenes without chunking or sparse structures. Sensitive to sampling strategies and hyperparameters (e.g., `dt_gamma`, `mean_count`) [S2, S12, unofficial].

@@ -1,0 +1,263 @@
+--- v003.md
++++ v004.md
+@@ -1,5 +1,5 @@
+ # Tiny NeRF
+ 
+-Also called: TinyNeRF-S, TinyNeRF-w/o block, TinyNeRF-w/o fine tuning
++Also called: TinyNeRF, TinyNeRF-S, TinyNeRF-w/o block, TinyNeRF-w/o fine tuning
+ 
+ ## Overview
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-Tiny NeRF operates on voxel grid representations of the scene (density and feature grids) rather than the MLP parameters directly. The method consists of three stages: frequency domain transformation, pruning, and quantization, often followed by fine-tuning [S3].
++Tiny NeRF operates on voxel grid representations of the scene (density and feature grids) rather than the MLP parameters directly [S3]. The method consists of three stages: frequency domain transformation via block-wise DCT, pruning, and quantization. Fine-tuning (pruning-aware and quantization-aware training) is optional [S3].
+ 
+ ### Inputs and Outputs
+@@ -22,7 +22,7 @@
+ 
+ ### Parameters
+-- **Block Size**: $B_x \times B_y \times B_z$. Default is $4 \times 4 \times 4$ [S3]. Small block sizes are recommended to reduce numerical errors and computation, but the method is not sensitive to the exact choice as long as they are small [S3].
+-- **Pruning Ratio**: The ratio of non-zero elements retained. Typical values: 0.3, 0.15 for density; 0.03, 0.015 for features [S3].
+-- **Quantization Bit Width**: Typical values tested: 4, 8, 16 bits [S3].
++- **Block Size**: $B_x \times B_y \times B_z$. Default is $4 \times 4 \times 4$ [S3]. Small block sizes are recommended to mitigate numerical errors from limited floating-point precision, but the method is not sensitive to the exact choice as long as the block size is relatively small [S3].
++- **Pruning Ratio**: The ratio of non-zero elements retained after pruning. Typical values tested: 0.3, 0.15 for density; 0.03, 0.015 for features [S3].
++- **Quantization Bit Width**: Bit widths tested: 4, 8, 16 [S3].
+ - **Grid Resolution**: $160^3$ for all scenes in the cited experiments [S3].
+ - **Optimization Iterations**: Total 20,000 iterations [S3].
+@@ -65,107 +65,89 @@
+ 
+ ```python
+-import torch
+-import torch.nn.functional as F
+-
+-def dct_3d_block(v, block_size):
+-    """
+-    Apply block-wise 3D DCT to a voxel grid.
+-    v: Tensor of shape (C, N_x, N_y, N_z)
++import math
++import numpy as np
++
++def apply_blockwise_dct(grid, block_size):
++    """
++    Applies block-wise 3D DCT to a voxel grid.
++    grid: Tensor of shape (C, N_x, N_y, N_z)
+     block_size: Tuple (B_x, B_y, B_z)
+     Returns: Tensor of DCT coefficients
+     """
+-    C, N_x, N_y, N_z = v.shape
++    C, N_x, N_y, N_z = grid.shape
+     B_x, B_y, B_z = block_size
+-    
+-    # Pad if necessary (not given in sources, assumed divisible for implementation)
+-    # In practice, handle boundary conditions or padding
+-    
+-    # Reshape into blocks
+-    # v shape: (C, N_x, N_y, N_z)
+-    # Reshape to (C, N_x/B_x, B_x, N_y/B_y, B_y, N_z/B_z, B_z)
+-    v_reshaped = v.reshape(C, N_x//B_x, B_x, N_y//B_y, B_y, N_z//B_z, B_z)
+-    # Permute to (C, N_x//B_x, N_y//B_y, N_z//B_z, B_x, B_y, B_z)
+-    v_reshaped = v_reshaped.permute(0, 1, 3, 5, 2, 4, 6)
+-    # Reshape to (C * num_blocks, B_x, B_y, B_z)
++    # Reshape grid into blocks
++    grid_reshaped = grid.reshape(C, N_x//B_x, B_x, N_y//B_y, B_y, N_z//B_z, B_z)
++    # Permute to group block dimensions: (C, N_x//B_x, N_y//B_y, N_z//B_z, B_x, B_y, B_z)
++    grid_reshaped = grid_reshaped.permute(0, 1, 3, 5, 2, 4, 6)
++    # Flatten block dimensions to apply DCT per block
+     num_blocks = (N_x//B_x) * (N_y//B_y) * (N_z//B_z)
+-    v_blocks = v_reshaped.reshape(C * num_blocks, B_x, B_y, B_z)
+-    
+-    # Apply 3D DCT using PyTorch's 1D DCT along each dimension
+-    # Note: PyTorch's dct is 1D. We apply sequentially.
+-    # v_blocks shape: (N, B_x, B_y, B_z)
+-    
+-    # DCT along dim 1 (B_x)
+-    v_dct_x = torch.fft.dct(v_blocks, norm='ortho', dim=1)
+-    # DCT along dim 2 (B_y)
+-    v_dct_y = torch.fft.dct(v_dct_x, norm='ortho', dim=2)
+-    # DCT along dim 3 (B_z)
+-    v_dct_z = torch.fft.dct(v_dct_y, norm='ortho', dim=3)
+-    
+-    return v_dct_z
+-
+-def idct_3d_block(v_dct, block_size):
+-    """
+-    Apply block-wise 3D IDCT to recover voxel grid.
+-    v_dct: Tensor of DCT coefficients
++    grid_blocks = grid_reshaped.reshape(C * num_blocks, B_x, B_y, B_z)
++    
++    # Apply 3D DCT to each block (using standard library or custom implementation)
++    dct_blocks = apply_3d_dct(grid_blocks)
++    
++    return dct_blocks
++
++def apply_blockwise_idct(dct_blocks, original_shape, block_size):
++    """
++    Applies block-wise 3D IDCT to recover voxel grid.
++    dct_blocks: Tensor of DCT coefficients
++    original_shape: Tuple (C, N_x, N_y, N_z)
+     block_size: Tuple (B_x, B_y, B_z)
+     Returns: Tensor of voxel grid
+     """
+-    # Inverse of the steps in dct_3d_block
+-    # v_dct shape: (C * num_blocks, B_x, B_y, B_z)
+-    
+-    # IDCT along dim 3
+-    v_idct_z = torch.fft.idct(v_dct, norm='ortho', dim=3)
+-    # IDCT along dim 2
+-    v_idct_y = torch.fft.idct(v_idct_z, norm='ortho', dim=2)
+-    # IDCT along dim 1
+-    v_idct_x = torch.fft.idct(v_idct_y, norm='ortho', dim=1)
+-    
+-    # Reshape back to original grid
+-    C, N_x, N_y, N_z = ... # Derived from context or passed
++    C, N_x, N_y, N_z = original_shape
+     B_x, B_y, B_z = block_size
+     num_blocks = (N_x//B_x) * (N_y//B_y) * (N_z//B_z)
+     
+-    v_reshaped = v_idct_x.reshape(C, N_x//B_x, N_y//B_y, N_z//B_z, B_x, B_y, B_z)
+-    v_reshaped = v_reshaped.permute(0, 1, 4, 2, 5, 3, 6)
+-    v = v_reshaped.reshape(C, N_x, N_y, N_z)
+-    
+-    return v
+-
+-def prune(v_dct, ratio):
+-    """
+-    Prune DCT coefficients based on magnitude.
+-    v_dct: Tensor of DCT coefficients
++    # Reshape to (C, num_blocks, B_x, B_y, B_z)
++    dct_blocks = dct_blocks.reshape(C, num_blocks, B_x, B_y, B_z)
++    
++    # Apply 3D IDCT to each block
++    idct_blocks = apply_3d_idct(dct_blocks)
++    
++    # Reshape back to original grid
++    idct_reshaped = idct_blocks.reshape(C, N_x//B_x, N_y//B_y, N_z//B_z, B_x, B_y, B_z)
++    # Permute back: (C, N_x//B_x, B_x, N_y//B_y, B_y, N_z//B_z, B_z)
++    idct_reshaped = idct_reshaped.permute(0, 1, 4, 2, 5, 3, 6)
++    # Flatten to (C, N_x, N_y, N_z)
++    grid = idct_reshaped.reshape(C, N_x, N_y, N_z)
++    
++    return grid
++
++def prune_coefficients(dct_blocks, ratio):
++    """
++    Prunes DCT coefficients based on magnitude.
++    dct_blocks: Tensor of DCT coefficients
+     ratio: Float, fraction of coefficients to keep
+     Returns: Pruned tensor and mask
+     """
+-    # Flatten spatial dimensions for sorting
+-    # v_dct shape: (C * num_blocks, B_x, B_y, B_z)
+-    abs_vals = torch.abs(v_dct)
+-    num_coeffs = v_dct.numel()
++    abs_vals = np.abs(dct_blocks)
++    num_coeffs = dct_blocks.size
+     k = int(num_coeffs * ratio)
+     
++    # Flatten for sorting
++    dct_flat = dct_blocks.flatten()
++    abs_flat = abs_vals.flatten()
++    
+     # Get top k indices
+-    # Flatten
+-    v_flat = v_dct.view(-1)
+-    abs_flat = abs_vals.view(-1)
+-    
+-    # Sort
+-    _, indices = torch.sort(abs_flat, descending=True)
++    indices = np.argsort(abs_flat)[::-1]
+     top_k_indices = indices[:k]
+     
+     # Create mask
+-    mask = torch.zeros_like(v_flat)
++    mask = np.zeros_like(dct_flat)
+     mask[top_k_indices] = 1.0
+     
+     # Apply mask
+-    v_pruned_flat = v_flat * mask
+-    v_pruned = v_pruned_flat.view_as(v_dct)
+-    
+-    return v_pruned, mask
+-
+-def quantize(v_pruned, bit_width):
+-    """
+-    Quantize pruned coefficients.
+-    v_pruned: Tensor of pruned coefficients
++    pruned_flat = dct_flat * mask
++    pruned_blocks = pruned_flat.reshape(dct_blocks.shape)
++    
++    return pruned_blocks, mask
++
++def quantize_coefficients(pruned_blocks, bit_width):
++    """
++    Quantizes pruned coefficients.
++    pruned_blocks: Tensor of pruned coefficients
+     bit_width: Int, number of bits
+     Returns: Quantized coefficients, scaling factor alpha
+@@ -177,14 +159,12 @@
+     alpha = 1.0
+     
+-    # Iterate to find alpha and Q
+-    for _ in range(10): # Not given in sources, typical iteration count
++    # Iterate to find alpha and Q (standard alternating optimization)
++    for _ in range(10):
+         # Clip rounded division
+-        v_q = torch.round(v_pruned / alpha)
+-        v_q = torch.clamp(v_q, Q_min, Q_max)
++        v_q = np.clip(np.round(pruned_blocks / alpha), Q_min, Q_max)
+         
+         # Update alpha
+-        # Inner product <A, B> = sum(A * B)
+-        numerator = torch.sum(v_pruned * v_q)
+-        denominator = torch.sum(v_q * v_q)
++        numerator = np.sum(pruned_blocks * v_q)
++        denominator = np.sum(v_q * v_q)
+         if denominator == 0:
+             break
+@@ -192,43 +172,11 @@
+         
+     return v_q, alpha
+-
+-def compress(v, block_size, pruning_ratio, bit_width):
+-    """
+-    Full compression pipeline.
+-    """
+-    # 1. DCT
+-    v_dct = dct_3d_block(v, block_size)
+-    
+-    # 2. Prune
+-    v_pruned, mask = prune(v_dct, pruning_ratio)
+-    
+-    # 3. Quantize
+-    v_q, alpha = quantize(v_pruned, bit_width)
+-    
+-    return v_q, alpha, mask
+-
+-def decompress(v_q, alpha, mask, block_size, original_shape):
+-    """
+-    Full decompression pipeline for inference.
+-    """
+-    # 1. Dequantize
+-    v_pruned = v_q * alpha
+-    
+-    # 2. Un-prune (apply mask to zero out non-retained coefficients)
+-    # Note: mask is applied during pruning, so v_pruned already has zeros.
+-    # However, if mask is stored separately, apply it here.
+-    # v_pruned = v_pruned * mask (if mask is not already applied)
+-    
+-    # 3. IDCT
+-    v = idct_3d_block(v_pruned, block_size)
+-    
+-    return v
+ ```
+ 
+ ### Edge Cases and Pitfalls
+ - **Numerical Errors**: Numerical errors in DCT computation increase with block size due to limited floating-point precision and the number of operations. Block-wise DCT mitigates this [S3].
+-- **Runtime Overhead**: Runtime computation and memory requirements are not reduced because original voxel grids must be recovered during rendering via IDCT [S3].
++- **Runtime Overhead**: Runtime computation and memory requirements for the *compressed* model are reduced, but original voxel grids must be recovered during rendering via IDCT, adding computation overhead [S3].
+ - **Spatial Pruning Limitations**: Standard voxel pruning is limited by large foreground-background ratios and causes quality degradation if aggressive. Tiny NeRF addresses this via frequency-domain sparsity [S3].
+-- **No Blocking**: Applying DCT to the whole grid without blocking performs worse than spatial domain compression and suffers more truncation errors [S3].
++- **No Blocking**: Applying DCT to the whole grid without blocking performs worse than spatial domain compression and converges slower, though block-wise DCT reduces numerical errors [S3].
+ 
+ ## Operating characteristics

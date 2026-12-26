@@ -1,0 +1,182 @@
+--- v002.md
++++ v003.md
+@@ -74,18 +74,32 @@
+ import math
+ 
++def project_gaussian_2d(gaussian, camera):
++    cx, cy = camera.project(gaussian.center)
++    cov2d = gaussian.covariance_2d
++    sigma_x = math.sqrt(abs(cov2d[0][0]))
++    sigma_y = math.sqrt(abs(cov2d[1][1]))
++    return (cx - 3*sigma_x, cy - 3*sigma_y, cx + 3*sigma_x, cy + 3*sigma_y)
++
++def evaluate_2d_gaussian(gaussian, x, y):
++    dx = x - gaussian.center[0]
++    dy = y - gaussian.center[1]
++    cov2d = gaussian.covariance_2d
++    det = cov2d[0][0] * cov2d[1][1] - cov2d[0][1] * cov2d[1][0]
++    if det <= 0: return 0.0
++    inv_det = 1.0 / det
++    term1 = (cov2d[1][1] * dx * dx - 2 * cov2d[0][1] * dx * dy + cov2d[0][0] * dy * dy) * inv_det
++    return math.exp(-0.5 * term1)
++
+ def compute_ray_space_normal(q):
+-    # q is a 1x2 vector [q_u, q_v]
+-    # Formula: n' = -(q - 1)^T. Source states n' is 3x1.
+     n_prime_2d = [-(q[0] - 1.0), -(q[1] - 1.0)]
+-    n_prime = n_prime_2d + [0.0]  # Pad to 3D to satisfy J^T multiplication
+-    return n_prime
++    return n_prime_2d + [0.0]
+ 
+ def compute_camera_space_normal(n_prime, J):
+-    # J is 3x3 local affine matrix
+     n = [0.0, 0.0, 0.0]
+     for i in range(3):
+         for k in range(3):
+-            n[i] += J[k][i] * n_prime[k]  # J^T
++            n[i] += J[k][i] * n_prime[k]
+     norm = math.sqrt(n[0]**2 + n[1]**2 + n[2]**2)
++    if norm < 1e-8: return [0.0, 0.0, 1.0]
+     return [n[0]/norm, n[1]/norm, n[2]/norm]
+ 
+@@ -116,25 +130,24 @@
+             normal = [-dz_dx, -dz_dy, 2.0]
+             norm = math.sqrt(normal[0]**2 + normal[1]**2 + normal[2]**2)
++            if norm < 1e-8: norm = 1e-8
+             normals[y][x] = [normal[0]/norm, normal[1]/norm, normal[2]/norm]
+     return normals
+ 
+ def rasterize_depth_normal(gaussians, camera):
+-    # Returns per-pixel aggregated depth, normal, and weights
+     h, w = camera.height, camera.width
+     acc_depth = [[0.0]*w for _ in range(h)]
+     acc_normal = [[[0.0, 0.0, 0.0] for _ in range(w)] for _ in range(h)]
+     acc_weight = [[0.0]*w for _ in range(h)]
+-
+-    for g in gaussians:
++    sorted_gaussians = sorted(gaussians, key=lambda g: g.depth)
++
++    for g in sorted_gaussians:
+         bbox = project_gaussian_2d(g, camera)
+-        for y in range(max(0, bbox.y_min), min(h, bbox.y_max)):
+-            for x in range(max(0, bbox.x_min), min(w, bbox.x_max)):
++        for y in range(max(0, int(bbox[1])), min(h, int(bbox[3]))):
++            for x in range(max(0, int(bbox[0])), min(w, int(bbox[2]))):
+                 val = evaluate_2d_gaussian(g, x, y)
+                 if val < 1e-4: continue
+-
+                 q = (g.t_c / g.z_c) * g.p
+                 n_prime = compute_ray_space_normal(q)
+                 n_camera = compute_camera_space_normal(n_prime, g.J)
+-
+                 acc_weight[y][x] += val
+                 acc_depth[y][x] += val * g.depth
+@@ -146,5 +159,4 @@
+     normal_map = [[[0.0, 0.0, 0.0] for _ in range(w)] for _ in range(h)]
+     weight_map = [[0.0]*w for _ in range(h)]
+-
+     for y in range(h):
+         for x in range(w):
+@@ -157,9 +169,55 @@
+     return depth_map, normal_map, weight_map
+ 
++def rasterize_rgb(gaussians, camera):
++    h, w = camera.height, camera.width
++    acc_rgb = [[0.0, 0.0, 0.0] for _ in range(h)]
++    acc_weight = [[0.0]*w for _ in range(h)]
++    sorted_gaussians = sorted(gaussians, key=lambda g: g.depth)
++    for g in sorted_gaussians:
++        bbox = project_gaussian_2d(g, camera)
++        for y in range(max(0, int(bbox[1])), min(h, int(bbox[3]))):
++            for x in range(max(0, int(bbox[0])), min(w, int(bbox[2]))):
++                val = evaluate_2d_gaussian(g, x, y)
++                if val < 1e-4: continue
++                acc_weight[y][x] += val
++                acc_rgb[y][x][0] += val * g.color[0]
++                acc_rgb[y][x][1] += val * g.color[1]
++                acc_rgb[y][x][2] += val * g.color[2]
++    rgb_map = [[0.0, 0.0, 0.0] for _ in range(h)]
++    for y in range(h):
++        for x in range(w):
++            if acc_weight[y][x] > 0:
++                rgb_map[y][x] = [acc_rgb[y][x][0]/acc_weight[y][x],
++                                 acc_rgb[y][x][1]/acc_weight[y][x],
++                                 acc_rgb[y][x][2]/acc_weight[y][x]]
++    return rgb_map
++
++def mean_squared_error(rendered, target):
++    loss = 0.0
++    h, w = len(rendered), len(rendered[0])
++    for y in range(h):
++        for x in range(w):
++            for c in range(3):
++                loss += (rendered[y][x][c] - target[y][x][c])**2
++    return loss / (h * w * 3)
++
++def get_ray_depths_and_weights(gaussians, camera, x, y):
++    h, w = camera.height, camera.width
++    depths = []
++    weights = []
++    sorted_gaussians = sorted(gaussians, key=lambda g: g.depth)
++    for g in sorted_gaussians:
++        bbox = project_gaussian_2d(g, camera)
++        if not (bbox[0] <= x < bbox[2] and bbox[1] <= y < bbox[3]): continue
++        val = evaluate_2d_gaussian(g, x, y)
++        if val < 1e-4: continue
++        weights.append(val)
++        depths.append(g.depth)
++    return depths, weights
++
+ def fuse_tsdf(depth_maps, camera_poses, voxel_size=0.01, truncation=0.05):
+     # Standard TSDF fusion algorithm
+     tsdf_volume = []
+     for d_map, pose in zip(depth_maps, camera_poses):
+-        # Project depth map into 3D volume, accumulate weighted SDF
+         pass
+     return tsdf_volume
+@@ -170,37 +228,26 @@
+ 
+ def train_rade_gs(gaussians, training_views, iters_photometric=15000, iters_geometry=15000):
+-    # Phase 1: Photometric Training
+     for step in range(iters_photometric):
+         for view in training_views:
+             rendered_rgb = rasterize_rgb(gaussians, view)
+             loss_c = mean_squared_error(rendered_rgb, view.target_rgb)
+-            # Standard gradient descent step: loss_c.backward()
+             pass
+ 
+-    # Phase 2: Geometry-Aware Training
+     for step in range(iters_geometry):
+         for view in training_views:
+             depth_map, normal_map, weight_map = rasterize_depth_normal(gaussians, view)
+-
+             loss_d = 0.0
+             for y in range(view.height):
+                 for x in range(view.width):
+-                    ray_depths = get_ray_depths(gaussians, view, x, y)
+-                    ray_weights = get_ray_weights(gaussians, view, x, y)
+-                    # Detach gradient propagation of blending weight
++                    ray_depths, ray_weights = get_ray_depths_and_weights(gaussians, view, x, y)
+                     detached_weights = [w for w in ray_weights]
+                     loss_d += compute_depth_distortion_loss(ray_depths, detached_weights)
+-
+             surface_normals = compute_surface_normals_from_depth(depth_map)
+             loss_n = compute_normal_consistency_loss(normal_map, surface_normals, weight_map)
+-
+-            # Total loss
+             w_d = 100
+             w_n = 5
+             loss = loss_c + w_d * loss_d + w_n * loss_n
+-            # Standard gradient descent step: loss.backward()
+             pass
+ 
+-    # Mesh Extraction
+     all_depth_maps = [rasterize_depth_normal(gaussians, view)[0] for view in training_views]
+     tsdf_volume = fuse_tsdf(all_depth_maps, training_views)
+@@ -213,5 +260,5 @@
+ *   **Hardware:** Experiments conducted on a single NVIDIA H800 GPU [S1].
+ *   **Strengths:** Direct integration into existing 3D Gaussian Splatting pipelines; outperforms other Gaussian Splatting methods in surface reconstruction accuracy [S1].
+-*   **Limitations:** Requires additional training iterations (15k for geometry) [S1]. Relies on custom CUDA kernels [S1].
++*   **Limitations:** Requires additional training iterations (15k for depth and normal constraints) [S1]. Relies on custom CUDA kernels [S1].
+ 
+ ## Background

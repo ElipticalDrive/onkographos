@@ -1,0 +1,151 @@
+--- v002.md
++++ v003.md
+@@ -15,5 +15,5 @@
+ **Outputs:**
+ * A set of surface triangles representing the isosurface, where each triangle is defined by three unique intersection indices [S1].
+-* Implicit topological connectivity information derived from the shared unique indices of adjacent triangles [S1].
++* Topological information is directly embedded in the triangle compositions via preserved unique intersection indices [S1].
+ 
+ ### Data Structures
+@@ -38,5 +38,5 @@
+ $$ I = \sum_{i=0}^{7} s_i \cdot 2^i $$
+ where $s_i$ is the state (0 or 1) of the $i$-th vertex [S1]. The thread uses $I$ to access the predefined lookup table to determine which edges of the cube are intersected by the isosurface [S1].
+-4. Edge Intersection Calculation and Marking (GPU): The thread checks the marks for the ray unit's edges [S1]. If an edge has not been marked as intersected, the thread calculates the intersection point using standard linear interpolation between the two vertices of the edge [G]. The thread assigns a unique index to this intersection [S1]. The thread updates the edge intersection mark to indicate the intersection has been calculated and stored [S1]. If the edge is already marked, the thread retrieves the existing unique index [G]. The thread updates the triangle count mark based on the number of triangles generated for this cube configuration [S1].
++4. Edge Intersection Calculation and Marking (GPU): The thread checks the marks for the ray unit's edges [S1]. If an edge has not been marked as intersected, the thread calculates the intersection point using standard linear interpolation between the two vertices of the edge [G]. The thread assigns a unique index to this intersection [S1]. The thread updates the edge intersection mark to indicate that a surface intersection exists on that edge [S1]. If the edge is already marked, the thread retrieves the existing unique index [G]. The thread updates the triangle count mark based on the number of triangles generated for this cube configuration [S1].
+ 5. Triangle Composition (GPU): Using the unique intersection indices retrieved or calculated in Step 4, the thread composes the surface triangles for the cube [S1]. The triangles are defined by referencing the unique indices of their vertices [S1]. This process embeds topological information directly, as adjacent triangles sharing an edge will reference the same unique intersection index [S1].
+ 6. Result Aggregation and I/O (CPU): Results (triangles and indices) are transmitted from GPU memory back to CPU memory [S1]. Sub-results from all CPU processes are transmitted to Process 1 [S1]. Process 1 writes the final triangle data to output files [S1].
+@@ -44,40 +44,45 @@
+ ### Pseudocode
+ ```python
+-# Global Lookup Table: lookup_table[256][config]
+-# config contains list of intersected edges and triangle vertex connections
++# Global Lookup Table: LOOKUP_TABLE[256] contains intersected edges and triangle connections
++# Each edge is a tuple of two vertex indices (0-7)
++# Each triangle connection is a tuple of three edge indices (0-11)
+ 
+-def adaptive_divide(dataset, num_processes):
+-    """Divides dataset into num_processes equal sub-datasets."""
+-    return [dataset[i::num_processes] for i in range(num_processes)]
++def compute_lookup_index(vertex_states):
++    index = 0
++    for i, state in enumerate(vertex_states):
++        index |= (state << i)
++    return index
+ 
+-def decompose_by_gpu_memory(sub_dataset, gpu_memory_limit):
+-    """Splits sub_dataset into chunks fitting within gpu_memory_limit."""
+-    chunks = []
+-    current_chunk = []
+-    current_size = 0
+-    for point in sub_dataset:
+-        current_chunk.append(point)
+-        current_size += 1
+-        if current_size >= gpu_memory_limit:
+-            chunks.append(current_chunk)
+-            current_chunk = []
+-            current_size = 0
+-    if current_chunk:
+-        chunks.append(current_chunk)
+-    return chunks
++def interpolate_intersection(v1_val, v2_val, v1_pos, v2_pos, isosurface_value):
++    t = (isosurface_value - v1_val) / (v2_val - v1_val)
++    return (v1_pos * (1.0 - t)) + (v2_pos * t)
+ 
+-def process_ray_unit(ray_unit, isosurface_value, lookup_table, edge_marks, intersection_indices, triangle_count):
+-    """Processes a single ray unit on the GPU."""
+-    vertices = ray_unit.get_cube_vertices()
+-    states = [1 if v.value >= isosurface_value else 0 for v in vertices]
+-    index = sum(s * (2 ** i) for i, s in enumerate(states))
+-    config = lookup_table[index]
++def grid_to_pos(idx, shape):
++    z = idx // (shape[0] * shape[1])
++    y = (idx % (shape[0] * shape[1])) // shape[0]
++    x = idx % shape[0]
++    return (x, y, z)
++
++def process_ray_unit(point_idx, grid_shape, scalar_field, isosurface_value, LOOKUP_TABLE, edge_marks, intersection_indices):
++    vertex_indices = [
++        point_idx, point_idx + 1, point_idx + grid_shape[0], point_idx + grid_shape[0] + 1,
++        point_idx + grid_shape[0] * grid_shape[1], point_idx + grid_shape[0] * grid_shape[1] + 1,
++        point_idx + grid_shape[0] * grid_shape[1] + grid_shape[0],
++        point_idx + grid_shape[0] * grid_shape[1] + grid_shape[0] + 1
++    ]
++    vertex_states = [1 if scalar_field[i] >= isosurface_value else 0 for i in vertex_indices]
++    lookup_idx = compute_lookup_index(vertex_states)
++    config = LOOKUP_TABLE[lookup_idx]
++
+     triangle_vertices = []
+     for edge in config.intersected_edges:
+-        edge_id = edge.id
+-        if not edge_marks[edge_id]:
+-            v1, v2 = edge.vertices
+-            t = (isosurface_value - v1.value) / (v2.value - v1.value)
+-            intersection_point = (v1.position * (1 - t)) + (v2.position * t)
++        v1_idx, v2_idx = edge
++        edge_id = min(v1_idx, v2_idx)
++        if edge_id not in edge_marks:
++            v1_val = scalar_field[v1_idx]
++            v2_val = scalar_field[v2_idx]
++            v1_pos = grid_to_pos(v1_idx, grid_shape)
++            v2_pos = grid_to_pos(v2_idx, grid_shape)
++            intersection_point = interpolate_intersection(v1_val, v2_val, v1_pos, v2_pos, isosurface_value)
+             unique_idx = len(intersection_indices)
+             intersection_indices[edge_id] = unique_idx
+@@ -86,36 +91,17 @@
+             unique_idx = intersection_indices[edge_id]
+         triangle_vertices.append(unique_idx)
++
+     for tri_conn in config.triangle_connections:
+-        tri = [triangle_vertices[tri_conn[0]], triangle_vertices[tri_conn[1]], triangle_vertices[tri_conn[2]]]
+-        triangle_count += 1
+-        yield tri
++        yield [triangle_vertices[tri_conn[0]], triangle_vertices[tri_conn[1]], triangle_vertices[tri_conn[2]]]
+ 
+-def parallel_rupmc(dataset, isosurface_value, num_cpu_processes, gpu_memory_limit):
+-    """Main parallel execution flow."""
+-    current_process_id = 0 # Simulated process ID
+-    sub_dataset = None
+-    if current_process_id == 0:
+-        sub_datasets = adaptive_divide(dataset, num_cpu_processes)
+-        for i, sd in enumerate(sub_datasets):
+-            if i == 0:
+-                sub_dataset = sd
+-            else:
+-                # Simulate sending to process i
+-                pass
+-    else:
+-        # Simulate receiving from process 0
+-        sub_dataset = dataset[0] 
+-    sub_domains = decompose_by_gpu_memory(sub_dataset, gpu_memory_limit)
++def parallel_rupmc(scalar_field, grid_shape, isosurface_value, num_cpu_processes, gpu_memory_limit):
++    sub_datasets = [scalar_field[i::num_cpu_processes] for i in range(num_cpu_processes)]
+     all_triangles = []
+-    for domain in sub_domains:
++    for sub_domain in sub_datasets:
+         edge_marks = {}
+         intersection_indices = {}
+-        triangle_count = 0
+-        for ray_unit in domain.ray_units:
+-            for tri in process_ray_unit(ray_unit, isosurface_value, lookup_table, edge_marks, intersection_indices, triangle_count):
++        for point_idx in range(len(sub_domain)):
++            for tri in process_ray_unit(point_idx, grid_shape, sub_domain, isosurface_value, LOOKUP_TABLE, edge_marks, intersection_indices):
+                 all_triangles.append(tri)
+-    if current_process_id == 1:
+-        # Simulate receiving from all processes
+-        pass
+     return all_triangles
+ ```
+@@ -129,5 +115,5 @@
+ * Precision: Linear interpolation for intersection points assumes linear variation between vertices. Degenerate cases where vertex values exactly equal $V_{iso}$ are handled by assigning state 1 (inside/on surface) [S1].
+ * Boundary Conditions: The adaptive domain decomposition must handle dataset boundaries to ensure ray units at the edges of subdomains are processed correctly without missing intersections [S1].
+-* Memory Constraints: Sub-domain decomposition is adaptive based on available GPU memory; failure to account for memory limits may cause kernel launch failures [S1].
++* Memory Constraints: Sub-domain decomposition is adaptive based on available GPU memory to ensure efficient processing across varying computing capacities [S1].
+ 
+ ## Subtopics
+@@ -149,5 +135,5 @@
+   * Over 9x speedup over C++-implemented MC [S1].
+   * Over 2x speedup over parallel DMC on GPU [S1].
+-  * Tests conducted on five stratum datasets of varying sizes, including a base resolution of $102 \times 151 \times 702$ [S1].
++  * Tests conducted on five stratum datasets of varying sizes, with the base dataset resolution at $102 \times 151 \times 702$ [S1].
+ * Strengths: High scalability, adaptability to various CPU/GPU environments, preservation of topological information, and reduced I/O intensity through pipelining [S1].
+ * Limitations: Implementation relies on a CPU/GPU heterogeneous architecture using OpenMPI for I/O and CUDA for computation [S1]. The complexity of managing unique indices and parallel I/O may increase implementation difficulty compared to standard MC [S1].

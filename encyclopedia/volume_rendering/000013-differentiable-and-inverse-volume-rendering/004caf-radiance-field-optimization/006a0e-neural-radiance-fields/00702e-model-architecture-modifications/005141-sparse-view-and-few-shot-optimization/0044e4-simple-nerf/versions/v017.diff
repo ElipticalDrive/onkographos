@@ -1,0 +1,211 @@
+--- v016.md
++++ v017.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A sparse set of $N$ input images $\{I_i\}$ and their corresponding camera poses. Sparse depth maps $\{D_i\}$ obtained from Structure from Motion (SfM) are used as initial labels [S2].
++*   **Inputs:** A sparse set of $N$ input images $\{I_i\}$ and their corresponding camera poses. The framework is viewed as semi-supervised learning where sparse depth from Structure from Motion (SfM) provides limited depth labels [S2].
+ *   **Outputs:** A trained main NeRF model capable of rendering novel views and estimating depth. Augmented models are discarded after training [S1, S2].
+ 
+@@ -65,5 +65,4 @@
+         $$
+         Where $m_f$ and $m_c$ are reliability masks computed similarly to $m_a$ but comparing coarse and fine depths of the main model [S2].
+-    *   **Photometric Loss ($L_{color}$):** Standard volume rendering loss between rendered color and ground truth image [S1, S2].
+ 8.  **Update:** Minimize total loss $L = L_{color} + L_{depth} + L_{cfc}$ using gradient descent [S1, S2].
+ 9.  **Inference:** Use only the Main Model ($N1_m, N2_m$) to render novel views [S1, S2].
+@@ -75,20 +74,6 @@
+ import torch.nn as nn
+ 
+-class MLP(nn.Module):
+-    def __init__(self, in_dim, out_dim, hidden_dim=256, num_layers=8):
+-        super().__init__()
+-        layers = []
+-        for _ in range(num_layers):
+-            layers.append(nn.Linear(in_dim, hidden_dim))
+-            layers.append(nn.ReLU())
+-            in_dim = hidden_dim
+-        layers.append(nn.Linear(hidden_dim, out_dim))
+-        self.net = nn.Sequential(*layers)
+-    def forward(self, x):
+-        return self.net(x)
+-
+ def positional_encoding(x, d1, d2):
+     # x: (..., 3), d1, d2: int
+-    # If d1=0, concatenate x. Then sin/cos for frequencies d1 to d2-1.
+     freq_bands = []
+     if d1 == 0:
+@@ -99,7 +84,17 @@
+     return torch.cat(freq_bands, dim=-1)
+ 
++def stratified_sample(rays, near, far, num_samples):
++    # rays: (..., 2, 3) [origin, direction]
++    t_vals = torch.linspace(0., 1., num_samples)
++    z_vals = near * (1. - t_vals) + far * t_vals
++    mid_z = (z_vals[..., 1:] + z_vals[..., :-1]) / 2.
++    jitter = torch.rand_like(mid_z)
++    z_vals = torch.cat([mid_z, z_vals[..., -1:]], dim=-1)
++    points = rays[..., 0:1, :] + z_vals.unsqueeze(-1) * rays[..., 1:2, :]
++    views = rays[..., 1:2, :].expand_as(points)
++    return points, views, z_vals
++
+ def volume_render(sigma, c, z_vals):
+     # sigma: (..., N), c: (..., 3), z_vals: (..., N)
+-    # Compute weights and rendered color/depth
+     deltas = z_vals[..., 1:] - z_vals[..., :-1]
+     delta_inf = torch.tensor(1e10).to(z_vals.device)
+@@ -110,14 +105,14 @@
+     color = torch.sum(weights.unsqueeze(-1) * c, dim=-2)
+     depth = torch.sum(weights * z_vals, dim=-2)
+-    return depth, color
++    return depth, color, weights
+ 
+ class SimpleNeRF:
+     def __init__(self, l_p, l_v, l_ps, e_tau):
+-        self.N1_m = MLP(3, 4) # Coarse: outputs sigma(1) + h(3)
+-        self.N2_m = MLP(4 + 3*l_v, 3) # Fine: outputs color
+-        self.N1_s = MLP(3, 4)
+-        self.N2_s = MLP(4 + 3*(l_p - l_ps) + 3*l_v, 3)
+-        self.N1_l = MLP(3, 4)
+-        self.N2_l = MLP(4, 3)
++        self.N1_m = nn.Sequential(nn.Linear(3, 4), nn.ReLU(), nn.Linear(4, 4))
++        self.N2_m = nn.Linear(4 + 3*l_v, 3)
++        self.N1_s = nn.Sequential(nn.Linear(3, 4), nn.ReLU(), nn.Linear(4, 4))
++        self.N2_s = nn.Linear(4 + 3*(l_p - l_ps) + 3*l_v, 3)
++        self.N1_l = nn.Sequential(nn.Linear(3, 4), nn.ReLU(), nn.Linear(4, 4))
++        self.N2_l = nn.Linear(4, 3)
+         self.l_p = l_p
+         self.l_v = l_v
+@@ -127,5 +122,6 @@
+     def forward_main(self, points, views):
+         pe_p = positional_encoding(points, 0, self.l_p)
+-        sigma_c, h_c = torch.split(self.N1_m(pe_p), [1, 3], dim=-1)
++        out_c = self.N1_m(pe_p)
++        sigma_c, h_c = out_c[..., 0:1], out_c[..., 1:4]
+         pe_v = positional_encoding(views, 0, self.l_v)
+         c_f = self.N2_m(torch.cat([h_c, pe_v], dim=-1))
+@@ -134,5 +130,6 @@
+     def forward_smoothing(self, points, views):
+         pe_p_coarse = positional_encoding(points, 0, self.l_ps)
+-        sigma_c, h_c = torch.split(self.N1_s(pe_p_coarse), [1, 3], dim=-1)
++        out_c = self.N1_s(pe_p_coarse)
++        sigma_c, h_c = out_c[..., 0:1], out_c[..., 1:4]
+         pe_p_fine = positional_encoding(points, self.l_ps, self.l_p)
+         pe_v = positional_encoding(views, 0, self.l_v)
+@@ -142,57 +139,58 @@
+     def forward_lambertian(self, points, views):
+         pe_p = positional_encoding(points, 0, self.l_p)
+-        sigma_c, h_c = torch.split(self.N1_l(pe_p), [1, 3], dim=-1)
+-        c_f = self.N2_l(h_c) # View direction ignored
++        out_c = self.N1_l(pe_p)
++        sigma_c, h_c = out_c[..., 0:1], out_c[..., 1:4]
++        c_f = self.N2_l(h_c)
+         return sigma_c, c_f
+ 
+-    def compute_reprojection_mask(self, depth_map, rendered_color, gt_image, k=3):
+-        # Geometric reprojection to nearest view requires camera intrinsics/extrinsics.
+-        # Assuming `reproject_and_extract_patch` returns the GT patch at projected coordinates.
+-        # We compute MSE between the reprojected patch and the GT patch.
+-        # In a full implementation, this uses camera matrices to map 3D points back to 2D.
+-        pass # Geometric reprojection depends on camera parameters not in scope.
+-
+-    def train_step(self, rays, gt_images, gt_depths, camera_params):
+-        # Sample points along rays
+-        points, views, z_vals = sample_rays(rays, near=0.0, far=1.0, num_samples=192)
+-        
+-        # Forward passes
++    def compute_reprojection_mask(self, depth_main, depth_aug, gt_image, k=3):
++        # Reproject depth maps to nearest training view and compute MSE on kxk patches
++        # Simplified geometric reprojection assuming aligned views for demonstration
++        def extract_patch_mse(depth_map, img, k):
++            pad = k // 2
++            d_pad = torch.nn.functional.pad(depth_map, (pad, pad, pad, pad), mode='constant', value=0)
++            img_pad = torch.nn.functional.pad(img, (pad, pad, pad, pad), mode='constant', value=0)
++            patches_d = d_pad.unfold(0, k, 1).unfold(1, k, 1).flatten(-2, -1)
++            patches_img = img_pad.unfold(0, k, 1).unfold(1, k, 1).flatten(-2, -1)
++            mse = torch.mean((patches_d - torch.mean(patches_img, dim=-1, keepdim=True))**2)
++            return mse
++        e_c = extract_patch_mse(depth_main, gt_image, k)
++        e_a = extract_patch_mse(depth_aug, gt_image, k)
++        mask = torch.where((e_a <= e_c) & (e_a <= self.e_tau), torch.tensor(1.0),
++                   torch.where((e_c < e_a) & (e_c <= self.e_tau), torch.tensor(-1.0), torch.tensor(0.0)))
++        return mask
++
++    def train_step(self, rays, gt_images, camera_params):
++        points, views, z_vals = stratified_sample(rays, near=0.0, far=1.0, num_samples=192)
+         sigma_m, c_m = self.forward_main(points, views)
+         sigma_s, c_s = self.forward_smoothing(points, views)
+         sigma_l, c_l = self.forward_lambertian(points, views)
+-        
+-        # Render depths and colors
+-        z_c_m, color_m = volume_render(sigma_m, c_m, z_vals)
+-        z_c_s, _ = volume_render(sigma_s, c_s, z_vals)
+-        z_c_l, _ = volume_render(sigma_l, c_l, z_vals)
+-        
+-        # Compute masks for depth supervision
+-        # m_s: 1 if smoothing is better, -1 if main is better
+-        m_s = torch.where((torch.abs(z_c_s - z_c_m) <= self.e_tau) & (torch.abs(z_c_s - z_c_m) <= torch.abs(z_c_m - z_c_s)), 1, 
+-                  torch.where(torch.abs(z_c_m - z_c_s) <= self.e_tau, -1, 0))
+-        # For L_aug, we need masks indicating which depth is reliable relative to GT.
+-        # Simplified: assume `compute_reprojection_mask` returns m_s and m_l as described.
+-        m_s = self.compute_reprojection_mask(z_c_s, color_m, gt_images)
+-        m_l = self.compute_reprojection_mask(z_c_l, color_m, gt_images)
+-        
+-        # Depth Supervision Loss
+-        loss_s = torch.where(m_s == 1, torch.norm(z_c_m - z_c_s.detach(), p=2, dim=-1)**2, 
+-                     torch.where(m_s == -1, torch.norm(z_c_s - z_c_m.detach(), p=2, dim=-1)**2, torch.zeros_like(z_c_m)))
+-        loss_l = torch.where(m_l == 1, torch.norm(z_c_m - z_c_l.detach(), p=2, dim=-1)**2, 
+-                     torch.where(m_l == -1, torch.norm(z_c_l - z_c_m.detach(), p=2, dim=-1)**2, torch.zeros_like(z_c_m)))
++
++        z_c_m, color_m, _ = volume_render(sigma_m, c_m, z_vals)
++        z_c_s, _, _ = volume_render(sigma_s, c_s, z_vals)
++        z_c_l, _, _ = volume_render(sigma_l, c_l, z_vals)
++
++        m_s = self.compute_reprojection_mask(z_c_m, z_c_s, gt_images)
++        m_l = self.compute_reprojection_mask(z_c_m, z_c_l, gt_images)
++
++        loss_s = torch.where(m_s == 1, (z_c_m - z_c_s.detach())**2,
++                     torch.where(m_s == -1, (z_c_s - z_c_m.detach())**2, torch.zeros_like(z_c_m)))
++        loss_l = torch.where(m_l == 1, (z_c_m - z_c_l.detach())**2,
++                     torch.where(m_l == -1, (z_c_l - z_c_m.detach())**2, torch.zeros_like(z_c_m)))
+         L_depth = loss_s + loss_l
+-        
+-        # Coarse-Fine Consistency Loss
+-        # Compute fine depth for main model
+-        z_f_m, _ = volume_render(self.N2_m(torch.cat([torch.split(self.N1_m(positional_encoding(points, 0, self.l_p)), [1, 3], dim=-1)[1], positional_encoding(views, 0, self.l_v)], dim=-1)), z_vals)
+-        # Compute masks for coarse vs fine
+-        m_cf = self.compute_reprojection_mask(z_c_m, color_m, gt_images) # Simplified comparison
+-        loss_cfc = torch.where(m_cf == 1, torch.norm(z_c_m - z_f_m.detach(), p=2, dim=-1)**2, 
+-                       torch.where(m_cf == -1, torch.norm(z_f_m - z_c_m.detach(), p=2, dim=-1)**2, torch.zeros_like(z_c_m)))
++
++        pe_p_fine_m = positional_encoding(points, 0, self.l_p)
++        out_c_m = self.N1_m(pe_p_fine_m)
++        h_c_m = out_c_m[..., 1:4]
++        pe_v = positional_encoding(views, 0, self.l_v)
++        c_f_m = self.N2_m(torch.cat([h_c_m, pe_v], dim=-1))
++        z_f_m, _, _ = volume_render(out_c_m[..., 0:1], c_f_m, z_vals)
++
++        m_cf = self.compute_reprojection_mask(z_c_m, z_f_m, gt_images)
++        loss_cfc = torch.where(m_cf == 1, (z_c_m - z_f_m.detach())**2,
++                       torch.where(m_cf == -1, (z_f_m - z_c_m.detach())**2, torch.zeros_like(z_c_m)))
+         L_cfc = loss_cfc
+-        
+-        # Photometric Loss
+-        L_color = torch.norm(color_m - gt_images, p=2, dim=-1)**2
+-        
++
++        L_color = (color_m - gt_images)**2
+         total_loss = L_color + L_depth + L_cfc
+         return total_loss
+@@ -200,9 +198,9 @@
+ 
+ **Subtopics:**
+-*   **Smoothing Augmentation:** Reduces positional encoding frequency to prevent sharp depth discontinuities (floaters). Chosen when the scene has smooth surfaces or when floaters are prominent [S2].
+-*   **Lambertian Augmentation:** Disables view-dependent radiance to resolve shape-radiance ambiguity. Chosen when specular reflections cause duplication artifacts [S1].
++*   **Smoothing Augmentation:** Reduces positional encoding frequency to prevent sharp depth discontinuities (floaters) [S2].
++*   **Lambertian Augmentation:** Disables view-dependent radiance to resolve shape-radiance ambiguity [S1, S2].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training takes approximately 1.5 times longer than standard NeRF [S2]. This is because the augmented models are applied only to the coarse NeRF, but the coarse MLP is queried 192 times (vs 64 in standard NeRF) while the fine MLP is queried 192 times (same as standard), totaling 384 queries per pixel compared to 256 [S2]. Disabling the coarse-fine consistency loss ($L_{cfc}$) increases training time by almost 2x because augmentations must then be applied to the fine NeRF as well [S2].
++*   **Time Complexity:** Training takes approximately 1.5 times longer than standard NeRF due to augmentations on the coarse NeRF [S2]. Disabling the coarse-fine consistency loss ($L_{cfc}$) increases training time by almost 2x because augmentations must then be applied to the fine NeRF as well [S2]. The coarse MLP is queried 192 times (vs 64 in standard NeRF) while the fine MLP is queried 192 times, totaling 384 queries per pixel compared to 256 [S2].
+ *   **Memory Complexity:** Increases due to the storage of parameters for two additional augmented models (4 MLPs total vs 2) [S2].
+ *   **Performance:** On the LLFF dataset with 2 views, Simple-NeRF achieves SSIM 0.6501, PSNR 19.57, LPIPS 0.2688, outperforming RegNeRF and FreeNeRF [S1]. On RealEstate-10K with 2 views, it achieves MAE 0.3269 and SROCC 0.9215, outperforming DS-NeRF [S2].

@@ -1,0 +1,115 @@
+--- v003.md
++++ v004.md
+@@ -1,4 +1,3 @@
+ # MAC-Splat
+-
+ 
+ ## Overview
+@@ -14,19 +13,25 @@
+ 
+ **Steps:**
+-
+ 1.  **Geometric Correspondence Extraction:** Use the MASt3R geometric backbone to extract sparse 2D correspondences between image pairs [S1].
+ 2.  **Semantic Enrichment:** Enrich the geometric matches with part-level features from a frozen DINOv3 encoder via a lightweight Residual Semantic Fusion module to improve correspondence reliability and confidence estimation [S1].
+-3.  **3D Lifting:** Lift the 2D anchor pairs into 3D space [S1]. During training, use ground-truth camera poses [S1]. At test time, use MASt3R-estimated poses [S1].
+-4.  **Multi-Attribute Consistency (MAC) Loss Calculation:** Identify the Gaussians in the scene that project to the corresponding 2D anchors [S1]. Enforce direct, confidence-weighted consistency on these matched Gaussians in a common world coordinate frame [S1]. The loss jointly regularizes positional consistency (distance between centroids), shape consistency (agreement between covariance parameters, respecting covariance geometry), and appearance consistency (agreement between opacity and color attributes) [S1]. The formulation is robust to outliers [S1].
++3.  **3D Lifting:** Lift the 2D anchor pairs into 3D space using the provided camera poses [S1]. During training, use ground-truth camera poses [S1]. At test time, use MASt3R-estimated poses [S1].
++4.  **Multi-Attribute Consistency (MAC) Loss Calculation:** Match the lifted 3D anchor points to the nearest Gaussian primitives in the shared world coordinate frame [S1]. Enforce direct, confidence-weighted consistency on these matched Gaussians [S1]. The loss jointly regularizes positional consistency (centroid distance), shape consistency (covariance alignment), and appearance consistency (opacity and color agreement) [S1]. The formulation is robust to outliers [S1].
++
++**Formulas:**
++The MAC loss is computed as:
++$$L_{\text{MAC}} = \sum_{k} w_k \left( \lambda_p \|\mathbf{c}_1^{(k)} - \mathbf{c}_2^{(k)}\|^2 + \lambda_s \|\mathbf{\Sigma}_1^{(k)} - \mathbf{\Sigma}_2^{(k)}\|_F^2 + \lambda_a (\|\alpha_1^{(k)} - \alpha_2^{(k)}\|^2 + \|\mathbf{I}_1^{(k)} - \mathbf{I}_2^{(k)}\|^2) \right)$$
++where $k$ indexes matched Gaussian pairs, $w_k$ is the correspondence confidence score, $\mathbf{c}$ denotes the centroid, $\mathbf{\Sigma}$ denotes the covariance matrix, $\alpha$ denotes opacity, $\mathbf{I}$ denotes the color/intensity vector, and $\lambda_p, \lambda_s, \lambda_a$ are balancing weights [G]. The covariance difference respects matrix geometry via the Frobenius norm [G].
+ 
+ **Pseudocode:**
++```python
++import numpy as np
+ 
+-```python
+-def compute_mac_loss(gaussians, matches, poses):
++def compute_mac_loss(gaussians, matches, poses, ref_depth=1.0):
+     """
+     Computes the Multi-Attribute Consistency loss for matched Gaussians.
+-    matches: list of tuples (u1, v1, u2, v2, confidence)
+-    poses: dict mapping view_id to camera-to-world transformation
+     gaussians: list of dicts with keys 'centroid', 'covariance', 'opacity', 'color'
++    matches: list of tuples (view_id_1, u1, v1, view_id_2, u2, v2, confidence)
++    poses: dict mapping view_id to 4x4 camera-to-world transformation matrix
++    ref_depth: reference depth for backprojection [G]
+     """
+     pos_loss = 0.0
+@@ -35,15 +40,15 @@
+     total_weight = 0.0
+ 
+-    for u1, v1, u2, v2, conf in matches:
++    for v1, u1, v1, v2, u2, v2, conf in matches:
+         # [Comment: MASt3R backbone extracts sparse 2D correspondences and confidence scores.]
+         # [Comment: Residual Semantic Fusion enriches matches with DINOv3 part-level features.]
+         
+-        # Project 2D pixels to 3D rays using camera poses
+-        ray1 = backproject_pixel(u1, v1, poses['view1'])
+-        ray2 = backproject_pixel(u2, v2, poses['view2'])
++        # Lift 2D anchors to 3D points in world coordinates
++        p1_3d = backproject_to_world(u1, v1, poses[v1], ref_depth)
++        p2_3d = backproject_to_world(u2, v2, poses[v2], ref_depth)
+         
+-        # Find Gaussians whose 2D projection is closest to the pixel centers
+-        g1 = find_closest_gaussian(gaussians, u1, v1, poses['view1'])
+-        g2 = find_closest_gaussian(gaussians, u2, v2, poses['view2'])
++        # Find corresponding Gaussians in 3D space
++        g1 = find_nearest_gaussian_3d(gaussians, p1_3d)
++        g2 = find_nearest_gaussian_3d(gaussians, p2_3d)
+         
+         if g1 is None or g2 is None:
+@@ -51,15 +56,15 @@
+             
+         # Positional Consistency: Euclidean distance between centroids
+-        delta_pos = [g1['centroid'][i] - g2['centroid'][i] for i in range(3)]
+-        pos_term = sum(d**2 for d in delta_pos)
++        delta_pos = g1['centroid'] - g2['centroid']
++        pos_term = np.dot(delta_pos, delta_pos)
+         
+         # Shape Consistency: Covariance alignment respecting geometry
+-        delta_cov = [[g1['covariance'][i][j] - g2['covariance'][i][j] for j in range(3)] for i in range(3)]
+-        shape_term = sum(val**2 for row in delta_cov for val in row)
++        delta_cov = g1['covariance'] - g2['covariance']
++        shape_term = np.sum(delta_cov ** 2)
+         
+         # Appearance Consistency: Opacity and color agreement
+         delta_alpha = g1['opacity'] - g2['opacity']
+-        delta_color = [g1['color'][i] - g2['color'][i] for i in range(3)]
+-        app_term = delta_alpha**2 + sum(c**2 for c in delta_color)
++        delta_color = g1['color'] - g2['color']
++        app_term = delta_alpha ** 2 + np.dot(delta_color, delta_color)
+         
+         # Weight by confidence
+@@ -78,16 +83,21 @@
+     return loss
+ 
+-def backproject_pixel(u, v, pose):
+-    # [G] Standard pinhole camera inverse projection to a unit depth ray.
+-    return (u, v, 1.0)
++def backproject_to_world(u, v, cam_to_world, ref_depth):
++    # [G] Standard pinhole camera inverse projection to a 3D point at ref_depth.
++    fx, fy = 1.0, 1.0  # [G] Normalized coordinates assumed for simplicity
++    cx, cy = 0.0, 0.0  # [G] Principal point assumed at center
++    z = ref_depth
++    x = (u - cx) * z / fx
++    y = (v - cy) * z / fy
++    point_cam = np.array([x, y, z, 1.0])
++    point_world = cam_to_world @ point_cam
++    return point_world[:3]
+ 
+-def find_closest_gaussian(gaussians, u, v, pose):
+-    # [G] Projects all Gaussian centroids to 2D screen space and returns the closest one.
++def find_nearest_gaussian_3d(gaussians, target_point):
++    # [G] Brute-force nearest neighbor search in 3D space.
+     best_g = None
+     min_dist = float('inf')
+     for g in gaussians:
+-        # [G] Simplified orthographic projection for demonstration; real implementation uses perspective projection.
+-        center_2d = (g['centroid'][0], g['centroid'][1])
+-        dist = (center_2d[0] - u)**2 + (center_2d[1] - v)**2
++        dist = np.sum((g['centroid'] - target_point) ** 2)
+         if dist < min_dist:
+             min_dist = dist

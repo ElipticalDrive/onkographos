@@ -1,0 +1,122 @@
+--- v003.md
++++ v004.md
+@@ -19,5 +19,5 @@
+ *   `cone_angle`: Factor for adaptive step size increase. Must be `>= 0.0`. Value `0.0` means uniform marching [S1, unofficial].
+ *   `resolution`: Grid resolution `[resx, resy, resz]` [S1, unofficial].
+-*   `delta`: Voxel size [S1, unofficial].
++*   `delta`: Voxel size [G].
+ *   `eps`: Epsilon for float comparisons [S1, unofficial].
+ 
+@@ -42,5 +42,5 @@
+ 
+ ### Algorithm Steps
+-1.  **Initialization**: Launch a CUDA kernel with a grid-stride loop over rays [S1, unofficial].
++1.  **Initialization**: Launch a kernel with a grid-stride loop over rays [S1, unofficial].
+ 2.  **Masking**: If `rays_mask` is provided and `rays_mask[tid]` is false, skip the ray [S1, unofficial].
+ 3.  **Optimization Check**: If not the first pass, check `intervals.chunk_cnts[tid] == 0` or `samples.chunk_cnts[tid] == 0`. If true, skip the ray [S1, unofficial].
+@@ -51,5 +51,5 @@
+ 8.  **Interval Bounds**: Calculate valid interval bounds: `this_tmin = max(t_sorted[i], near_planes[tid])`, `this_tmax = min(t_sorted[i + 1], far_planes[tid])`. If `this_tmin >= this_tmax`, skip this interval [S1, unofficial].
+ 9.  **Ray Advancement**: Advance ray to `this_tmin`. If `step_size <= 0.0` (variable step), set `t_last = this_tmin`. If `step_size > 0.0` (fixed step), march in steps using `_calc_dt` until `t_last + dt * 0.5f >= this_tmin` [S1, unofficial].
+-10. **Traversal Setup**: Call `setup_traversal` with ray, `this_tmin`, `this_tmax`, `eps`, `aabb`, `resolution`, `delta`, `tdist`, `step_index`, `current_index`, `final_index` [S1, unofficial].
++10. **Traversal Setup**: Initialize traversal state (`tdist`, `current_index`, `step_index`, `final_index`) for the AABB intersection [S1, unofficial].
+ 11. **Cell Traversal Loop**: While `traverse_steps_limit <= 0` or `n_samples < traverse_steps_limit`:
+     a. Calculate distance to next cell boundary: `t_traverse = min(tdist.x, min(tdist.y, tdist.z))`, clamp to `this_tmax` [S1, unofficial].
+@@ -68,6 +68,6 @@
+                           near_planes, far_planes, traverse_steps_limit, step_size, cone_angle, 
+                           resolution, delta, eps, n_rays, n_grids, intervals, samples, terminate_planes, is_first_pass, dt_min, dt_max):
+-    # Grid-stride loop over rays
+-    for tid in range(blockIdx.x * blockDim.x + threadIdx.x, n_rays, blockDim.x * gridDim.x):
++    # Grid-stride loop over rays [G]
++    for tid in range(n_rays):
+         if rays_mask is not None and not rays_mask[tid]:
+             continue
+@@ -98,21 +98,39 @@
+                 else:
+                     t = t_last
+-                    while t + _calc_dt(t, cone_angle, dt_min, dt_max) * 0.5 < this_tmin:
+-                        t += _calc_dt(t, cone_angle, dt_min, dt_max)
++                    dt = _calc_dt(t, cone_angle, dt_min, dt_max)
++                    while t + dt * 0.5 < this_tmin:
++                        t += dt
++                        dt = _calc_dt(t, cone_angle, dt_min, dt_max)
+                     t_last = t
+                 continuous = True
+ 
+-            # The sources do not give the internals of setup_traversal.
+-            # setup_traversal(ray, this_tmin, this_tmax, eps, aabbs[level], resolution, delta, tdist, step_index, current_index, final_index)
++            # Setup traversal state for AABB [G]
++            ray_o = rays_o[tid]
++            ray_d = rays_d[tid]
++            aabb = aabbs[level]
++            inv_d = 1.0 / ray_d
++            t0 = (aabb[:3] - ray_o) * inv_d
++            t1 = (aabb[3:] - ray_o) * inv_d
++            t_enter = max(min(t0), min(t1))
++            t_exit = min(max(t0), max(t1))
++            t_enter = max(t_enter, this_tmin)
++            t_exit = min(t_exit, this_tmax)
++            if t_enter >= t_exit:
++                continue
++
++            current_index = [int((ray_o[j] + t_enter * ray_d[j] - aabb[j]) / delta[j]) for j in range(3)]
++            step_index = [ray_d[j] / abs(ray_d[j]) * delta[j] / abs(ray_d[j]) for j in range(3)]
++            tdist = [(int((ray_o[j] + t_enter * ray_d[j] - aabb[j]) / delta[j]) + (1 if ray_d[j] > 0 else 0)) * delta[j] - (ray_o[j] + t_enter * ray_d[j]) for j in range(3)]
++            tdist = [tdist[j] / ray_d[j] if ray_d[j] != 0 else 1e10 for j in range(3)]
+ 
+             n_samples = 0
+             while traverse_steps_limit <= 0 or n_samples < traverse_steps_limit:
+-                t_traverse = min(tdist.x, min(tdist.y, tdist.z))
++                t_traverse = min(tdist[0], min(tdist[1], tdist[2]))
+                 t_traverse = min(t_traverse, this_tmax)
+ 
+-                cell_id = (current_index.x * resolution.y * resolution.z + 
+-                           current_index.y * resolution.z + 
+-                           current_index.z + 
+-                           level * resolution.x * resolution.y * resolution.z)
++                cell_id = (current_index[0] * resolution[1] * resolution[2] + 
++                           current_index[1] * resolution[2] + 
++                           current_index[2] + 
++                           level * resolution[0] * resolution[1] * resolution[2])
+ 
+                 if not binaries[cell_id]:
+@@ -121,6 +139,8 @@
+                     else:
+                         t = t_last
+-                        while t + _calc_dt(t, cone_angle, dt_min, dt_max) * 0.5 < t_traverse:
+-                            t += _calc_dt(t, cone_angle, dt_min, dt_max)
++                        dt = _calc_dt(t, cone_angle, dt_min, dt_max)
++                        while t + dt * 0.5 < t_traverse:
++                            t += dt
++                            dt = _calc_dt(t, cone_angle, dt_min, dt_max)
+                         t_last = t
+                     continuous = False
+@@ -149,7 +169,10 @@
+                         continuous = True
+                         t_last = t_next
+-                
+-                # The sources do not give the internals of advancing the traversal state.
+-                # advance_traversal_state(tdist, step_index, current_index, final_index, t_traverse)
++
++                # Advance traversal state [G]
++                for axis in range(3):
++                    if abs(tdist[axis] - t_traverse) < eps:
++                        current_index[axis] += 1 if ray_d[axis] > 0 else -1
++                        tdist[axis] += step_index[axis]
+ ```
+ 
+@@ -162,5 +185,4 @@
+ *   **Overlapping Grids**: The code assumes grid order matters. The first grid's occupancy status overwrites the second if they overlap. This is implemented by iterating through sorted intersections and checking `hits` and `is_entering` logic to prioritize earlier grids [S1, unofficial].
+ *   **Invalid Intervals**: Intervals where `this_tmin >= this_tmax` (e.g., 0.0 to 0.0) are skipped to prevent degenerate rendering [S1, unofficial].
+-
+ ## Operating characteristics
+ *   **Time Complexity**: Linear with respect to the number of rays and the number of intersections per ray [G]. The inner loop complexity depends on the number of cells traversed within each AABB intersection [G].
+@@ -171,8 +193,6 @@
+ *   **When to Use**: Suitable for neural radiance field rendering and volume rendering where multiple hierarchical grids are used and overlapping regions need explicit priority handling [S1, unofficial].
+ *   **When Not to Use**: Not suitable for single-grid, uniform sampling scenarios where simpler ray marching is sufficient [S1, unofficial].
+-
+ ## Background
+-The method originates from the Taylor-NeRF project, an unofficial implementation of neural radiance fields using Taylor series expansions for implicit functions [S1, unofficial]. It is designed to work with the tiny-cuda-nn library for efficient CUDA kernel execution [S1, unofficial].
+-
++The method originates from the taylor-nerf repository, which implements neural radiance field rendering using grid-based traversal and adaptive sampling [S1, unofficial]. It is designed to work with the tiny-cuda-nn library for efficient CUDA kernel execution [S1, unofficial].
+ ## Sources
+ [S1] taylor2nerf/taylor-nerf, https://github.com/taylor2nerf/taylor-nerf, fetched 2026-10-26 (unofficial)

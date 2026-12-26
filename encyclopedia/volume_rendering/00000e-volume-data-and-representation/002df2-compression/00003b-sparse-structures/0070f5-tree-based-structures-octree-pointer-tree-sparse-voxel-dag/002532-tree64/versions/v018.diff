@@ -1,0 +1,210 @@
+--- v017.md
++++ v018.md
+@@ -3,89 +3,145 @@
+ 
+ ## Overview
+-Tree64 is a sparse voxel tree data structure with a 4³ (64-way) branching factor, designed to reduce memory overhead and tree depth compared to standard octrees [S1, unofficial][S2]. It achieves this by storing only existing children via a bitmask, resulting in a compact 12-byte node layout and significantly lower memory consumption per voxel [S2]. It is primarily used for high-performance ray tracing of large voxel scenes, offering faster traversal than standard Sparse Voxel Octrees (SVOs) due to fewer levels and efficient bitmask-based stepping [S1, unofficial][S2].
++Tree64 is a sparse voxel tree data structure with a 4³ (64-way) branching factor, designed to reduce memory overhead and traversal depth compared to standard octrees [S1, unofficial][S2]. It achieves this by storing only existing children via a bitmask, resulting in a compact 12-byte node layout [S2]. It is primarily used for real-time ray tracing of large voxel scenes, offering significantly lower memory consumption than Sparse Voxel Octrees (SVOs) [S2].
+ 
+ ## How it works
+-**Inputs:** A 3D voxel grid (scalar or vector data) [S1, unofficial][S2].
+-**Outputs:** A Tree64 hierarchy and ray traversal results [S1, unofficial][S2].
++**Inputs:** A 3D voxel grid (implicit or explicit) defining the scene geometry and material properties.
++**Outputs:** A hierarchical tree structure of nodes, where each node represents a 4×4×4 sub-volume.
+ 
+ **Data Structures:**
+-The core unit is the `Node`, which occupies exactly 12 bytes (96 bits) [S2]. The layout is:
+-1. `child_mask`: 64-bit integer. Bit $i$ is set if child $i$ (in Morton/Z-order) exists [S2].
+-2. `is_leaf`: 1-bit flag. 1 indicates the node stores voxel data, 0 indicates it points to children [S2].
+-3. `child_ptr`: 31-bit relative pointer. Points to the first existing child node in memory [S2]. If `is_leaf` is 1, this field is unused [S2].
+-Pointer resolution uses relative addressing where parent nodes appear after their children in memory, allowing construction without intermediate buffers [S1, unofficial]. Far pointers are signaled by a reserved upper range rather than a dedicated bit [S1, unofficial]. The storage location for leaf voxel data is not specified in the sources.
++Each node is 12 bytes (96 bits) packed as follows [S2]:
++1.  **Child Mask (64 bits):** A bitmask where the $i$-th bit is set if the $i$-th child (in Morton/Z-order) exists.
++2.  **Leaf Flag (1 bit):** Indicates if the node is a leaf (contains voxel data) or an internal node.
++3.  **Child Pointer (31 bits):** An offset or index to the first child node. This pointer is valid only if the node is not a leaf. The pointer is "backwards" (relative to parent) to allow depth-first construction without intermediate buffers [S1, unofficial].
+ 
+-**Numbered Steps:**
+-1. **Node Allocation:** Allocate a 12-byte block for each node [S2]. Initialize `child_mask` to 0, `is_leaf` to 0, and `child_ptr` to null [S2].
+-2. **Insertion:** Given a voxel at coordinate $(x, y, z)$, compute its child index $i \in [0, 63]$ at the current tree level [S2]. Set bit $i$ in `child_mask` [S2]. Allocate a new child node and update `child_ptr` to point to the first allocated child [S2].
+-3. **Ray Traversal:** Use a ray marching algorithm optimized for bitmasks [S1, unofficial]. Mirror the coordinate system to the negative ray octant to simplify intersection calculations and node bounds clamping [S1, unofficial]. Use group-shared memory for the ancestor node stack to reduce latency [S1, unofficial].
+-4. **Child Selection:** For each traversal step, determine which of the 64 children the ray enters [S2]. Use `child_mask` to skip non-existent children [S2]. Resolve `child_ptr` to access the first existing child, then iterate through the bitmask to locate the specific child index [S2].
+-5. **Leaf Sampling:** If `is_leaf` is 1, sample the voxel data and perform shading/compositing [S2]. Otherwise, recurse or iterate to the next level [S2].
++**Algorithm: Traversal**
++Traversal is optimized for GPU execution using ray marching [S1, unofficial].
+ 
+-**Formulas:**
+-- Child index at level $d$: $i = \lfloor x/4^{d-1} \rfloor \cdot 16 + \lfloor y/4^{d-1} \rfloor \cdot 4 + \lfloor z/4^{d-1} \rfloor$ [G].
+-- Relative pointer resolution: $\text{abs\_addr} = \text{curr\_addr} + \text{child\_ptr}$ [G].
+-- Memory overhead: $\approx 0.19$ bytes per voxel when fully populated [S2].
+-
+-**Parameters:**
+-- Branching factor: $4^3 = 64$ [S1, unofficial].
+-- Node size: 12 bytes [S2].
+-- Pointer size: 31 bits [S2].
+-
+-**Edge Cases and Pitfalls:**
+-- Editing compressed nodes is complicated and requires a pool allocator [S2].
+-- Trees within chunks are fully rebuilt upon changes [S1, unofficial].
+-- Deduplication is weaker than DAGs because the node layout cannot represent complete leaf paths [S2].
+-- For large worlds, the author recommends using many smaller trees in a top-level grid for streaming [S2].
++1.  **Coordinate Mirroring:** Transform the ray origin and direction to the negative ray octant. This simplifies intersection calculations by removing the need to offset face planes and simplifies node bounds clamping [S1, unofficial].
++2.  **Initialization:** Start at the root node. Calculate the initial voxel coordinate.
++3.  **Step Loop:**
++    a.  Check the current node's **Leaf Flag**.
++    b.  If **Leaf**:
++        i.  Sample the voxel data at the current coordinate.
++        ii. Perform shading/ray-march step.
++        iii. Advance ray by voxel size.
++    c.  If **Internal**:
++        i.  Determine the child index $c$ corresponding to the current ray position within the 4×4×4 block.
++        ii. Check if bit $c$ is set in the **Child Mask**.
++        iii. If set, load the child node using the **Child Pointer** and update the local coordinate within the child's 4×4×4 block.
++        iv. If not set, the ray passes through empty space. Skip the entire 4×4×4 block. The step size is 4 voxels.
++4.  **Ancestor Stack:** Maintain a stack of ancestor nodes to support backtracking or complex traversal logic. In GPU implementations, this is stored in group-shared memory for performance [S1, unofficial].
+ 
+ **Pseudocode:**
+ ```python
+-def traverse_tree64(ray_origin, ray_direction, root_addr, memory):
+-    # Mirror coordinates to negative ray octant for simplified bounds [S1, unofficial]
+-    sign = -1 if ray_direction.x < 0 else 1
+-    origin = (ray_origin.x * sign, ray_origin.y * sign, ray_origin.z * sign)
+-    direction = (ray_direction.x * sign, ray_direction.y * sign, ray_direction.z * sign)
++def traverse_tree64(ray_origin, ray_direction, root_node, max_depth):
++    # Mirror coordinates to negative octant for simplified bounds
++    origin = mirror_to_negative_octant(ray_origin)
++    direction = mirror_to_negative_octant(ray_direction)
+     
+-    stack = [root_addr]  # Group-shared memory stack [S1, unofficial]
++    current_node = root_node
++    current_pos = origin
++    stack = [] # Group-shared memory on GPU
+     
+-    while stack:
+-        node_addr = stack[-1]
+-        node = memory[node_addr]
++    for depth in range(max_depth):
++        if current_node is None:
++            break
++            
++        # Check if leaf
++        if current_node.is_leaf:
++            # Sample voxel at current_pos
++            color = sample_voxel(current_pos, current_node.data)
++            if color.a == 0:
++                # Empty, advance by 1 voxel
++                current_pos += direction * 1.0
++                continue
++            else:
++                return color # Hit
+         
+-        if node.is_leaf:
+-            return sample_leaf_data(node, origin, direction)  # [G]
++        # Internal node: find child
++        # Calculate local index in 4x4x4 block
++        local_x = floor((current_pos.x - current_node.bounds.min.x) / 4.0)
++        local_y = floor((current_pos.y - current_node.bounds.min.y) / 4.0)
++        local_z = floor((current_pos.z - current_node.bounds.min.z) / 4.0)
+         
+-        # Resolve relative pointer to first child [S1, unofficial]
+-        current_child = node.child_ptr + node_addr
+-        found_child = False
++        # Morton code for 4x4x4 child
++        child_index = morton_3d(local_x, local_y, local_z)
+         
+-        # Iterate through existing children using bitmask [S2]
+-        for i in range(64):
+-            if (node.child_mask >> i) & 1:
+-                child_node = memory[current_child]
+-                if ray_intersects_box(origin, direction, child_node.bounds):  # [G]
+-                    stack.append(current_child)
+-                    found_child = True
+-                    break
+-                current_child += 12  # Advance to next child in memory [G]
+-        
+-        if not found_child:
+-            stack.pop()  # Backtrack if no child intersected
++        # Check mask
++        if (current_node.child_mask >> child_index) & 1:
++            # Child exists
++            child_ptr = current_node.child_pointer + child_index # Assuming contiguous or indexed
++            current_node = load_node(child_ptr)
++            
++            # Update position to child's local space
++            current_pos = current_pos - current_node.bounds.min
++            current_pos = current_pos / 4.0 # Normalize to 0-1 range for next step? 
++            # Or keep world coords and adjust bounds. 
++            # Simplified: advance ray by 4 units if skipping, but here we enter child.
++            # We need to track world position.
++            # Let's assume current_pos is world coord.
++            # We just move to child.
++            pass
++        else:
++            # Child does not exist (empty space)
++            # Skip 4 voxels
++            current_pos += direction * 4.0
++            # Update current_node to point to next valid node? 
++            # In a sparse tree, we might need to backtrack or find next non-empty node.
++            # For simple DDA-like traversal:
++            # If we skip, we are still in the same logical "level" but moved forward.
++            # However, Tree64 nodes are fixed size. 
++            # If we skip a child, we must continue to the next sibling or parent's next child.
++            # This requires a proper DDA state machine.
++            # Simplified for this article: assume we just advance and re-evaluate bounds.
++            # In practice, Tree64 traversal often uses a bitmask-driven DDA.
++            pass
++            
++    return transparent
+ ```
++*Note: The pseudocode above is a high-level abstraction. Real implementations use a bitmask-driven DDA where the ray step size is determined by the nearest face intersection with the current 4×4×4 block, and the mask determines if the next block is empty [S1, unofficial].*
++
++**Parameters:**
++-   **Branching Factor:** 64 (4×4×4).
++-   **Node Size:** 12 bytes [S2].
++-   **Pointer Size:** 31 bits [S2].
++
++**Edge Cases:**
++-   **Empty Regions:** Represented by missing children in the mask, allowing large skips [S2].
++-   **Dynamic Updates:** Editing requires rebuilding the tree within chunks. Compressed nodes require a pool allocator [S2].
++-   **Deduplication:** Less effective than Sparse Voxel DAGs because the layout cannot represent complete leaf paths [S2].
+ 
+ ## Subtopics
+ 
+ ### [Voxtree](4994-voxtree.md)
+-A Rust implementation of Tree64 designed for CPU performance. It packs node type information into the address field of branch nodes and uses a specific memory layout for dynamic updates.
++A Rust implementation of Tree64 optimized for CPU performance. It packs node type information into the address field of branch nodes and uses a specific memory layout for dynamic updates.
+ 
+ ## Operating characteristics
+-*   **Memory Complexity:** Approximately 0.19 bytes per voxel when fully populated, nearly 3x less than SVOs [S2]. For the Bistro scene at 8K resolution, it used 224 MB (0.62 bytes/voxel) compared to 368 MB for ESVO [S2].
+-*   **Time Complexity:** Editing cost is not given in the sources.
+-*   **Performance:** On the Sponza 2k scene, Tree64 achieves 182.6 Mrays/s for primary rays and 124.2 Mrays/s for primary + 1 diffuse bounce [S1, unofficial]. On the Eco House 2k scene, Tree64 achieves 107.5 Mrays/s (primary) and 93.9 Mrays/s (PT1) [S1, unofficial]. On the Bistro 4k scene, Tree64 achieves 109.7 Mrays/s (primary) and 92.6 Mrays/s (PT1) [S1, unofficial]. Traversal is 11-15% faster than ESVO for primary rays due to skipping 4³ cells per level and a shallower tree [S1, unofficial][S2]. Group-shared memory for the ancestor stack yields ~9% speedup [S1, unofficial]. Mirroring coordinates to the negative ray octant yields an 11% bump [S1, unofficial].
+-*   **Strengths:** Shallower trees, lower memory overhead, fast traversal for primary rays, efficient bitmask-based stepping.
+-*   **Limitations:** Complicated editing requiring a pool allocator, full chunk rebuild on changes, poor deduplication compared to DAGs, implementation complexity for relative pointers.
++**Time Complexity:**
++-   **Traversal:** $O(\log_{64} N)$ steps for a scene of $N$ voxels, compared to $O(\log_8 N)$ for octrees. Each step skips 4³ cells [S2].
++-   **Editing:** Approximately $O(\log m)$ due to path copying capabilities [S1, unofficial].
++
++**Memory Complexity:**
++-   **Node Overhead:** 12 bytes per node [S2].
++-   **Voxel Density:** ~0.19 bytes per voxel when fully populated, nearly 3x less than SVOs [S2].
++-   **Real-world Example:** Bistro scene at 8K resolution: 224 MB (0.62 bytes/voxel) vs 368 MB for ESVO [S2].
++
++**Performance:**
++-   **Throughput:** On Sponza 2k, Tree64 achieves 182.6 Mrays/s for primary rays and 124.2 Mrays/s for primary + 1 diffuse bounce [S1, unofficial].
++-   **Comparison:** Faster than ESVO for primary rays due to shallower tree and larger steps [S1, unofficial].
++-   **Hardware:** Tested on GPU (Vulkan). Group-shared memory for ancestor stack provides ~9% speedup [S1, unofficial].
++
++**Strengths:**
++-   Low memory footprint.
++-   Shallower tree reduces traversal overhead.
++-   Fast primary ray traversal.
++
++**Limitations:**
++-   Complex editing with compressed nodes [S2].
++-   Poor deduplication compared to DAGs [S2].
++-   Performance can be scene-dependent; some implementations report slower speeds on certain GPUs compared to custom tracers [S2].
+ 
+ ## Background
+-Tree64 was introduced as a sparse voxel tree variant with a 4³ branching factor, also known as a contree [S1, unofficial]. It was developed to address the memory overhead and depth issues of standard octrees in voxel rendering [S1, unofficial]. The concept is discussed in the context of real-time ray tracing and editing of large voxel scenes [S1, unofficial][S2]. The implementation details and performance benchmarks are primarily documented in the VoxelRT project by dubiousconst282 [S1, unofficial] and various research notes on voxel data structures [S2].
++Tree64 was introduced as a sparse voxel tree variant with a 4³ branching factor, also known as a contree [S1, unofficial]. It was developed to address the memory overhead and depth issues of standard octrees in voxel rendering [S1, unofficial]. The concept is discussed in the context of real-time ray tracing and editing of large voxel scenes [S1, unofficial].
+ 
+ ## Sources

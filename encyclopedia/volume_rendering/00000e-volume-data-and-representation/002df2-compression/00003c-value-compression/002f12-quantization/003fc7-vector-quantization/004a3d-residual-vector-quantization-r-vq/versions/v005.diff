@@ -1,0 +1,164 @@
+--- v004.md
++++ v005.md
+@@ -8,9 +8,9 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of $N$ Gaussians, each with a rotation vector $r_n \in \mathbb{R}^4$ (quaternion) and a scale vector $s_n \in \mathbb{R}^3$ (or $\mathbb{R}^4$ if treated uniformly, though typically scale is 3D) [S1].
++*   **Input:** A set of $N$ Gaussians, each with a rotation vector $r_n \in \mathbb{R}^4$ (quaternion) and a scale vector $s_n \in \mathbb{R}^3$ [S1].
+ *   **Output:** For each Gaussian $n$, a sequence of indices $i_n^1, \dots, i_n^L$ where $i_n^l \in \{0, \dots, C-1\}$, and the codebooks $Z^l \in \mathbb{R}^{C \times 4}$ for $l=1,\dots,L$ [S1].
+ 
+ **Data Structures:**
+-*   **Codebook $Z^l$:** A matrix of shape $C \times 4$ containing $C$ prototype vectors of dimension 4. Each row $Z^l[k]$ is a candidate code vector [S1].
++*   **Codebook $Z^l$:** A matrix of shape $C \times 4$ containing $C$ prototype vectors of dimension 4 [S1].
+ *   **Indices $i^l$:** A vector of length $N$ storing the selected index for each Gaussian at stage $l$ [S1].
+ 
+@@ -20,8 +20,7 @@
+     a. Compute the residual vector $e_n^{l-1} = r_n - \hat{r}_n^{l-1}$, where $\hat{r}_n^0 = \mathbf{0}$ [S1].
+     b. Find the index $i_n^l$ that minimizes the squared Euclidean distance between the codebook entry and the residual:
+-       $$ i_n^l = \text{argmin}_k || Z^l[k] - e_n^{l-1} ||_2^2 $$
++       $$ i_n^l = \text{argmin}_k || Z^l[k] - (r_n - \hat{r}_n^{l-1}) ||_2^2 $$
+     c. Update the accumulated reconstruction $\hat{r}_n^l$:
+        $$ \hat{r}_n^l = \hat{r}_n^{l-1} + Z^l[i_n^l] $$
+-       (Note: The source formula [S1] uses a stop-gradient operator on the residual during training, but inference simply sums the codes. The source defines $\tilde{r}_n^l$ as the sum of selected codes).
+ 3.  **Training:**
+     a. Compute the reconstruction $\hat{r}_n^L$ using the final stage [S1].
+@@ -36,42 +35,32 @@
+     """
+     Performs inference for Residual Vector Quantization.
+-    
+     Args:
+-        input_vectors: Tensor of shape (N, 4), the original rotation/scale vectors.
+-        codebooks: List of L tensors, each of shape (C, 4), the learned codebooks.
++        input_vectors: List of N vectors, each of length 4.
++        codebooks: List of L lists, each containing C vectors of length 4.
+         num_stages: Integer L, the number of quantization stages.
+-        
+     Returns:
+-        reconstructed_vectors: Tensor of shape (N, 4), the quantized output.
+-        indices: List of L tensors, each of shape (N,), the selected indices.
++        reconstructed_vectors: List of N vectors of length 4.
++        indices: List of L lists, each containing N indices.
+     """
+-    N = input_vectors.shape[0]
+-    C = codebooks[0].shape[0]
+-    
+-    # Initialize accumulated reconstruction to zero vector
+-    accumulated = torch.zeros(N, 4, device=input_vectors.device)
++    N = len(input_vectors)
++    C = len(codebooks[0])
++    accumulated = [[0.0] * 4 for _ in range(N)]
+     indices = []
+-    
+     for l in range(num_stages):
+-        Z_l = codebooks[l] # Shape (C, 4)
+-        
+-        # Calculate residual: input - current reconstruction
+-        residual = input_vectors - accumulated
+-        
+-        # Find best codebook entry for each vector
+-        # residual: (N, 4), Z_l: (C, 4)
+-        # Expand dimensions for broadcasting: (N, 1, 4) and (1, C, 4)
+-        dists = torch.sum((residual.unsqueeze(1) - Z_l.unsqueeze(0)) ** 2, dim=2) # Shape (N, C)
+-        
+-        # Select index with minimum distance
+-        idx = torch.argmin(dists, dim=1) # Shape (N,)
+-        indices.append(idx)
+-        
+-        # Gather the selected code vectors
+-        selected_codes = Z_l[idx] # Shape (N, 4)
+-        
+-        # Update accumulated reconstruction
+-        accumulated = accumulated + selected_codes
+-        
++        Z_l = codebooks[l]
++        stage_indices = []
++        for n in range(N):
++            residual = [input_vectors[n][d] - accumulated[n][d] for d in range(4)]
++            best_k = 0
++            best_dist = sum((residual[d] - Z_l[0][d]) ** 2 for d in range(4))
++            for k in range(1, C):
++                dist = sum((residual[d] - Z_l[k][d]) ** 2 for d in range(4))
++                if dist < best_dist:
++                    best_dist = dist
++                    best_k = k
++            stage_indices.append(best_k)
++            selected_code = Z_l[best_k]
++            accumulated[n] = [accumulated[n][d] + selected_code[d] for d in range(4)]
++        indices.append(stage_indices)
+     return accumulated, indices
+ 
+@@ -81,43 +70,30 @@
+     Note: In practice, this is only done for the last K iterations [S1].
+     """
+-    N = input_vectors.shape[0]
+-    C = codebooks[0].shape[0]
+-    
+-    accumulated = torch.zeros(N, 4, device=input_vectors.device, requires_grad=False)
+-    loss = 0.0
+-    
++    N = len(input_vectors)
++    C = len(codebooks[0])
++    accumulated = [[0.0] * 4 for _ in range(N)]
++    total_loss = 0.0
+     for k in range(num_stages):
+         Z_k = codebooks[k]
+-        
+-        # Compute residual with stop-gradient on previous reconstruction
+-        # sg() prevents gradients from flowing back through the quantized path
+-        residual = input_vectors - accumulated.detach() 
+-        
+-        # Find best codebook entry
+-        dists = torch.sum((residual.unsqueeze(1) - Z_k.unsqueeze(0)) ** 2, dim=2)
+-        idx = torch.argmin(dists, dim=1)
+-        
+-        # Get selected code
+-        selected_code = Z_k[idx]
+-        
+-        # Compute loss: MSE between residual (stop-grad) and selected code
+-        # Note: The source formula [S1] sums over N and K.
+-        # We compute the loss for this stage.
+-        stage_loss = torch.mean((residual - selected_code) ** 2)
+-        loss = loss + stage_loss
+-        
+-        # Update accumulated reconstruction for next stage
+-        # The codebook entry is updated via gradient descent, so we need it to be part of the graph
+-        accumulated = accumulated + selected_code
+-        
++        stage_loss = 0.0
++        for n in range(N):
++            residual = [input_vectors[n][d] - accumulated[n][d] for d in range(4)]
++            best_k = 0
++            best_dist = sum((residual[d] - Z_k[0][d]) ** 2 for d in range(4))
++            for idx in range(1, C):
++                dist = sum((residual[d] - Z_k[idx][d]) ** 2 for d in range(4))
++                if dist < best_dist:
++                    best_dist = dist
++                    best_k = idx
++            selected_code = Z_k[best_k]
++            stage_loss += sum((residual[d] - selected_code[d]) ** 2 for d in range(4))
++            accumulated[n] = [accumulated[n][d] + selected_code[d] for d in range(4)]
++        total_loss += stage_loss / (N * C)
+     # Backpropagate to update codebooks
+-    loss.backward()
+-    
+-    # Update codebook parameters (simplified)
++    # (Standard gradient descent update omitted for brevity; applies to Z_k parameters)
+     for Z_k in codebooks:
+-        if Z_k.grad is not None:
+-            Z_k.data -= learning_rate * Z_k.grad
+-            
+-    return loss
++        for c in range(len(Z_k)):
++            Z_k[c] = [Z_k[c][d] - learning_rate * grad for d, grad in enumerate(Z_k[c].grad)]
++    return total_loss
+ ```
+ 
+@@ -129,6 +105,6 @@
+ 
+ **Edge Cases and Pitfalls:**
+-*   **Masking Interaction:** The R-VQ is applied to scale $s$ *before* masking [S1]. The mask $M_n$ is generated from a parameter $m_n$ using a straight-through estimator [S1].
+-*   **Training Stability:** To avoid heavy computation and ensure fast training, R-VQ codebooks are initialized with K-means and trained *only* during the last 1000 iterations of the total training process [S1]. During other iterations, $L_r$ and $L_s$ are set to zero [S1].
++*   **Masking Interaction:** The R-VQ is applied to scale $s$ before masking [S1]. The mask $M_n$ is generated from a parameter $m_n$ using a straight-through estimator [S1].
++*   **Training Stability:** To avoid heavy computation and ensure fast training, R-VQ codebooks are initialized with K-means and trained only during the last 1000 iterations of the total training process [S1]. During other iterations, $L_r$ and $L_s$ are set to zero [S1].
+ 
+ ## Subtopics

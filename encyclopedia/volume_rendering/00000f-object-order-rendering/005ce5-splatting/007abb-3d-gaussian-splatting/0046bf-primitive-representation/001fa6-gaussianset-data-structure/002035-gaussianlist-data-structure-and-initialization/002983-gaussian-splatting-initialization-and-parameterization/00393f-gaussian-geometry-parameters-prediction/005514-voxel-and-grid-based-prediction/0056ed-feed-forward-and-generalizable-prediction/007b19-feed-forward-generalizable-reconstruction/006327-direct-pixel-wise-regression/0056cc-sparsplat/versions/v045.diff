@@ -1,0 +1,129 @@
+--- v044.md
++++ v045.md
+@@ -13,9 +13,9 @@
+ 
+ **Data Structures:**
+-The model predicts a dense attribute map $O_t$ for the target view. The layout of $O_t$ at each pixel $(u,v)$ is:
+-1.  **Scale ($s$):** 2 floats representing the planar dimensions.
+-2.  **Rotation ($q$):** 4 floats representing a unit quaternion.
+-3.  **Position ($p$):** 3 floats representing the 3D centroid.
+-4.  **Opacity ($\alpha$):** 1 float in $[0, 1]$.
++The model predicts a dense attribute map $O_t$ for the target view [S1, unofficial]. The layout of $O_t$ at each pixel $(u,v)$ is:
++1.  **Scale ($s$):** 2 floats representing the planar dimensions [S1, unofficial].
++2.  **Rotation ($q$):** 4 floats representing a unit quaternion [S1, unofficial].
++3.  **Position ($p$):** 3 floats representing the 3D centroid [S1, unofficial].
++4.  **Opacity ($\alpha$):** 1 float in $[0, 1]$ [S1, unofficial].
+ 5.  **Color ($c$):** 3 floats (RGB) [S1, unofficial].
+ 
+@@ -32,45 +32,53 @@
+ ```python
+ def sparsplat_forward(input_images, input_poses, target_pose, intrinsics):
+-    """
+-    input_images: List[N] of tensors (H, W, 3)
+-    input_poses: List[N] of 4x4 matrices
+-    target_pose: 4x4 matrix
+-    intrinsics: 3x3 matrix
+-    Returns: O_t (13, H, W), mesh_S (optional)
+-    """
++    # Inputs: input_images [N, H, W, 3], input_poses [N, 4, 4], target_pose [4, 4], intrinsics [3, 3]
++    # Output: O_t [13, H, W], mesh_S
+     N = len(input_images)
+     H, W = input_images[0].shape[0], input_images[0].shape[1]
+-    
++
+     # 1. Feature Extraction
++    # Sources state: FPN predicts f_i, DINOv2 provides monocular features, MASt3R provides pairwise features.
++    # Not given in the sources: exact feature extraction architectures.
+     f_list = [fpn_encode(img) for img in input_images]
+     dino_list = [dino_encode(img) for img in input_images]
+     mast3r_list = [mast3r_encode(img, input_images) for img in input_images]
+-    combined_list = [concat_channels([f, d, m]) for f, d, m in zip(f_list, dino_list, mast3r_list)]
+-    
++    combined_list = [torch.cat([f, d, m], dim=0) for f, d, m in zip(f_list, dino_list, mast3r_list)]
++
+     # 2. Homography Warping
+     f_t_list = []
+     for i in range(N):
+-        H_warp = target_pose @ inverse(input_poses[i])
++        H_warp = target_pose @ torch.inverse(input_poses[i])
++        # Standard homography grid generation and bilinear sampling
+         grid = homography_to_sample_grid(H_warp, H, W)
+         f_t_i = bilinear_warp(combined_list[i], grid)
+         f_t_list.append(f_t_i)
+-        
++
+     # 3. Deep MVS Branch
+-    cost_volume = stack_features(f_t_list)
+-    cost_volume = aggregate_to_3d(cost_volume)
++    # Merge warped features into a cost volume
++    cost_volume = torch.stack(f_t_list, dim=0)
++    # Process with 3D convolutional network to probability volume
+     prob_volume = conv3d(cost_volume)
++    # Integrate to predict depth (64 coarse, 8 fine planes)
+     depth_pred = integrate_prob_volume(prob_volume)
+-    
+-    # 4. Pixel-Aligned Branch
+-    f_t = mean_stack(f_t_list)
++
++    # 4. Pixel-Aligned Prediction Branch
++    # Pool warped features into target feature map
++    f_t = torch.stack(f_t_list, dim=0).mean(dim=0)
++    # 2D convolutional network and MLP predict {s, q, alpha, c}
+     f_t_conv = conv2d(f_t)
+     attributes = mlp_predict(f_t_conv)
+-    s, q, alpha, c = attributes[:2], attributes[2:6], attributes[6:7], attributes[7:10]
+-    
++    s = attributes[0:2]
++    q = attributes[2:6]
++    alpha = attributes[6:7]
++    c = attributes[7:10]
++
+     # 5. Position Assembly
++    # Unproject depth_pred using intrinsics K
+     p = unproject_depth(depth_pred, intrinsics, target_pose)
+-    O_t = concat_channels([s, q, p, alpha, c])
+-    
+-    # 6. Mesh Extraction
++    O_t = torch.cat([s, q, p, alpha, c], dim=0)
++
++    # 6. Rendering and Mesh Extraction
++    # Render target view using 2DGS with O_t
++    # For mesh: render depths for all N training views
+     depths_train = []
+     for i in range(N):
+@@ -78,26 +86,8 @@
+         D_i = rasterize_depth(O_i, input_poses[i], intrinsics)
+         depths_train.append(D_i)
++    # TSDF fusion with voxel size 1.5
+     mesh_S = tsdf_fuse(depths_train, voxel_size=1.5)
+-    
++
+     return O_t, mesh_S
+-
+-# Standard helper definitions
+-def fpn_encode(x): return conv2d(x, weight=FPN_WEIGHTS)
+-def dino_encode(x): return conv2d(x, weight=DINO_WEIGHTS)
+-def mast3r_encode(x, imgs): return conv2d(x, weight=MAST3R_WEIGHTS)
+-def concat_channels(tensors): return torch.cat(tensors, dim=0)
+-def inverse(M): return torch.linalg.inv(M)
+-def homography_to_sample_grid(H, H_dim, W_dim): return standard_homography_grid(H, H_dim, W_dim)
+-def bilinear_warp(x, grid): return F.grid_sample(x.unsqueeze(0), grid, align_corners=True).squeeze(0)
+-def stack_features(feats): return torch.stack(feats, dim=0)
+-def aggregate_to_3d(vol): return standard_mvs_cost_volume_aggregation(vol)
+-def conv3d(vol): return F.conv3d(vol, weight=Conv3D_WEIGHTS)
+-def integrate_prob_volume(vol): return torch.argmax(vol, dim=1)
+-def mean_stack(feats): return torch.stack(feats, dim=0).mean(dim=0)
+-def conv2d(feat): return F.conv2d(feat, weight=Conv2D_WEIGHTS)
+-def mlp_predict(feat): return F.linear(feat.flatten(2).transpose(1, 2), weight=MLP_WEIGHTS).transpose(1, 2).reshape(10, feat.shape[1], feat.shape[2])
+-def unproject_depth(depth, K, pose): return standard_back_projection(depth, K, pose)
+-def rasterize_depth(O, pose, K): return standard_2dgs_rasterization(O, pose, K)
+-def tsdf_fuse(depths, voxel_size): return standard_tsdf_fusion(depths, voxel_size)
+ ```
+ 
+@@ -118,5 +108,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Inference is extremely fast. On an RTX A6000 GPU, SparSplat takes approximately 0.8–0.88 seconds for reconstruction and rendering [S1, unofficial]. This is nearly two orders of magnitude faster than implicit generalizable methods like UfoRecon (66s), VolRecon (31s), GeoTransfer (32s), and ReTR (37s) [S1, unofficial].
++*   **Time Complexity:** Inference takes approximately 0.8–0.88 seconds on an RTX A6000 GPU [S1, unofficial]. This is nearly two orders of magnitude faster than implicit generalizable methods like UfoRecon (66s), VolRecon (31s), GeoTransfer (32s), and ReTR (37s) [S1, unofficial].
+ *   **Memory Complexity:** Not given in the sources.
+ *   **Performance:**

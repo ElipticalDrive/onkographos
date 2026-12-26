@@ -1,0 +1,154 @@
+--- v006.md
++++ v007.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A camera ray $\mathbf{r}$, defined by origin $o$ and direction $d$.
++*   **Input:** A camera ray $\mathbf{r}$, defined by origin $o$ and direction $d$ [S1].
+ *   **Output:** Opacity coefficients $\mathbf{w}^\sigma$ and color coefficients $\mathbf{w}^C$, which define the radiance distribution along the ray [S1]. The final output is the synthesized pixel color $\hat{C}(\mathbf{r})$ [S1].
+ 
+@@ -41,9 +41,9 @@
+     $$ \sigma(t) = \sum_{i=0}^{2K-1} w_i^\sigma \cdot \mathcal{T}_i(t) $$
+     $$ C(t) = \sum_{i=0}^{2K-1} w_i^C \cdot \mathcal{T}_i(t) $$
+-    Note: $\sigma(t)$ must be non-negative. The source implies the coefficients define the distribution, but does not explicitly state a post-processing clamp or softplus for $\sigma(t)$ in the rendering step, though standard volume rendering requires $\sigma \ge 0$ [S1][S3]. [G: In practice, a softplus or ReLU is applied to $\sigma(t)$ to ensure non-negativity for volume rendering.]
++    Note: $\sigma(t)$ must be non-negative [S1][S3]. [G: In practice, a softplus or ReLU is applied to $\sigma(t)$ to ensure non-negativity for volume rendering.]
+ 4.  **Volume Rendering Integration:** Sample $M=64$ uniform points $t_j$ along the ray interval $[t_n, t_f]$ [S1]. Compute $\sigma_j = \sigma(t_j)$ and $c_j = C(t_j)$ [S1]. Compute transmittance $T_j$ and final color $\hat{C}(\mathbf{r})$:
+     $$ T_j = \exp\left(-\sum_{k=1}^{j-1} \sigma_k \Delta t_k\right) $$
+     $$ \hat{C}(\mathbf{r}) = \sum_{j=1}^{M} T_j (1 - \exp(-\sigma_j \Delta t_j)) c_j $$
+-    where $\Delta t_k = t_k - t_{k-1}$ [S1][S4, unofficial].
++    where $\Delta t_k$ is the distance between adjacent samples [S1].
+ 5.  **Training (Optimization):**
+     *   **Loss Function:** Minimize the L2 loss between rendered color $\hat{C}(\mathbf{r})$ and ground truth $C(\mathbf{r})$:
+@@ -77,25 +77,29 @@
+     return embedding[:64]
+ 
+-def compute_basis(t, indices, T_ray):
+-    basis = []
+-    for ti in t:
+-        row = []
+-        for idx in indices:
+-            if idx % 2 == 0:
+-                row.append(math.cos((idx * math.pi / T_ray) * ti))
+-            else:
+-                row.append(math.sin(((idx + 1) * math.pi / T_ray) * ti))
+-        basis.append(row)
+-    return basis
++def linear(x, in_dim, out_dim, weight=None, bias=None):
++    if weight is None:
++        weight = [[0.1] * in_dim for _ in range(out_dim)]
++    if bias is None:
++        bias = [0.0] * out_dim
++    return [sum(x[k] * weight[j][k] for k in range(in_dim)) + bias[j] for j in range(out_dim)]
+ 
+-def nerdf_forward(rays_o, rays_d, near, far, K=12, N=16, width=384):
++def mlp_forward(x, width=384, num_layers=8):
++    h = x
++    for layer_idx in range(num_layers):
++        h = linear(h, len(h), width)
++        if layer_idx < num_layers - 1:
++            h = [h[i] + x[i] for i in range(len(h))]
++            h = [max(0.0, v) for v in h]
++    return h
++
++def nerdf_forward(rays_o, rays_d, near, far, K=12, N=16, M=64):
+     B = len(rays_o)
+     ray_lengths = [f - n for n, f in zip(near, far)]
+-    
+-    # 1. Input Encoding
++    dt = [rl / M for rl in ray_lengths]
++
+     enc_o = [positional_encoding(o) for o in rays_o]
+     rays_d_norm = [d / math.sqrt(sum(c**2 for c in d)) for d in rays_d]
+     enc_d = [sh_embedding(d) for d in rays_d_norm]
+-    
++
+     enc_pts = []
+     for i in range(B):
+@@ -106,51 +110,42 @@
+             pts_enc.extend(positional_encoding(pt))
+         enc_pts.append(pts_enc)
+-        
++
+     x_in = [enc_o[i] + enc_d[i] + enc_pts[i] for i in range(B)]
+-    
+-    # 2. MLP Forward Pass (8 layers, width 384, skip connections)
+-    # [G: Standard MLP forward pass with ReLU and skip connections between neighboring layers]
+-    h = x_in
+-    for layer_idx in range(8):
+-        h = [h[i] for i in range(B)] # Placeholder for linear transformation
+-        if layer_idx < 7:
+-            h = [h[i] + x_in[i] for i in range(B)] # Skip connection
+-            h = [max(0.0, v) for v in h] # ReLU
+-    coeffs = h # Output size 8K
+-    
+-    # 3. Radiance Distribution & Rendering
+-    M = 64
+-    t_render = []
+-    for i in range(B):
+-        t_render.append([near[i] + ray_lengths[i] * (j + 0.5) / M for j in range(M)])
+-        
++    coeffs = mlp_forward(x_in)
++
+     indices = list(range(2 * K))
+-    basis = [compute_basis(t_render[i], indices, ray_lengths[i]) for i in range(B)]
+-    
+-    # Split coefficients: 2K for sigma, 2K each for R, G, B
+     w_sigma = [coeffs[i][:2*K] for i in range(B)]
+     w_R = [coeffs[i][2*K:4*K] for i in range(B)]
+     w_G = [coeffs[i][4*K:6*K] for i in range(B)]
+     w_B = [coeffs[i][6*K:8*K] for i in range(B)]
+-    
++
+     rendered_colors = []
+     for i in range(B):
+-        sigma_vals = [sum(w * b for w, b in zip(w_sigma[i], row)) for row in basis[i]]
+-        R_vals = [sum(w * b for w, b in zip(w_R[i], row)) for row in basis[i]]
+-        G_vals = [sum(w * b for w, b in zip(w_G[i], row)) for row in basis[i]]
+-        B_vals = [sum(w * b for w, b in zip(w_B[i], row)) for row in basis[i]]
++        t_render = [near[i] + ray_lengths[i] * (j + 0.5) / M for j in range(M)]
++        basis_evals = []
++        for t in t_render:
++            row = []
++            for idx in indices:
++                if idx % 2 == 0:
++                    row.append(math.cos((idx * math.pi / ray_lengths[i]) * t))
++                else:
++                    row.append(math.sin(((idx + 1) * math.pi / ray_lengths[i]) * t))
++            basis_evals.append(row)
+         
+-        sigma_vals = [max(0.0, s) for s in sigma_vals]
+-        
+-        dt = [t_render[i][j+1] - t_render[i][j] for j in range(M-1)]
+-        dt.append(dt[-1])
+-        alpha = [1.0 - math.exp(-s * d) for s, d in zip(sigma_vals, dt)]
+-        transmittance = [math.exp(-sum(sigma_vals[:j]) * dt[j-1] if j > 0 else 0) for j in range(M)]
+-        
+-        R = sum(t * a * r for t, a, r in zip(transmittance, alpha, R_vals))
+-        G = sum(t * a * g for t, a, g in zip(transmittance, alpha, G_vals))
+-        B = sum(t * a * b for t, a, b in zip(transmittance, alpha, B_vals))
+-        rendered_colors.append((R, G, B))
+-        
++        sigma_vals = [max(0.0, sum(w * b for w, b in zip(w_sigma[i], row))) for row in basis_evals]
++        R_vals = [sum(w * b for w, b in zip(w_R[i], row)) for row in basis_evals]
++        G_vals = [sum(w * b for w, b in zip(w_G[i], row)) for row in basis_evals]
++        B_vals = [sum(w * b for w, b in zip(w_B[i], row)) for row in basis_evals]
++
++        T = 1.0
++        R_acc, G_acc, B_acc = 0.0, 0.0, 0.0
++        for j in range(M):
++            alpha = 1.0 - math.exp(-sigma_vals[j] * dt[i])
++            R_acc += T * alpha * R_vals[j]
++            G_acc += T * alpha * G_vals[j]
++            B_acc += T * alpha * B_vals[j]
++            T *= math.exp(-sigma_vals[j] * dt[i])
++        rendered_colors.append((R_acc, G_acc, B_acc))
++
+     return rendered_colors
+ ```
+@@ -161,5 +156,5 @@
+ *   **Quality:** NeRDF-8 achieves 26.53 dB PSNR on LLFF, comparable to R2L-16 (24.42 dB) and better than RSEN-4 (25.58 dB) [S1]. NeRDF-48 achieves 27.19 dB PSNR [S1].
+ *   **Strengths:** Single network evaluation per ray, small network size, real-time capability on consumer GPUs [S1].
+-*   **Limitations:** Requires further expansion to effectively handle 360-degree scenes with high fidelity [S1]. Requires a teacher NeRF for knowledge distillation (VDC loss) [S1].
++*   **Limitations:** Requires a teacher NeRF for knowledge distillation (VDC loss) [S1].
+ 
+ ## Background

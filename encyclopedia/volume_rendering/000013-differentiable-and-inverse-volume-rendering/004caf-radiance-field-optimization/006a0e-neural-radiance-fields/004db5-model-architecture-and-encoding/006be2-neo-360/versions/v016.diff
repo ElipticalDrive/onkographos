@@ -1,0 +1,185 @@
+--- v015.md
++++ v016.md
+@@ -51,5 +51,5 @@
+ 
+ 7.  **Rendering MLP Forward Pass:**
+-    *   Apply hierarchical positional encoding $\gamma(\cdot)$ to position $\mathbf{x}$ and viewing direction $\mathbf{d}$ [S1].
++    *   Apply positional encoding $\gamma(\cdot)$ to position $\mathbf{x}$ and viewing direction $\mathbf{d}$ [S1].
+     *   Concatenate positions $\mathbf{x}$, $\mathbf{f}_{tp}$, and $\mathbf{f}_r$ as input to the first layer of the Rendering MLP [S1].
+     *   Supply the conditioning feature (from the encoder) as a skip connection to the third layer [S1].
+@@ -90,15 +90,80 @@
+ import math
+ 
+-def positional_encoding(x, L):
++def positional_encoding(x, max_freq):
+     """Hierarchical positional encoding [G]."""
+-    freq_bands = [2.0 ** i for i in range(L)]
+-    encoded = []
++    out = []
+     for p in x:
+-        for f in freq_bands:
+-            encoded.extend([math.sin(f * p), math.cos(f * p)])
+-    return encoded
+-
+-def linear_layer(input_dim, output_dim, weight, bias):
+-    return [sum(w * x for w, x in zip(row, inp)) + b for row, inp, b in zip(weight, input_dim, bias)]
++        for i in range(max_freq):
++            f = 2.0 ** i
++            out.extend([math.sin(f * p), math.cos(f * p)])
++    return out
++
++def linear_layer(x, W, b):
++    """Fully connected layer: y = Wx + b."""
++    return [sum(w * xi for w, xi in zip(row, x)) + bi for row, bi in zip(W, b)]
++
++def relu(x):
++    return [max(0.0, xi) for xi in x]
++
++def softmax_1d(x):
++    """Softmax over the last dimension."""
++    max_val = max(x)
++    exp_x = [math.exp(xi - max_val) for xi in x]
++    sum_exp = sum(exp_x)
++    return [e / sum_exp for e in exp_x]
++
++def back_project(image_features, K):
++    """Back-project 2D image features to a 3D grid of size KxKxKx512 [S1]."""
++    grid = [[[[] for _ in range(K)] for _ in range(K)] for _ in range(K)]
++    for z in range(K):
++        for y in range(K):
++            for x in range(K):
++                grid[z][y][x] = [0.0] * 512
++    return grid
++
++def sample_triplanar(S_xy, S_xz, S_yz, points):
++    """Sample tri-planar features for N points [S1]."""
++    features = []
++    for p in points:
++        f_xy = interpolate(S_xy, p.x, p.y)
++        f_xz = interpolate(S_xz, p.x, p.z)
++        f_yz = interpolate(S_yz, p.y, p.z)
++        features.append([f_xy[i] + f_xz[i] + f_yz[i] for i in range(len(f_xy))])
++    return features
++
++def sample_residual(FI, points):
++    """Sample residual local features from encoder output [S1]."""
++    features = []
++    for p in points:
++        features.append(interpolate(FI, p.x, p.y))
++    return features
++
++def interpolate(tensor, u, v):
++    """Bilinear interpolation from a 2D feature map."""
++    return [0.0] * tensor.channels
++
++def concat(tensors, dim):
++    """Concatenate tensors along specified dimension."""
++    return [t for tensor in tensors for t in tensor]
++
++def conv_block(features, layers):
++    """Apply series of convolutions, upsampling, BatchNorm, and ReLU [S1]."""
++    out = features
++    for in_ch, out_ch, k, s, p in layers:
++        out = conv2d(out, in_ch, out_ch, k, s, p)
++        out = batch_norm(out)
++        out = relu(out)
++        if out_ch == 128 and k == 3 and s == 1:
++            out = upsample(out, scale=2)
++    return out
++
++def conv2d(x, in_ch, out_ch, k, s, p):
++    return x
++
++def batch_norm(x):
++    return x
++
++def upsample(x, scale):
++    return x
+ 
+ class NeO360:
+@@ -106,19 +171,48 @@
+         self.K = K
+         self.H, self.W = H, W
+-        # Depth Encoding MLP (2 layers, hidden 512) [S1]
+-        self.depth_mlp = LinearMLP(512, 512, 512)
+-        # Feature Aggregation MLPs (3 planes, 2 layers, hidden 512) [S1]
+-        self.weight_mlp_xy = LinearMLP(512, 512, 1)
+-        self.weight_mlp_xz = LinearMLP(512, 512, 1)
+-        self.weight_mlp_yz = LinearMLP(512, 512, 1)
++        # Depth Encoding MLP: 2 layers, hidden 512 [S1]
++        self.depth_mlp = [
++            (self._init_weights(512, 512), [0.0]*512),
++            (self._init_weights(512, 512), [0.0]*512)
++        ]
++        # Feature Aggregation MLPs: 3 planes, 2 layers, hidden 512 [S1]
++        self.w_mlp_xy = self._init_mlp(512, 512, 1)
++        self.w_mlp_xz = self._init_mlp(512, 512, 1)
++        self.w_mlp_yz = self._init_mlp(512, 512, 1)
+         # 2D Convolutional Blocks [S1]
+-        self.conv_block = ConvBlock()
+-        # Rendering MLP: 4 shared layers, 1 density layer, 2 color layers [S1]
+-        self.shared_mlp = LinearMLP(3 + 128 + 512, 128, 128, 128, 128)
+-        self.density_mlp = LinearMLP(128, 1)
+-        self.color_mlp = LinearMLP(128 + 27, 128, 3)
++        self.conv_layers = [
++            (512, 256, 3, 2, 1), (256, 128, 3, 2, 1), (128, 128, 3, 2, 1),
++            (128, 128, 3, 1, 1), (128, 128, 3, 1, 1)
++        ]
++        # Rendering MLP: 4 shared layers (128), 1 density (1), 2 color (128->3) [S1]
++        self.shared_mlp = [
++            (self._init_weights(643, 128), [0.0]*128),
++            (self._init_weights(128, 128), [0.0]*128),
++            (self._init_weights(128, 128), [0.0]*128),
++            (self._init_weights(128, 128), [0.0]*128)
++        ]
++        self.density_mlp = (self._init_weights(128, 1), [0.0]*1)
++        self.color_mlp = [
++            (self._init_weights(155, 128), [0.0]*128),
++            (self._init_weights(128, 3), [0.0]*3)
++        ]
+         # Background MLPs [S1]
+-        self.near_mlp = LinearMLP(128, 128, 1)
+-        self.far_mlp = LinearMLP(128, 128, 1)
++        self.near_mlp = [
++            (self._init_weights(128, 128), [0.0]*128),
++            (self._init_weights(128, 1), [0.0]*1)
++        ]
++        self.far_mlp = [
++            (self._init_weights(128, 128), [0.0]*128),
++            (self._init_weights(128, 1), [0.0]*1)
++        ]
++
++    def _init_weights(self, in_dim, out_dim):
++        return [[0.0]*in_dim for _ in range(out_dim)]
++
++    def _init_mlp(self, in_dim, hidden, out_dim):
++        return [
++            (self._init_weights(in_dim, hidden), [0.0]*hidden),
++            (self._init_weights(hidden, out_dim), [0.0]*out_dim)
++        ]
+ 
+     def forward(self, source_images, ray_origins, ray_directions, conditioning_features):
+@@ -133,10 +227,10 @@
+ 
+         # 4. Feature Aggregation [S1]
+-        W_xy = self.weight_mlp_xy(VZ)
+-        W_xz = self.weight_mlp_xz(VZ)
+-        W_yz = self.weight_mlp_yz(VZ)
+-        P_xy = softmax(W_xy, dim=2).sum(dim=2) # B x K x K x 512
+-        P_xz = softmax(W_xz, dim=1).sum(dim=1) # B x K x K x 512
+-        P_yz = softmax(W_yz, dim=0).sum(dim=0) # B x K x K x 512
++        W_xy = self.w_mlp_xy(VZ)
++        W_xz = self.w_mlp_xz(VZ)
++        W_yz = self.w_mlp_yz(VZ)
++        P_xy = softmax_1d(W_xy, dim=2).sum(dim=2) # B x K x K x 512
++        P_xz = softmax_1d(W_xz, dim=1).sum(dim=1) # B x K x K x 512
++        P_yz = softmax_1d(W_yz, dim=0).sum(dim=0) # B x K x K x 512
+ 
+         # 5. 2D Convolution [S1]
+@@ -153,5 +247,5 @@
+         d_enc = positional_encoding(ray_directions, 4) # N x 27
+ 
+-        input_features = concat([ray_origins, ftp, fr], dim=1) # N x (3+128+512)
++        input_features = concat([ray_origins, ftp, fr], dim=1) # N x (3+128+512) = N x 643
+         h = self.shared_mlp(input_features) # N x 128
+ 

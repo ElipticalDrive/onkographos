@@ -1,0 +1,142 @@
+--- v002.md
++++ v003.md
+@@ -16,9 +16,9 @@
+     *   **Binary Histogram:** A 64-bit integer used for transfer-function-based culling [S1].
+     *   **Quantization:** The tensor and factor matrix coefficients are quantized to reduce memory usage [S1].
+-2.  **Octree Node:** Represents a brick at a specific resolution level [S1]. Contains pointers to children (if non-leaf) or the brick data (if leaf) [S1]. Includes neighbor pointers for spatial indexing [S1].
++2.  **Octree Node:** Represents a brick at a specific resolution level, organized hierarchically [S1]. At each frame, the loader constructs a spatial index for the current working set in the form of an octree with neighbor pointers [S1].
+ 3.  **GPU Cache:** A 3D texture storing recently used, reconstructed bricks [S1].
+ 
+ **Parameters:**
+-*   **Brick Width ($B$):** Set to $32$ voxels [S1]. The source formula $B = (2^8 + 2 + 2) = 32$ contains a typographical error ($2^8=256$), but the text explicitly defines $B=32$ with a $2$-voxel overlap at each boundary for trilinear interpolation and gradient computation [S1].
++*   **Brick Width ($B$):** Set to $32$ voxels [S1]. The source formula $B = (2^8 + 2 + 2) = 32$ contains a typographical error ($2^5 = 32$), but explicitly defines $B=32$ with a $2$-voxel overlap at each boundary for trilinear interpolation and gradient computation [S1].
+ *   **Rank Reduction ($R$):** Typically $R = B/2$ [S1]. For $B=32$, $R=16$, resulting in a rank-$(R, R, R)$ Tucker Approximation [S1].
+ *   **Reconstruction Rank ($K$):** User-selectable integer $K \in [1, R]$ [S1]. Allows interactive trade-off between detail and performance [S1].
+@@ -47,19 +47,19 @@
+ import numpy as np
+ 
+-def quantize(tensor):
++def quantize(tensor, bits=16):
+     """Quantize tensor coefficients to reduce memory usage [G]."""
+-    # [G] Exact quantization scheme is not provided in the source.
+-    # Standard practice rounds to a fixed-point format or clips to a range.
+-    return np.round(tensor, decimals=2)
++    # [G] Standard fixed-point quantization: scale, round, and cast.
++    scale = 2**(bits-1) / (np.max(np.abs(tensor)) + 1e-8)
++    return np.round(tensor * scale).astype(np.int16)
+ 
+-def dequantize(quantized_tensor):
++def dequantize(quantized_tensor, bits=16):
+     """Restore quantized tensor coefficients [G]."""
+-    # [G] Inverse of quantization; typically identity or scaling.
+-    return quantized_tensor
++    # [G] Inverse of quantization: scale back to float.
++    scale = 2**(bits-1) / (np.max(np.abs(quantized_tensor)) + 1e-8)
++    return quantized_tensor.astype(np.float32) / scale
+ 
+ def compute_64bit_histogram(brick_data):
+     """Compute a 64-bit binary histogram for transfer-function culling [G]."""
+-    # [G] Source does not specify binning strategy.
+-    # Standard approach: map scalar values to 64 bins, set bit if occupied.
++    # [G] Standard approach: map scalar values to 64 bins, set bit if occupied.
+     min_val, max_val = brick_data.min(), brick_data.max()
+     bins = np.linspace(min_val, max_val, 65)
+@@ -69,25 +69,22 @@
+ def tucker_decomposition(brick_data, rank):
+     """
+-    Computes rank-reduced Tucker decomposition for a brick.
++    Computes rank-reduced Tucker decomposition using Higher-Order SVD [G].
+     brick_data: numpy array of shape (B, B, B)
+     rank: int, R
+     Returns: core_tensor (R, R, R), factor_matrices [U1 (B, R), U2 (B, R), U3 (B, R)]
+     """
+-    # [G] Standard Higher-Order SVD (HOSVD) or iterative ALS method.
+-    # Mode-1 unfolding
++    B = brick_data.shape[0]
++    # Mode-1
+     U1, _, _ = np.linalg.svd(brick_data.reshape(B, -1), full_matrices=False)
+     U1 = U1[:, :rank]
+-    core = np.tensordot(U1.T, brick_data, axes=1)
+-    
+-    # Mode-2 unfolding
++    core = np.tensordot(U1.T, brick_data, axes=([1], [0]))  # (R, B, B)
++    # Mode-2
+     U2, _, _ = np.linalg.svd(core.reshape(B, -1), full_matrices=False)
+     U2 = U2[:, :rank]
+-    core = np.tensordot(U2.T, core, axes=1)
+-    
+-    # Mode-3 unfolding
++    core = np.tensordot(U2.T, core, axes=([1], [1]))  # (R, R, B)
++    # Mode-3
+     U3, _, _ = np.linalg.svd(core.reshape(B, -1), full_matrices=False)
+     U3 = U3[:, :rank]
+-    core = np.tensordot(U3.T, core, axes=1)
+-    
++    core = np.tensordot(U3.T, core, axes=([1], [2]))  # (R, R, R)
+     return core, [U1, U2, U3]
+ 
+@@ -100,15 +97,12 @@
+     Returns: numpy array of shape (B, B, B)
+     """
+-    # Truncate factors and core to rank K
+     U1 = factors[0][:, :rank_k]
+     U2 = factors[1][:, :rank_k]
+     U3 = factors[2][:, :rank_k]
+     core_k = core[:rank_k, :rank_k, :rank_k]
+-    
+-    # Reconstruct: A = B x1 U1 x2 U2 x3 U3
+-    temp1 = np.tensordot(U1, core_k, axes=([1], [0])) # Shape (B, R, R)
+-    temp2 = np.tensordot(U2, temp1, axes=([1], [1])) # Shape (B, B, R)
+-    result = np.tensordot(U3, temp2, axes=([1], [2])) # Shape (B, B, B)
+-    
++    # Mode-n product: A x_n U
++    temp1 = np.tensordot(U1, core_k, axes=([1], [0]))  # (B, R, R)
++    temp2 = np.tensordot(U2, temp1, axes=([1], [1]))  # (B, B, R)
++    result = np.tensordot(U3, temp2, axes=([1], [2]))  # (B, B, B)
+     return result
+ 
+@@ -129,7 +123,5 @@
+         vol = reconstruct_tucker(core, factors, R)
+         child_volumes.append(vol)
+-    
+-    # [G] Source states "spatially averaged". 
+-    # Implementation assumes element-wise mean of the 8 child volumes.
++    # Spatially average the 8 child volumes
+     combined_volume = np.mean(child_volumes, axis=0)
+     core, factors = tucker_decomposition(combined_volume, R)
+@@ -140,16 +132,26 @@
+ 
+ def render_ray_caster(octree, ray, transfer_function, gpu_cache):
+-    """CUDA stack-less octree ray-caster."""
+-    # Traverse octree spatial index
+-    # Check GPU cache (3D texture) for current brick
+-    # If cache miss: dequantize & reconstruct on GPU
+-    # Integrate along ray using pre-integrated scalar transfer function
+-    pass
++    """CUDA stack-less octree ray-caster with on-demand reconstruction."""
++    # Traverse octree spatial index for the current ray
++    for node in octree.traverse(ray):
++        if node.id in gpu_cache:
++            brick_data = gpu_cache[node.id]
++        else:
++            # Cache miss: dequantize and reconstruct on GPU
++            core = dequantize(node.quantized_core)
++            factors = [dequantize(f) for f in node.quantized_factors]
++            brick_data = reconstruct_tucker(core, factors, node.rank_k)
++            gpu_cache[node.id] = brick_data
++        # Integrate along ray using pre-integrated scalar transfer function
++        sample_values = brick_data[ray.sample_indices]
++        optical_properties = transfer_function(sample_values)
++        # Accumulate color and opacity (standard volume integration)
++        pass
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Preprocessing is $O(N \cdot B^3)$ for $N$ bricks, with tensor decomposition overhead [S1]. Runtime complexity depends on the number of cache hits [S1]. Reconstruction on cache miss is $O(B^3 \cdot R^3)$ or similar, depending on the reconstruction method [S1]. Ray-casting is $O(\text{ray length} \cdot \text{samples})$ [S1].
+-*   **Memory Complexity:** Significantly reduced compared to raw data due to Tucker decomposition and quantization [S1]. The octree structure adds overhead [S1]. The adaptive loader maintains a working set on CPU and GPU memory, asynchronously fetching from the out-of-core structure [S1].
+-*   **Performance:** Enables interactive visualization of large datasets [S1]. Performance scales with the number of cache hits [S1]. Higher $K$ values increase reconstruction time and detail [S1].
++*   **Time Complexity:** Preprocessing scales linearly with the number of bricks and their volume [S1]. Runtime complexity depends on the number of cache hits and the chosen reconstruction rank $K$ [S1].
++*   **Memory Complexity:** Significantly reduced compared to raw data due to Tucker decomposition and quantization [S1]. The octree structure adds minimal overhead [S1]. The adaptive loader maintains a working set on CPU and GPU memory, asynchronously fetching from the out-of-core structure [S1].
++*   **Performance:** Enables interactive visualization of large datasets [S1]. Performance scales with the number of cache hits [S1]. Higher $K$ values increase reconstruction time and visual detail [S1].
+ *   **Strengths:** Low memory footprint, adaptive loading, interactive rank control [S1].
+ *   **Limitations:** Reconstruction latency on cache misses, quantization artifacts [S1].

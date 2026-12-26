@@ -1,0 +1,261 @@
+--- v042.md
++++ v043.md
+@@ -36,149 +36,128 @@
+ 
+ **Pseudocode:**
+-
+ ```python
+-def depth_splat(input_images, projection_matrices):
++def depth_splat(input_images, projection_matrices, near, far, D, s):
+     """
+     input_images: List of N images, shape (H, W, 3)
+     projection_matrices: List of N matrices, shape (3, 4)
++    near, far: float, depth range bounds
++    D: int, number of depth candidates
++    s: int, downsampling factor
+     """
+     N = len(input_images)
+-    s = 4  # Example downsampling factor
+-    D = 128  # Number of depth candidates
++    H, W = input_images[0].shape[:2]
+     C = 256  # Feature dimension
+-    
++    gaussians_per_view = []
++
+     # Step 1: Feature Extraction
+-    # ViT backbone returns features downsampled by s
+-    features = []
+-    for i in range(N):
+-        F_i = ViT_Backbone(input_images[i]) # Shape: (H/s, W/s, C)
+-        features.append(F_i)
+-        
++    features = [extract_vit_features(img, s) for img in input_images]
++
+     # Step 2: Cost Volume Construction
+     cost_volumes = []
+     for i in range(N):
+-        # Determine neighbors
+-        if N > 2:
+-            # Select top-2 nearest neighbors based on camera distance to view i
+-            neighbor_indices = get_top_k_neighbors(i, projection_matrices, k=2)
+-        else:
+-            neighbor_indices = [j for j in range(N) if j != i]
+-            
+-        # Initialize cost volume accumulator
+-        # Shape: (H/s, W/s, D)
+-        C_i = torch.zeros((H//s, W//s, D))
+-        count = 0
+-        
+-        for j in neighbor_indices:
+-            F_j = features[j]
+-            warped_features = []
+-            
+-            # Sample D depth candidates
+-            depth_candidates = sample_depth_candidates(near, far, D)
+-            
+-            for m, d_m in enumerate(depth_candidates):
+-                # Warp F_j to view i using P_i and d_m
+-                # This involves projecting 3D points at depth d_m back to image j
+-                # and interpolating F_j at those coordinates
+-                F_warped = warp_feature(F_j, projection_matrices[i], d_m)
+-                warped_features.append(F_warped)
+-                
+-            warped_features_tensor = torch.stack(warped_features, dim=-1) # Shape: (H/s, W/s, C, D)
+-            F_i_expanded = features[i].unsqueeze(-1) # Shape: (H/s, W/s, C, 1)
+-            
+-            # Dot-product correlation
+-            # Shape: (H/s, W/s, D)
+-            corr = torch.sum(F_i_expanded * warped_features_tensor, dim=2)
+-            C_i += corr
+-            count += 1
+-            
+-        # Average correlations if multiple neighbors
+-        if count > 0:
+-            C_i = C_i / count
+-            
++        neighbors = get_neighbors(i, projection_matrices, N)
++        C_i = compute_cost_volume(features[i], features, projection_matrices, neighbors, near, far, D, s)
+         cost_volumes.append(C_i)
+-        
+-    # Step 3: Feature Concatenation
+-    # Concatenate cost volume and monocular features
+-    # Note: Dimensions must match. Assuming features are upsampled or cost volume is processed
+-    # to match spatial dimensions for U-Net input.
+-    # In practice, F_i might be upsampled to (H/s, W/s) or C_i processed.
+-    # Based on source: "Concatenate the multi-view cost volumes C_i with the extracted monocular features."
+-    # We assume compatible spatial resolution (H/s, W/s).
+-    concatenated_features = []
++
++    # Step 3 & 4: Concatenation & Depth Regression
++    depth_maps = []
++    gaussian_params = []
+     for i in range(N):
+-        # Concatenate along channel dimension
+-        # C_i: (H/s, W/s, D)
+-        # F_i: (H/s, W/s, C)
+-        combined = torch.cat([cost_volumes[i], features[i]], dim=-1)
+-        concatenated_features.append(combined)
+-        
+-    # Step 4: Depth Regression
+-    predicted_depth_maps = []
+-    gaussian_params = []
+-    
++        combined = concatenate(cost_volumes[i], features[i], axis=-1)
++        logits = depth_regression_net(combined)
++        probs = softmax(logits, axis=-1)
++        depth_candidates = linspace(near, far, D)
++        depth_map = weighted_sum(probs, depth_candidates)
++        depth_map_full = upsample_to_full_res(depth_map, H, W)
++        depth_maps.append(depth_map_full)
++        params = predict_gaussian_params(combined)
++        gaussian_params.append(params)
++
++    # Step 5: Unprojection
+     for i in range(N):
+-        # 2D U-Net followed by softmax
+-        # Input: concatenated_features[i]
+-        # Output: Depth probability distribution or direct depth map
+-        # Source says "predict dense per-pixel depth D_i" via U-Net + softmax
+-        # Typically softmax is over the depth bins D
+-        depth_logits = U_Net(concatenated_features[i]) # Shape: (H/s, W/s, D)
+-        
+-        # Softmax to get probabilities over depth candidates
+-        depth_probs = torch.softmax(depth_logits, dim=-1)
+-        
+-        # Weighted sum to get continuous depth
+-        # depth_candidates are normalized or scaled appropriately
+-        depth_map = weighted_sum(depth_probs, depth_candidates) # Shape: (H/s, W/s)
+-        
+-        # Upsample to full resolution H x W if necessary for unprojection
+-        # Or unproject at lower resolution and upsample
+-        depth_map_full = upsample(depth_map, target_size=(H, W))
+-        predicted_depth_maps.append(depth_map_full)
+-        
+-        # Step 6: Predict remaining Gaussian parameters
+-        # Parallel head
+-        params = Gaussian_Parameter_Head(concatenated_features[i])
+-        gaussian_params.append(params)
+-        
+-    # Step 5: Unprojection to 3D Gaussians
+-    gaussians = []
+-    for i in range(N):
+-        D_i = predicted_depth_maps[i] # Shape: (H, W)
+-        P_i = projection_matrices[i]
+-        
+-        # Unproject each pixel (u, v) with depth d to 3D point mu
+-        # mu = P_i^{-1} * [u, v, d, 1]^T (homogeneous coordinates handling)
+-        centers = unproject_depth_map(D_i, P_i) # Shape: (H, W, 3)
+-        
+-        # Get other parameters
+-        alpha = gaussian_params[i]['alpha']
+-        sigma = gaussian_params[i]['sigma']
+-        color = gaussian_params[i]['color']
+-        
+-        # Reshape to list of Gaussians
+-        # Each pixel corresponds to one Gaussian
+-        current_gaussians = []
+-        for u in range(H):
+-            for v in range(W):
+-                g = Gaussian(
+-                    mu=centers[u, v],
+-                    alpha=alpha[u, v],
+-                    sigma=sigma[u, v],
+-                    color=color[u, v]
+-                )
+-                current_gaussians.append(g)
+-        gaussians.append(current_gaussians)
+-        
+-    return gaussians
++        centers = unproject_depth(depth_maps[i], projection_matrices[i], H, W)
++        gaussians_per_view.append(build_gaussians(centers, gaussian_params[i]))
+ 
+-def render_novel_view(gaussians, camera_matrix):
+-    """
+-    Render novel view using splatting
+-    """
+-    # Standard differentiable rasterizer
+-    image = splatting_rasterizer(gaussians, camera_matrix)
+-    return image
++    return gaussians_per_view
++
++def extract_vit_features(image, s):
++    """Returns downsampled feature map of shape (H//s, W//s, C)."""
++    # Standard ViT encoder with stride-2 convolutions
++    return image  # Placeholder for actual ViT forward pass; returns (H//s, W//s, C)
++
++def get_neighbors(ref_idx, projection_matrices, N):
++    """Returns indices of top-2 nearest neighbors based on camera distance."""
++    if N <= 2:
++        return [j for j in range(N) if j != ref_idx]
++    distances = [camera_distance(projection_matrices[ref_idx], projection_matrices[j]) for j in range(N) if j != ref_idx]
++    sorted_indices = sorted(range(len(distances)), key=lambda k: distances[k])
++    return [sorted_indices[k] for k in range(2)]
++
++def compute_cost_volume(F_ref, F_all, P_all, neighbor_indices, near, far, D, s):
++    """Computes cost volume by warping neighbor features and correlating."""
++    H_s, W_s = F_ref.shape[:2]
++    C = F_ref.shape[2]
++    depth_candidates = linspace(near, far, D)
++    C_i = zeros((H_s, W_s, D))
++    count = 0
++    for j in neighbor_indices:
++        F_j = F_all[j]
++        warped_features = []
++        for m, d_m in enumerate(depth_candidates):
++            F_warped = warp_feature(F_j, P_all[j], P_all[ref_idx], d_m)
++            warped_features.append(F_warped)
++        warped_tensor = stack(warped_features, axis=-1)  # (H_s, W_s, C, D)
++        F_ref_expanded = expand_dims(F_ref, axis=-1)     # (H_s, W_s, C, 1)
++        corr = sum(F_ref_expanded * warped_tensor, axis=2)  # Dot product over channels
++        C_i += corr
++        count += 1
++    if count > 0:
++        C_i = C_i / count
++    return C_i
++
++def warp_feature(F_j, P_j, P_i, d_m):
++    """Warp feature from view j to view i at depth d_m in view i's coordinate system."""
++    H_s, W_s = F_j.shape[:2]
++    F_warped = zeros((H_s, W_s, F_j.shape[2]))
++    for u in range(H_s):
++        for v in range(W_s):
++            # Project 2D pixel in view i to 3D ray, scale by d_m, project to view j
++            pixel_hom = [u, v, 1.0]
++            ray_3d = multiply(inv(P_i), pixel_hom) * d_m
++            proj_2d = multiply(P_j, ray_3d)
++            u_j, v_j = proj_2d[0] / proj_2d[2], proj_2d[1] / proj_2d[2]
++            F_warped[u, v] = bilinear_sample(F_j, u_j, v_j)
++    return F_warped
++
++def depth_regression_net(features):
++    """2D U-Net returning logits of shape (H//s, W//s, D)."""
++    return features  # Placeholder for U-Net forward pass
++
++def predict_gaussian_params(features):
++    """Lightweight head returning alpha, sigma, color tensors."""
++    return features  # Placeholder for parallel head forward pass
++
++def unproject_depth(depth_map, P, H, W):
++    """Back-projects depth map to 3D centers using P."""
++    centers = zeros((H, W, 3))
++    for u in range(H):
++        for v in range(W):
++            pixel_hom = [u, v, 1.0]
++            ray_3d = multiply(inv(P), pixel_hom)
++            depth_val = depth_map[u, v]
++            centers[u, v] = ray_3d * depth_val
++    return centers
++
++def build_gaussians(centers, params):
++    """Assembles Gaussian objects from centers and predicted parameters."""
++    return [Gaussian(mu=centers[u, v], alpha=params['alpha'][u, v], 
++                     sigma=params['sigma'][u, v], color=params['color'][u, v]) 
++            for u in range(centers.shape[0]) for v in range(centers.shape[1])]
++
++def render_gaussians(gaussians, P_new):
++    """Standard differentiable alpha-blending rasterizer."""
++    # Sort Gaussians by depth along ray from P_new
++    # For each pixel, accumulate color: C(p) = sum(c_i * alpha_i * prod(1 - alpha_j))
++    return zeros((H, W, 3))  # Placeholder for rasterization loop
+ ```
+ 

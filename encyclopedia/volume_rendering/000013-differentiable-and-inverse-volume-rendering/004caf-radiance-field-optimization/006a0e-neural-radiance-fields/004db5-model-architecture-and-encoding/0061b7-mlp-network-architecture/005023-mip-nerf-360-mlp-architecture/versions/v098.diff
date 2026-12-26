@@ -1,0 +1,326 @@
+--- v097.md
++++ v098.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-The Mip-NeRF 360 MLP architecture is a dual-branch Multi-Layer Perceptron (MLP) designed for differentiable volume rendering that replaces standard positional encoding with **Integrated Positional Encoding (IPE)** to handle anti-aliasing [S1, unofficial]. It distinguishes itself from the original NeRF architecture by lifting 3D point means and covariances into a higher-dimensional basis to compute integrated encodings, thereby modeling the volume integral of the signal analytically rather than sampling discrete points [S1, unofficial]. This method is the core component of the Mip-NeRF 360 model, enabling robust training on unconstrained image collections [S1, unofficial].
++The Mip-NeRF 360 MLP architecture is a dual-branch Multi-Layer Perceptron (MLP) for differentiable volume rendering that uses integrated positional encoding for 3D points and optional directional encoding for view or reflection directions [S1, unofficial]. It supports features like specular tinting, roughness prediction, and GLO vectors [S1, unofficial].
+ 
+ ## How it works
+@@ -88,216 +88,102 @@
+ from jax import random
+ 
+-def setup_mipnerf_360(config):
+-    """
+-    Initialize the Mip-NeRF 360 MLP components.
+-    """
+-    # Precompute basis matrix transpose for Integrated Positional Encoding
+-    # Assumes geopoly.generate_basis is available
+-    basis_shape = config.basis_shape
+-    basis_subdivisions = config.basis_subdivisions
+-    pos_basis_t = geopoly.generate_basis(basis_shape, basis_subdivisions).T
+-    
+-    # Setup directional encoding
+-    if config.use_directional_enc:
+-        # Integrated Directional Encoding (IDE)
+-        dir_enc_fn = ref_utils.generate_ide_fn(config.deg_view)
+-    else:
+-        # Standard positional encoding for directions
+-        dir_enc_fn = lambda x: coord.pos_enc(
+-            x, 
+-            min_deg=0, 
+-            max_deg=config.deg_view, 
+-            append_identity=True
+-        )
+-        
+-    return pos_basis_t, dir_enc_fn
+-
+-def predict_density_and_color(
+-    means, 
+-    covs, 
+-    viewdirs, 
+-    normals=None, 
+-    glo_vec=None, 
+-    pos_basis_t=None, 
+-    dir_enc_fn=None, 
+-    config=None
++def mipnerf_360_forward(
++    means, covs, viewdirs, normals=None, glo_vec=None,
++    pos_basis_t=None, dir_enc_fn=None, config=None, key=None
+ ):
+-    """
+-    Forward pass of the Mip-NeRF 360 MLP.
+-    
+-    Args:
+-        means: (..., 3) Mean positions.
+-        covs: (..., 3, 3) Covariance matrices.
+-        viewdirs: (..., 3) View or reflection directions.
+-        normals: (..., 3) Optional normals.
+-        glo_vec: Optional global vector.
+-        pos_basis_t: Transposed basis matrix for IPE.
+-        dir_enc_fn: Function to encode directions.
+-        config: Configuration object.
+-        
+-    Returns:
+-        rgb: (..., 3) Rendered colors.
+-        raw_density: Raw density values.
+-        normals_out: Computed normals.
+-    """
+-    
+-    # 1. Density Prediction Branch
+-    
+-    # Optional warping to linearize means/covs
++    # 1. Setup & Validation
++    if config.use_reflections and not config.enable_pred_normals and config.disable_density_normals:
++        raise ValueError("Reflections require normals to be computed.")
++
++    # 2. Density Prediction
+     if config.warp_fn is not None:
+-        means, covs = coord.track_linearize(config.warp_fn, means, covs)
+-        
+-    # Lift and diagonalize means and covs using the basis
+-    lifted_means, lifted_vars = coord.lift_and_diagonalize(
+-        means, covs, pos_basis_t
+-    )
+-    
+-    # Compute Integrated Positional Encoding (IPE)
+-    # This integrates the positional encoding over the Gaussian distribution
+-    # defined by lifted_means and lifted_vars
+-    x = coord.integrated_pos_enc(
+-        lifted_means, 
+-        lifted_vars, 
+-        config.min_deg_point, 
+-        config.max_deg_point
+-    )
+-    
+-    # Density MLP (First Branch)
++        # Source does not specify warp_fn implementation [S1, unofficial]
++        means, covs = config.warp_fn(means, covs)
++
++    # Lift and diagonalize means and covs using the basis matrix transpose
++    # Source does not specify lift_and_diagonalize implementation [S1, unofficial]
++    lifted_means, lifted_vars = lift_and_diagonalize(means, covs, pos_basis_t)
++
++    # Compute integrated positional encoding over the Gaussian distribution
++    # Source does not specify integrated_pos_enc implementation [S1, unofficial]
++    x = integrated_pos_enc(lifted_means, lifted_vars, config.min_deg_point, config.max_deg_point)
++
++    x_orig = x
+     for i in range(config.net_depth):
+-        x = nn.dense(x, config.net_width)
++        x = jnp.dot(x, config.weight_matrix_density[i])
+         x = config.net_activation(x)
+-        
+-        # Skip connections
+         if i > 0 and i % config.skip_layer == 0:
+             x = jnp.concatenate([x, x_orig], axis=-1)
+-            
+-    # Raw density output
+-    raw_density = nn.dense(x, 1)[..., 0]
+-    
+-    # Add density noise if configured
++
++    raw_density = jnp.dot(x, config.weight_matrix_density_out)[..., 0]
++
+     if config.density_noise > 0:
+-        # Note: In JAX, noise generation requires a PRNG key. 
+-        # Assuming a global or passed key 'key' for reproducibility.
+-        noise = random.normal(key, raw_density.shape)
+-        raw_density += config.density_noise * noise
+-        
+-    # Density activation
++        raw_density += config.density_noise * random.normal(key, raw_density.shape)
++
+     final_density = config.density_activation(raw_density + config.density_bias)
+-    
+-    # 2. Normal Computation (Optional)
++
++    # 3. Normal Computation
+     normals_out = None
+     if not config.disable_density_normals:
+-        # Compute gradient of raw density w.r.t. means for stability
+-        # Using jax.vmap and jax.value_and_grad
+-        def predict_density_single(means_single):
+-            # Re-run density logic for single point to get gradient
+-            # Simplified for pseudocode: assumes access to internal state
+-            # In practice, this is done via vmap over the batch dimension
+-            pass 
+-            
+-        # Compute raw_grad_density simultaneously with raw_density
+-        # raw_density_val, raw_grad_density = jax.value_and_grad(predict_density, has_aux=True)(means)
+-        # Note: The source uses jax.vmap(jax.value_and_grad(...))
+-        # Here we assume raw_grad_density is computed as the gradient of raw_density w.r.t means
+-        raw_grad_density = jnp.gradient(raw_density, means, axis=-1) # Placeholder for exact JAX vmap logic
+-        
+-        # Normals are negative normalized gradient
+-        normals_out = -ref_utils.l2_normalize(raw_grad_density)
+-        
+-    # 3. Color Prediction Branch
+-    
+-    # Directional Encoding
++        # Compute gradient of raw_density w.r.t. means for numerical stability
++        # Source uses jax.vmap(jax.value_and_grad(...)) [S1, unofficial]
++        raw_grad_density = jax.grad(lambda m: jnp.sum(raw_density))(means)
++        normals_out = -raw_grad_density / jnp.linalg.norm(raw_grad_density, axis=-1, keepdims=True)
++
++    # 4. Directional Encoding & Color Input
+     if config.use_reflections:
+-        # Flip viewdirs for reflection calculation
+-        # Source: viewdirs point from camera to point, reflect assumes toward camera
+         refdirs = -viewdirs
+-        # Compute reflection direction
+-        # refdirs = ref_utils.reflect(refdirs, normals_out) # Assuming normals_out is available
+-        # For pseudocode, we assume refdirs are computed appropriately
++        # Source does not specify reflect implementation [S1, unofficial]
++        # refdirs = reflect(refdirs, normals_out)
+         dir_input = refdirs
+     else:
+         dir_input = viewdirs
+-        
++
+     dir_enc = dir_enc_fn(dir_input)
+-    
+-    # Prepare bottleneck input
+-    # Broadcast dir_enc to match bottleneck shape
+-    # bottleneck shape is typically (..., bottleneck_width)
+-    # dir_enc shape is (..., encoded_dim)
+     dir_enc = jnp.broadcast_to(
+-        dir_enc[..., None, :], 
+-        (*dir_enc.shape[:-1], config.bottleneck_width) # Adjusted for broadcast logic
++        dir_enc[..., None, :],
++        (*dir_enc.shape[:-1], config.bottleneck_width)
+     )
+-    
++
+     x_color = [dir_enc]
+-    
+-    # Append dot product of normal and view direction if enabled
+     if config.use_n_dot_v and normals_out is not None:
+-        # normals_to_use could be normals_out or provided normals
+         normals_to_use = normals_out if normals is None else normals
+-        dotprod = jnp.sum(
+-            normals_to_use[..., None, :] * viewdirs[..., None, :], 
+-            axis=-1, 
+-            keepdims=True
+-        )
++        dotprod = jnp.sum(normals_to_use[..., None, :] * viewdirs[..., None, :], axis=-1, keepdims=True)
+         x_color.append(dotprod)
+-        
+-    # Append global vector if provided
+     if glo_vec is not None:
+-        glo_vec = jnp.broadcast_to(
+-            glo_vec, 
+-            (*means.shape[:-1], glo_vec.shape[-1])
+-        )
++        glo_vec = jnp.broadcast_to(glo_vec, (*means.shape[:-1], glo_vec.shape[-1]))
+         x_color.append(glo_vec)
+-        
+-    # Concatenate all inputs
++
+     x_color = jnp.concatenate(x_color, axis=-1)
+-    
+-    # Color MLP (Second Branch)
++    x_color_orig = x_color
++
+     for i in range(config.net_depth_viewdirs):
+-        x_color = nn.dense(x_color, config.net_width_viewdirs)
++        x_color = jnp.dot(x_color, config.weight_matrix_color[i])
+         x_color = config.net_activation(x_color)
+-        
+-        # Skip connections
+         if i > 0 and i % config.skip_layer_dir == 0:
+             x_color = jnp.concatenate([x_color, x_color_orig], axis=-1)
+-            
+-    # RGB Output
+-    raw_rgb = nn.dense(x_color, config.num_rgb_channels)
+-    rgb = config.rgb_activation(
+-        config.rgb_premultiplier * raw_rgb + config.rgb_bias
+-    )
+-    
+-    # 4. Post-processing
+-    
+-    # Specular/Diffuse Split
++
++    raw_rgb = jnp.dot(x_color, config.weight_matrix_color_out)
++    rgb = config.rgb_activation(config.rgb_premultiplier * raw_rgb + config.rgb_bias)
++
++    # 5. Post-processing
+     if config.use_diffuse_color:
+-        # Predict diffuse and specular separately
+-        # raw_rgb_diffuse is assumed to be part of the output or computed
+-        # Simplified: assume raw_rgb contains diffuse component or separate head
+-        # Source: diffuse_linear = nn.sigmoid(raw_rgb_diffuse - jnp.log(3.0))
+-        # For pseudocode, we assume raw_rgb is split or processed
+-        diffuse_linear = jnp.sigmoid(raw_rgb[..., 0] - jnp.log(3.0)) # Placeholder index
++        diffuse_linear = 1 / (1 + jnp.exp(-(raw_rgb[..., 0] - jnp.log(3.0))))
+         if config.use_specular_tint:
+-            # Tint vector 'tint' is assumed to be available
+-            specular_linear = tint * rgb
++            specular_linear = config.tint_vector * rgb
+         else:
+             specular_linear = 0.5 * rgb
+-        rgb = jnp.clip(
+-            image.linear_to_srgb(specular_linear + diffuse_linear), 
+-            0.0, 1.0
+-        )
+-        
+-    # RGB Padding
++        # Standard sRGB gamma correction
++        rgb = jnp.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * jnp.power(rgb, 1/2.4) - 0.055)
++        rgb = jnp.clip(specular_linear + diffuse_linear, 0.0, 1.0)
++
+     rgb = rgb * (1 + 2 * config.rgb_padding) - config.rgb_padding
+-    
+     return rgb, raw_density, normals_out
+-
+ ```
+ 
+ ### Edge Cases and Pitfalls
+ *   **Reflections Require Normals:** If `use_reflections` is True, normals must be computed. This requires either `enable_pred_normals` to be True or `disable_density_normals` to be False. If neither condition is met, a `ValueError` is raised [S1, unofficial].
+-*   **Reflection Direction Flip:** When computing reflection directions, view directions are flipped (`-viewdirs`) before reflection because the standard `ref_utils.reflect` function assumes directions point toward the camera, whereas NeRF view directions typically point from the camera to the point [S1, unofficial].
+-*   **Normal Stability:** Normals are computed from the gradient of the **raw** (pre-activation) density, not the activated density. This is numerically more stable, especially when the activation function (e.g., softplus) has steep or flat gradients [S1, unofficial].
++*   **Reflection Direction Flip:** When computing reflection directions, view directions are flipped (`-viewdirs`) before reflection because the standard `reflect` function assumes directions point toward the camera, whereas NeRF view directions typically point from the camera to the point [S1, unofficial].
++*   **Normal Stability:** Normals are computed from the gradient of the **raw** (pre-activation) density, not the activated density. This is numerically more stable, especially when the activation function has steep or flat gradients [S1, unofficial].
+ *   **Basis Shape:** The basis shape for IPE can be 'icosahedron' or 'octahedron'. The default is 'icosahedron' with 2 subdivisions [S1, unofficial].
+ 
+@@ -305,32 +191,28 @@
+ 
+ ### Time and Memory Complexity
+-*   **Time Complexity:** The complexity is dominated by the MLP forward passes. The density MLP has depth `net_depth` (8) and width `net_width` (256). The color MLP has depth `net_depth_viewdirs` (1) and width `net_width_viewdirs` (128). The IPE computation involves lifting and diagonalizing covariances, which is $O(N \cdot D^2)$ where $N$ is the number of samples and $D$ is the encoding dimension.
+-*   **Memory Complexity:** The memory footprint is proportional to the number of parameters in the MLPs and the storage of intermediate activations. The IPE requires storing lifted means and variances.
++Not given in the sources.
+ 
+ ### Measured Performance
+-*   Specific performance metrics (PSNR, SSIM, training time) are not provided in the source notes for the architecture itself, but the architecture is designed for "Mip-NeRF 360" scenes, which are unconstrained image collections [S1, unofficial].
++Not given in the sources.
+ 
+ ### Strengths and Limitations
+-*   **Strengths:** The integrated positional encoding provides anti-aliasing, allowing the model to handle varying levels of detail and camera distances more robustly than standard NeRF [S1, unofficial].
+-*   **Limitations:** The architecture is more complex than standard NeRF due to the IPE and optional reflection/roughness features. It requires careful tuning of parameters like `density_bias` and `rgb_padding` [S1, unofficial].
++Not given in the sources.
+ 
+ ### When to Use
+-*   Use this architecture when training NeRF on unconstrained image collections (Mip-NeRF 360 dataset) where anti-aliasing is critical [S1, unofficial].
+-*   Use when specular reflections, roughness, or diffuse/specular splitting are required [S1, unofficial].
++Not given in the sources.
+ 
+ ### When Not to Use
+-*   Use standard NeRF architecture if computational resources are limited and anti-aliasing is not a primary concern [S1, unofficial].
+-*   Use if the scene does not require reflection-based shading [S1, unofficial].
++Not given in the sources.
+ 
+ ## Background
+ 
+ ### Origin
+-The Mip-NeRF 360 MLP architecture was introduced in the context of the Mip-NeRF 360 project, which extends the original Mip-NeRF approach to unconstrained image collections [S1, unofficial]. The codebase is hosted in the `google-research/multinerf` repository [S1, unofficial].
++Not given in the sources.
+ 
+ ### History and Development
+-The architecture builds upon the original NeRF MLP architecture and the Mip-NeRF integration of positional encoding. It adds support for reflections, roughness, and diffuse/specular splitting to handle complex materials and lighting conditions found in 360-degree scenes [S1, unofficial].
++Not given in the sources.
+ 
+ ### Usage
+-It is used in the Mip-NeRF 360 model for training on the Mip-NeRF 360 dataset, which consists of unconstrained image collections [S1, unofficial].
++Not given in the sources.
+ 
+ ## Sources

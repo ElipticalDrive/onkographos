@@ -1,0 +1,145 @@
+--- v003.md
++++ v004.md
+@@ -7,22 +7,11 @@
+ 
+ ### Inputs and Outputs
+-*   **Inputs:**
+-    *   Camera batch $\mathcal{B}_t$ at iteration $t$ [S2, unofficial].
+-    *   Total number of Gaussians $N$.
+-    *   Spatial block size $B$ (default 4096) [S2, unofficial].
+-    *   GPU VRAM capacity limit $C$.
+-    *   CPU cache size (e.g., 16 GB or 32 GB) [S2, unofficial].
+-*   **Outputs:**
+-    *   Updated Gaussian parameters $\Theta$ stored on SSD [S2, unofficial].
+-    *   Rendered images for the batch $\mathcal{B}_t$ [S2, unofficial].
++*   **Inputs:** Camera batch $\mathcal{B}_t$ at iteration $t$ [S2, unofficial]. Total number of Gaussians $N$ [S2, unofficial]. Spatial block size $B$ (default 4096) [S2, unofficial]. GPU VRAM capacity limit $C$ [S2, unofficial]. CPU cache size (e.g., 16 GB or 32 GB) [S2, unofficial].
++*   **Outputs:** Updated Gaussian parameters $\Theta$ stored on SSD [S2, unofficial]. Rendered images for the batch $\mathcal{B}_t$ [S2, unofficial].
+ 
+ ### Data Structures and Layout
+-**Unified Parameter Layout:**
+-All learnable per-Gaussian attributes are stored in a logical layout $\Theta \in \mathbb{R}^{N \times D}$, where $D=59$ under the standard degree-3 spherical harmonic (SH) parameterization [S2, unofficial]. Physically, $\Theta$ is stored out-of-core as contiguous block records on SSD [S2, unofficial].
++**Unified Parameter Layout:** All learnable per-Gaussian attributes are stored in a logical layout $\Theta \in \mathbb{R}^{N \times D}$, where $D=59$ under the standard degree-3 spherical harmonic (SH) parameterization [S2, unofficial]. Physically, $\Theta$ is stored out-of-core as contiguous block records on SSD [S2, unofficial].
+ 
+-**Blocks:**
+-Gaussians are Morton-sorted to preserve spatial locality and partitioned into SSD-aligned blocks [S2, unofficial].
+-*   Block $k$ contains Gaussians indexed by $\text{Block}(k) = \Theta[kB : (k+1)B]$ for $k \in \{0, \dots, K-1\}$, where $K = \lceil N/B \rceil$ [S2, unofficial].
+-*   Each block is summarized by a bounding sphere for visibility culling [S2, unofficial].
++**Blocks:** Gaussians are Morton-sorted to preserve spatial locality and partitioned into SSD-aligned blocks [S2, unofficial]. Block $k$ contains Gaussians indexed by $\text{Block}(k) = \Theta[kB : (k+1)B]$ for $k \in \{0, \dots, K-1\}$, where $K = \lceil N/B \rceil$ [S2, unofficial]. Each block is summarized by a bounding sphere for visibility culling [S2, unofficial].
+ 
+ **Sets:**
+@@ -31,14 +20,6 @@
+ *   **VRAM-resident set $R_t$:** The set of blocks currently materialized in GPU VRAM, maintained under capacity $C$ [S2, unofficial].
+ 
+-### Preprocessing
+-Before training, the block layout is built once:
+-1.  Morton-sort the $N$ primitives.
+-2.  Compute block bounds and statistics.
+-3.  Write the initial base segment to SSD [S2, unofficial].
+-This step takes 1.9 minutes for $\sim 102$M Gaussians and 21.2 minutes for $\sim 1.1$B Gaussians on MatrixCity, accounting for less than 0.5% of total training time [S2, unofficial].
+-
+-### Training Loop
++### Numbered Steps
+ Each iteration $t$ follows four coordinated stages, with stages (1), (2), and (4) overlapped with (3) to amortize I/O latency with GPU computation [S2, unofficial].
+-
+ 1.  **Identify working set:** Compute $K_t$ via lightweight CPU-side block visibility tests (6-plane frustum tests against block bounding spheres) [S2, unofficial].
+ 2.  **Prefetch & materialize:** Prefetch needed blocks into the CPU cache and materialize them in VRAM via an asynchronous host-to-device (H2D) stream [S2, unofficial].
+@@ -46,6 +27,22 @@
+ 4.  **Evict & write back:** Evict cold blocks when VRAM/CPU caches are full; dirty evictions are propagated through the CPU cache and written back to SSD patch segments asynchronously [S2, unofficial].
+ 
++### Formulas
++*   **Block Indexing:** $\text{Block}(k) := \Theta[kB : (k+1)B], \quad k \in \{0, \dots, K-1\}$ [S2, unofficial].
++*   **Total Blocks:** $K = \lceil N/B \rceil$ [S2, unofficial].
++*   **VRAM Scaling:** $O(|R_t|)$ or $O(|I_t|)$, where $|R_t|$ is the capacity-bounded resident set and $|I_t|$ is the Gaussian active set after fine filtering [S2, unofficial]. This contrasts with $O(N)$ scaling of other methods [S2, unofficial].
++
++### Parameters
++*   **$D=59$:** Dimensionality of per-Gaussian parameter vector $\theta_i$ [S2, unofficial].
++*   **$B=4096$:** Default spatial block size (primitives per block) [S2, unofficial].
++*   **Batch size $|\mathcal{B}_t|$:** 4 for Mip-NeRF 360; 64 (throughput-oriented) or 16 (conservative) for MatrixCity [S2, unofficial].
++*   **CPU cache size:** 16 GB (throughput-oriented) or 32 GB (conservative) for MatrixCity [S2, unofficial].
++*   **Optimizer:** Adam with the 3DGS learning-rate schedule [S2, unofficial].
++
++### Edge Cases and Pitfalls
++*   **OS Page Caching:** OS page caching can skew SSD bandwidth measurements by serving data from DRAM. Mitigation: Use fresh run/cache directories for compared runs and a cold-start protocol to evict cached pages before standalone cold-cache measurements [S2, unofficial].
++*   **Naive Offload Failure:** Naive offloading fails at $\sim 102$M Gaussians due to OOM because per-iteration parameters required by rasterization must reside in VRAM. Profiling a 25M-Gaussian model shows 12.13 GB GPU memory for these parameters [S2, unofficial].
++*   **CLM Failure:** CLM fails at $\sim 1.1$B Gaussians due to 'Rasterization OOM' because global radix sort and auxiliary buffers exceed available VRAM (>22 GB), as it requires GPU-resident geometry (~45 GB at this scale) [S2, unofficial].
++
+ ### Pseudocode
+-
+ ```python
+ # TideGS Training Loop
+@@ -66,10 +63,11 @@
+ R_t = []  # List of block indices currently in VRAM
+ cpu_cache = {}  # Dictionary mapping block index to data array
++dirty_blocks = set()  # Set of blocks modified in VRAM
+ 
+-for t in range(num_iterations):
++for t in range(T):
+     batch = camera_batches[t]
+     
+     # Stage 1: Identify working set (CPU)
+-    # Conservative CPU-side block visibility test (6-plane frustum test against bounding spheres)
++    # Conservative CPU-side block visibility test (6-plane frustum test against bounding spheres) [G]
+     K_t = []
+     for k in range(K):
+@@ -78,11 +76,13 @@
+             
+     # Stage 2: Prefetch & materialize (Async H2D stream)
+-    # Evict cold blocks from VRAM if capacity C is exceeded
++    # Evict cold blocks from VRAM if capacity C is exceeded [G]
+     while len(R_t) * B * D * 4 > C:
+-        evict_block(R_t, cpu_cache)
+-        
++        evicted_idx = R_t.pop(0)
++        cpu_cache[evicted_idx] = get_block_data_from_vram(evicted_idx)
++        if evicted_idx in dirty_blocks:
++            dirty_blocks.remove(evicted_idx)
++            
+     for k in K_t:
+         if k not in R_t:
+-            # Fetch from SSD or CPU cache
+             if k in cpu_cache:
+                 data = cpu_cache[k]
+@@ -90,34 +90,24 @@
+                 data = read_ssd_block(k)
+                 cpu_cache[k] = data
+-            # Asynchronously copy to GPU VRAM
+             async_h2d_copy(k, data)
+             R_t.append(k)
+             
+     # Stage 3: Render & backprop (GPU)
+-    # GPU-side fine filtering to get exact active Gaussian indices I_t
+-    I_t = gpu_frustum_culling(R_t, batch)
+-    # Execute standard 3DGS forward and backward pass
++    # GPU-side fine filtering to get exact active Gaussian indices I_t [G]
++    I_t = []
++    for k in R_t:
++        for g in get_gaussian_indices_in_block(k):
++            if intersects_frustum(g, batch):
++                I_t.append(g)
++    # Execute standard 3DGS forward and backward pass [G]
+     loss, gradients = standard_3dgs_forward_backward(I_t, batch)
+-    # Update Adam optimizer states for active Gaussians (standard 3DGS step)
++    # Update Adam optimizer states for active Gaussians (standard 3DGS step) [G]
+     update_adam_optimizer(I_t, gradients)
+     
+     # Stage 4: Evict & write back (Async overlap with next stages)
+-    # Mark modified blocks as dirty and write back to SSD asynchronously
+     for k in R_t:
+-        if block_is_dirty(k):
++        if k in dirty_blocks:
+             async_write_ssd_block(k)
+ ```
+-
+-### Parameters
+-*   **$D=59$:** Dimensionality of per-Gaussian parameter vector $\theta_i$ [S2, unofficial].
+-*   **$B=4096$:** Default spatial block size (primitives per block) [S2, unofficial].
+-*   **Batch size $|\mathcal{B}_t|$:** 4 for Mip-NeRF 360; 64 (throughput-oriented) or 16 (conservative) for MatrixCity [S2, unofficial].
+-*   **CPU cache size:** 16 GB (throughput-oriented) or 32 GB (conservative) for MatrixCity [S2, unofficial].
+-*   **Optimizer:** Adam with the 3DGS learning-rate schedule [S2, unofficial].
+-
+-### Edge Cases and Pitfalls
+-*   **OS Page Caching:** OS page caching can skew SSD bandwidth measurements by serving data from DRAM. Mitigation: Use fresh run/cache directories for compared runs and a cold-start protocol to evict cached pages before standalone cold-cache measurements [S2, unofficial].
+-*   **Naive Offload Failure:** Naive offloading fails at $\sim 102$M Gaussians due to OOM because per-iteration parameters required by rasterization must reside in VRAM. Profiling a 25M-Gaussian model shows 12.13 GB GPU memory for these parameters [S2, unofficial].
+-*   **CLM Failure:** CLM fails at $\sim 1.1$B Gaussians due to 'Rasterization OOM' because global radix sort and auxiliary buffers exceed available VRAM (>22 GB), as it requires GPU-resident geometry (~45 GB at this scale) [S2, unofficial].
+ 
+ ## Operating characteristics

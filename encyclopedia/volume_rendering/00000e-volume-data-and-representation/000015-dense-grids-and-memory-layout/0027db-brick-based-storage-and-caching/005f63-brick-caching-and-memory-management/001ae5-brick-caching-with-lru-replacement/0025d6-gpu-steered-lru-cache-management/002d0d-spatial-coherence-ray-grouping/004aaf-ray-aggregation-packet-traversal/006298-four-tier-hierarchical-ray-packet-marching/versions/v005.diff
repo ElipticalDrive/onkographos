@@ -1,0 +1,114 @@
+--- v004.md
++++ v005.md
+@@ -5,5 +5,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** A set of rays grouped into Ray Packets (RPs); an occupancy grid with associated feature vectors; a global RP buffer [S1].
++*   **Input:** A set of rays grouped into Ray Packets (RPs); an occupancy grid with associated feature vectors; a global RP buffer; a mapping of Coarse Voxel (CV) coordinates to independent fully connected networks [S1].
+ *   **Output:** Pixel values and their coordinates for the reconstructed new-view image; transmittance values for each ray [S1].
+ 
+@@ -15,5 +15,4 @@
+ **The Four Tiers:**
+ The HRM framework comprises four tiers: coarse, fine, leaf, and micro traversal [S1].
+-
+ 1.  **Coarse Traversal:** Uses the AABB module to constrain checks [S1]. The Gaussian-filtered occupancy grid is checked only for voxels within the AABB, significantly reducing the search space [S1].
+ 2.  **Fine Traversal:** Handles the transition from coarse to finer resolution [S1]. A critical challenge here is ray divergence, where rays in the same RP propagate into distinct voxels (e.g., three rays enter voxel A while one enters voxel B) [S1].
+@@ -21,9 +20,8 @@
+ 4.  **Micro Traversal:** The final stage operating at the sample level within the leaf voxels, feeding interpolated feature vectors into the Tiny MLP Engine (TME) [S1].
+ 
+-**Ray Divergence Handling (Lag-First Traversal):**
++**Ray Divergence Handling:**
+ To mitigate throughput degradation caused by rays entering distinct voxels, HRM employs a lag-first traversal strategy [S1].
+ *   When divergence occurs (e.g., during fine traversal), the framework selectively advances rays that are within the same voxel [S1].
+ *   Rays propagating into distinct voxels are temporarily deferred [S1].
+-*   This active synchronization promotes convergence with leading rays, restoring ray-level parallelism and reducing redundant EMA operations [S1].
+ 
+ **Tiny MLP Engine (TME) and Rendering:**
+@@ -42,8 +40,12 @@
+ **Pseudocode:**
+ ```python
+-def hrm_march(ray_packets, occupancy_grid, aabb_min, aabb_max, threshold, step_size):
++import math
++
++def hrm_march(ray_packets, occupancy_grid, aabb_min, aabb_max, threshold, step_size, cv_networks):
+     # Preprocess occupancy grid with Gaussian filter to mitigate noise [S1]
+     filtered_grid = apply_gaussian_filter(occupancy_grid) # [G] standard convolution
+-    
++
++    output_buffer = [] # [G] replaces undefined render_target
++
+     for rp in ray_packets:
+         for ray in rp.rays:
+@@ -52,44 +54,49 @@
+             ray.active = True
+             ray.color = [0.0, 0.0, 0.0]
+-            
++
+         while any(ray.active for ray in rp.rays):
+             # 1. Coarse Traversal: Identify active voxels within AABB [S1]
+-            coarse_voxels = {v for v in occupancy_grid if aabb_min[0] <= v.center[0] <= aabb_max[0] and aabb_min[1] <= v.center[1] <= aabb_max[1]}
+-            
++            coarse_voxels = {v for v in occupancy_grid if aabb_min[0] <= v.center[0] <= aabb_max[0] and aabb_min[1] <= v.center[1] <= aabb_max[1] and aabb_min[2] <= v.center[2] <= aabb_max[2]}
++
+             # 2. Fine Traversal & Divergence Handling: Group rays by current voxel [S1]
+             voxel_groups = {}
+             for ray in rp.rays:
+                 if not ray.active: continue
+-                voxel = get_voxel_at(ray.origin + ray.direction * ray.t) # [G] integer coordinate conversion
++                pos = ray.origin + ray.direction * ray.t
++                voxel = get_voxel_at(pos) # [G] integer coordinate conversion
+                 voxel_groups.setdefault(voxel, []).append(ray)
+-            
++
+             # Advance rays in the same voxel, defer others (Lag-First) [S1]
+             for voxel, group in voxel_groups.items():
+                 if voxel in coarse_voxels:
+                     for ray in group:
+-                        ray.t += ray.step_size
+-                        ray.active = ray.t < aabb_max[0]
++                        ray.t += step_size
++                        ray.active = (aabb_min[0] <= ray.origin[0] + ray.direction[0] * ray.t <= aabb_max[0] and
++                                      aabb_min[1] <= ray.origin[1] + ray.direction[1] * ray.t <= aabb_max[1] and
++                                      aabb_min[2] <= ray.origin[2] + ray.direction[2] * ray.t <= aabb_max[2])
+                 # Rays in distinct voxels are deferred this step [S1]
+-            
++
+             # 3. Leaf & Micro Traversal: Sample and evaluate [S1]
+             for ray in rp.rays:
+                 if not ray.active: continue
+                 sample_pos = ray.origin + ray.direction * ray.t
+-                cv = get_coarse_voxel(sample_pos) # [G] integer coordinate conversion
+-                color, density = evaluate_tiny_mlp(cv, sample_pos) # [G] fully connected network forward pass
++                cv_coord = get_coarse_voxel(sample_pos) # [G] integer coordinate conversion
++                network = cv_networks[cv_coord] # [G] lookup independent FC network per CV [S1]
++                color, density = network.forward(sample_pos) # [G] fully connected network forward pass
+                 # VRU Integration [S1]
+-                alpha = 1.0 - exp(-density * ray.step_size)
++                alpha = 1.0 - math.exp(-density * step_size)
+                 ray.transmittance *= (1.0 - alpha)
+                 ray.color += color * alpha * ray.transmittance
+-                ray.t += ray.step_size
+-                ray.active = ray.t < aabb_max[0]
+-            
++                if ray.transmittance < threshold:
++                    ray.active = False
++
+             # 4. Termination Check [S1]
+             if all(ray.transmittance < threshold for ray in rp.rays) or all(not ray.active for ray in rp.rays):
+                 break
+-                
++
+         # Output pixels and coordinates [S1]
+         for ray in rp.rays:
+-            render_target.write(ray.pixel_id, ray.color)
++            output_buffer.append((ray.pixel_id, ray.color))
++    return output_buffer
+ 
+ # Standard helper operations [G]
+@@ -102,6 +109,4 @@
+ def get_coarse_voxel(point):
+     return tuple(int(p) for p in point)
+-def evaluate_tiny_mlp(cv, point):
+-    return cv.network.forward(point)
+ ```
+ 

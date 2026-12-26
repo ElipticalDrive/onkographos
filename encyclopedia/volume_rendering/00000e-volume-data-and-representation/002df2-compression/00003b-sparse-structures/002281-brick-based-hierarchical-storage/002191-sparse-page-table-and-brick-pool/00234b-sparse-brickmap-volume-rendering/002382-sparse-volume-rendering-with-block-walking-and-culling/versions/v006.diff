@@ -1,0 +1,225 @@
+--- v005.md
++++ v006.md
+@@ -53,4 +53,8 @@
+ import math
+ 
++SUBBLOCK_SIZE = 8
++QUANTIZATION_DIVIDER = 8  # 256 / 32
++MAX_DENSITY = 256
++
+ class Subblock:
+     def __init__(self, voxels):
+@@ -61,29 +65,16 @@
+ class Block:
+     def __init__(self, grid_pos):
+-        self.grid_pos = grid_pos  # (x, y, z) integer coordinates
++        self.grid_pos = grid_pos  # (x, y, z) integer coordinates in block units
+         self.subblock_indices = []
+         self.adjacency = {}  # Maps neighbor grid_pos to Block
+         self.culling_mask = 0
+-        self.min_density = 256
++        self.min_density = MAX_DENSITY
+         self.max_density = 0
+         self.aabb_min = [0.0, 0.0, 0.0]
+         self.aabb_max = [0.0, 0.0, 0.0]
+ 
+-SUBBLOCK_SIZE = 8
+-QUANTIZATION_DIVIDER = 8  # 256 / 32
+-MAX_DENSITY = 256
+-
+ def build_structure(blocks_data):
+-    # blocks_data: list of dicts, each with 'grid_pos', 'subblock_voxels' (list of lists)
+     subblocks = []
+     blocks = {}
+-
+-    # 1. Create Subblocks
+-    for block_info in blocks_data:
+-        for voxels in block_info['subblock_voxels']:
+-            sb = Subblock(voxels)
+-            subblocks.append(sb)
+-
+-    # 2. Create Blocks
+     for block_info in blocks_data:
+         bx, by, bz = block_info['grid_pos']
+@@ -92,16 +83,13 @@
+         global_min = MAX_DENSITY
+         global_max = 0
+-
+         for i, voxels in enumerate(block_info['subblock_voxels']):
+             sb = Subblock(voxels)
++            subblocks.append(sb)
+             active_indices.append(i)
+             global_min = min(global_min, sb.min_density)
+             global_max = max(global_max, sb.max_density)
+-
+         block.subblock_indices = active_indices
+         block.min_density = global_min
+         block.max_density = global_max
+-
+-        # Compute Culling Mask
+         minb = math.floor(global_min / QUANTIZATION_DIVIDER)
+         maxb = math.floor(global_max / QUANTIZATION_DIVIDER)
+@@ -110,12 +98,7 @@
+             mask |= (1 << b)
+         block.culling_mask = mask
+-
+-        # Compute AABB (standard for uniform grid blocks) [G]
+         block.aabb_min = [bx * SUBBLOCK_SIZE, by * SUBBLOCK_SIZE, bz * SUBBLOCK_SIZE]
+-        block.aabb_max = [bx * SUBBLOCK_SIZE + SUBBLOCK_SIZE, by * SUBBLOCK_SIZE + SUBBLOCK_SIZE, bz * SUBBLOCK_SIZE + SUBBLOCK_SIZE]
+-
++        block.aabb_max = [(bx + 1) * SUBBLOCK_SIZE, (by + 1) * SUBBLOCK_SIZE, (bz + 1) * SUBBLOCK_SIZE]
+         blocks[block.grid_pos] = block
+-
+-    # 3. Compute Adjacency [G]
+     for pos, block in blocks.items():
+         for dx in (-1, 0, 1):
+@@ -127,68 +110,92 @@
+                     if neighbor_pos in blocks:
+                         block.adjacency[neighbor_pos] = blocks[neighbor_pos]
+-
+-    # 4. Build Acceleration Structure (API call)
+-    accel_struct = api.build_bvh(blocks)
+-    return accel_struct, subblocks, blocks
+-
+-def render_ray(ray_origin, ray_direction, traversal_mask, accel_struct, subblocks, blocks, base_address):
++    return blocks, subblocks
++
++def hardware_ray_query(ray_origin, ray_direction, t_start, t_max, traversal_mask, blocks):
++    closest_t = t_max
++    closest_block = None
++    for block in blocks.values():
++        if (block.culling_mask & traversal_mask) == 0:
++            continue
++        t_enter, t_exit = ray_aabb_intersect(ray_origin, ray_direction, block.aabb_min, block.aabb_max)
++        if t_enter >= t_start and t_enter < closest_t:
++            closest_t = t_enter
++            closest_block = block
++    return closest_block
++
++def ray_aabb_intersect(origin, direction, aabb_min, aabb_max):
++    t_enter = -math.inf
++    t_exit = math.inf
++    for i in range(3):
++        if direction[i] == 0:
++            if origin[i] < aabb_min[i] or origin[i] > aabb_max[i]:
++                return math.inf, -math.inf
++        else:
++            t1 = (aabb_min[i] - origin[i]) / direction[i]
++            t2 = (aabb_max[i] - origin[i]) / direction[i]
++            t_enter = max(t_enter, min(t1, t2))
++            t_exit = min(t_exit, max(t1, t2))
++    return t_enter, t_exit
++
++def render_ray(ray_origin, ray_direction, traversal_mask, blocks, subblocks, base_address):
+     t = 0.0
+-    t_max = 1000.0  # Volume boundary
+-
+-    # Initial Ray Query
+-    hit_block = api.ray_query(accel_struct, ray_origin, ray_direction, t, t_max, traversal_mask)
++    t_max = 1000.0
++    alpha = 0.0
++    color = [0.0, 0.0, 0.0]
++    first_hit_met = False
++
++    hit_block = hardware_ray_query(ray_origin, ray_direction, t, t_max, traversal_mask, blocks)
+ 
+     while hit_block is not None:
+-        # Traverse inside the block
+-        t_exit = traverse_block(hit_block, ray_origin, ray_direction, t, t_max, subblocks, base_address)
+-
+-        # Check for Block Walking
+-        next_block = None
+-        if t_exit < t_max:
+-            # Determine block coordinate at t_exit
+-            exit_pos = ray_origin + ray_direction * t_exit
+-            current_block_pos = hit_block.grid_pos
+-            # Check if exit_pos falls into an adjacent block
+-            neighbor_pos = (
+-                math.floor(exit_pos[0] / SUBBLOCK_SIZE),
+-                math.floor(exit_pos[1] / SUBBLOCK_SIZE),
+-                math.floor(exit_pos[2] / SUBBLOCK_SIZE)
+-            )
+-            if neighbor_pos in hit_block.adjacency:
+-                next_block = hit_block.adjacency[neighbor_pos]
+-            else:
+-                # Fallback to Ray Query
+-                next_block = api.ray_query(accel_struct, ray_origin, ray_direction, t_exit, t_max, traversal_mask)
+-
+-        hit_block = next_block
+-        t = t_exit
+-
+-        # Check Termination Conditions
++        t_exit = traverse_block(hit_block, ray_origin, ray_direction, t, t_max, subblocks, base_address, alpha, color, first_hit_met)
++        alpha, color, first_hit_met, t = t_exit
++
+         if alpha >= 1.0 or first_hit_met:
+             break
+ 
+-def traverse_block(block, ray_origin, ray_direction, t_start, t_max, subblocks, base_address):
++        exit_pos = ray_origin + ray_direction * t
++        neighbor_pos = (
++            math.floor(exit_pos[0] / SUBBLOCK_SIZE),
++            math.floor(exit_pos[1] / SUBBLOCK_SIZE),
++            math.floor(exit_pos[2] / SUBBLOCK_SIZE)
++        )
++        if neighbor_pos in hit_block.adjacency:
++            hit_block = hit_block.adjacency[neighbor_pos]
++        else:
++            hit_block = hardware_ray_query(ray_origin, ray_direction, t, t_max, traversal_mask, blocks)
++
++    return color, alpha
++
++def traverse_block(block, ray_origin, ray_direction, t_start, t_max, subblocks, base_address, alpha, color, first_hit_met):
+     current_t = t_start
+-    # Two-level DDA: iterate through subblocks in the block
+     for idx in block.subblock_indices:
+-        # Access subblock via device address
+-        sb_ptr = base_address + (idx * 8 * 8 * 8 * 4)  # sizeof(Subblock) approx
+         sb = subblocks[idx]
+-
+-        # DDA through voxels in sb
+-        voxel_t_exit = dda_voxels(sb, ray_origin, ray_direction, current_t, t_max)
+-
++        voxel_t_exit, new_alpha, new_color, hit = dda_voxels(sb, ray_origin, ray_direction, current_t, t_max, alpha, color, first_hit_met)
++        alpha, color, first_hit_met = new_alpha, new_color, hit
++        if first_hit_met:
++            return alpha, color, first_hit_met, voxel_t_exit
+         if voxel_t_exit < t_max:
+             current_t = voxel_t_exit
+-            # Accumulate color/alpha [G]
+         else:
+             break
+-
+-    return current_t
+-
+-def dda_voxels(sb, ray_origin, ray_direction, t_start, t_max):
++    return alpha, color, first_hit_met, current_t
++
++def dda_voxels(sb, ray_origin, ray_direction, t_start, t_max, alpha, color, first_hit_met):
+     # Standard 3D DDA for 8x8x8 grid [G]
+-    # Returns exit t from this subblock
+-    return t_max  # Placeholder for standard DDA logic [G]
++    t_step = max(1.0 / abs(ray_direction[i]) if ray_direction[i] != 0 else math.inf for i in range(3))
++    t = t_start
++    while t < t_max:
++        voxel_pos = ray_origin + ray_direction * t
++        vx, vy, vz = int(voxel_pos[0] % SUBBLOCK_SIZE), int(voxel_pos[1] % SUBBLOCK_SIZE), int(voxel_pos[2] % SUBBLOCK_SIZE)
++        if 0 <= vx < SUBBLOCK_SIZE and 0 <= vy < SUBBLOCK_SIZE and 0 <= vz < SUBBLOCK_SIZE:
++            density = sb.voxels[vx + vy * SUBBLOCK_SIZE + vz * SUBBLOCK_SIZE * SUBBLOCK_SIZE][3]
++            if density > 0:
++                alpha += density / 256.0
++                if not first_hit_met:
++                    first_hit_met = True
++                if alpha >= 1.0:
++                    break
++        t += t_step
++    return t, alpha, color, first_hit_met
+ ```
+ 
+@@ -211,5 +218,5 @@
+ *   **Limitations:** Requires hardware ray tracing support (Vulkan/DX12); adjacency computation adds build-time cost; limited by 8-bit index capacity for subblocks [S1][S2, unofficial].
+ *   **When to Use:** Sparse volumetric data (e.g., tomography) where hardware ray tracing is available and interactive performance is required [S1][S2, unofficial].
+-*   **When Not to Use:** Dense volumes where block walking offers less benefit; hardware without ray tracing acceleration [S1][S2, unofficial].
++*   **When Not to Use:** Densely filled volumes where the overhead of block walking and culling mask computation outweighs the traversal savings; hardware lacking ray tracing acceleration extensions [S1][S2, unofficial].
+ 
+ ## Background

@@ -1,0 +1,180 @@
+--- v003.md
++++ v004.md
+@@ -8,5 +8,5 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Input:** 1024-dimensional GS tokens lifted into 3D space, concatenated with a 256-dimensional error feature map (comprising a 128-channel error branch and a 128-channel image branch) [S1, unofficial].
++*   **Input:** 1024-dimensional GS tokens and a 256-dimensional error feature map (comprising a 128-channel error branch and a 128-channel image branch) [S1, unofficial].
+ *   **Output:** A 1024-dimensional residual update applied to each GS token [S1, unofficial].
+ 
+@@ -33,75 +33,122 @@
+ **Pseudocode:**
+ ```python
+-def spatial_grouping_network(gs_tokens_1024, error_feature_256, coords, bbox_min, bbox_max):
+-    N = gs_tokens_1024.shape[0]
++def spatial_grouping_network(gs_tokens, error_feature, coords, bbox_min, bbox_max, W_proj, b_proj, W_fuse, b_fuse, W_out, b_out):
++    N = len(gs_tokens)
+     # Step 1: Feature Fusion
+     # Project 1024-dim token to 512-dim, concatenate with 256-dim error feature, fuse to 512-dim [S1, unofficial]
+-    gs_proj = gs_tokens_1024 @ W_1024_to_512.T + b_1024_to_512
+-    combined = np.concatenate([gs_proj, error_feature_256], axis=-1)
+-    point_features = combined @ W_768_to_512.T + b_768_to_512
++    gs_proj = [[sum(gs_tokens[i][k] * W_proj[k][j] for k in range(1024)) + b_proj[j] for j in range(512)] for i in range(N)]
++    combined = [[gs_proj[i][j] + error_feature[i][j] for j in range(512)] + [error_feature[i][j+512] for j in range(256)] for i in range(N)]
++    point_features = [[sum(combined[i][k] * W_fuse[k][j] for k in range(768)) + b_fuse[j] for j in range(512)] for i in range(N)]
+ 
+     # Step 2: Voxelization
+     grid_size = 384
+-    cell_size = (bbox_max - bbox_min) / grid_size
+-    grid_indices = np.floor((coords - bbox_min) / cell_size).astype(int)
+-    grid_indices = np.clip(grid_indices, 0, grid_size - 1)
++    cell_size = [(bbox_max[j] - bbox_min[j]) / grid_size for j in range(3)]
++    grid_indices = []
++    for i in range(N):
++        idx = [int((coords[i][j] - bbox_min[j]) / cell_size[j]) for j in range(3)]
++        idx = [max(0, min(grid_size - 1, idx[j])) for j in range(3)]
++        grid_indices.append(idx)
+ 
+-    # Step 3: Serialization & Step 4: Local Attention
+-    # Four blocks, each uses a different space-filling curve [S1, unofficial]
++    # Step 3 & 4: Serialization & Local Attention
+     curves = ['z_order', 'hilbert', 'z_order_transposed', 'hilbert_transposed']
+-    residual = point_features
++    residual = [list(gs_tokens[i]) for i in range(N)]
+ 
+     for block_idx in range(4):
+-        # Compute curve index on quantized grid coordinates [G]
+-        curve_indices = compute_curve_index(grid_indices, curves[block_idx])
+-        sort_order = np.argsort(curve_indices)
+-        sorted_features = point_features[sort_order]
++        curve_indices = [compute_curve_index(grid_indices[i], curves[block_idx]) for i in range(N)]
++        sort_order = sorted(range(N), key=lambda i: curve_indices[i])
++        sorted_features = [point_features[i] for i in sort_order]
+ 
+-        # Step 4: Local Attention within groups of S=8 [S1, unofficial]
+         S = 8
+         num_groups = (N + S - 1) // S
+         group_outputs = []
+         for g in range(num_groups):
+-            start = g * S
+-            end = min(start + S, N)
++            start, end = g * S, min(start + S, N)
+             group = sorted_features[start:end]
+-            # Self-attention in 256-dim subspace, 16 heads, head dim 16 [S1, unofficial]
+             attn_out = multi_head_attention(group, dim=256, num_heads=16, head_dim=16)
+             group_outputs.append(attn_out)
+ 
+-        # Scatter back to original positions
+-        updated_features = np.zeros_like(point_features)
++        updated_features = [list(point_features[i]) for i in range(N)]
+         for g, out in enumerate(group_outputs):
+-            start = g * S
+-            end = min(start + S, N)
+-            updated_features[sort_order[start:end]] = out
+-        residual = residual + updated_features
++            start, end = g * S, min(start + S, N)
++            for k, orig_idx in enumerate(sort_order[start:end]):
++                updated_features[orig_idx] = out[k]
++        residual = [[residual[i][j] + updated_features[i][j] for j in range(512)] for i in range(N)]
+ 
+     # Step 5: Final Linear Layer
+-    final_residual = residual @ W_512_to_1024.T + b_512_to_1024
+-    updated_gs_tokens = gs_tokens_1024 + final_residual
++    final_residual = [[sum(residual[i][k] * W_out[k][j] for k in range(512)) + b_out[j] for j in range(1024)] for i in range(N)]
++    updated_gs_tokens = [[gs_tokens[i][j] + final_residual[i][j] for j in range(1024)] for i in range(N)]
+     return updated_gs_tokens
+ 
+-def compute_curve_index(coords, curve_type):
+-    # Standard space-filling curve index computation [G]
++def compute_curve_index(coord, curve_type):
+     if curve_type == 'z_order':
+-        return morton_encode(coords)
++        return morton_encode(coord)
+     elif curve_type == 'hilbert':
+-        return hilbert_encode(coords)
+-    # Transposed variants apply axis permutation before encoding [G]
+-    return morton_encode(coords[:, [1, 0, 2]])
++        return hilbert_encode(coord)
++    elif curve_type == 'z_order_transposed':
++        return morton_encode([coord[1], coord[0], coord[2]])
++    elif curve_type == 'hilbert_transposed':
++        return hilbert_encode([coord[1], coord[0], coord[2]])
+ 
+-def morton_encode(coords):
+-    # Bit-interleaving of coordinate indices [G]
+-    indices = np.floor((coords - np.min(coords, axis=0)) / np.ptp(coords, axis=0) * 1024).astype(int)
+-    return interleaved_bits(indices)
++def morton_encode(coord):
++    # Bit-interleaving of 3D coordinates (assumes 10-bit indices for 384 grid) [G]
++    x, y, z = coord
++    code = 0
++    for i in range(10):
++        code |= ((x & (1 << i)) << (2 * i)) | ((y & (1 << i)) << (2 * i + 1)) | ((z & (1 << i)) << (2 * i + 2))
++    return code
+ 
+-def hilbert_encode(coords):
+-    # Standard Hilbert curve mapping algorithm [G]
+-    return standard_hilbert(coords)
++def hilbert_encode(coord):
++    # Standard 3D Hilbert curve mapping algorithm [G]
++    x, y, z = coord
++    n = 1 << 9  # Supports up to 512^3 grid
++    d = 0
++    for s in range(9, -1, -1):
++        rx = 1 if (x & (1 << s)) else 0
++        ry = 1 if (y & (1 << s)) else 0
++        rz = 1 if (z & (1 << s)) else 0
++        rot = 0 if ry == 0 else (1 if (rx == 0) else 2)
++        if rot == 0:
++            x, y = y, x
++        elif rot == 1:
++            x, y = x, (n - 1 - y)
++        elif rot == 2:
++            x, y = (n - 1 - x), (n - 1 - y)
++        elif rot == 3:
++            x, y = (n - 1 - y), x
++        d += (3 * rx + ry) << (2 * s)
++    return d
+ 
+ def multi_head_attention(x, dim, num_heads, head_dim):
+     # Standard MHA: Q,K,V = x @ W, split heads, softmax(QK^T/sqrt(d))V, concat, linear out [G]
+-    return standard_mha(x, dim, num_heads, head_dim)
++    # x: (L, dim), returns: (L, dim)
++    L = len(x)
++    # Projection to Q, K, V
++    Q = [[sum(x[i][k] * W_q[k][j] for k in range(dim)) for j in range(dim)] for i in range(L)]
++    K = [[sum(x[i][k] * W_k[k][j] for k in range(dim)) for j in range(dim)] for i in range(L)]
++    V = [[sum(x[i][k] * W_v[k][j] for k in range(dim)) for j in range(dim)] for i in range(L)]
++    # Split heads
++    Q_heads = [[Q[i][h*head_dim:(h+1)*head_dim] for h in range(num_heads)] for i in range(L)]
++    K_heads = [[K[i][h*head_dim:(h+1)*head_dim] for h in range(num_heads)] for i in range(L)]
++    V_heads = [[V[i][h*head_dim:(h+1)*head_dim] for h in range(num_heads)] for i in range(L)]
++    # Attention per head
++    attn_out = []
++    for i in range(L):
++        head_out = []
++        for h in range(num_heads):
++            scores = [[sum(Q_heads[i][h][m] * K_heads[j][h][m] for m in range(head_dim)) for j in range(L)] for i in range(L)]
++            # Softmax (simplified for brevity, assumes standard implementation)
++            attn_weights = softmax_2d(scores)
++            out_h = [[sum(attn_weights[i][j] * V_heads[j][h][m] for j in range(L)) for m in range(head_dim)] for i in range(L)]
++            head_out.append(out_h)
++        # Concatenate heads
++        concat_h = [[head_out[h][i][m] for h in range(num_heads) for m in range(head_dim)] for i in range(L)]
++        attn_out.append(concat_h)
++    # Output projection
++    out = [[sum(attn_out[i][k] * W_o[k][j] for k in range(dim)) for j in range(dim)] for i in range(L)]
++    return out
++
++def softmax_2d(scores):
++    # Standard softmax over last dimension [G]
++    return [[s / sum(math.exp(s) for s in row) for s in row] for row in scores]
+ ```
+ 
+@@ -123,5 +170,5 @@
+ 
+ ### View-wise Grouping Network
+-A hierarchical transformer network for Stage 1 that processes image patches with increasing coarseness, using frame-wise and view-wise attention to aggregate features across views [S1, unofficial]. It splits views into non-overlapping groups of two adjacent frames for view-wise group attention layers [S1, unofficial]. The network has 14 layers: Layers 1-2 use 4x4 patch tokens (256-dim) with frame-wise attention; Layers 3-6 use 8x8 patch tokens (512-dim) with frame-wise and view-wise group attention; Layers 7-14 use 16x16 patch tokens (1024-dim) with frame-wise and global attention [S1, unofficial]. All attention modules use a head dimension of 64 [S1, unofficial].
++A hierarchical transformer network for Stage 1 that processes image patches with increasing coarseness, using frame-wise and view-wise attention to aggregate features across views [S1, unofficial]. It splits views into non-overlapping groups of two adjacent frames for view-wise group attention layers [S1, unofficial]. The network has 14 layers: Layers 1-2 use 4x4 patch tokens (256-dim) with frame-wise attention; Layers 3-6 use 8x8 patch tokens (512-dim) with frame-wise and view-wise group attention; Layers 7-14 use 16x16 patch tokens (1024-dim) with frame-wise and global attention [S1, unofficial]. All attention modules in Stage 1 use a head dimension of 64 [S1, unofficial].
+ 
+ ## Operating characteristics

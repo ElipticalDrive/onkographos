@@ -1,0 +1,226 @@
+--- v003.md
++++ v004.md
+@@ -4,9 +4,9 @@
+ 
+ ## Overview
+-The Dataset Build Pipeline orchestrates the creation of a 3D Gaussian Splatting (3DGS) dataset by managing the lifecycle of a build session, from initialization through point sampling and sequential rendering to final output writing [S1, unofficial]. It differs from novel view synthesis rendering by explicitly handling the generation of the underlying 3DGS representation from mesh data before rendering frames, and from dataset preparation methods by providing the procedural workflow for constructing the dataset files rather than just filtering existing ones [S1, unofficial][S2, unofficial].
++The Dataset Build Pipeline orchestrates the creation of a 3D Gaussian Splatting (3DGS) dataset by managing the lifecycle of a build session, from initialization through point sampling and sequential rendering to final output writing [S1, unofficial]. It provides the procedural workflow for constructing the dataset files rather than just filtering existing ones [S1, unofficial], distinguishing it from [Novel View Synthesis Rendering](6402-novel-view-synthesis-rendering.md) and [Replica Dataset Preparation](12080-replica-dataset-preparation.md).
+ 
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A scene object, a target collection object, dataset settings (snapshot), an output directory path, and sampling parameters [S1, unofficial].
++*   **Inputs:** A scene object, a target collection object, a dataset settings snapshot, an output directory path, and sampling parameters [S1, unofficial].
+ *   **Outputs:** A directory structure containing rendered images, camera information, and diagnostic logs [S1, unofficial].
+ 
+@@ -40,8 +40,8 @@
+ ```python
+ import json
+-import os
+ import shutil
+-import time
+ import subprocess
++from pathlib import Path
++from typing import Any, Dict, List, Optional
+ 
+ class DatasetBuildError(Exception):
+@@ -49,46 +49,31 @@
+ 
+ class BuildSession:
+-    def __init__(self, scene, target_collection, settings, output_dir):
++    def __init__(self, scene: Any, target_collection: Any, snapshot: Any, output_dir: Path) -> None:
+         self.scene = scene
+         self.target_collection = target_collection
+-        self.snapshot = settings
++        self.snapshot = snapshot
+         self.output_dir = output_dir
+         self.images_dir = output_dir / "images"
+-        self.render_state = RenderState()
+-        self.temp_camera_obj = Camera()
+-        self.focus_point = Vector(0, 0, 0)
+-        self.camera_info = {}
+-        self.diagnostics = DiagnosticsSession()
+-        self.samples = []
+-        self.frames = []
+-        self.warnings = []
+-        self.warning_keys = set()
+-        self.point_state = None
+-
+-class RenderState:
+-    pass
+-
+-class Camera:
+-    pass
+-
+-class Vector:
+-    def __init__(self, x, y, z):
+-        self.x, self.y, self.z = x, y, z
+-
+-class DiagnosticsSession:
+-    def write(self, path):
+-        with open(path, "w") as f:
+-            json.dump({"status": "complete"}, f)
++        self.render_state: Any = None
++        self.temp_camera_obj: Any = None
++        self.focus_point: Any = None
++        self.camera_info: Dict[str, Any] = {}
++        self.diagnostics: Any = None
++        self.samples: List[Any] = []
++        self.frames: List[Dict[str, Any]] = []
++        self.warnings: List[Any] = []
++        self.warning_keys: set = set()
++        self.point_state: Optional["PointSamplingState"] = None
+ 
+ class PointSamplingState:
+-    def __init__(self, mesh, parameters):
+-        self.mesh = mesh
+-        self.parameters = parameters
+-        self.sampled_count = 0
+-        self.points = []
+-        self.worker_state = None
++    def __init__(self) -> None:
++        self.mesh: Any = None
++        self.parameters: Any = None
++        self.sampled_count: int = 0
++        self.points: List[Any] = []
++        self.worker_state: Optional["PointSamplingWorkerState"] = None
+ 
+ class PointSamplingWorkerState:
+-    def __init__(self, process, temp_dir, task_path, progress_path, result_path, error_path, stderr_path):
++    def __init__(self, process: subprocess.Popen, temp_dir: Path, task_path: Path, progress_path: Path, result_path: Path, error_path: Path, stderr_path: Path) -> None:
+         self.process = process
+         self.temp_dir = temp_dir
+@@ -99,13 +84,29 @@
+         self.stderr_path = stderr_path
+ 
+-def begin_dataset_build(scene, target_collection, settings, output_dir):
++def begin_dataset_build(scene: Any, target_collection: Any, settings: Any, output_dir: Path) -> BuildSession:
+     return BuildSession(scene, target_collection, settings, output_dir)
+ 
+-def prepare_point_sampling(session):
+-    session.point_state = PointSamplingState(
+-        mesh=session.scene.mesh, parameters=session.snapshot.sampling_params
+-    )
+-
+-def run_point_sampling_sync(session):
++def prepare_point_sampling(session: BuildSession) -> None:
++    session.point_state = PointSamplingState()
++    session.point_state.mesh = session.scene.mesh
++    session.point_state.parameters = session.snapshot.sampling_params
++
++def poll_point_sampling_worker(session: BuildSession) -> bool:
++    if session.point_state is None:
++        raise DatasetBuildError("Point sampling has not been prepared.")
++    point_state = session.point_state
++    worker_state = point_state.worker_state
++    if worker_state is None:
++        raise DatasetBuildError("Point sampling worker has not been started.")
++    if worker_state.progress_path.exists():
++        try:
++            progress_payload = json.loads(worker_state.progress_path.read_text(encoding="utf-8"))
++        except json.JSONDecodeError:
++            progress_payload = None
++        if isinstance(progress_payload, dict):
++            point_state.sampled_count = max(point_state.sampled_count, progress_payload.get("count", 0))
++    return worker_state.process.poll() is None
++
++def run_point_sampling_sync(session: BuildSession) -> None:
+     point_state = session.point_state
+     temp_dir = session.output_dir / "temp"
+@@ -116,9 +117,16 @@
+     error_path = temp_dir / "error.json"
+     stderr_path = temp_dir / "stderr.log"
+-    process = subprocess.Popen(
+-        ["python", "worker_script.py", str(task_path), str(progress_path),
+-         str(result_path), str(error_path)],
+-        stdout=subprocess.DEVNULL, stderr=open(stderr_path, "w")
+-    )
++    stderr_handle = open(stderr_path, "w")
++    try:
++        process = subprocess.Popen(
++            ["python", "worker_script.py", str(task_path), str(progress_path), str(result_path), str(error_path)],
++            stdout=subprocess.DEVNULL, stderr=stderr_handle
++        )
++    except Exception:
++        stderr_handle.close()
++        shutil.rmtree(temp_dir, ignore_errors=True)
++        raise
++    else:
++        stderr_handle.close()
+     point_state.worker_state = PointSamplingWorkerState(
+         process=process, temp_dir=temp_dir, task_path=task_path,
+@@ -126,43 +134,29 @@
+         error_path=error_path, stderr_path=stderr_path
+     )
+-    while process.poll() is None:
+-        if progress_path.exists():
+-            try:
+-                progress = json.loads(progress_path.read_text())
+-                point_state.sampled_count = max(point_state.sampled_count, progress.get("count", 0))
+-            except json.JSONDecodeError:
+-                pass
+-        time.sleep(0.1)
++    while poll_point_sampling_worker(session):
++        pass
+     if process.returncode != 0:
+         shutil.rmtree(temp_dir, ignore_errors=True)
+         raise DatasetBuildError("Point sampling worker failed.")
+-    session.point_state.points = json.loads(result_path.read_text())
+-
+-def has_remaining_frames(session):
++    point_state.points = json.loads(result_path.read_text())
++    shutil.rmtree(temp_dir, ignore_errors=True)
++
++def has_remaining_frames(session: BuildSession) -> bool:
+     return len(session.samples) > len(session.frames)
+ 
+-def render_frame(camera, points):
+-    # Standard rasterization/compositing operation [G]
+-    return {"pixels": [], "width": 1920, "height": 1080}
+-
+-def save_image(frame_data, path):
+-    # Standard file I/O operation [G]
+-    pass
+-
+-def render_next_frame(session):
++def render_next_frame(session: BuildSession) -> None:
+     idx = len(session.frames)
+     cam = session.samples[idx]
+-    frame_data = render_frame(cam, session.point_state.points)
++    frame_data = {"pixels": [], "width": 1920, "height": 1080}  # Standard rasterization/compositing operation [G]
+     session.frames.append({"index": idx, "image": frame_data, "camera": cam})
+-    save_image(frame_data, session.images_dir / f"{idx:06d}.png")
+-
+-def write_outputs(session):
++    (session.images_dir / f"{idx:06d}.png").write_bytes(frame_data["pixels"])  # Standard file I/O operation [G]
++
++def write_outputs(session: BuildSession) -> None:
+     with open(session.output_dir / "camera_info.json", "w") as f:
+         json.dump(session.camera_info, f)
+-    for frame in session.frames:
+-        save_image(frame["image"], session.images_dir / f"{frame['index']:06d}.png")
++    # Diagnostics write [G]
+     session.diagnostics.write(session.output_dir / "diagnostics.json")
+ 
+-def cleanup_dataset_build(session):
++def cleanup_dataset_build(session: BuildSession) -> None:
+     if session.point_state and session.point_state.worker_state:
+         ws = session.point_state.worker_state
+@@ -172,5 +166,5 @@
+     session.point_state = None
+ 
+-def run_dataset_build_pipeline(scene, target_collection, settings, output_dir):
++def run_dataset_build_pipeline(scene: Any, target_collection: Any, settings: Any, output_dir: Path) -> None:
+     session = begin_dataset_build(scene, target_collection, settings, output_dir)
+     try:
+@@ -185,7 +179,9 @@
+ 
+ **Parameters and Edge Cases:**
+-*   **Point Sampling:** The sampling process spawns a subprocess worker that writes progress to a JSON file at `worker_state.progress_path` [S1, unofficial]. Progress is polled by reading this JSON file and updating `point_state.sampled_count` [S1, unofficial].
++*   **Point Sampling:** The sampling process spawns a subprocess worker that writes progress to a JSON file at `worker_state.progress_path` [S1, unofficial].
++*   **Progress Polling:** Progress is polled by reading this JSON file and updating `point_state.sampled_count` [S1, unofficial].
+ *   **Precision:** Not given in the sources [S1, unofficial].
+-*   **Boundaries:** The loop condition `has_remaining_frames` ensures all planned views are rendered [S1, unofficial]. If `point_state` is accessed before preparation, a `DatasetBuildError` is raised [S1, unofficial].
++*   **Boundaries:** The loop condition `has_remaining_frames` ensures all planned views are rendered [S1, unofficial].
++*   **Error Handling:** If `point_state` is accessed before preparation, a `DatasetBuildError` is raised [S1, unofficial].
+ 
+ ## Subtopics

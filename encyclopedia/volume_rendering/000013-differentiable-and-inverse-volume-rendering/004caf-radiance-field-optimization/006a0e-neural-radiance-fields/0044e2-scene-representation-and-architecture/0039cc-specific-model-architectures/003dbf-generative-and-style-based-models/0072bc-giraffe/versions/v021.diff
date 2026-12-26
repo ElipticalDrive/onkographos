@@ -1,0 +1,162 @@
+--- v020.md
++++ v021.md
+@@ -24,5 +24,5 @@
+     - **Dimensionality $M_f$:** 128 for $64 \times 64$ output, 256 for $256 \times 256$ output [S1].
+ 4. **2D Neural Renderer ($\pi_\theta^{\text{neural}}$):** CNN mapping $I_V$ to RGB [S1].
+-    - **Architecture:** 2D CNN with Leaky ReLU. Combines nearest neighbor upsampling with $3 \times 3$ convolutions [S1]. Maps feature image to RGB at every spatial resolution via $3 \times 3$ conv, adds to previous output via bilinear upsampling (skip connections) [S1]. Final layer applies sigmoid [S1].
++    - **Architecture:** 2D CNN with Leaky ReLU [S1]. Combines nearest neighbor upsampling with $3 \times 3$ convolutions to increase spatial resolution [S1]. Maps feature image to RGB at every spatial resolution via $3 \times 3$ conv, adds to previous output via bilinear upsampling (skip connections) [S1]. Final layer applies sigmoid [S1].
+ 
+ **Numbered Steps:**
+@@ -43,5 +43,5 @@
+ 
+ class GIRAFFE:
+-    def __init__(self, N_entities, M_f, H_out, W_out, H_v=16, W_v=16, N_s=64):
++    def __init__(self, N_entities, M_f, H_out, W_out, H_v=16, W_v=16, N_s=64, latent_dim=512):
+         self.N = N_entities
+         self.M_f = M_f
+@@ -49,8 +49,9 @@
+         self.H_v, self.W_v = H_v, W_v
+         self.N_s = N_s
++        self.latent_dim = latent_dim
+ 
+         # Shared foreground feature field MLP
+         self.feature_field = nn.Sequential(
+-            nn.Linear(60 + 24 + 512, 128), nn.ReLU(),
++            nn.Linear(60 + 24 + latent_dim, 128), nn.ReLU(),
+             nn.Linear(128, 128), nn.ReLU(),
+             nn.Linear(128, 128), nn.ReLU(),
+@@ -66,5 +67,5 @@
+         # Background feature field (half size)
+         self.bg_feature_field = nn.Sequential(
+-            nn.Linear(60 + 24 + 512, 64), nn.ReLU(),
++            nn.Linear(60 + 24 + latent_dim, 64), nn.ReLU(),
+             nn.Linear(64, 64), nn.ReLU(),
+             nn.Linear(64, 64), nn.ReLU(),
+@@ -78,9 +79,11 @@
+ 
+     def positional_encoding(self, x, L):
+-        freq_bands = 2.0 ** torch.linspace(0, L-1, L).to(x.device) * torch.pi
++        # x: (..., D), returns (..., 2*L*D)
++        freq_bands = 2.0 ** torch.arange(L, device=x.device) * torch.pi
+         x_expanded = x.unsqueeze(-1) * freq_bands.unsqueeze(0)
+         return torch.cat([torch.sin(x_expanded), torch.cos(x_expanded)], dim=-1)
+ 
+     def transform_to_canonical(self, x, d, s, t, R):
++        # x, d: (..., 3); s: (..., 3); t: (..., 3); R: (..., 3, 3)
+         x_canonical = torch.matmul(R.transpose(-2, -1), (x - t).unsqueeze(-1)).squeeze(-1) / s
+         d_canonical = torch.matmul(R.transpose(-2, -1), d.unsqueeze(-1)).squeeze(-1) / s
+@@ -107,13 +110,12 @@
+         N = self.N
+ 
+-        # Ray sampling: camera_poses is (B, 4, 4) extrinsics
++        # Ray sampling
+         ray_origins, ray_directions = self.sample_rays(camera_poses, self.H_v, self.W_v)
+ 
+-        # Sample points along rays: (B, H_v, W_v, N_s, 3)
++        # Sample points along rays
+         t_vals = torch.linspace(0, 1, self.N_s, device=camera_poses.device).view(1, 1, 1, -1)
+         x_samples = ray_origins.unsqueeze(-2) + t_vals.unsqueeze(-1) * ray_directions.unsqueeze(-2)
+         d_samples = ray_directions.unsqueeze(-2).expand_as(x_samples)
+-        delta = torch.diff(x_samples, dim=-2).norm(dim=-1) # (B, H_v, W_v, N_s-1)
+-        # Pad delta to match N_s
++        delta = torch.diff(x_samples, dim=-2).norm(dim=-1)
+         delta = torch.cat([delta, delta[..., -1:].expand(-1,-1,-1,1)], dim=-2)
+ 
+@@ -132,25 +134,21 @@
+             all_features.append(f_i)
+ 
+-        sigmas = torch.stack(all_sigmas, dim=-1) # (B, H_v, W_v, N_s, N)
+-        features = torch.stack(all_features, dim=-1) # (B, H_v, W_v, N_s, N)
+-
+-        # Composition per sample point
+-        sigma_total = sigmas.sum(dim=-1) # (B, H_v, W_v, N_s)
+-        # Avoid division by zero
++        sigmas = torch.stack(all_sigmas, dim=-1)
++        features = torch.stack(all_features, dim=-1)
++
++        # Composition
++        sigma_total = sigmas.sum(dim=-1)
+         sigma_safe = torch.clamp(sigma_total, min=1e-5)
+         f_composed = (features * sigma_total.unsqueeze(-1)).sum(dim=-1) / sigma_safe.unsqueeze(-1)
+ 
+         # Volume Rendering
+-        alpha = 1.0 - torch.exp(-sigma_total * delta) # (B, H_v, W_v, N_s)
++        alpha = 1.0 - torch.exp(-sigma_total * delta)
+         one_minus_alpha = 1.0 - alpha
+-        # Transmittance: tau_j = prod_{k=1}^{j-1} (1 - alpha_k)
+-        # Cumprod along N_s dimension. Add 1.0 at start.
+         cum_prod = torch.cat([torch.ones(B, self.H_v, self.W_v, 1, device=camera_poses.device),
+                               torch.cumprod(one_minus_alpha[:, :, :, :-1], dim=-1)], dim=-1)
+         tau = cum_prod
+ 
+-        # Render feature image
+-        f_pixel = (tau * alpha.unsqueeze(-1) * f_composed).sum(dim=-2) # Sum over N_s
+-        feature_image = f_pixel.permute(0, 2, 3, 1) # (B, H_v, W_v, M_f) -> (B, M_f, H_v, W_v) for CNN
++        f_pixel = (tau * alpha.unsqueeze(-1) * f_composed).sum(dim=-2)
++        feature_image = f_pixel.permute(0, 2, 3, 1)
+ 
+         # 2D Neural Rendering
+@@ -159,5 +157,4 @@
+ 
+     def sample_rays(self, camera_poses, H, W):
+-        # Simplified ray sampling from camera extrinsics
+         y, x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
+         x_ndc = (2.0 * x / W - 1.0).view(1, H, W, 1)
+@@ -177,4 +174,6 @@
+         self.H_v, self.W_v = H_v, W_v
+         self.H_out, self.W_out = H_out, W_out
++        # Combine nearest neighbor upsampling with 3x3 convolutions
++        self.upsample_nearest = nn.Upsample(scale_factor=H_out//H_v, mode='nearest')
+         self.conv1 = nn.Conv2d(M_f, 64, 3, padding=1)
+         self.conv2 = nn.Conv2d(64, 32, 3, padding=1)
+@@ -182,10 +181,12 @@
+ 
+     def forward(self, x):
+-        x = F.interpolate(x, size=(self.H_out, self.W_out), mode='nearest')
+-        x = F.leaky_relu(self.conv1(x))
+-        x = F.leaky_relu(self.conv2(x))
+-        x = self.conv3(x)
+-        x = torch.sigmoid(x)
+-        return x.permute(0, 2, 3, 1)
++        # x: (B, M_f, H_v, W_v)
++        x_nearest = self.upsample_nearest(x)
++        x_conv = F.leaky_relu(self.conv1(x_nearest))
++        x_bilinear = F.interpolate(x, size=(self.H_out, self.W_out), mode='bilinear', align_corners=False)
++        x_skip = x_conv + x_bilinear
++        x_out = F.leaky_relu(self.conv2(x_skip))
++        x_out = self.conv3(x_out)
++        return torch.sigmoid(x_out).permute(0, 2, 3, 1)
+ ```
+ 
+@@ -196,5 +197,5 @@
+ - Feature Image Resolution: $16 \times 16$ [S1].
+ - Generator MLP: 8 layers, hidden dim 128, ReLU [S1].
+-- Positional Encoding: $L_x = 60$ dims, $L_d = 24$ dims [S1].
++- Positional Encoding: $L_x = 2 \cdot 3 \cdot 10$ dimensions for position, $L_d = 2 \cdot 3 \cdot 4$ dimensions for direction [S1].
+ - Optimizer: RMSprop. Generator LR: $1 \times 10^{-4}$ ($2.5 \times 10^{-4}$ for 256x256) [S1]. Discriminator LR: $5 \times 10^{-4}$. Batch size: 32. EMA decay: 0.999 [S1].
+ - GAN Penalty: $\lambda = 10$ [S1].
+@@ -205,23 +206,6 @@
+ - **Background Handling:** The background entity has fixed transformations [S1]. If the scene does not span the entire canonical space, artifacts may occur [S1].
+ 
+-## Subtopics
+-
+-### Generative Latent Optimization
+-Optimizes latent codes for a single image [G]. GIRAFFE uses sampled latents for generation [S1].
+-
+-### Adversarial Training (GAN)
+-GIRAFFE uses a non-saturating GAN objective with R1 gradient penalty [S1].
+-
+-### StyleNeRF
+-Uses style-based generation for the whole scene [S1]. GIRAFFE uses compositional fields [S1].
+-
+-### HyperNeRFGAN
+-Uses hypernetworks for dynamic scenes. GIRAFFE uses static latent codes per entity [S2, unofficial].
+-
+-### Latent-NeRF
+-Uses a single latent code for the scene. GIRAFFE uses multiple codes [S2, unofficial].
+-
+ ## Operating characteristics
+-- **Time Complexity:** Rendering involves $N$ MLP queries per sample point, $N_s$ samples per pixel, and $H \times W$ pixels [S1]. Complexity is $O(N \cdot N_s \cdot H \cdot W)$ [G]. The 2D neural renderer adds $O(H \cdot W)$ convolutional cost [S1].
++- **Time Complexity:** Rendering involves $N$ MLP queries per sample point, $N_s$ samples per pixel, and $H \times W$ pixels [S1]. Complexity is $O(N \cdot N_s \cdot H \cdot W)$ [G]. The 2D neural renderer adds convolutional upsampling cost [G].
+ - **Memory Complexity:** Stores $N$ feature fields (shared weights for foregrounds) and the feature image $I_V$ [S1]. Memory usage is lower than voxel-based techniques [S4].
+ - **Performance:** Trained on datasets like Chairs, Cats, CelebA. Renders at $64 \times 64$ or $256 \times 256$ [S1].

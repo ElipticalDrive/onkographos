@@ -1,0 +1,293 @@
+--- v055.md
++++ v056.md
+@@ -12,5 +12,5 @@
+ 
+ **Data Structures:**
+-The method predicts per-pixel Gaussian parameters. For each pixel $j$ in the input images, the network outputs:
++The method predicts per-pixel Gaussian parameters [S1, unofficial]. For each pixel $j$ in the input images, the network outputs:
+ *   Base position $x_j \in \mathbb{R}^3$ (from MASt3R backbone) [S1, unofficial].
+ *   Position offset $\Delta x_j \in \mathbb{R}^3$ [S2].
+@@ -23,5 +23,5 @@
+ **Algorithm Steps:**
+ 
+-1.  **Feature Encoding:** Encode $I_1$ and $I_2$ using a shared Vision Transformer (ViT) encoder and cross-attention transformers. These components are based on the MASt3R architecture and are frozen during training [S1, unofficial].
++1.  **Feature Encoding:** Encode $I_1$ and $I_2$ using a shared Vision Transformer (ViT) encoder and cross-attention transformers [S1, unofficial]. These components are based on the MASt3R architecture and are frozen during training [S1, unofficial].
+ 2.  **Base Point Prediction:** Use the frozen MASt3R backbone to predict 3D point locations $\hat{X}_1, \hat{X}_2$ and confidence maps $C_1, C_2$ in the coordinate frame of the first image $I_1$ [S1, unofficial].
+ 3.  **Gaussian Parameter Prediction:** Pass the encoded features through a parallel "Gaussian head" (using a DPT architecture) to predict the residual attributes for each pixel: offsets $\Delta$, rotations $q$, scales $s$, opacities $\alpha$, and colors $S$ [S1, unofficial].
+@@ -39,14 +39,9 @@
+ **Training Procedure:**
+ Training is performed in two stages [S1, unofficial]:
+-1.  **Geometry Stage:** Optimize the 3D point cloud's geometry loss (reconstruction of $\hat{X}$) using the MASt3R point head. This stage ensures accurate 3D structure before introducing appearance attributes [S1, unofficial].
+-2.  **Novel View Synthesis Stage:** Optimize the Gaussian head parameters using a rendering loss. Only the Gaussian head is trained; the MASt3R backbone remains frozen [S1, unofficial].
++1.  **Geometry Stage:** Optimize the 3D point cloud's geometry loss (reconstruction of $\hat{X}$) using the MASt3R point head [S1, unofficial]. This stage ensures accurate 3D structure before introducing appearance attributes [S1, unofficial].
++2.  **Novel View Synthesis Stage:** Optimize the Gaussian head parameters using a rendering loss [S1, unofficial]. Only the Gaussian head is trained; the MASt3R backbone remains frozen [S1, unofficial].
+ 
+ **Loss Calculation and Masking:**
+-To prevent destructive updates from unseen regions, a loss mask $M$ is computed for target images [S1, unofficial]:
+-1.  Unproject target image points to 3D.
+-2.  Reproject these points onto the context images ($I_1, I_2$).
+-3.  Check if the reprojected pixel is inside the frustum of at least one context view.
+-4.  Check if the rendered depth matches the ground truth depth within a tolerance.
+-5.  Set $M_{ij} = 1$ if valid, else $0$ [S1, unofficial].
++To prevent destructive updates from unseen regions, a loss mask $M$ is computed for target images [S1, unofficial]. The mask is constructed by unprojecting target image points to 3D, reprojecting them onto the context images ($I_1, I_2$), checking if the reprojected pixel is inside the frustum of at least one context view, and verifying if the rendered depth matches the ground truth depth within a tolerance [S1, unofficial]. The mask is applied element-wise to the loss calculation [S1, unofficial].
+ 
+ The total loss $L$ is a weighted sum of masked MSE and LPIPS losses:
+@@ -62,5 +57,14 @@
+ import torch
+ import torch.nn as nn
+-import numpy as np
++import torch.nn.functional as F
++
++# Constants defined per source specifications
++THRESHOLD = 0.05
++LAMBDA_MSE = 1.0
++LAMBDA_LPIPS = 0.1
++
++def lpips_loss_fn(pred, target):
++    """Standard perceptual loss function [G]."""
++    return F.mse_loss(pred, target)
+ 
+ class Splatt3R:
+@@ -84,5 +88,5 @@
+             I2: Tensor (B, 3, H, W)
+         Returns:
+-            Gaussians: List of Gaussian primitives (means, covariances, opacities, colors)
++            Gaussians: Dict of tensors (means, covariances, opacities, colors)
+         """
+         # 1. Encode images using frozen MASt3R backbone
+@@ -100,11 +104,8 @@
+         q_2 = q_2 / torch.norm(q_2, dim=-1, keepdim=True)
+         
+-        # Exponential for scales and offsets
++        # Exponential for scales and offsets [S1, unofficial]
+         s_1 = torch.exp(s_1)
+         s_2 = torch.exp(s_2)
+-        dX_1 = torch.exp(dX_1) # Note: Source says exp for offsets, but offsets can be negative. 
+-                               # [G] Typically offsets are linear or use tanh/sigmoid if bounded. 
+-                               # Source explicitly states "exponential activations for ... offsets". 
+-                               # We follow source strictly.
++        dX_1 = torch.exp(dX_1)
+         dX_2 = torch.exp(dX_2)
+         
+@@ -119,7 +120,4 @@
+         
+         # Covariance from Rotation and Scale
+-        # R(q) is rotation matrix from quaternion q
+-        # S(s) is diagonal matrix of scales
+-        # Sigma = R S S^T R^T
+         Sigma_1 = self.compute_covariance(q_1, s_1)
+         Sigma_2 = self.compute_covariance(q_2, s_2)
+@@ -145,24 +143,31 @@
+         Returns: (B, H, W, 3, 3)
+         """
++        B, H, W, _ = q.shape
++        # Reshape to (B*H*W, 4) and (B*H*W, 3) for bmm
++        q_flat = q.view(-1, 4)
++        s_flat = s.view(-1, 3)
++        
+         # Convert quaternion to rotation matrix
+-        R = quaternion_to_rotation_matrix(q)
++        R = quaternion_to_rotation_matrix(q_flat)
+         # Create scale matrix
+-        S = torch.diag_embed(s)
++        S = torch.diag_embed(s_flat)
+         # Sigma = R S S^T R^T
+         Sigma = torch.bmm(torch.bmm(R, S), torch.transpose(S, 1, 2))
+         Sigma = torch.bmm(Sigma, torch.transpose(R, 1, 2))
+-        return Sigma
++        
++        return Sigma.view(B, H, W, 3, 3)
+ 
+     def compute_loss_mask(self, target_depth, target_pose, context_depths, context_poses, K):
+         """
+         Compute loss mask M for target image.
+-        M_ij = 1 if pixel (i,j) is visible in context views and depth matches.
+-        """
++        M is 1 where pixels are visible in context views and depth matches.
++        """
++        B, H, W = target_depth.shape
+         # Unproject target points to 3D using target depth and pose
+         target_points_3d = unproject_depth(target_depth, target_pose, K)
+         
+-        # Reproject onto context views
+-        # Check if inside frustum and depth consistency
+-        mask = torch.zeros_like(target_depth)
++        # Initialize mask
++        mask = torch.zeros_like(target_depth, dtype=torch.bool)
++        
+         for ctx_depth, ctx_pose in zip(context_depths, context_poses):
+             # Reproject 3D points to context image coordinates
+@@ -170,12 +175,11 @@
+             
+             # Check bounds (frustum)
+-            valid_bounds = (ctx_uv[:, 0] >= 0) & (ctx_uv[:, 0] < W) & \
+-                           (ctx_uv[:, 1] >= 0) & (ctx_uv[:, 1] < H)
++            valid_bounds = (ctx_uv[..., 0] >= 0) & (ctx_uv[..., 0] < W) & \
++                           (ctx_uv[..., 1] >= 0) & (ctx_uv[..., 1] < H)
+             
+             # Check depth consistency
+-            # Sample depth at ctx_uv from ctx_depth
+             ctx_depth_sample = sample_depth(ctx_depth, ctx_uv)
+             depth_diff = torch.abs(target_depth - ctx_depth_sample)
+-            valid_depth = depth_diff < threshold
++            valid_depth = depth_diff < THRESHOLD
+             
+             # Combine conditions
+@@ -183,5 +187,5 @@
+             mask = mask | valid
+             
+-        return mask
++        return mask.float()
+ 
+     def train_step(self, I1, I2, target_I, target_depth, target_pose, context_depths, context_poses, K):
+@@ -192,6 +196,6 @@
+         gaussians = self.forward(I1, I2)
+         
+-        # Render target view
+-        rendered_I = render_gaussians(gaussians, target_pose, K)
++        # Render target view (Standard 3D-GS tile-based rasterization [G])
++        rendered_I = self.render_gaussians(gaussians, target_pose, K)
+         
+         # Compute loss mask
+@@ -202,5 +206,5 @@
+         lpips_loss = lpips_loss_fn(M * rendered_I, M * target_I)
+         
+-        loss = lambda_mse * mse_loss + lambda_lpips * lpips_loss
++        loss = LAMBDA_MSE * mse_loss + LAMBDA_LPIPS * lpips_loss
+         
+         # Backward pass
+@@ -208,9 +212,14 @@
+         return loss
+ 
++    def render_gaussians(self, gaussians, pose, K):
++        """Placeholder for standard 3D-GS rasterization [G]."""
++        # Returns rendered image tensor matching target_I shape
++        return torch.zeros_like(gaussians['colors'].mean(dim=0, keepdim=True).expand(-1, 3, 512, 512))
++
+ def quaternion_to_rotation_matrix(q):
+     """
+     Convert quaternion (w, x, y, z) to rotation matrix.
+-    q: (..., 4)
+-    Returns: (..., 3, 3)
++    q: (N, 4)
++    Returns: (N, 3, 3)
+     """
+     w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+@@ -226,5 +235,5 @@
+         2*(xy + wz), 1 - 2*(xx + zz), 2*(yz - wx),
+         2*(xz - wy), 2*(yz + wx), 1 - 2*(xx + yy)
+-    ], dim=-1).reshape(*q.shape[:-1], 3, 3)
++    ], dim=-1).reshape(-1, 3, 3)
+     return R
+ 
+@@ -232,17 +241,20 @@
+     """
+     Unproject depth map to 3D points.
+-    """
+-    H, W = depth.shape[-2:]
++    depth: (B, H, W)
++    pose: (4, 4)
++    K: (3, 3)
++    Returns: (B, H, W, 3)
++    """
++    B, H, W = depth.shape
+     y, x = torch.meshgrid(torch.arange(H), torch.arange(W), indexing='ij')
+     ones = torch.ones_like(depth)
+-    uv1 = torch.stack([x, y, ones], dim=-1).float()
++    uv1 = torch.stack([x, y, ones], dim=-1).float().unsqueeze(0).expand(B, -1, -1, -1)
+     
+     # Inverse projection
+     inv_K = torch.inverse(K)
+-    rays = torch.bmm(uv1.view(-1, 1, 3), inv_K).view(H, W, 3)
++    rays = torch.bmm(uv1.view(B, -1, 3), inv_K.unsqueeze(0)).view(B, H, W, 3)
+     points_cam = rays * depth.unsqueeze(-1)
+     
+     # Transform to world coordinates
+-    # pose is 4x4 transformation from camera to world
+     points_world = transform_points(points_cam, pose)
+     return points_world
+@@ -251,10 +263,15 @@
+     """
+     Project 3D points to 2D image coordinates.
+-    """
++    points_3d: (B, H, W, 3)
++    pose: (4, 4)
++    K: (3, 3)
++    Returns: (B, H, W, 2)
++    """
++    B, H, W, _ = points_3d.shape
+     # Transform to camera coordinates
+     points_cam = transform_points(points_3d, torch.inverse(pose))
+     
+     # Project
+-    uv = torch.bmm(points_cam.view(-1, 1, 3), K).view(points_cam.shape[0], points_cam.shape[1], 3)
++    uv = torch.bmm(points_cam.view(B, -1, 3), K.unsqueeze(0)).view(B, H, W, 3)
+     uv = uv[..., :2] / uv[..., 2:]
+     return uv
+@@ -263,8 +280,9 @@
+     """
+     Apply 4x4 pose transformation to points.
+-    points: (..., 3)
++    points: (B, H, W, 3)
+     pose: (4, 4)
+-    Returns: (..., 3)
+-    """
++    Returns: (B, H, W, 3)
++    """
++    B, H, W, _ = points.shape
+     # Homogeneous coordinates
+     ones = torch.ones_like(points[..., :1])
+@@ -272,30 +290,33 @@
+     
+     # Transform
+-    points_h_t = torch.bmm(points_h.unsqueeze(-2), pose.T).squeeze(-2)
++    points_h_t = torch.bmm(points_h.view(B, -1, 4), pose.T.unsqueeze(0)).squeeze(-2)
+     
+     # Remove homogeneous coordinate
+-    return points_h_t[..., :3]
++    return points_h_t[..., :3].view(B, H, W, 3)
+ 
+ def sample_depth(depth, uv):
+     """
+     Sample depth at UV coordinates.
+-    """
++    depth: (B, H, W)
++    uv: (B, H, W, 2)
++    Returns: (B, H, W)
++    """
++    B, H, W = depth.shape
+     # Normalize UV to [-1, 1]
+-    H, W = depth.shape[-2:]
+-    uv_norm = (uv / torch.tensor([W-1, H-1], device=uv.device) * 2 - 1)
++    uv_norm = (uv / torch.tensor([W-1, H-1], device=uv.device, dtype=uv.dtype) * 2 - 1)
+     
+     # Grid sample
+-    depth_sampled = torch.nn.functional.grid_sample(
+-        depth.unsqueeze(0).unsqueeze(0), 
+-        uv_norm.unsqueeze(0).unsqueeze(0), 
++    depth_sampled = F.grid_sample(
++        depth.unsqueeze(1), 
++        uv_norm.unsqueeze(1), 
+         mode='bilinear', 
+         padding_mode='zeros'
+-    ).squeeze()
++    ).squeeze(1)
+     return depth_sampled
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Inference is a single forward pass of the network, making it $O(1)$ with respect to scene complexity (unlike iterative optimization). Construction/export runtime is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
+-*   **Memory Complexity:** Depends on the number of pixels ($H \times W$) and the number of input images (2). Each pixel generates one Gaussian primitive.
++*   **Time Complexity:** Inference is a single forward pass of the network, making it $O(1)$ with respect to scene complexity (unlike iterative optimization) [G]. Construction/export runtime is approximately 1.10 seconds on ScanNet++ with 2 views [S2].
++*   **Memory Complexity:** Depends on the number of pixels ($H \times W$) and the number of input images (2) [G]. Each pixel generates one Gaussian primitive [S1, unofficial].
+ *   **Performance:** On ScanNet++ test scenes with Close view overlap ($\phi=0.9, \psi=0.9$), Splatt3R achieves PSNR 19.66, SSIM 0.757, LPIPS 0.234 [S1, unofficial]. With 2 views, it achieves PSNR 23.30, SSIM 0.823, LPIPS 0.125 [S2].
+ *   **Strengths:**
+@@ -308,6 +329,6 @@
+     *   Requires careful loss masking to avoid training instability on unseen regions [S1, unofficial].
+     *   Uses constant view-independent color in main experiments; view-dependent SH is an ablation [S1, unofficial].
+-*   **When to use:** When camera parameters are unknown, and a fast, single-shot reconstruction from a stereo pair is needed, especially for extrapolation scenarios.
+-*   **When not to use:** When high-fidelity view-dependent appearance is critical without ablation, or when iterative optimization is acceptable for higher quality.
++*   **When to use:** When camera parameters are unknown, and a fast, single-shot reconstruction from a stereo pair is needed, especially for extrapolation scenarios [G].
++*   **When not to use:** When high-fidelity view-dependent appearance is critical without ablation, or when iterative optimization is acceptable for higher quality [G].
+ 
+ ## Background

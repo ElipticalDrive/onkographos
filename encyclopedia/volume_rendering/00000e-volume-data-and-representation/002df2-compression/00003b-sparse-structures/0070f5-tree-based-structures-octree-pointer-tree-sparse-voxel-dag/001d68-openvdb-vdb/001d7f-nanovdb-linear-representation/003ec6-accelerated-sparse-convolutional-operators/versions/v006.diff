@@ -1,0 +1,128 @@
+--- v005.md
++++ v006.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-Accelerated Sparse Convolutional Operators are a set of GPU-optimized CUDA kernels designed to perform stencil-based convolutions on sparse voxel grids represented by the NanoVDB data structure [S1]. They address the performance bottleneck of applying 3D convolutional filters to sparse data by adapting the computation strategy to the local occupancy density and feature depth of the input grid [S1]. Unlike generic sparse convolution libraries that rely on gather-scatter paradigms, these operators exploit the linear locality of NanoVDB indices to use local densification in shared memory and tensor cores, achieving superior performance in leaf nodes with occupancy above 20% and high-occupancy brick regions [S1].
++Accelerated Sparse Convolutional Operators are a set of GPU-optimized CUDA kernels designed to perform stencil-based convolutions on sparse voxel grids represented by the NanoVDB data structure [S1]. They address the performance bottleneck of applying 3D convolutional filters to sparse data by adapting the computation strategy to the local occupancy density and feature depth of the input grid [S1]. Unlike generic sparse convolution libraries that rely on gather-scatter paradigms, these operators exploit the linear locality of NanoVDB indices to use local densification in shared memory and tensor cores, achieving superior performance in leaf nodes with occupancy above 20% and high-occupancy brick regions [S1]. They build on the linear, GPU-optimized implementation of VDB [NanoVDB Linear Representation](1527-nanovdb-linear-representation.md) and complement the volume loading and transfer pipeline [NanoVDB Volume Loading and GPU Transfer](4997-nanovdb-volume-loading-and-gpu-transfer.md).
+ 
+ ## How it works
+@@ -33,5 +33,4 @@
+ 2.  **Custom Tensor Core Implementation:** Use a custom implementation via the CuTe library to perform the convolution [S1].
+ 3.  **Compute:** Execute the locally-dense convolution on the $4 \times 2 \times 2$ window [S1]. This approach exceeds 70% peak compute bandwidth for feature depths 32-64 and >90% for depths $\ge 128$ [S1].
+-4.  **Output:** Produce the convolution result for the $4 \times 2 \times 2$ block [S1].
+ 
+ #### Scenario 3: Highly sparse topology, high feature depth (LGGS)
+@@ -48,13 +47,13 @@
+ 
+ ```python
+-# Pseudocode for Scenario 1 (Leaf Node Convolution)
+ def convolve_leaf_node(leaf_node, input_features, weights):
+     # 1. Shared Memory Allocation
+-    # Input window: 10x10x10, Output buffer: 8x8x8
++    # Allocate 10x10x10 input window (31.25 KB for FP32/TF32, feature width 8)
++    # and 8x8x8 output buffer (32 KB) in GPU shared memory [S1].
+     shared_input = [[[0.0] * 8 for _ in range(10)] for _ in range(10)]
+     shared_output = [[[0.0] * 16 for _ in range(8)] for _ in range(8)]
+     
+     # 2. Data Loading
+-    # Fetch 10x10x10 window from global memory, including 1-voxel halo
++    # Fetch 10x10x10 window from global memory, including 1-voxel halo [S1].
+     for z in range(-1, 9):
+         for y in range(-1, 9):
+@@ -64,18 +63,17 @@
+     
+     # 3. Warp Subdivision
+-    # 32 subtiles of 8x2x1 assigned to warps
++    # Subdivide 8^3 domain into 32 subtiles of 8x2x1, assign to warps (1024 threads) [S1].
+     num_warps = 32
+     for warp_id in range(num_warps):
+         # 4. Tensor Core GEMM
+-        # 16x16x8 WMMA GEMM for each of 27 stencil spokes
+-        # TF32 precision, FP32 accumulate
++        # Use 16x16x8 WMMA tensor core GEMMs (TF32 precision, FP32 accumulate)
++        # to apply each of the 27 stencil spokes within each warp [S1].
+         for spoke in range(27):
+             offset = get_stencil_offset(spoke)
+-            # Execute standard WMMA operation on shared_input, weights[spoke], and offset
+-            # Accumulate result into shared_output at warp_id's tile position
+-            execute_wmma(shared_input, weights[spoke], offset, shared_output, warp_id)
++            # Perform WMMA operation on shared_input, weights[spoke], and offset
++            # Accumulate result into shared_output at warp_id's tile position [S1]
+             
+     # 5. Writeback
+-    # Sequential write to global memory
++    # Write convolution result to global memory on a fully sequential range [S1].
+     for z in range(8):
+         for y in range(8):
+@@ -84,14 +82,12 @@
+                 input_features[global_idx] = shared_output[z][y][x]
+ 
+-def execute_wmma(shared_input, weight_matrix, offset, shared_output, warp_id):
+-    # Standard WMMA operation for 16x16x8 tiles
+-    # Computes matrix multiplication between the fetched window, weight matrix, and offset
+-    # Stores the result in the shared_output buffer for the current warp's tile
+-    pass # Implementation detail for CUDA WMMA tensor cores
++def get_stencil_offset(spoke):
++    # Returns the 3D offset for one of the 27 stencil spokes
++    return [[-1, 0, 1], [-1, 0, 1], [-1, 0, 1]][spoke // 9][spoke % 3]
+ 
+-# Pseudocode for Scenario 3 (Highly Sparse, High Depth)
+ def convolve_highly_sparse(grid_batch, jagged_tensor, weights):
+     # 1. Blocking
+-    # Process 64 contiguous indices at a time
++    # Block the gather-GEMM-scatter operation on a contiguous subsequence
++    # of output indices from the NanoVDB structure, typically 64 indices [S1].
+     block_size = 64
+     num_blocks = (jagged_tensor.num_elements + block_size - 1) // block_size
+@@ -99,15 +95,17 @@
+     for block_id in range(num_blocks):
+         # 2. Gather
+-        # Gather input activations for 27 stencil offsets
+-        # Indices are clustered due to NanoVDB locality
++        # Gather input activations for the 27 stencil offsets.
++        # Indices are clustered due to NanoVDB mapping [S1].
+         gathered_inputs = []
+         for i in range(block_size):
+             global_idx = jagged_tensor.jidx[block_id * block_size + i]
+             for spoke in range(27):
+-                neighbor_idx = get_neighbor(global_idx, spoke)
++                # Neighbor lookup uses the NanoVDB index grid structure [S1]
++                neighbor_idx = global_idx + get_stencil_offset(spoke)
+                 gathered_inputs.append(input_features[neighbor_idx])
+         
+         # 3. Shared Memory Scatter Destination
+-        # Use shared memory buffer for scatter
++        # Use a temporary buffer in GPU shared memory as the destination
++        # for scatter operations on these 64 indices [S1].
+         shared_scatter_buffer = [[0.0] * 8 for _ in range(block_size)]
+         
+@@ -117,18 +115,12 @@
+         
+         # 4. Compute
+-        # Perform GEMM on accumulated data
++        # Perform GEMM on accumulated data [S1].
+         result = matmul(shared_scatter_buffer, weights)
+         
+         # 5. Writeback
+-        # Write to global memory
++        # Write final results to global memory [S1].
+         for i in range(block_size):
+             global_idx = jagged_tensor.jidx[block_id * block_size + i]
+             jagged_tensor.jdata[global_idx] = result[i]
+-
+-def get_stencil_offset(spoke):
+-    return [[-1, 0, 1], [-1, 0, 1], [-1, 0, 1]][spoke // 9][spoke % 3]
+-
+-def get_neighbor(global_idx, spoke):
+-    return global_idx + get_stencil_offset(spoke)
+ 
+ def matmul(matrix_a, matrix_b):
+@@ -155,5 +147,6 @@
+ 
+ ### Edge Cases and Pitfalls
+-*   **Low Occupancy in Leaf Nodes:** If leaf node occupancy is below 20%, the local densification approach (Scenario 1) may underperform compared to gather-scatter methods due to unnecessary computation [S1].
++*   **Occupancy Thresholds:** Scenario 1 is optimized for leaf nodes with occupancy of 20% or higher [S1]. Scenario 2 targets occupancy patterns exceeding 60-70% on average across $4 \times 2 \times 2$ windows [S1]. Scenario 3 targets average active neighbors $\le 4-5$ out of 26 [S1].
++*   **Indexing Overhead:** No auxiliary indexing structures are necessary for Scenario 1; all gather offsets are computed directly using the lightweight metadata of the core NanoVDB tree structure [S1].
+ *   **CPU Conversion Overhead:** In hash-based sparse convolution variants (see Subtopics), conversion routines may run on CPU, which is suboptimal [S3].
+ *   **Shift Invariance:** Unlike dense convolutions, sparse convolutions on octree structures are not shift-invariant by design [S3].

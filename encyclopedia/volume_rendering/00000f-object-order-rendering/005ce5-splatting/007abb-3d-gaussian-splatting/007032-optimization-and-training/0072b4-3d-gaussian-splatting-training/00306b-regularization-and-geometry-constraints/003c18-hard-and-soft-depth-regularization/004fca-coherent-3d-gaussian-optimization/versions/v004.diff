@@ -1,0 +1,236 @@
+--- v003.md
++++ v004.md
+@@ -13,5 +13,6 @@
+     *   Initial depth maps $D^{\text{init}}_n$ for each view $n$, obtained via monocular depth estimation (Yang et al. [60]) [S1].
+     *   Initial Gaussian parameters $\Sigma, \mathbf{c}$ [G].
+-    *   Camera poses for each view [G].
++    *   Camera intrinsics and extrinsics for each view [G].
++    *   Reference images for color supervision [G].
+ *   **Outputs:**
+     *   Optimized Gaussian parameters $\Sigma^*, \mathbf{c}^*$ [S1].
+@@ -35,10 +36,10 @@
+     *   For each view $n$, pass the normalized view index $n$ to the decoder $f_\phi(n)$ [S1].
+     *   The decoder outputs a $C$-channel residual depth tensor [S1].
+-    *   Compute the final residual depth $\Delta D_n$ by applying channelwise summation (`chsum`) of the element-wise product of the segmentation mask $S_n$ and the decoder output:
++    *   Compute the final residual depth $\Delta D_n$ by applying channelwise summation of the element-wise product of the segmentation mask $S_n$ and the decoder output:
+         $$ \Delta D_n = \text{chsum}(S_n \odot f_\phi(n)) $$
+     *   This ensures smooth deformation within regions while allowing discontinuities between regions [S1].
+ 
+ 3.  **Residual Opacity Estimation:**
+-    *   Similarly, estimate residual opacity using a decoder (or shared architecture) producing $C$-channel residual opacity [S1].
++    *   Similarly, estimate residual opacity using a decoder producing $C$-channel residual opacity [S1].
+     *   Combine with initial opacity to obtain final opacity at each pixel [S1].
+ 
+@@ -82,105 +83,110 @@
+ 
+ ```python
+-import numpy as np
+-
+-def coherent_3dgs_optimization(input_views, initial_depths, initial_gaussians, decoder, num_regions=5, num_epochs=1000):
+-    """
+-    Optimizes 3D Gaussians using coherent regularization.
+-    """
+-    phi = decoder.parameters()
+-    Sigma = initial_gaussians.Sigma
+-    c = initial_gaussians.c
+-    alpha = initial_gaussians.alpha
+-
+-    H, W = initial_depths[input_views[0]].shape
+-    camera_poses = {v: get_camera_pose(v) for v in input_views}  # [G]
+-    reference_colors = {v: get_reference_image(v) for v in input_views}  # [G]
+-    optimizer = torch.optim.Adam(list(phi) + [Sigma, c], lr=1e-3)  # [G]
+-
+-    segmentation_masks = {}
+-    for view_idx in input_views:
+-        segmentation_masks[view_idx] = compute_segmentation_mask(initial_depths[view_idx], num_regions)  # [G]
+-
+-    flow_correspondences = {}
+-    consistency_masks = {}
+-    for i, view_i in enumerate(input_views):
+-        for j, view_j in enumerate(input_views):
+-            if i >= j: continue
+-            flow_correspondences[(view_i, view_j)] = compute_optical_flow(view_i, view_j)  # [G]
+-            consistency_masks[(view_i, view_j)] = compute_consistency_mask(flow_correspondences[(view_i, view_j)])  # [G]
+-
+-    lambda_s = 0.0
++def coherent_3dgs_optimization(views, D_init, Sigma, c, alpha, intrinsics, extrinsics,
++                               reference_images, decoder, C=5, beta_m=5, beta_f=0.1, 
++                               num_epochs=1000, lr=1e-3):
++    # Precompute segmentation masks S for each view based on D_init [G: depth binning]
++    S_masks = {v: depth_to_regions(D_init[v], C) for v in views}
++
++    # Precompute optical flow correspondences and forward-backward consistency masks [G: Shi et al.]
++    flow_data = {}
++    for i in range(len(views)):
++        for j in range(i + 1, len(views)):
++            v_i, v_j = views[i], views[j]
++            flow_map = compute_optical_flow(v_i, v_j)
++            M_mask = compute_forward_backward_consistency(flow_map)
++            flow_data[(v_i, v_j)] = (flow_map, M_mask)
++
++    optimizer = SGD(parameters=[decoder.parameters(), Sigma, c], lr=lr)  # [G]
++
+     for epoch in range(num_epochs):
+         lambda_s = min(1.0, epoch / num_epochs)
+-        residual_depths_map = {}
+-
+-        for view_idx in input_views:
+-            normalized_view_idx = view_idx / len(input_views)
+-            residual_depth_tensor = decoder(normalized_view_idx)
+-            S = segmentation_masks[view_idx]
+-            residual_depth = np.sum(S * residual_depth_tensor, axis=0)
+-            residual_depths_map[view_idx] = residual_depth
+-
+-            D_init = initial_depths[view_idx]
+-            updated_depth = D_init + residual_depth
+-            positions = [project_pixel_to_3d(p, updated_depth[p], camera_poses[view_idx]) for p in range(H * W)]
+-
+-            R_d = render_depth(Sigma, alpha, positions, camera_poses[view_idx])
+-            R_c = render_color(Sigma, alpha, positions, c, camera_poses[view_idx], multisample=True)
++        optimizer.zero_grad()
++
++        total_color_loss = 0.0
++        total_multi_loss = 0.0
++        residual_depths = {}
++
++        # Single-view and rendering pass
++        for v in views:
++            n = views.index(v) / len(views)
++            residual_tensor = decoder(n)
++            S = S_masks[v]
++            residual_depth = sum_channels(S * residual_tensor)
++            residual_depths[v] = residual_depth
++
++            D_final = D_init[v] + residual_depth
++            positions = project_3d(D_final, intrinsics[v], extrinsics[v])
++
++            R_d = render_depth(Sigma, alpha, positions, intrinsics[v], extrinsics[v])
++            R_c = render_color(Sigma, alpha, positions, c, intrinsics[v], extrinsics[v], multisample=True)
+ 
+             disparity = 1.0 / (1.0 + R_d)
+-            grad_disparity = np.gradient(disparity)
+-            L_TV = np.sum(np.abs(grad_disparity))
+-
+-            masked_disparity = S * disparity
+-            grad_masked_disparity = np.gradient(masked_disparity)
+-            L_MTV = np.sum(np.abs(grad_masked_disparity))
+-
++            L_TV = l1_norm(gradient_2d(disparity))
++            L_MTV = l1_norm(gradient_2d(S * disparity))
+             L_multi = (1 - lambda_s) * L_TV + lambda_s * L_MTV
+ 
+-            L_flow = 0.0
+-            for (view_i, view_j), flow in flow_correspondences.items():
+-                if view_i == view_idx or view_j == view_idx:
+-                    for p, q in enumerate(flow):
+-                        D_i = initial_depths[view_i][p] + residual_depths_map[view_i][p]
+-                        D_j = initial_depths[view_j][q] + residual_depths_map[view_j][q]
+-                        x_i = project_pixel_to_3d(p, D_i, camera_poses[view_i])
+-                        x_j = project_pixel_to_3d(q, D_j, camera_poses[view_j])
+-                        M = consistency_masks[(view_i, view_j)][p]
+-                        L_flow += M * np.linalg.norm(x_i - x_j, ord=1)
+-
+-            L_color = np.mean(np.abs(R_c - reference_colors[view_idx]))
+-            total_loss = L_color + 5.0 * L_multi + 0.1 * L_flow
+-
+-            total_loss.backward()
+-            optimizer.step()
+-            optimizer.zero_grad()
+-
+-    return Sigma, c, phi
+-
+-# Helper functions
+-def compute_segmentation_mask(D_init, num_regions):
+-    # Divide image into C regions based on D_init [G: Wang et al. strategy]
+-    pass  # Not given in the sources.
+-
+-def compute_optical_flow(view_i, view_j):
+-    # Compute optical flow between view_i and view_j [G: Shi et al.]
+-    pass  # Not given in the sources.
+-
+-def compute_consistency_mask(flow):
+-    # Compute forward-backward consistency mask [G]
+-    pass  # Not given in the sources.
+-
+-def project_pixel_to_3d(p, depth, camera_pose):
+-    # Standard pinhole projection inverse [G]
+-    pass  # Not given in the sources.
+-
+-def render_depth(Sigma, alpha, positions, camera_pose):
+-    # Standard 3DGS depth rendering [G]
+-    pass  # Not given in the sources.
+-
+-def render_color(Sigma, alpha, positions, c, camera_pose, multisample):
+-    # Standard 3DGS color rendering with multisampling [G]
+-    pass  # Not given in the sources.
++            total_multi_loss += L_multi
++            total_color_loss += mean_l1(R_c, reference_images[v])
++
++        # Multiview flow pass
++        total_flow_loss = 0.0
++        for (v_i, v_j), (flow_map, M_mask) in flow_data.items():
++            D_i = D_init[v_i] + residual_depths[v_i]
++            D_j = D_init[v_j] + residual_depths[v_j]
++            x_i = project_3d(D_i, intrinsics[v_i], extrinsics[v_i])
++            x_j = project_3d(D_j, intrinsics[v_j], extrinsics[v_j])
++            total_flow_loss += l1_norm(M_mask * (x_i - x_j))
++
++        total_loss = total_color_loss + beta_m * total_multi_loss + beta_f * total_flow_loss
++        total_loss.backward()
++        optimizer.step()
++
++    return Sigma, c, decoder.parameters()
++
++# Standard helper operations [G]
++def depth_to_regions(D, C):
++    # Bin depth values into C regions and return C-channel binary mask [G]
++    pass
++
++def compute_optical_flow(v_i, v_j):
++    # Compute dense optical flow between view_i and view_j [G: Shi et al.]
++    pass
++
++def compute_forward_backward_consistency(flow_map):
++    # Return binary mask of reliable correspondences via forward-backward check [G]
++    pass
++
++def sum_channels(tensor):
++    # Sum tensor along channel dimension [G]
++    pass
++
++def project_3d(depth_map, K, extr):
++    # Inverse pinhole projection: x = K^{-1} [u, v, 1]^T * depth [G]
++    pass
++
++def render_depth(Sigma, alpha, positions, K, extr):
++    # Standard 3DGS depth splatting [G]
++    pass
++
++def render_color(Sigma, alpha, positions, c, K, extr, multisample):
++    # Standard 3DGS color splatting with pixel subsampling [G]
++    pass
++
++def gradient_2d(tensor):
++    # Compute 2D finite differences along height and width axes [G]
++    pass
++
++def l1_norm(tensor):
++    # Sum of absolute values [G]
++    pass
++
++def mean_l1(pred, target):
++    # Mean absolute error [G]
++    pass
++
++def SGD(parameters, lr):
++    # Standard gradient descent optimizer [G]
++    pass
+ ```
+ 
+@@ -198,5 +204,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Higher than standard 3DGS due to the additional decoder forward pass, segmentation mask computation, and flow loss calculation [S1]. The decoder parameters $\phi$ are optimized alongside Gaussians [S1].
+-*   **Memory Complexity:** Requires storing segmentation masks and optical flow correspondences [S1].
++*   **Memory Complexity:** Not given in the sources.
+ *   **Performance:** Improves novel view synthesis quality in sparse-view settings by reducing artifacts and improving geometry coherence [S1].
+ *   **Strengths:** Handles sparse inputs better than standard 3DGS; enforces smooth geometry; prevents semi-transparency [S1].

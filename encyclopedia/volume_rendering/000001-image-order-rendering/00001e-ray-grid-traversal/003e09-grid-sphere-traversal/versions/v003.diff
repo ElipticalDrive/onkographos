@@ -1,0 +1,167 @@
+--- v002.md
++++ v003.md
+@@ -1,10 +1,10 @@
+ # Grid Sphere Traversal
+-
++Also called: GST
+ 
+ ## Overview
+-Grid Sphere Traversal (GST) is a ray-grid traversal method that performs sphere tracing through a dense grid of Signed Distance Function (SDF) values [S1, unofficial]. It solves the problem of efficiently traversing empty regions in SDF-based rendering by using a hierarchy of SDF grids where lower-resolution levels encode larger SDF values to accelerate step sizes [S1, unofficial]. It is distinguished from its siblings by performing the entire traversal in shader code using dense grids, whereas alternatives like [Sparse Voxel Set](3116-sparse-voxel-set.md) leverage DXR hardware acceleration for BVH traversal [S2, unofficial].
++Grid Sphere Traversal (GST) is a ray-grid traversal method that performs sphere tracing through a dense grid of Signed Distance Function (SDF) values [S1, unofficial]. It solves the problem of efficiently traversing empty regions in SDF-based rendering by using a hierarchy of SDF grids where lower-resolution levels encode larger SDF values to accelerate step sizes [S1, unofficial]. It is evaluated alongside [Sparse Voxel Set](3116-sparse-voxel-set.md), [Sparse Brick Set](3408-sparse-brick-set.md), and [Sparse Voxel Octree](4134-sparse-voxel-octree.md), with GST performing best in open and simple scenes due to cache coherency, while sparse methods leverage hardware acceleration or complex structures [S2, unofficial].
+ 
+ ## How it works
+-**Inputs:** Ray origin, ray direction, SDF grid hierarchy (mipmap levels), grid resolution per level [S1, unofficial].
++**Inputs:** Ray origin $\mathbf{o}$, ray direction $\mathbf{d}$, SDF grid hierarchy (mipmap levels), grid bounds, base voxel size $v$, maximum steps [S1, unofficial].
+ **Outputs:** Intersection distance or null [G].
+ 
+@@ -15,73 +15,88 @@
+ 
+ **Steps:**
+-1.  **Initialize:** Start at the root level (lowest resolution, highest index) of the SDF hierarchy [S1, unofficial].
+-2.  **Traverse Hierarchy:** For the current ray, determine the position in the current grid level [S1, unofficial].
+-3.  **Sample SDF:** Sample the SDF value at the current ray position from the current grid level [S1, unofficial].
+-4.  **Adaptive Resolution Selection:** Use the sampled SDF value to determine if the ray is in empty space [S1, unofficial]. If the SDF value indicates sufficient empty space (larger distance), the algorithm may step forward by a larger amount or switch to a lower-resolution level to maximize step size safely [S1, unofficial]. If the ray is close to the surface (small SDF value), switch to a higher-resolution level to reduce step size and maintain precision [G].
+-5.  **Sphere Trace:** Perform sphere tracing steps [S1, unofficial]. The step size is determined by the SDF value at the current position, scaled appropriately for the grid resolution and encoding [S1, unofficial].
+-6.  **Intersection Check:** If the SDF value is below a threshold (surface hit), return the intersection distance [G]. If the ray exits the grid or exceeds max distance, return null [G].
+-7.  **Shader Execution:** The entire traversal logic is implemented in shader code (e.g., GLSL/HLSL) [S1, unofficial].
++1.  **Initialize Traversal State:** Compute step direction $\text{step}_i$, distance delta $\Delta t_i$, and initial boundary distance $t_{\max, i}$ for each axis $i \in \{x, y, z\}$ following the parent's DDA principles [G]. If $d_i = 0$, set $\text{step}_i = 0$ and $t_{\max, i} = \infty$ [G].
++2.  **Determine Grid Level & Voxel Size:** Select the current hierarchy level and compute the physical voxel size $v_{\text{phys}}$ based on the level's scale [S1, unofficial].
++3.  **Sample & Decode SDF:** Sample the SDF value at the current ray position and decode from 8-bit snorm to physical distance $s = \text{decode}(\text{sample}) \times 2.5 \sqrt{3} v_{\text{phys}}$ [S1, unofficial].
++4.  **Compute Sphere Step:** Calculate the safe sphere tracing step $\tau = \max(\epsilon, s)$ [G].
++5.  **Advance Ray:** Determine the distance to the next grid boundary $\Delta t_{\text{bound}} = \min_i(t_{\max, i})$. Advance the ray parameter $t \leftarrow t + \min(\tau, \Delta t_{\text{bound}})$ [G].
++6.  **Update State & Precision:** If the ray crosses a boundary, update the voxel index and recompute $t_{\max}$ from the new boundary coordinate to preserve exact ties and avoid precision drift .
++7.  **Adaptive Resolution:** If $s$ indicates large empty space, switch to a lower-resolution level to maximize step size; if close to the surface, switch to a higher-resolution level [S1, unofficial].
++8.  **Termination:** Repeat until $s < \epsilon$ (intersection), the ray exits grid bounds, or max steps are reached [G].
+ 
+ **Pseudocode:**
+ ```python
+-def grid_sphere_traversal(ray_origin, ray_direction, sdf_grids, grid_bounds, max_steps, epsilon, level_switch_threshold):
+-    # sdf_grids: list of 3D textures/arrays, index 0 is lowest resolution (coarsest)
+-    # grid_bounds: (min_corner, max_corner) defining the world-space extent of the grids
+-    # level_switch_threshold: multiplier for voxel_size to decide when to change resolution
+-    
++def grid_sphere_traversal(origin, direction, grid_bounds, voxel_size_base, sdf_grids, max_steps, epsilon):
++    # grid_bounds: (min_corner, max_corner)
++    # sdf_grids: list of 3D arrays/textures, index 0 is coarsest level
++    # voxel_size_base: voxel size at the coarsest level
+     t = 0.0
+     current_level = 0
+-    pos = ray_origin
++    pos = list(origin)
+     
++    # Initialize DDA state
++    step = []
++    t_delta = []
++    t_max = []
++    for i in range(3):
++        d = direction[i]
++        if d > 0:
++            step.append(1)
++            t_delta.append(voxel_size_base / d)
++            voxel_idx = int((pos[i] - grid_bounds[0][i]) // voxel_size_base)
++            boundary = grid_bounds[0][i] + (voxel_idx + 1) * voxel_size_base
++            t_max.append((boundary - pos[i]) / d)
++        elif d < 0:
++            step.append(-1)
++            t_delta.append(-voxel_size_base / d)
++            voxel_idx = int((pos[i] - grid_bounds[0][i]) // voxel_size_base)
++            boundary = grid_bounds[0][i] + voxel_idx * voxel_size_base
++            t_max.append((boundary - pos[i]) / d)
++        else:
++            step.append(0)
++            t_delta.append(float('inf'))
++            t_max.append(float('inf'))
++            
+     for _ in range(max_steps):
+-        # Check if ray has exited the grid bounds
+-        if not is_inside_grid(pos, grid_bounds):
++        # Check bounds
++        if not all(grid_bounds[0][i] <= pos[i] <= grid_bounds[1][i] for i in range(3)):
+             return None
+             
+         # Compute physical voxel size for current level
+-        # Assuming cubic grids with side length L at level 0, scaled by 2^level
+         level_scale = 2 ** current_level
+-        grid_side = grid_bounds[1][0] - grid_bounds[0][0]
+-        voxel_size = grid_side / (sdf_grids[0].shape[0] * level_scale)
++        voxel_size = voxel_size_base * level_scale
+         
+-        # Sample SDF value at current position
+-        # Coordinates normalized to [0, 1] for texture lookup
+-        uv = (pos - grid_bounds[0]) / (grid_bounds[1] - grid_bounds[0])
+-        uv = clamp(uv, 0.0, 1.0)
+-        sdf_snorm = texture_sample(sdf_grids[current_level], uv)
++        # Sample and decode SDF (standard trilinear interpolation) [G]
++        uv = [(pos[i] - grid_bounds[0][i]) / (grid_bounds[1][i] - grid_bounds[0][i]) for i in range(3)]
++        uv = [max(0.0, min(1.0, u)) for u in uv]
++        sdf_snorm = sdf_grids[current_level][uv[0], uv[1], uv[2]]
++        physical_dist = sdf_snorm * 2.5 * (3**0.5) * voxel_size
+         
+-        # Decode 8-bit snorm to physical distance
+-        # snorm 1.0 -> 2.5 * sqrt(3) * voxel_size
+-        physical_dist = sdf_snorm * 2.5 * sqrt(3) * voxel_size
+-        
+-        # Surface intersection check
+         if physical_dist < epsilon:
+             return t
+             
+-        # Sphere tracing step
+-        step = max(epsilon, physical_dist)
+-        t += step
+-        pos = ray_origin + ray_direction * t
++        step_size = max(epsilon, physical_dist)
++        dist_to_boundary = min(t_max)
++        advance = min(step_size, dist_to_boundary)
+         
+-        # Adaptive resolution selection
+-        # Large empty space (large SDF) -> coarser level (higher index)
+-        # Near surface (small SDF) -> finer level (lower index)
+-        if physical_dist > level_switch_threshold * voxel_size and current_level < len(sdf_grids) - 1:
++        t += advance
++        for i in range(3):
++            pos[i] += advance * direction[i]
++            
++        # Update grid traversal state if boundary crossed
++        for i in range(3):
++            if step[i] != 0 and advance >= dist_to_boundary - 1e-9:
++                # Recompute t_max from new boundary coordinate to avoid precision drift 
++                new_voxel = int((pos[i] - grid_bounds[0][i]) // voxel_size)
++                new_voxel = max(0, min(new_voxel, int((grid_bounds[1][i] - grid_bounds[0][i]) / voxel_size) - 1))
++                boundary = grid_bounds[0][i] + (new_voxel + step[i]) * voxel_size
++                t_max[i] = (boundary - pos[i]) / direction[i]
++                
++        # Adaptive resolution selection [S1, unofficial]
++        if physical_dist > 2.0 * voxel_size and current_level < len(sdf_grids) - 1:
+             current_level += 1
+-        elif physical_dist < 0.5 * level_switch_threshold * voxel_size and current_level > 0:
++        elif physical_dist < 0.5 * voxel_size and current_level > 0:
+             current_level -= 1
+             
+     return None
+-
+-def is_inside_grid(point, bounds):
+-    return all(bounds[0][i] <= point[i] <= bounds[1][i] for i in range(3))
+-
+-def clamp(v, min_val, max_val):
+-    return max(min_val, min(max_val, v))
+-
+-def texture_sample(grid, uv):
+-    # Standard trilinear interpolation of 3D texture at normalized coordinates
+-    # Returns value in [-1, 1]
+-    return grid[uv]
+ ```
+ 
+@@ -93,5 +108,5 @@
+ 
+ **Edge Cases:**
+-*   **Precision:** Using 8-bit snorm may introduce quantization errors [S1, unofficial]. The mapping of $1.0$ to $2.5$ diagonals is a specific design choice to maximize the range of representable distances [S1, unofficial].
++*   **Precision:** The mapping of $1.0$ to $2.5$ diagonals is a specific design choice to maximize the range of representable distances [S1, unofficial]. Recomputing $t_{\max}$ from the new boundary coordinate preserves exact ties and prevents precision drift .
+ *   **Boundaries:** Ray must be clamped to the grid bounds [G].
+ *   **Degenerate Input:** Empty space far from surface may require many steps if the hierarchy is not deep enough or if the adaptive resolution selection is not optimal [G].
+@@ -103,5 +118,5 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Depends on the number of steps in sphere tracing and the depth of the hierarchy [S1, unofficial]. Adaptive resolution selection aims to reduce steps in empty space [S1, unofficial].
++*   **Time Complexity:** Depends on the number of sphere tracing steps and the depth of the hierarchy [S1, unofficial]. Adaptive resolution selection aims to reduce steps in empty space [S1, unofficial].
+ *   **Memory Complexity:** Dense grid storage [S1, unofficial]. All voxels are stored, including those without SDF surface [S1, unofficial].
+ *   **Performance:** Performed best in open and simple scenes [S2, unofficial]. Outperformed by sparse voxel set in general due to DXR hardware acceleration, but GST has better cache coherency due to compact data storage [S2, unofficial].

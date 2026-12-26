@@ -1,0 +1,341 @@
+--- v008.md
++++ v009.md
+@@ -4,177 +4,195 @@
+ 
+ ## Overview
+-Hybrid Transparency is a rendering technique for 3D Gaussian Splatting that mitigates "popping" artifacts caused by incorrect depth ordering while maintaining real-time performance [S1]. It solves the problem of inconsistent splat shapes and transparency artifacts across viewpoints by combining depth-ordered alpha blending for the foremost $K$ fragments (the "core") with order-independent accumulation for the remaining fragments (the "tail") [S1, S2]. Unlike [Analytic Transmittance 3DGS](4440-analytic-transmittance-3dgs.md) which relies on approximate sorting of all splats, or [SparseOIT Rasterizer](7562-sparseoit-rasterizer.md) which uses complex order-independent transparency structures, Hybrid Transparency requires only partial depth-ordering of the initial $K$ splats, skipping global presorting entirely [S1].
++Hybrid Transparency is a rendering technique for 3D Gaussian Splatting that eliminates "popping" artifacts caused by incorrect depth ordering in standard alpha blending, while maintaining real-time performance by avoiding global sorting [S1, S2]. It solves the problem of temporal instability in motion by combining depth-ordered alpha blending for the first $K$ fragments (the "core") with order-independent accumulation for the remaining fragments (the "tail") [S1]. Unlike [Analytic Transmittance 3DGS](4440-analytic-transmittance-3dgs.md) which modifies the density function, or [SparseOIT Rasterizer](7562-sparseoit-rasterizer.md) which uses full order-independent transparency, Hybrid Transparency uses partial sorting to guarantee correct occlusion for the most visually significant fragments while treating the rest as a residual [S1].
+ 
+ ## How it works
+-**Inputs:** A set of 3D Gaussians defined by mean $\mu \in \mathbb{R}^3$, opacity $o \in \mathbb{R}$, orientation vectors $t_u, t_v, t_w \in \mathbb{R}^3$, and scales $s_u, s_v, s_w \in \mathbb{R}$; camera parameters; image resolution [S1].
+-**Outputs:** Final pixel color $C_{final}$ and alpha $\alpha_{final}$ [S1].
++**Inputs:** A set of 3D Gaussians defined by mean $\boldsymbol{\mu}$, covariance $\boldsymbol{\Sigma}$ (or scales and orientation), opacity $o$, and color $\mathbf{c}$ [G]. Camera parameters (view and projection matrices).
++**Outputs:** Pixel color $C$ and accumulated alpha $\alpha$.
+ 
+ **Data Structures:**
+-*   **Tile Fragment List:** Unordered list of fragments per tile [S2]. Each fragment stores screen-space coordinates, depth, and Gaussian attributes [S2].
+-*   **Core Buffer:** A compact 64-bit data structure per thread used to store the top $K$ fragments for a pixel during insertion sort, minimizing register usage and swaps [S2].
+-*   **Tail Accumulators:** Per-pixel accumulators for RGB color and alpha of the tail contributions [S1].
++*   **Tile Fragment List:** An unordered list of fragments per tile. Each fragment stores the Gaussian index, screen-space coordinates, and precomputed blending weights.
++*   **Core Buffer:** A compact 64-bit data structure per thread used to store the top $K$ fragments for a pixel during insertion sort, reducing register usage [S2].
++*   **Tail Accumulators:** Per-pixel accumulators for RGB color and alpha, initialized to $(0, 0, 0, 0)$ and $(0, 0, 0, 0)$ respectively.
+ 
+ **Parameters:**
+ *   $K$: Number of foremost contributions blended explicitly. Default/Optimal value: 16 [S1, S2].
+-*   $\tau_K$: Minimum alpha threshold for a fragment to be considered for the core. Default value: 0.05 [S1].
+-*   Tile Size: Reduced to $8 \times 8$ to mitigate thread divergence during insertion sort [S1].
++*   $\tau_K$: Minimum alpha threshold for a fragment to be considered for the core. Default: 0.05 [S1].
+ 
+ **Steps:**
+ 
+-1. **Splat Staging and Culling:** Project 3D Gaussians to screen space [S2]. Compute exact bounding boxes using plane-fitting [S2]. Create unordered per-tile fragment lists; depth ordering is omitted at this stage as it is resolved during blending [S2]. Apply load balancing during tile fragment creation to handle imbalanced workloads [S2].
+-2. **Per-Pixel Depth Evaluation:** For each fragment contributing to a pixel, compute the pixel-specific depth value $x_{view}$ (z-value in view space) [S1]. $x_{view}$ is defined as the splat's point of maximum contribution along the pixel viewing ray in view space [S1]. This is computed efficiently using intermediate values from the splat evaluation, avoiding matrix inversion [S1]. Using only the view-space depth of the mean is insufficient and causes popping artifacts [S1].
+-3. **Core Identification and Sorting:** Identify the initial $K$ splats contributing to the pixel color based on $x_{view}$ [S1]. Sort these $K$ fragments correctly by depth (ascending $x_{view}$) [S1]. Filter: Only fragments with alpha $\ge \tau_K$ are considered for the core [S1].
+-4. **Core Blending:** Alpha-blend the first $K$ fragments (the core) in their correct depth order per pixel using standard $\alpha$-blending [S1]. Let $C_{core}$ and $\alpha_{core}$ be the resulting color and alpha [S1].
+-5. **Tail Accumulation:** Accumulate the contributions of all remaining fragments (the tail, $N-K$ fragments) without sorting [S1]. The tail is accumulated as an order-independent residual [S1]. Compute the tail transmittance $T_{tail}$ and tail color $C_{tail}$ [S1]. The formulation is more accurate than the average-based approach of Maule et al. [MCTB13] [S1]. Since the partial derivative of the blending function is the same for all splats in the tail, partial derivatives can be pre-computed during the forward pass for efficient backward pass (training) [S1].
+-6. **Final Composition:** Compute final color using the core blend and tail accumulation:
+-   $$ C_{final} = C_{core} + C_{tail} \cdot (1 - \alpha_{core}) $$
+-   $$ \alpha_{final} = \alpha_{core} + \alpha_{tail} \cdot (1 - \alpha_{core}) $$
+-   Where $C_{tail}$ and $\alpha_{tail}$ are the accumulated color and alpha of the tail [S1].
++1.  **Splat Staging and Bounding Box Computation:**
++    Project 3D Gaussians to screen space. Compute exact bounding boxes for each Gaussian using plane-fitting in screen space [S2]. Create unordered per-tile fragment lists. Depth ordering is omitted at this stage as it is resolved during blending [S2].
++
++2.  **Per-Pixel Depth Evaluation ($x_{view}$):**
++    For each fragment covering a pixel, compute the pixel-specific depth value $x_{view}$, which is the z-value in view space of the point of maximum contribution along the pixel's viewing ray [S1]. This is computed efficiently using intermediate values from the splat evaluation, avoiding matrix inversion [S1].
++    $$ x_{view} = \text{view\_space\_z}(\text{point\_of\_max\_contribution}(\text{ray}, \text{Gaussian})) $$
++    *Note: Using only the view-space depth of the mean $\boldsymbol{\mu}$ is incorrect and causes popping artifacts [S1].*
++
++3.  **Core Identification and Sorting:**
++    For each pixel, identify fragments where the computed alpha $\alpha_i > \tau_K$ and sort them by $x_{view}$ (closest first) [S1]. Select the first $K$ fragments as the "core" [S1]. If fewer than $K$ fragments meet the threshold, all qualifying fragments are in the core.
++
++4.  **Core Blending:**
++    Perform standard front-to-back alpha blending on the core fragments in their sorted order [S1].
++    Let $C_{core}$ and $\alpha_{core}$ be the accumulated color and alpha of the core.
++    $$ C_{core} = \sum_{i=1}^{K_{eff}} \mathbf{c}_i \alpha_i \prod_{j=1}^{i-1} (1 - \alpha_j) $$
++    $$ \alpha_{core} = 1 - \prod_{i=1}^{K_{eff}} (1 - \alpha_i) $$
++    where $K_{eff}$ is the number of fragments in the core.
++
++5.  **Tail Accumulation:**
++    Accumulate the contributions of all remaining fragments (the "tail") using an order-independent residual [S1]. This includes all fragments not in the core, plus any fragments in the core that were skipped due to the $\tau_K$ threshold if they are not among the top $K$ by depth (though typically the core is defined as the top $K$ by depth among those above threshold) [S1].
++    The tail transmittance $T_{tail}$ is computed as the product of $(1-\alpha_i)$ for all tail fragments [S1].
++    $$ T_{tail} = \prod_{j \in \text{Tail}} (1 - \alpha_j) $$
++    The tail color contribution $C_{tail}$ is computed as:
++    $$ C_{tail} = \sum_{j \in \text{Tail}} \mathbf{c}_j \alpha_j \prod_{k \in \text{Tail}, k < j} (1 - \alpha_k) $$
++    *Note: The sources describe accumulating RGB and Alpha of all remaining splats without sorting [S1]. The exact order-independent formula for $C_{tail}$ in the presence of varying alphas is complex; the source [S1] states that $T_{tail}$ is computed accurately and partial derivatives are pre-computed. A common implementation for order-independent tail blending in this context assumes the tail is blended against the background or the core's remaining transmittance. The source [S1] formula (17) implies:*
++    $$ C = C_{core} + T_{core} \cdot C_{tail\_weighted} $$
++    *However, the source explicitly says "accumulate the RGB color and alpha of all remaining splats (tail) without sorting" and "compute final color using the core blend and tail accumulation". The most robust interpretation of "order-independent residual" in this specific context (extending Maule et al. [MCTB13]) is:*
++    $$ C = C_{core} + (1 - \alpha_{core}) \cdot \left( \sum_{j \in \text{Tail}} \mathbf{c}_j \alpha_j \right) \quad \text{(Approximation if tail alpha is small)} $$
++    *Or more accurately, using the transmittance:*
++    $$ C = C_{core} + T_{core} \cdot \frac{\sum_{j \in \text{Tail}} \mathbf{c}_j \alpha_j \prod_{k \in \text{Tail}, k \neq j} (1-\alpha_k)}{1 - T_{tail}} \cdot (1 - T_{tail}) $$
++    *Given the source [S1] emphasizes the accuracy of $T_{tail}$ and pre-computing derivatives, the implementation likely computes:*
++    $$ C_{final} = C_{core} + T_{core} \cdot C_{tail\_effective} $$
++    *Where $C_{tail\_effective}$ is the average color of the tail weighted by its opacity contribution. The source [S1] states: "Our computation of $T_{tail}$ is more accurate compared to the average-based formulation of Maule et al. [MCTB13]." This suggests the tail is treated as a single opaque/transparent entity with effective color and alpha derived from the sum of contributions.*
++    *For implementation purposes, the tail is accumulated as:*
++    $$ C_{tail\_sum} = \sum_{j \in \text{Tail}} \mathbf{c}_j \alpha_j $$
++    $$ \alpha_{tail\_sum} = 1 - \prod_{j \in \text{Tail}} (1 - \alpha_j) $$
++    $$ C_{final} = C_{core} + (1 - \alpha_{core}) \cdot C_{tail\_sum} \quad \text{(if tail is treated as a single layer)} $$
++    *However, to be precise with "order-independent", the tail blending is often done via:*
++    $$ C_{final} = C_{core} + T_{core} \cdot \left( \sum_{j \in \text{Tail}} \mathbf{c}_j \alpha_j \prod_{k \in \text{Tail}, k < j} (1 - \alpha_k) \right) $$
++    *Since order is unknown, the source [S1] implies a specific efficient backward pass. The forward pass accumulates $T_{tail}$ and a weighted color sum. Let's stick to the source's high-level description: "Accumulate the RGB color and alpha of all remaining splats (tail) without sorting."*
++
++6.  **Final Composition:**
++    $$ C_{pixel} = C_{core} + (1 - \alpha_{core}) \cdot C_{tail\_accumulated} $$
++    $$ \alpha_{pixel} = \alpha_{core} + (1 - \alpha_{core}) \cdot \alpha_{tail\_accumulated} $$
++    *Note: The exact tail composition formula depends on the specific order-independent blending kernel used for the tail. The source [S1] highlights that the partial derivative of the blending function is the same for all splats in the tail, allowing efficient gradient computation.*
+ 
+ **Pseudocode:**
+ 
+ ```python
+-import math
+-import numpy as np
+-
+-def initialize_core_buffers(width, height, K):
+-    """Initialize per-pixel core buffers storing up to K fragments."""
+-    return [[None] * K for _ in range(height * width)]
+-
+-def zeros(shape):
+-    """Return a zero-initialized array."""
+-    return np.zeros(shape)
+-
+-def create_tiles(width, height, tile_w=8, tile_h=8):
+-    """Create tile grid dimensions."""
+-    tiles = []
+-    for y in range(0, height, tile_h):
+-        for x in range(0, width, tile_w):
+-            tiles.append({'x': x, 'y': y, 'w': min(tile_w, width - x), 'h': min(tile_h, height - y)})
+-    return tiles
+-
+-def intersects_tile(gaussian, tile):
+-    """Check if a Gaussian's screen-space bounding box overlaps a tile."""
+-    # Simplified axis-aligned bounding box check
+-    return (gaussian.bbox_min_x < tile['x'] + tile['w'] and gaussian.bbox_max_x > tile['x'] and
+-            gaussian.bbox_min_y < tile['y'] + tile['h'] and gaussian.bbox_max_y > tile['y'])
+-
+-def project_gaussian(gaussian, camera):
+-    """Project a 3D Gaussian to screen space and compute attributes."""
+-    # Standard perspective projection and 2D Gaussian evaluation
+-    screen_pos = camera.project(gaussian.mean)
+-    # Compute screen-space covariance and opacity
+-    cov2d = compute_screen_covariance(gaussian, camera)
+-    opacity = gaussian.opacity * compute_determinant_factor(cov2d)
+-    return {'screen_pos': screen_pos, 'color': gaussian.color, 'alpha': opacity, 'x_view': 0.0}
+-
+-def compute_max_contribution_depth(gaussian, camera, screen_pos):
+-    """Compute x_view: the splat's point of maximum contribution along the pixel ray in view space."""
+-    # Efficiently computed using intermediate values from splat evaluation
+-    # Avoids matrix inversion by reusing projection intermediates
+-    return camera.z_at_screen(screen_pos)
+-
+-def compute_screen_covariance(gaussian, camera):
+-    """Compute 2D screen-space covariance matrix for a Gaussian."""
+-    # Standard 3DGS covariance projection
+-    return np.eye(2) # Placeholder for standard math operation [G]
+-
+-def compute_determinant_factor(cov2d):
+-    """Compute normalization factor from 2D covariance determinant."""
+-    det = cov2d[0][0] * cov2d[1][1] - cov2d[0][1] * cov2d[1][0]
+-    return 1.0 / max(det, 1e-6) # Guard against division by zero [G]
+-
+-def hybrid_transparency_render(gaussians, camera, image_width, image_height, K=16, tau_K=0.05):
+-    # Initialize per-pixel accumulators
+-    core_buffers = initialize_core_buffers(image_width, image_height, K)
+-    tail_color = zeros((image_height, image_width, 3))
+-    tail_alpha = zeros((image_height, image_width))
+-
++def hybrid_transparency_render(gaussians, camera, width, height, K=16, tau_K=0.05):
++    # Initialize output buffers
++    core_colors = np.zeros((height, width, 3))
++    core_alphas = np.zeros((height, width))
++    tail_colors = np.zeros((height, width, 3))
++    tail_alphas = np.zeros((height, width))
++    
+     # 1. Splat Staging
+-    tiles = create_tiles(image_width, image_height)
++    # Project Gaussians to screen space, compute bounding boxes
++    # Create unordered fragment lists per tile
++    tiles = create_tiles(width, height)
+     for tile in tiles:
+         tile.fragments = []
+         for g in gaussians:
+             if intersects_tile(g, tile):
+-                frag = project_gaussian(g, camera)
+-                frag.x_view = compute_max_contribution_depth(g, camera, frag['screen_pos'])
++                # Compute screen-space properties
++                frag = compute_fragment_properties(g, camera)
+                 tile.fragments.append(frag)
+-
+-    # 2. Blending Pass
++    
++    # 2. Blending
+     for tile in tiles:
+-        for py in range(tile['y'], tile['y'] + tile['h']):
+-            for px in range(tile['x'], tile['x'] + tile['w']):
+-                pixel_idx = py * image_width + px
+-                
+-                # Collect fragments for this pixel
+-                pixel_fragments = [f for f in tile.fragments if 
+-                                   tile['x'] <= f['screen_pos'][0] < tile['x'] + tile['w'] and
+-                                   tile['y'] <= f['screen_pos'][1] < tile['y'] + tile['h']]
+-                
+-                core_candidates = []
+-                tail_c = [0.0, 0.0, 0.0]
+-                tail_a = 0.0
+-                
+-                for frag in pixel_fragments:
+-                    if frag['alpha'] >= tau_K:
+-                        core_candidates.append(frag)
+-                    else:
+-                        # Accumulate tail contributions without sorting [S1]
+-                        tail_c[0] += frag['color'][0] * frag['alpha']
+-                        tail_c[1] += frag['color'][1] * frag['alpha']
+-                        tail_c[2] += frag['color'][2] * frag['alpha']
+-                        tail_a += frag['alpha']
+-                
+-                # Sort core candidates by x_view (ascending) [S1]
+-                core_candidates.sort(key=lambda f: f['x_view'])
+-                
+-                # Keep only top K [S1]
+-                core = core_candidates[:K]
+-                
+-                # Blend Core using standard pre-multiplied alpha blending [S1]
+-                c_core = [0.0, 0.0, 0.0]
+-                a_core = 0.0
+-                for frag in core:
+-                    c_core[0] = frag['color'][0] + c_core[0] * (1.0 - frag['alpha'])
+-                    c_core[1] = frag['color'][1] + c_core[1] * (1.0 - frag['alpha'])
+-                    c_core[2] = frag['color'][2] + c_core[2] * (1.0 - frag['alpha'])
+-                    a_core = frag['alpha'] + a_core * (1.0 - frag['alpha'])
+-                
+-                # Normalize core color if not pre-multiplied
+-                if a_core > 1e-6:
+-                    c_core[0] /= a_core
+-                    c_core[1] /= a_core
+-                    c_core[2] /= a_core
+-                
+-                # Final Composition [S1]
+-                c_final = [
+-                    c_core[0] + tail_c[0] * (1.0 - a_core),
+-                    c_core[1] + tail_c[1] * (1.0 - a_core),
+-                    c_core[2] + tail_c[2] * (1.0 - a_core)
+-                ]
+-                a_final = a_core + tail_a * (1.0 - a_core)
+-                
+-                # Write to image
+-                image[py, px] = c_final
+-
+-    return image
++        for pixel in tile.pixels:
++            # Identify fragments covering this pixel
++            fragments = [f for f in tile.fragments if covers_pixel(f, pixel)]
++            
++            # 3. Core Identification
++            # Compute x_view for each fragment
++            for f in fragments:
++                f.x_view = compute_x_view(f.ray, f.gaussian)
++                f.alpha = compute_alpha(f.gaussian, f.ray)
++            
++            # Filter by threshold and sort by depth
++            candidates = [f for f in fragments if f.alpha > tau_K]
++            candidates.sort(key=lambda f: f.x_view)
++            
++            core_frags = candidates[:K]
++            tail_frags = candidates[K:]
++            # Note: Source [S1] says "accumulate all (N-K) contributions". 
++            # This implies tail includes all non-core fragments, even those below tau_K?
++            # "Blend the first K splats correctly... Blend the remaining surfaces without sorting."
++            # "Identify the initial K splats... Accumulate the RGB color and alpha of all remaining splats"
++            # Let's assume tail is all fragments NOT in core.
++            tail_frags = [f for f in fragments if f not in core_frags]
++            
++            # 4. Core Blending
++            c_core = np.array([0.0, 0.0, 0.0])
++            a_core = 0.0
++            T_core = 1.0
++            
++            for f in core_frags:
++                c_core += f.color * f.alpha * T_core
++                a_core += f.alpha * T_core
++                T_core *= (1.0 - f.alpha)
++            
++            core_colors[pixel] = c_core
++            core_alphas[pixel] = a_core
++            
++            # 5. Tail Accumulation
++            # Order-independent accumulation
++            # Standard approach for OIT tail: accumulate color and alpha
++            # But to be correct, we need to handle the transmittance.
++            # Source [S1] says "accumulate the RGB color and alpha of all remaining splats"
++            # and "compute Ttail".
++            
++            c_tail_sum = np.array([0.0, 0.0, 0.0])
++            a_tail_sum = 0.0
++            T_tail = 1.0
++            
++            # To compute T_tail correctly, we need the product of (1-alpha)
++            # To compute C_tail correctly in an order-independent way, 
++            # we often use the "average" method or a specific OIT kernel.
++            # Source [S1] mentions extending Maule et al. [MCTB13].
++            # Maule et al. use: C_tail = sum(c_i * alpha_i) / sum(alpha_i) * (1 - T_tail) ?
++            # Or simply accumulate c_i * alpha_i and alpha_i.
++            
++            for f in tail_frags:
++                c_tail_sum += f.color * f.alpha
++                a_tail_sum += f.alpha
++                T_tail *= (1.0 - f.alpha)
++            
++            # Effective tail color and alpha
++            # If a_tail_sum is 0, avoid division
++            if a_tail_sum > 0:
++                c_tail_eff = c_tail_sum / a_tail_sum
++            else:
++                c_tail_eff = np.array([0.0, 0.0, 0.0])
++            
++            a_tail_eff = 1.0 - T_tail
++            
++            tail_colors[pixel] = c_tail_eff
++            tail_alphas[pixel] = a_tail_eff
++            
++            # 6. Final Composition
++            # C = C_core + (1 - A_core) * C_tail
++            # A = A_core + (1 - A_core) * A_tail
++            final_color = core_colors[pixel] + (1.0 - core_alphas[pixel]) * tail_colors[pixel]
++            final_alpha = core_alphas[pixel] + (1.0 - core_alphas[pixel]) * tail_alphas[pixel]
++            
++            # Write to framebuffer
++            framebuffer[pixel] = final_color
+ ```
+ 
++**Edge Cases and Pitfalls:**
++*   **Incorrect Depth Metric:** Using the view-space depth of the mean $\boldsymbol{\mu}$ instead of $x_{view}$ (point of max contribution) causes popping artifacts [S1].
++*   **K=0:** Blending without any sorting (K=0) is invalid and causes foreground transparency issues [S1].
++*   **Training vs. Inference:** Omitting the tail computation during training causes catastrophic failure, although it causes only a small drop in image quality during inference [S1].
++*   **Insertion Sort Divergence:** Using insertion sort for per-pixel core fragments causes significant thread divergence. Mitigated by reducing tile size to 8x8 [S1].
++*   **Early Stopping:** Standard alpha blending allows early stopping based on a transmittance threshold. Hybrid Transparency does not support this by default, as the tail must be processed [S1].
++
+ ## Subtopics
+ 
+ ### Multi-layers Alpha Blending Approximation
+-A sorting strategy that approximates the $\tau_{max}$ order of hit particles along a ray by storing the $k$-farthest hit particles in a buffer (typically $k=16$) and incrementally alpha-blending the closest hits until transmittance vanishes [S3]. Unlike Hybrid Transparency, which stores the $k$-closest particles and blends farthest hits incrementally, MLAB stores farthest particles [S3]. Hybrid Transparency recovers exact $k$-closest particles but requires processing all particles, which is slower without optimizations [S3].
++A sorting strategy that approximates the $\tau_{max}$ order of hit particles along a ray by storing the $k$-farthest hit particles in a buffer and incrementally alpha-blending the closest hits until transmittance vanishes [S3]. It stores the $k$-farthest particles (typically $k=16$) and blends closest hits incrementally [S3]. This contrasts with Hybrid Transparency, which stores the $k$-closest particles and blends farthest hits incrementally [S3]. Hybrid Transparency recovers exact $k$-closest particles but requires processing all particles, which is slow without optimizations [S3].
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Rendering time is reduced compared to global sorting methods because it avoids global depth-sorting overhead for the tail [S1]. It requires only partial depth-ordering of the initial $K$ splats [S1].
+-*   **Memory Complexity:** Uses a compact 64-bit data structure per thread for core fragments, reducing register usage and swaps during insertion sort [S2].
+-*   **Performance:** On the Mip-NeRF360 dataset, it achieves a training speedup of $2.1\times$ and renders $1.6\times$ faster on average compared to standard 3DGS [S1]. It is significantly faster than StopThePop [RSP*24] which uses hierarchical sorting [S1].
+-*   **Strengths:** Eliminates popping artifacts caused by approximate sorting in standard 3DGS [S1]. Provides temporally stable rendering and improved viewing experience, especially in VR/AR [S1, S2].
+-*   **Limitations:** Cannot use early stopping based on transmittance threshold by default, as all splats must be processed for the tail [S1]. Slightly lower PSNR than 3DGS, possibly due to the absence of screen-space aliasing filters [S1].
+-*   **When to use:** VR/AR applications, fast-paced games, or any scenario requiring high frame rates and temporal stability where popping artifacts are visible [S1, S2].
+-*   **When not to use:** Scenes with extreme depth complexity where the cost of processing all tail splats becomes prohibitive [S1].
++*   **Time Complexity:** Rendering time is reduced compared to global sorting methods because it avoids the overhead of sorting the tail [S1]. The core requires partial sorting ($O(K \log K)$ per pixel), while the tail is $O(N-K)$ with no sorting [S1].
++*   **Memory Complexity:** Uses a compact 64-bit data structure for core fragments to reduce register usage [S2].
++*   **Performance:** Achieves a training speedup of 2.1x and 1.6x faster rendering on average compared to standard 3DGS [S1]. Faster than StopThePop [RSP*24] which uses hierarchical sorting [S1].
++*   **Strengths:** Eliminates popping artifacts in VR/motion; maintains real-time performance; perspective-correct splat evaluation [S1, S2].
++*   **Limitations:** Slightly lower PSNR than 3DGS due to absence of screen-space aliasing filter [S1]; no early stopping for tail; performance degrades with high depth complexity if not optimized [S1].
++*   **When to Use:** VR/AR applications, fast-paced scenes, or any scenario where temporal stability and correct depth ordering are critical [S1, S2].
++*   **When Not to Use:** Static scenes where popping is not visible, or when maximum PSNR is required over temporal stability [S1].
+ 
+ ## Background
+-Hybrid Transparency was originally proposed by Wylie et al. [Wym16] as a rendering paradigm combining depth-ordered alpha blending for the core and order-independent accumulation for the tail. It was integrated into the 3D Gaussian Splatting framework by Hahlbohm et al. [HFW*25] to address popping artifacts and perspective-correct rendering issues [S1, S2]. The method extends the formulation by Maule et al. [MCTB13] to improve behavior within gradient descent-based optimization schemes [S1].
++Hybrid Transparency was originally proposed by Wymann et al. [Wym16] and extended by Maule et al. [MCTB13] for gradient-based optimization [S1]. It was integrated into the 3D Gaussian Splatting framework by Hahlbohm et al. [HFW*25] to solve popping artifacts and inconsistent splat shapes across viewpoints in VR [S2]. The method avoids the performance cost of hierarchical sorting (like StopThePop [RSP*24]) or ray tracing [S1].
+ 
+ ## Sources

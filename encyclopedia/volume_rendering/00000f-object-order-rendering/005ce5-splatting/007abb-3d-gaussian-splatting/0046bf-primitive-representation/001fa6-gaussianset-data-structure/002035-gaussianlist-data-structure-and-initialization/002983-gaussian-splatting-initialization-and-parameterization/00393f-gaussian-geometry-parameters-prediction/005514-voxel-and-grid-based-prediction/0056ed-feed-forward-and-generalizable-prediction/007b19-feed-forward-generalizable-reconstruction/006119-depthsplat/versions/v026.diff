@@ -1,0 +1,169 @@
+--- v025.md
++++ v026.md
+@@ -37,98 +37,94 @@
+ **Pseudocode:**
+ ```python
+-def depthsplat(input_images, projection_matrices):
++import numpy as np
++
++def depthsplat(input_images, projection_matrices, near_depth, far_depth, D=64, s=4):
+     """
+     input_images: List of N images, shape (H, W, 3)
+     projection_matrices: List of N matrices, shape (3, 4)
++    near_depth, far_depth: Scalar depth bounds
++    D: Number of depth candidates
++    s: Downsampling factor
+     Returns: List of 3D Gaussians (mu, alpha, Sigma, c)
+     """
+     N = len(input_images)
+     H, W = input_images[0].shape[:2]
+-    s = 4  # Example downsampling factor
+-    D = 64 # Example number of depth candidates
+-    
++    C_feat = 256  # [G] Standard ViT feature dimension
++
++    def extract_monocular_features(img):
++        # Standard Vision Transformer encoder forward pass
++        return ViT_encoder(img)
++
++    def sample_depth_candidates(near, far, num_candidates):
++        return np.linspace(near, far, num_candidates)
++
++    def get_top_k_neighbors(ref_idx, proj_matrices, k):
++        centers = np.array([proj_matrices[i][:3, 3] for i in range(N)])
++        ref_center = centers[ref_idx]
++        dists = np.linalg.norm(centers - ref_center, axis=1)
++        dists[ref_idx] = np.inf
++        return np.argsort(dists)[:k]
++
++    def warp_features(F_src, P_ref, depth_val):
++        # Back-project 2D grid to 3D, project to source view, bilinear sample
++        y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
++        ones = np.ones_like(x)
++        pts_2d = np.stack([x, y, ones], axis=-1).reshape(-1, 3)
++        pts_3d = (pts_2d * depth_val) @ P_ref[:, :3].T + P_ref[:, 3]
++        pts_3d = pts_3d.reshape(H, W, 3)
++        pts_3d_hom = np.concatenate([pts_3d, np.ones((H, W, 1))], axis=-1)
++        # Project to source view coordinates
++        pts_2d_src = (pts_3d_hom @ projection_matrices[0].T)[:, :, :2] / pts_3d_hom[:, :, 2:3]
++        # Bilinear grid sampling [G]
++        return grid_sample(F_src, pts_2d_src)
++
++    def unproject_depth(depth_map, P):
++        y, x = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
++        ones = np.ones_like(x)
++        pts_2d = np.stack([x, y, ones], axis=-1).reshape(-1, 3)
++        pts_3d = (pts_2d * depth_map.flatten()) @ P[:, :3].T + P[:, 3]
++        return pts_3d.reshape(H, W, 3)
++
++    def predict_gaussian_parameters(features):
++        # Lightweight 1x1 convolution / MLP head [G]
++        alpha = Sigmoid(Conv1x1(features))
++        Sigma = Softplus(Conv1x1(features))
++        c = Softmax(Conv1x1(features))
++        return alpha, Sigma, c
++
+     # Step 1: Monocular Feature Extraction
+-    monocular_features = []
+-    for i in range(N):
+-        # Extract features using pre-trained ViT monocular depth model
+-        F_i = extract_monocular_features(input_images[i])
+-        monocular_features.append(F_i)
+-        
++    monocular_features = [extract_monocular_features(I) for I in input_images]
++
+     # Step 2-4: Cost Volume Construction
+     cost_volumes = []
+     for i in range(N):
+-        # Step 2: Sample depth candidates
+-        depth_candidates = sample_depth_candidates(Near, Far, D)
+-        
+-        # Determine neighbors
+-        if N > 2:
+-            # Select top-2 nearest neighbors based on camera distance
+-            neighbor_indices = get_top_k_neighbors(i, projection_matrices, k=2)
+-        else:
+-            neighbor_indices = [j for j in range(N) if j != i]
+-            
+-        # Initialize cost volume
+-        C_i = zeros((H // s, W // s, D))
+-        
+-        # Step 3-4: Warp and Correlate
+-        total_correlation = zeros((H // s, W // s, D))
++        depth_candidates = sample_depth_candidates(near_depth, far_depth, D)
++        F_i = monocular_features[i]
++        neighbor_indices = get_top_k_neighbors(i, projection_matrices, 2) if N > 2 else [j for j in range(N) if j != i]
++
++        total_correlation = np.zeros((H // s, W // s, D))
+         count = 0
+-        
+         for j in neighbor_indices:
+             F_j = monocular_features[j]
+-            warped_features = []
+-            
+-            for m, d_m in enumerate(depth_candidates):
+-                # Warp F_j to view i using P_i and d_m
+-                F_warped = warp_features(F_j, projection_matrices[i], d_m)
+-                warped_features.append(F_warped)
+-                
+-            # Step 4: Dot-product correlation
+-            # F_i is downsampled to match cost volume resolution
+-            F_i_down = downsample(monocular_features[i], s)
+-            
++            warped_features = [warp_features(F_j, projection_matrices[i], d_m) for d_m in depth_candidates]
++            F_i_down = F_i[::s, ::s, :]
+             for m in range(D):
+-                # Dot product between F_i_down and warped_features[m]
+-                corr = dot_product(F_i_down, warped_features[m])
+-                total_correlation[:, :, m] += corr
++                total_correlation[:, :, m] += np.sum(F_i_down * warped_features[m], axis=-1)
+             count += 1
+-            
+-        # Average correlations if multiple neighbors
+-        if count > 0:
+-            C_i = total_correlation / count
+-        else:
+-            C_i = total_correlation
+-            
+-        cost_volumes.append(C_i)
+-        
+-    # Step 5: Concatenate Cost Volumes and Monocular Features
+-    # Note: Monocular features must be downsampled to match cost volume spatial size
+-    concatenated_features = []
+-    for i in range(N):
+-        F_i_down = downsample(monocular_features[i], s)
+-        # Concatenate along channel dimension
+-        combined = concatenate([cost_volumes[i], F_i_down], axis=-1)
+-        concatenated_features.append(combined)
+-        
++        cost_volumes.append(total_correlation / count if count > 0 else total_correlation)
++
++    # Step 5: Feature Concatenation
++    concatenated_features = [np.concatenate([cost_volumes[i], monocular_features[i][::s, ::s, :]], axis=-1) for i in range(N)]
++
+     # Step 6: Depth Regression
+-    depth_maps = []
+-    for i in range(N):
+-        # 2D U-Net followed by softmax
+-        D_i = depth_regression(concatenated_features[i])
+-        depth_maps.append(D_i)
+-        
+-    # Step 7: Unproject to 3D Gaussians
++    depth_maps = [softmax(U_Net_forward(concatenated)) for concatenated in concatenated_features]
++
++    # Step 7-8: Unprojection and Parameter Prediction
+     gaussians = []
+     for i in range(N):
+-        # Unproject depth map D_i using P_i
+         mu = unproject_depth(depth_maps[i], projection_matrices[i])
+-        
+-        # Step 8: Predict remaining parameters
+-        # Use additional lightweight head in parallel
+-        # Input to head could be concatenated features or derived from depth
+         alpha, Sigma, c = predict_gaussian_parameters(concatenated_features[i])
+-        
+         gaussians.append((mu, alpha, Sigma, c))
+-        
++
+     return gaussians
+ ```

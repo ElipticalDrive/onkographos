@@ -1,0 +1,152 @@
+--- v022.md
++++ v023.md
+@@ -7,27 +7,25 @@
+ 
+ ## How it works
+-The method implements a direct volume raycasting algorithm where the core computation is fused into a Triton kernel. It relies on the parent [Hardware-Accelerated Volume Rendering](5616-hardware-accelerated-volume-rendering.md) principles, specifically mapping volume data to GPU texture memory and using hardware sampling, but replaces the standard PyTorch tensor operations with a custom fused kernel.
+-
+ **Inputs and Outputs:**
+ *   **Inputs:**
+-    *   `volume_data`: A 5D tensor of shape `(B, C, D, H, W)` representing batch size, channels (e.g., 8 for density/opacity), depth, height, and width [S1, unofficial].
++    *   `volume_data`: A 5D tensor representing batch size, channels (e.g., 8 for density/opacity), depth, height, and width (e.g., shape `(1, 8, -1, -1, -1)` in examples) [S1, unofficial].
+     *   `view_mat`: A 4x4 view matrix defining the camera orientation and position [S1, unofficial].
+-    *   `ras2ijk`: A transformation matrix mapping raster coordinates to volume voxel coordinates [S1, unofficial].
++    *   `ras2ijk`: A transformation matrix passed to the raycaster to map coordinates [S1, unofficial].
+     *   `triton`: A boolean flag. If `True`, the fused Triton kernel is executed; if `False`, the standard PyTorch implementation is used [S1, unofficial].
+-    *   `ray_samples`: The number of samples per ray, typically 384 or 512 [S1, unofficial].
++    *   `ray_samples`: The number of samples per ray, typically 384 in examples, configurable in the raycaster [S1, unofficial].
+     *   `resolution`: The output image resolution, e.g., `(1024, 1024)` or `(2048, 2048)` [S1, unofficial].
+ *   **Outputs:**
+-    *   `rendered_image`: A tensor of shape `(B, C, H, W)` containing the composited volume rendering [S1, unofficial].
++    *   `rendered_image`: A tensor containing the composited volume rendering [S1, unofficial].
+ 
+ **Data Structures:**
+-*   The volume data is stored in GPU global memory as a contiguous tensor.
+-*   Intermediate ray samples (positions, densities, colors) are **not** materialized in global memory. Instead, they are held in registers or shared memory within the Triton kernel [S1, unofficial].
++*   The volume data is stored in GPU global memory as a contiguous tensor [S1, unofficial].
++*   Intermediate ray samples (positions, densities, colors) are **not** materialized in global memory; they are kept in registers or shared memory to reduce HBM footprint [S1, unofficial].
+ *   The output image is tiled during rendering to fit within shared memory constraints, with tiles processed row-by-row or column-by-column [S1, unofficial].
+ 
+ **Algorithm Steps:**
+-1.  **Initialization:** For each pixel $(h, w)$ in the output image, compute the ray origin and direction using the `view_mat` and `ras2ijk` matrices. Initialize the accumulated color $C_{acc} = 0$ and accumulated opacity $\alpha_{acc} = 0$ [G].
++1.  **Initialization:** For each pixel $(h, w)$ in the output image, compute the ray origin and direction using the `view_mat` and `ras2ijk` matrices [G]. Initialize the accumulated color $C_{acc} = 0$ and accumulated opacity $\alpha_{acc} = 0$ [G].
+ 2.  **Ray Marching Loop:** Iterate $k$ from $0$ to `ray_samples` - 1:
+     a.  Compute the sample position along the ray: $P_k = O + t_k \cdot D$, where $t_k$ is the step distance [G].
+-    b.  Transform $P_k$ to voxel coordinates using `ras2ijk` [S1, unofficial].
++    b.  Transform $P_k$ to voxel coordinates using the `ras2ijk` matrix [G].
+     c.  Sample the volume data at the voxel coordinates using trilinear interpolation to obtain density $\sigma$ and color $C$ [G].
+     d.  Compute the transmittance factor: $T_k = \exp(-\sigma \cdot \Delta t)$ [G].
+@@ -48,8 +46,8 @@
+ @triton.jit
+ def triton_volume_raycast_kernel(
+-    volume_ptr,      # Pointer to volume data tensor (B, C, D, H, W)
++    volume_ptr,      # Pointer to volume data tensor
+     view_mat_ptr,    # Pointer to view matrix (4, 4)
+     ras2ijk_ptr,     # Pointer to ras2ijk matrix (4, 4)
+-    output_ptr,      # Pointer to output image tensor (B, C, H, W)
++    output_ptr,      # Pointer to output image tensor
+     H, W, D,         # Volume dimensions
+     ray_samples,     # Number of samples per ray
+@@ -57,59 +55,50 @@
+     stride_h, stride_w # Strides for output
+ ):
+-    # 1. Determine tile coordinates
+     pid = tl.program_id(axis=0)
+     num_tiles = tl.cdiv(H, tile_h)
+     tile_idx = pid // num_tiles
+     col_idx = pid % num_tiles
+-    
+-    # 2. Load view and ras2ijk matrices into shared memory (omitted for brevity)
+-    # Assume view_mat and ras2ijk are loaded into registers/shared memory
+-    
+-    # 3. Iterate over pixels in the tile
++
++    # Load view and ras2ijk matrices into registers (sources do not specify exact loading logic)
++    view_mat = tl.load(view_mat_ptr)
++    ras2ijk = tl.load(ras2ijk_ptr)
++
+     for h in tl.range(tile_idx * tile_h, min((tile_idx + 1) * tile_h, H), 1):
+         for w in tl.range(col_idx * tile_w, min((col_idx + 1) * tile_w, W), 1):
+-            # 4. Compute ray origin and direction
+-            # This involves matrix multiplication with view_mat and ras2ijk
+-            # ray_origin = ...
+-            # ray_direction = ...
++            # Compute ray origin and direction using view_mat and ras2ijk
++            # Standard projection math: sources do not specify exact matrix multiplication order
++            ray_origin = [0.0, 0.0, 0.0]
++            ray_direction = [0.0, 0.0, 0.0]
+             
+-            # 5. Initialize accumulators
+             acc_color = tl.zeros((1, 1), dtype=tl.float32)
+             acc_alpha = tl.zeros((1, 1), dtype=tl.float32)
++            step_size = 1.0 / ray_samples
+             
+-            # 6. Ray marching loop
+             for s in tl.range(ray_samples):
+-                # Compute sample position
+                 t = s * step_size
+-                sample_pos = ray_origin + t * ray_direction
++                sample_pos = [ray_origin[i] + t * ray_direction[i] for i in range(3)]
++                voxel_pos = [sum(ras2ijk[i][j] * sample_pos[j] for j in range(4)) for i in range(4)]
++                density, color = sample_volume(volume_ptr, voxel_pos)
++                transmittance = tl.exp(-density * step_size)
++                new_alpha = acc_alpha + transmittance * (1 - acc_alpha)
++                new_color = acc_color + color * transmittance * (1 - acc_alpha)
+                 
+-                # Transform to voxel coordinates
+-                voxel_pos = transform_to_voxel(sample_pos, ras2ijk)
++                if new_alpha > 0.99:
++                    break
+                 
+-                # Sample volume data (trilinear interpolation)
+-                # density, color = sample_volume(volume_ptr, voxel_pos)
+-                
+-                # Compute transmittance
+-                # transmittance = tl.exp(-density * step_size)
+-                
+-                # Update accumulators
+-                # new_alpha = acc_alpha + transmittance * (1 - acc_alpha)
+-                # new_color = acc_color + color * transmittance * (1 - acc_alpha)
+-                
+-                # Early Ray Termination
+-                # if new_alpha > 0.99:
+-                #     break
+-                
+-                # acc_color = new_color
+-                # acc_alpha = new_alpha
++                acc_color = new_color
++                acc_alpha = new_alpha
+             
+-            # 7. Write result to global memory using atomic add
+-            # This handles concurrent writes from multiple threads
+             tl.atomic_add(output_ptr + h * stride_h + w * stride_w, acc_color)
++
++def sample_volume(ptr, voxel_pos):
++    # Standard trilinear interpolation from volume tensor
++    # sources do not specify exact implementation details
++    pass
+ ```
+ 
+ **Parameters:**
+ *   `triton`: Boolean flag. Default `False`. Set to `True` to enable the fused kernel [S1, unofficial].
+-*   `ray_samples`: Number of samples per ray. Typical values are 384 or 512 [S1, unofficial].
++*   `ray_samples`: Number of samples per ray. Typical value is 384 [S1, unofficial].
+ *   `resolution`: Output image resolution. Typical values are 1024x1024 or 2048x2048 [S1, unofficial].
+ *   `tile_h`, `tile_w`: Tile dimensions for the Triton kernel. These are chosen to fit within shared memory limits [G].
+@@ -134,11 +123,11 @@
+     *   At 1024x1024 resolution with 512 samples, non-Triton evaluation time is 82.0 ms [S1, unofficial].
+     *   Triton training adds ~3.05x overhead compared to its own evaluation, while standard PyTorch adds ~1.31x overhead [S1, unofficial].
+-*   **Strengths:** Significant reduction in memory footprint, high performance at high resolutions, linear scaling.
+-*   **Limitations:** Nondeterministic results due to atomic operations, requires Triton compiler support, increased complexity in implementation.
+-*   **When to use:** High-resolution volume rendering, training scenarios with large batch sizes or high sample counts, environments with limited VRAM.
+-*   **When not to use:** Low-resolution rendering where overhead may not be justified, environments without Triton support, scenarios requiring strict deterministic gradients.
++*   **Strengths:** Significant reduction in memory footprint, high performance at high resolutions, linear scaling [S1, unofficial].
++*   **Limitations:** Nondeterministic results due to atomic operations, requires Triton compiler support, increased complexity in implementation [S1, unofficial].
++*   **When to use:** High-resolution volume rendering, training scenarios with large batch sizes or high sample counts, environments with limited VRAM [S1, unofficial].
++*   **When not to use:** Low-resolution rendering where overhead may not be justified, environments without Triton support, scenarios requiring strict deterministic gradients [S1, unofficial].
+ 
+ ## Background
+-Triton-accelerated Volume Raycasting was introduced as part of the FlashDRR project, leveraging the Triton compiler to optimize GPU kernels for volume rendering [S1, unofficial]. It addresses the limitations of standard PyTorch-based volume rendering, which suffers from memory bandwidth bottlenecks and high memory usage at scale [S1, unofficial]. The method is particularly relevant for applications requiring real-time or near-real-time volume rendering, such as medical imaging and scientific visualization [S1, unofficial].
++Triton-accelerated Volume Raycasting was introduced as part of the FlashDRR project, leveraging the Triton compiler to optimize GPU kernels for volume rendering [S1, unofficial]. It addresses the limitations of standard PyTorch-based volume rendering, which suffers from memory bandwidth bottlenecks and high memory usage at scale [S1, unofficial].
+ 
+ ## Sources

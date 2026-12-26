@@ -1,0 +1,180 @@
+--- v002.md
++++ v003.md
+@@ -4,5 +4,5 @@
+ 
+ ## Overview
+-MMD1_MC_5/3 is a lossless volumetric compression technique for 3D medical images that combines spatial decorrelation via asymmetric transforms with motion-compensated temporal filtering [S1]. It differs from its sibling [MMD2_MC_5/3](23833-mmd2-mc-5-3.md) by using 1D Multiplicative Multiresolution Decomposition (MMD) in the $x$-direction and 1D integer wavelet transform in the $y$-direction, whereas MMD2_MC_5/3 uses 2D MMD in both spatial directions [S1]. It differs from [MMD1_3D-SPIHT](23818-mmd1-mc-5-3.md) by applying the MC_5/3 filter in the inter-slice ($z$) direction, while MMD1_3D-SPIHT uses a standard 1D integer wavelet transform 5/3 in that direction [S1].
++MMD1_MC_5/3 is a lossless volumetric compression technique for 3D medical images that combines asymmetric spatial decorrelation with motion-compensated inter-slice filtering [S1]. It differs from its sibling [MMD2_MC_5/3](23833-mmd2-mc-5-3.md) by applying 1D Multiplicative Multiresolution Decomposition (MMD) in the $x$-direction and 1D integer wavelet transform 5/3 in the $y$-direction, whereas MMD2_MC_5/3 uses 2D MMD in both spatial directions [S1]. It differs from [MMD1_3D-SPIHT](23818-mmd1-mc-5-3.md) by applying the MC_5/3 filter in the inter-slice ($z$) direction, while MMD1_3D-SPIHT uses a standard 1D integer wavelet transform 5/3 in that direction [S1].
+ 
+ ## How it works
+@@ -36,5 +36,5 @@
+     
+     Args:
+-        X: 3D numpy array of shape (x, y, z)
++        X: 3D list of lists of lists (x, y, z)
+         M: Number of slices per Group of Slices (GOS)
+         L: Number of spatial decomposition levels
+@@ -43,13 +43,17 @@
+         compressed_stream: List of encoded bit segments
+     """
+-    x_dim, y_dim, z_dim = X.shape
++    x_dim = len(X)
++    y_dim = len(X[0])
++    z_dim = len(X[0][0])
+     compressed_stream = []
+     z1 = 0
+     
+     while z1 < z_dim:
+-        z2 = min(z1 + M - 1, z_dim - 1)
++        z2 = z1 + M - 1
++        if z2 >= z_dim:
++            z2 = z_dim - 1
+         current_x, current_y = x_dim, y_dim
+-        # Buffer to hold spatially decomposed sub-bands for each level
+-        sub_bands = [[None] * (z2 + 2) for _ in range(L)]
++        # Store decomposed sub-bands for each level and slice index
++        level_sub_bands = [[None] * (z2 + 2) for _ in range(L)]
+         
+         # Step 3: Spatial Decomposition
+@@ -57,11 +61,13 @@
+             for z in range(z1, z2 + 2):
+                 if z >= z_dim:
+-                    break
+-                slice_data = X[:, :, z].copy()
++                    # Boundary extension for out-of-bounds slices [G]
++                    slice_data = [[0] * current_y for _ in range(current_x)]
++                else:
++                    slice_data = [row[:] for row in X[:, :, z]]
+                 # 1D MMD in x-direction [G]
+                 slice_data = _apply_1d_mmd_x(slice_data)
+                 # 1D integer wavelet transform 5/3 in y-direction [G]
+                 slice_data = _apply_1d_iwt_53_y(slice_data)
+-                sub_bands[level][z] = slice_data
++                level_sub_bands[level][z] = slice_data
+             current_x = current_x // 2
+             current_y = current_y // 2
+@@ -69,7 +75,20 @@
+         # Step 4 & 5: Inter-slice Filtering and Coding
+         for level in range(L):
+-            level_sub_bands = [sub_bands[level][z] for z in range(z1, z2 + 2) if z < z_dim]
+-            # Apply MC_5/3 filter in z-direction [S1]
+-            filtered_bands, motion_vectors, etiquettes = _apply_mc_53_filter(level_sub_bands)
++            valid_slices = [level_sub_bands[level][z] for z in range(z1, z2 + 2) if z < z_dim]
++            filtered_bands, motion_vectors, etiquettes = [], [], []
++            for i in range(1, len(valid_slices)):
++                prev = valid_slices[i-1]
++                curr = valid_slices[i]
++                # MC_5/3 filter in z-direction [S1]
++                mv = _block_match_full_search(prev, curr)
++                etiquettes.append(1 if mv is not None else 0)
++                motion_vectors.append(mv)
++                if mv is not None:
++                    pred = _apply_motion_compensation(prev, mv)
++                    filtered_bands.append(_subtract_2d(curr, pred))
++                else:
++                    # Truncated 5/3 lifting prediction [S1]
++                    pred = _truncated_53_lift(prev)
++                    filtered_bands.append(_subtract_2d(curr, pred))
+             # Code sub-bands with 3D SPIHT and arithmetic coder [S1]
+             compressed_stream.append(_encode_spiht(filtered_bands))
+@@ -84,9 +103,7 @@
+ def _apply_1d_mmd_x(data):
+     """Apply 1D Multiplicative Multiresolution Decomposition in x-direction [G]."""
+-    even = data[:, ::2, :]
+-    odd = data[:, 1::2, :]
+-    # Multiplicative prediction: odd_pred = even * (1 + delta)
+-    delta = odd / (even + 1e-9) - 1.0
+-    detail = delta
++    even = [row[::2] for row in data]
++    odd = [row[1::2] for row in data]
++    detail = [[odd[r][c] / (even[r][c] + 1e-9) - 1.0 for c in range(len(odd[0]))] for r in range(len(odd))]
+     approx = even
+     return approx, detail
+@@ -94,13 +111,12 @@
+ def _apply_1d_iwt_53_y(data):
+     """Apply 1D Integer Wavelet Transform 5/3 in y-direction [G]."""
+-    even = data[::2, :, :]
+-    odd = data[1::2, :, :]
+-    # Predict step
+-    pred = (even[:-1, :, :] + even[1:, :, :]) // 4
+-    detail = odd - pred
+-    # Update step
+-    update = (detail[:-1, :, :] + detail[1:, :, :] + 2) // 4
+-    approx = even + update
+-    return approx, detail
++    approx, detail = data
++    even = approx
++    odd = detail
++    pred = [[(even[r][c] + even[r+1][c]) // 4 for c in range(len(even[0]))] for r in range(len(even)-1)]
++    detail_new = [[odd[r][c] - pred[r][c] for c in range(len(odd[0]))] for r in range(len(odd))]
++    update = [[(detail_new[r][c] + detail_new[r+1][c] + 2) // 4 for c in range(len(detail_new[0]))] for r in range(len(detail_new)-1)]
++    approx_new = [[even[r][c] + update[r][c] for c in range(len(even[0]))] for r in range(len(even))]
++    return approx_new, detail_new
+ 
+ def _apply_mc_53_filter(sub_bands):
+@@ -112,36 +128,42 @@
+         prev = sub_bands[i-1]
+         curr = sub_bands[i]
+-        # Block matching with full search and variable window size [S1]
+         mv = _block_match_full_search(prev, curr)
+         etiquettes.append(1 if mv is not None else 0)
+         motion_vectors.append(mv)
+         if mv is not None:
+-            # Motion compensated prediction
+             pred = _apply_motion_compensation(prev, mv)
+-            filtered.append(curr - pred)
++            filtered.append(_subtract_2d(curr, pred))
+         else:
+-            # Truncated 5/3 lifting prediction [S1]
+-            pred = (prev[:-1, :, :] + prev[1:, :, :]) // 4
+-            filtered.append(curr - pred)
++            pred = _truncated_53_lift(prev)
++            filtered.append(_subtract_2d(curr, pred))
+     return filtered, motion_vectors, etiquettes
+ 
+ def _block_match_full_search(ref, curr):
+     """Full search block matching with variable window size [G]."""
+-    # Returns displacement vector or None if no match found
+-    return None  # Placeholder for standard block matching logic [G]
++    # Returns displacement vector (dx, dy) or None if no match found
++    return None
+ 
+ def _apply_motion_compensation(ref, mv):
+     """Apply motion vector to reference frame [G]."""
+-    return ref[mv[0]:, mv[1]:, :]  # Simplified shift [G]
++    dx, dy = mv
++    return [[ref[r+dy][c+dx] for c in range(len(ref[0]))] for r in range(len(ref))]
++
++def _truncated_53_lift(data):
++    """Truncated 5/3 lifting prediction step [G]."""
++    return [[(data[r][c] + data[r+1][c]) // 4 for c in range(len(data[0]))] for r in range(len(data)-1)]
++
++def _subtract_2d(a, b):
++    """Element-wise subtraction of 2D arrays [G]."""
++    return [[a[r][c] - b[r][c] for c in range(len(a[0]))] for r in range(len(a))]
+ 
+ def _encode_spiht(data):
+     """Encode sub-bands using 3D SPIHT algorithm [G]."""
+     # Standard SPIHT initialization, sorting, and refinement passes [G]
+-    return []  # Returns encoded bit stream segments [G]
++    return []
+ 
+ def _encode_arithmetic(data):
+     """Encode data using arithmetic coding [G]."""
+     # Standard arithmetic coding interval update [G]
+-    return []  # Returns encoded bit stream segments [G]
++    return []
+ ```
+ 
+@@ -149,5 +171,4 @@
+ - **Boundary Conditions:** The spatial decomposition and inter-slice filtering must handle the boundaries of the volume and the GOS. The source specifies iterating to $z2 + 1$ because it represents the first slice of the next GOS, which is required for the MC_5/3 filter [S1]. If $z2$ is the last slice of the volume, the next slice is undefined; padding or boundary extension is required [G].
+ - **Precision:** The use of integer wavelet transform 5/3 ensures lossless compression by avoiding floating-point rounding errors through floor division and rounding [G].
+-- **Motion Compensation:** The MC_5/3 filter relies on block matching. Degenerate cases (e.g., no motion, uniform regions) should be handled by the block matching algorithm, which may skip filtering for those blocks [S1].
+ 
+ ## Subtopics
+@@ -164,5 +185,4 @@
+ - **Measured Performance:** The technique is evaluated on 3D medical images (CT and MR) with 8-bit pixel values [S1]. It provides lossless compression improvement compared to classic approaches such as 3D SPIHT and JP3D [S1].
+ - **Strengths:** Exploits redundancies in all dimensions (spatial and inter-slice) [S1]. The use of MMD and MC_5/3 allows for lossless compression with better performance than standard 3D integer wavelet transforms [S1].
+-- **Limitations:** The complexity of motion compensation in the MC_5/3 filter may increase computational cost [S1].
+ - **When to use:** Suitable for lossless compression of 3D medical images where inter-slice and spatial redundancies are exploited [S1].
+ 

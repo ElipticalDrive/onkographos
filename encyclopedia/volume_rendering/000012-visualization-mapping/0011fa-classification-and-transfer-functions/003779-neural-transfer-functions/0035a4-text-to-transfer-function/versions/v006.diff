@@ -1,0 +1,164 @@
+--- v005.md
++++ v006.md
+@@ -47,93 +47,95 @@
+ import numpy as np
+ 
++def evaluate_tf(value, positions, densities, colors):
++    """Piecewise linear interpolation of TF parameters."""
++    if value <= positions[0]:
++        return densities[0], colors[0]
++    if value >= positions[-1]:
++        return densities[-1], colors[-1]
++    for i in range(len(positions) - 1):
++        if positions[i] <= value <= positions[i+1]:
++            t = (value - positions[i]) / (positions[i+1] - positions[i])
++            d = densities[i] + t * (densities[i+1] - densities[i])
++            c = colors[i] + t * (colors[i+1] - colors[i])
++            return d, c
++    return densities[-1], colors[-1]
++
++def volume_render(field, phi, origin, direction, num_samples=100):
++    """Front-to-back volume compositing along a ray."""
++    dt = 1.0 / num_samples
++    color = np.array([0.0, 0.0, 0.0])
++    transmittance = 1.0
++    for i in range(num_samples):
++        t = i * dt
++        pos = origin + direction * t
++        s = field.sample(pos)  # [G] Samples scalar field value at 3D position
++        d, c = evaluate_tf(s, phi.positions, phi.density, phi.color)
++        alpha = 1.0 - np.exp(-d * dt)  # Opacity from density
++        color += transmittance * alpha * c
++        transmittance *= (1.0 - alpha)
++    return color, transmittance
++
+ def text_to_transfer_function(scalar_field, positive_prompt, negative_prompts, num_steps=300):
+     # 1. Initialize TF parameters phi
+-    # Control points: normalized spacing via softplus and cumsum [S1]
+     raw_spacings = np.random.randn(10)
+-    spacings = np.log(np.exp(raw_spacings) + 1)  # softplus
++    spacings = np.log(np.exp(raw_spacings) + 1)  # softplus ensures non-negative [S1]
+     positions = np.cumsum(spacings)
+     positions = (positions - positions.min()) / (positions.max() - positions.min())
+     positions = positions * (scalar_field.max() - scalar_field.min()) + scalar_field.min()
+-    
+-    # Initialize color in [0.3, 0.7] [S1]
+-    phi.color = np.random.uniform(0.3, 0.7, size=(len(positions), 3))
+-    
+-    # Initialize density to achieve target transmittance rho=0.05 at fixed view V0 [S1]
+-    # Density inversely proportional to volume histogram estimate [S1]
+-    phi.density = np.ones(len(positions))  # Base initialization; optimization adjusts to hit rho=0.05
+-    
++
++    phi.color = np.random.uniform(0.3, 0.7, size=(len(positions), 3))  # Avoid saturated gradients [S1]
++    hist = scalar_field.histogram()
++    phi.density = 1.0 / (hist + 1e-8)  # Inversely proportional to histogram estimate [S1]
++    phi.density = phi.density / np.mean(phi.density)  # Normalize scale for target transmittance rho=0.05 [S1]
++
+     # 2. Optimization Loop
+     for step in range(1, num_steps + 1):
+-        # Sample camera pose V [S1]
+         yaw = np.random.uniform(0, 2 * math.pi)
+         pitch = np.random.uniform(-math.pi / 4, math.pi / 4)
+         distance = np.random.uniform(2.0, 4.0) * np.linalg.norm(scalar_field.center)
+-        V = (yaw, pitch, distance)
+-        
+-        # Sample background B [S1]
++        origin = np.array([distance * math.cos(yaw) * math.cos(pitch),
++                           distance * math.sin(pitch),
++                           distance * math.sin(yaw) * math.cos(pitch)])
++        direction = np.array([0.0, 0.0, 1.0])  # [G] Simplified ray direction for illustration
++
+         if step <= 25:
+-            B = np.random.uniform(0, 1)  # random gray
++            B = np.random.uniform(0, 1)  # random gray [S1]
+         else:
+-            B = np.random.choice(['checkerboard', 'noise', 'fourier'])
+-            
+-        # Sample negative prompts [S1]
+-        y_neg = np.random.choice(negative_prompts, size=128, replace=False)
+-        
+-        # Render volume [G]
+-        C, T_N = differentiable_volume_render(scalar_field, phi, V)
++            B = np.random.choice(['checkerboard', 'noise', 'fourier'])  # background augmentation [S1]
++
++        y_neg = np.random.choice(negative_prompts, size=128, replace=False)  # 128 from 12M LAION [S1]
++
++        C, T_N = volume_render(scalar_field, phi, origin, direction)
+         I = C + T_N * B
+-        
+-        # Encode image and texts using CLIP [S1]
++
++        # CLIP encoding [G] Standard external vision-language model calls
+         e_I = clip_image_encoder(I)
+         e_y_pos = clip_text_encoder(positive_prompt)
+         e_y_neg = [clip_text_encoder(y) for y in y_neg]
+-        
+-        # Compute CLIP logits [S1]
++
+         logits_pos = np.dot(e_I, e_y_pos)
+         logits_neg = [np.dot(e_I, y_n) for y_n in e_y_neg]
+-        
+-        # Contrastive Loss (Cross-Entropy) [S1]
++
+         all_logits = np.array([logits_pos] + logits_neg)
+         probs = np.exp(all_logits) / np.sum(np.exp(all_logits))
+         L_CLIP = -math.log(probs[0])
+-        
+-        # Density Prior Loss (Beta prior on transmittance) [S1]
++
+         if step > 100:
+-            a, b = 0.5, 0.5  # a=b<1
++            a, b = 0.5, 0.5  # a=b<1 [S1]
+             L_density = -math.log((T_N**(a-1) * (1-T_N)**(b-1)) / math.beta(a, b))
+         else:
+             L_density = 0.0
+-            
+-        # Regularization Loss [S1]
++
+         L_reg = (2e-5 * np.sum(np.abs(phi.density))) + (8e-4 * np.sum((phi.color - 0.5)**2))
+-        
+-        # Total Loss
+         L_total = L_CLIP + L_density + L_reg
+-        
+-        # Gradient Descent Update with momentum [S1]
+-        # phi.grad = compute_gradients(phi, L_total)  # Standard autograd
+-        # v = momentum * v + phi.grad
+-        # phi = phi - lr * v
++
+         current_lr = 10.0 * (1.0 - step / num_steps)  # Linear annealing [S1]
+-        phi = sgdm_update(phi, L_total, lr=current_lr, momentum=0.75)
+-        
++        # SGD with momentum update [G]
++        if not hasattr(text_to_transfer_function, 'v'):
++            text_to_transfer_function.v = np.zeros_like(phi.density)
++        text_to_transfer_function.v = 0.75 * text_to_transfer_function.v + L_total
++        phi = phi - current_lr * text_to_transfer_function.v
++
+     return phi
+-
+-# Helper definitions [G]
+-def differentiable_volume_render(field, phi, V):
+-    # Standard front-to-back compositing through the scalar field using phi [G]
+-    pass
+-
+-def clip_image_encoder(image):
+-    # Returns normalized feature vector from CLIP vision encoder [G]
+-    pass
+-
+-def clip_text_encoder(text):
+-    # Returns normalized feature vector from CLIP text encoder [G]
+-    pass
+-
+-def sgdm_update(params, loss, lr, momentum):
+-    # Standard SGD with momentum update [G]
+-    pass
+ ```
+ 
+@@ -153,5 +155,5 @@
+ 
+ ## Background
+-T2TF was introduced in the paper "Text-based transfer function design for semantic volume rendering" [S1]. It builds on [Neural Transfer Functions](8015-neural-transfer-functions.md) by replacing the MLP with a piecewise linear TF representation for interpretability and editability, while using CLIP for semantic guidance [S1]. It is used on datasets from Open Scientific Visualization Datasets and OpenVisus, including scanned data (Visible Male CT) and numerical simulations (Rayleigh-Taylor instability) [S1].
++T2TF was introduced in the paper "Text-based transfer function design for semantic volume rendering" [S1]. It differs from [Neural Transfer Functions](8015-neural-transfer-functions.md) by optimizing a piecewise linear TF representation for interpretability and editability, rather than an MLP [S1]. It is used on datasets from Open Scientific Visualization Datasets and OpenVisus, including scanned data (Visible Male CT) and numerical simulations (Rayleigh-Taylor instability) [S1].
+ 
+ ## Sources

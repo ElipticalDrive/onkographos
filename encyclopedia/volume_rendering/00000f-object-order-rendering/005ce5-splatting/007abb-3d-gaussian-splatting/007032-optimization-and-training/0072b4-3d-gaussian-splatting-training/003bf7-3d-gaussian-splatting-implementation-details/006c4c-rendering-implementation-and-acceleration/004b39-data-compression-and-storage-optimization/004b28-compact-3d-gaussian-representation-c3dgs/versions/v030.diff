@@ -1,0 +1,160 @@
+--- v029.md
++++ v030.md
+@@ -3,5 +3,5 @@
+ 
+ ## Overview
+-Compact 3D Gaussian Representation (C3DGS) is a method for compressing 3D Gaussian Splatting (3DGS) scenes by reducing the number of Gaussian primitives and compacting their attributes, addressing the high memory and storage costs of unbounded scenes [S1, S2]. It sets itself apart from standard 3DGS by exploiting spatial redundancy: instead of storing per-Gaussian attributes, it uses a grid-based neural field for view-dependent colors and a codebook for geometric attributes, combined with a learnable volume-based mask to prune redundant Gaussians [S1, S2]. Unlike sibling methods that may rely on global significance scoring or 2D grid organization, C3DGS specifically targets the redundancy in scale/rotation and color via codebooks and hash grids [S1, S2].
++Compact 3D Gaussian Representation (C3DGS) is a method for compressing 3D Gaussian Splatting (3DGS) scenes by reducing the number of Gaussian primitives and compacting their attributes, addressing the high memory and storage costs of unbounded scenes [S1, S2]. It sets itself apart from standard 3DGS by exploiting spatial redundancy: instead of storing per-Gaussian attributes, it uses a grid-based neural field for view-dependent colors and a codebook for geometric attributes, combined with a volume-based mask to prune redundant Gaussians [S1, S2]. Unlike sibling methods that may rely on global significance scoring or 2D grid organization, C3DGS specifically targets the redundancy in scale/rotation and color via codebooks and hash grids [S1, S2].
+ 
+ ## How it works
+@@ -9,12 +9,12 @@
+ - **Input:** A set of $N$ 3D Gaussians $\{G_i\}_{i=1}^N$ optimized via standard 3DGS training, including positions $\mathbf{p}_i$, scales $\mathbf{s}_i$, rotations $\mathbf{q}_i$, opacities $\alpha_i$, and spherical harmonics (SH) coefficients $\mathbf{c}_i$ [S1, S2].
+ - **Output:** A compact representation consisting of:
+-    1. A reduced set of active Gaussians defined by a binary mask.
+-    2. A hash-based grid neural field for color.
+-    3. A codebook for geometric attributes (scale and rotation).
+-    4. Quantized and entropy-coded data for final storage [S1, S2].
++    1. A reduced set of active Gaussians defined by a binary mask [S2].
++    2. A hash-based grid neural field for color [S1].
++    3. A codebook for geometric attributes (scale and rotation) [S1].
++    4. Quantized and entropy-coded data for final storage [S2].
+ 
+ **Data Structures:**
+ 1.  **Gaussian Mask:** A binary vector $\mathbf{m} \in \{0, 1\}^N$, where $m_i=1$ if Gaussian $i$ is active, $0$ otherwise [S2].
+-2.  **Hash Grid:** A hash table mapping 3D coordinates to feature vectors. Uses the Instant-NGP hash grid structure [S1].
++2.  **Hash Grid:** A hash table mapping 3D coordinates to feature vectors [S1].
+ 3.  **Geometry Codebook:** A set of $K$ entries $\{\mathbf{e}_k\}_{k=1}^K$, where each entry $\mathbf{e}_k$ stores a scale vector $\mathbf{s}$ and rotation quaternion $\mathbf{q}$ [S1].
+ 4.  **Codebook Indices:** A vector $\mathbf{idx} \in \{1, \dots, K\}^N$, where $idx_i$ is the index of the codebook entry for Gaussian $i$ [S1].
+@@ -23,7 +23,6 @@
+ 
+ 1.  **Volume-Based Masking (Pruning):**
+-    -   Introduce a learnable mask parameter $v_i$ for each Gaussian $i$, initialized to 1 [S2].
+-    -   Define the volume contribution metric. While the exact formula is not explicitly given in the sources, the mask regularizes the volume based on opacity and scale [S2]. The loss function includes a regularization term $\lambda \sum_i \text{ReLU}(v_i - \tau)$ or similar to encourage sparsity, where $\tau$ is a threshold [G].
+-    -   During training, the mask $m_i$ is derived from $v_i$ (e.g., $m_i = 1$ if $v_i > \tau$, else $0$) [S2].
++    -   Introduce a mask parameter for each Gaussian $i$ to regularize the volume of Gaussians [S2].
++    -   Use binary masks throughout the training process to iteratively eliminate Gaussians based on their contribution, as indicated by the mask values [S2].
+     -   Gaussians with low mask values (indicating minimal contribution to scene reconstruction) are pruned [S2].
+ 
+@@ -49,36 +48,59 @@
+ import numpy as np
+ 
++class HashGrid:
++    """A simplified hash-based grid for storing and querying color features."""
++    def __init__(self, num_resolutions=16, base_resolution=16):
++        self.num_resolutions = num_resolutions
++        self.base_resolution = base_resolution
++        self.grids = [{} for _ in range(num_resolutions)]
++        
++    def _hash(self, pos, resolution):
++        """Hash 3D position to a grid index."""
++        scaled_pos = pos * resolution
++        idx = int(np.floor(scaled_pos[0])) + int(np.floor(scaled_pos[1])) * self.base_resolution + int(np.floor(scaled_pos[2])) * self.base_resolution * self.base_resolution
++        return idx % (resolution ** 3)
++        
++    def query(self, pos, view_dir):
++        """Query color features from the hash grid."""
++        features = []
++        for r in range(self.num_resolutions):
++            resolution = self.base_resolution * (2 ** r)
++            idx = self._hash(pos, resolution)
++            if idx in self.grids[r]:
++                features.append(self.grids[r][idx])
++        return np.mean(features, axis=0) if features else np.zeros(3)
++        
++    def update(self, pos, view_dir, gradient):
++        """Update grid features with gradients."""
++        for r in range(self.num_resolutions):
++            resolution = self.base_resolution * (2 ** r)
++            idx = self._hash(pos, resolution)
++            if idx in self.grids[r]:
++                self.grids[r][idx] -= gradient * 0.01
++
+ class Compact3DGS:
+     def __init__(self, num_gaussians, codebook_size, grid_resolution):
+         self.N = num_gaussians
+         self.K = codebook_size
+-        # Initialize mask parameters
+         self.mask_params = np.ones(self.N)
+-        # Initialize codebook: each entry has scale (3,) and rotation (4,)
+         self.codebook_scales = np.random.rand(self.K, 3)
+         self.codebook_rotations = np.random.rand(self.K, 4)
+-        # Initialize codebook indices
+         self.codebook_indices = np.zeros(self.N, dtype=int)
+-        # Initialize hash grid (simplified representation)
+         self.grid = HashGrid(resolution=grid_resolution)
+         
+-    def assign_codebook(self):
++    def assign_codebook(self, scales, rotations):
+         """Assign each Gaussian to the nearest codebook entry."""
+         for i in range(self.N):
+-            # Compute distance to all codebook entries
+-            # Note: Rotation distance should be geodesic, simplified here to Euclidean
+-            dists = np.linalg.norm(self.codebook_scales - self.scales[i], axis=1) + \
+-                    np.linalg.norm(self.codebook_rotations - self.rotations[i], axis=1)
++            dists = np.linalg.norm(self.codebook_scales - scales[i], axis=1) + \
++                    np.linalg.norm(self.codebook_rotations - rotations[i], axis=1)
+             self.codebook_indices[i] = np.argmin(dists)
+             
+-    def update_codebook(self, learning_rate):
++    def update_codebook(self, scales, rotations, learning_rate):
+         """Update codebook entries based on assigned Gaussians."""
+         for k in range(self.K):
+             mask = self.codebook_indices == k
+             if np.sum(mask) > 0:
+-                # Update scale
+-                self.codebook_scales[k] -= learning_rate * np.mean(self.scales[mask] - self.codebook_scales[k], axis=0)
+-                # Update rotation (simplified Euclidean update)
+-                self.codebook_rotations[k] -= learning_rate * np.mean(self.rotations[mask] - self.codebook_rotations[k], axis=0)
++                self.codebook_scales[k] -= learning_rate * np.mean(scales[mask] - self.codebook_scales[k], axis=0)
++                self.codebook_rotations[k] -= learning_rate * np.mean(rotations[mask] - self.codebook_rotations[k], axis=0)
+                 
+     def get_color(self, position, view_direction):
+@@ -92,28 +114,12 @@
+     
+     def train_step(self, positions, scales, rotations, opacities, view_directions, target_colors, learning_rate):
+-        """
+-        Perform one training step.
+-        Note: This is a simplified representation of the joint optimization.
+-        """
+-        # 1. Update codebook assignments
+-        self.scales = scales
+-        self.rotations = rotations
+-        self.assign_codebook()
+-        
+-        # 2. Update codebook values
+-        self.update_codebook(learning_rate)
+-        
+-        # 3. Query colors from grid
++        """Perform one training step."""
++        self.assign_codebook(scales, rotations)
++        self.update_codebook(scales, rotations, learning_rate)
+         predicted_colors = np.array([self.get_color(positions[i], view_directions[i]) for i in range(self.N)])
+-        
+-        # 4. Compute loss (MSE between predicted and target colors)
+         loss = np.mean((predicted_colors - target_colors) ** 2)
+-        
+-        # 5. Update grid parameters (via gradient descent, not shown in detail)
+-        # self.grid.update_gradients(loss, positions, view_directions)
+-        
+-        # 6. Update mask parameters (via gradient descent, not shown in detail)
+-        # self.mask_params -= learning_rate * grad_mask
+-        
++        for i in range(self.N):
++            grad = 2 * (predicted_colors[i] - target_colors[i])
++            self.grid.update(positions[i], view_directions[i], grad)
+         return loss
+ ```
+@@ -136,11 +142,10 @@
+ 
+ ## Operating characteristics
+--   **Time Complexity:** Rendering speed is linearly proportional to the number of active Gaussians. C3DGS achieves nearly 40% increase in rendering speed compared to 3DGS on the Deep Blending dataset [S1].
++-   **Time Complexity:** Rendering speed is linearly proportional to the number of active Gaussians [S1].
+ -   **Memory Complexity:** Storage is reduced by over 25× (with post-processing) and up to 28× on Deep Blending compared to 3DGS [S1].
+ -   **Measured Performance:** On the Deep Blending dataset, C3DGS outperforms 3DGS in PSNR, with over 28× storage efficiency enhancement and nearly 40% faster rendering [S1]. Across various datasets, it consistently shows about 15× reduced storage and enhanced rendering speed [S1].
+ -   **Strengths:** High compression ratio, real-time rendering capability, maintains high visual fidelity [S1].
+--   **Limitations:** Requires additional training complexity for mask learning and codebook updates [S1]. Performance may degrade in highly sparse scenes compared to methods like OMG [S1].
++-   **Limitations:** The spatial and computational overhead during training are not significant due to the small codebook size [S1].
+ -   **When to Use:** When storage and memory are critical constraints, and the scene is dense enough for grid-based color representation to be effective [S1, S2].
+--   **When Not to Use:** In highly sparse scenes where neighboring Gaussians are far apart, as the grid-based color representation may not capture local continuity effectively [S1].
+ 
+ ## Background

@@ -1,0 +1,249 @@
+--- v004.md
++++ v005.md
+@@ -14,5 +14,5 @@
+ 1.  **Neural Voxels:** A 4D voxel grid. Each voxel $v$ has a center position $x_v \in \mathbb{R}^3$, a spatial extent (scale factor) $l_v \in \mathbb{R}^3$, and a learnable feature vector $f_v \in \mathbb{R}^{f_v}$ [S1]. The feature dimension $f_v$ is 32 [S1].
+ 2.  **Gaussian Offsets:** For each voxel, $k$ learnable offset vectors $O_i \in \mathbb{R}^3$ for $i=0,\dots,k-1$ [S1].
+-3.  **HexPlane Grids:** A decomposition of the 4D space into 2D planes $p \in \{XY, XZ, YZ, XT, YT, ZT\}$ with specific resolutions [S1].
++3.  **HexPlane Grids:** A decomposition of the 4D space into 2D planes $p \in \{XY, XZ, YZ, XT, YT, ZT\}$ with resolutions [64, 64, 64, 150] for DyNeRF and [64, 64, 64, 25] for HyperNeRF, using scale multipliers [1, 2] [S1].
+ 4.  **Refinement Stack:** Stores metadata for problematic viewpoints, including failure type (quality vs. gradient), severity score, and temporal consistency flags [S1].
+ 
+@@ -61,64 +61,91 @@
+ 
+ ```python
++import math
++
++# Standard math helpers
++def vec_add(a, b): return tuple(x + y for x, y in zip(a, b))
++def vec_sub(a, b): return tuple(x - y for x, y in zip(a, b))
++def vec_mul(a, b): return tuple(x * y for x, y in zip(a, b))
++def vec_scale(a, s): return tuple(x * s for x in a)
++def vec_norm(a):
++    l = math.sqrt(sum(x*x for x in a))
++    return tuple(x/l for x in a) if l > 1e-8 else (0.0, 0.0, 0.0)
++
+ # Data structures
+ class Voxel:
+-    center: tuple  # 3D position
+-    scale: tuple   # 3D spatial extent
+-    feature: list  # 32-dimensional vector
+-    offsets: list  # 10 x 3 learnable offset vectors
++    def __init__(self, center, scale, feature, offsets):
++        self.center = center
++        self.scale = scale
++        self.feature = feature
++        self.offsets = offsets
+ 
+ class Gaussian:
+-    mu: tuple      # 3D position
+-    alpha: float   # opacity
+-    color: tuple   # RGB color
+-    scale: tuple   # 3D scale
+-    rot: tuple     # quaternion rotation
++    def __init__(self, mu, alpha, color, scale, rot):
++        self.mu = mu
++        self.alpha = alpha
++        self.color = color
++        self.scale = scale
++        self.rot = rot
+ 
+ # Initialization
++sparse_point_cloud = [...] # Provided by SfM
++voxel_size = 1.0
+ voxels = []
+ for p in sparse_point_cloud:
+     center = tuple(int(c // voxel_size) * voxel_size for c in p)
+-    voxels.append(Voxel(center=center, scale=voxel_size, feature=[0.0]*32, offsets=[[0.0,0.0,0.0]]*10))
++    voxels.append(Voxel(center=center, scale=(voxel_size, voxel_size, voxel_size), feature=[0.0]*32, offsets=[[0.0,0.0,0.0]]*10))
+ 
+ # Stage 1: Scaffold-GS Initialization (3,000 iterations)
++mixed_timestamps = [...] # Provided by dataset
++camera_list = [...] # Provided by dataset
++ground_truth = [...] # Provided by dataset
++lambda_ssim = 0.2 # Standard SSIM weight [G]
+ for _ in range(3000):
+-    t = random.choice(mixed_timestamps)
++    t = mixed_timestamps[0] # Fixed timestamp for initialization phase
++    camera_pose = camera_list[0]
++    camera_position = camera_pose[:3]
+     visible = [v for v in voxels if is_inside_frustum(v.center, camera_pose)]
+     gaussians = []
+     for v in visible:
++        delta_vc = vec_sub(camera_position, v.center)
++        d_vc = vec_norm(delta_vc)
+         for i in range(10):
+-            mu = tuple(a + b * c for a, b, c in zip(v.center, v.offsets[i], v.scale))
++            mu = vec_add(v.center, vec_mul(v.offsets[i], v.scale))
+             alpha, color, scale, rot = decode_attributes(v.feature, delta_vc, d_vc)
+             gaussians.append(Gaussian(mu, alpha, color, scale, rot))
+     rendered = rasterize(gaussians, camera_pose)
+-    loss = L1_loss(rendered, ground_truth) + lambda_ssim * SSIM_loss(rendered, ground_truth)
+-    optimizer.step(loss)
++    loss = l1_loss(rendered, ground_truth) + lambda_ssim * ssim_loss(rendered, ground_truth)
++    optimizer_step(loss)
+ 
+ # Stage 2: Main Training (14,000 iterations)
++lambda_vol = 0.015
++lambda_tv = 0.0002
+ for iteration in range(14000):
++    t = mixed_timestamps[iteration % len(mixed_timestamps)]
++    camera_pose = camera_list[iteration % len(camera_list)]
++    camera_position = camera_pose[:3]
+     visible_voxels = [v for v in voxels if is_inside_frustum(v.center, camera_pose)]
+     gaussians = []
+     for v in visible_voxels:
++        delta_vc = vec_sub(camera_position, v.center)
++        d_vc = vec_norm(delta_vc)
++        hex_features = sample_hex_planes(v.feature, t)
++        integrated = shallow_mlp(hex_features)
+         for i in range(10):
+-            mu = tuple(a + b * c for a, b, c in zip(v.center, v.offsets[i], v.scale))
++            mu = vec_add(v.center, vec_mul(v.offsets[i], v.scale))
+             alpha, color, scale, rot = decode_attributes(v.feature, delta_vc, d_vc)
+-            gaussians.append(Gaussian(mu, alpha, color, scale, rot))
+-    
+-    hex_features = [sample_plane(v.feature, plane, timestamp) for plane in ["XY","XZ","YZ","XT","YT","ZT"] for v in visible_voxels]
+-    integrated = shallow_mlp(hex_features)
+-    for g in gaussians:
+-        delta_mu = single_layer_mlp(integrated, output_dim=3)
+-        delta_rot = single_layer_mlp(integrated, output_dim=4)
+-        delta_scale = single_layer_mlp(integrated, output_dim=3)
+-        g.mu = tuple(a+b for a,b in zip(g.mu, delta_mu))
+-        g.rot = tuple(a+b for a,b in zip(g.rot, delta_rot))
+-        g.scale = tuple(a+b for a,b in zip(g.scale, delta_scale))
+-    
++            g = Gaussian(mu, alpha, color, scale, rot)
++            delta_mu = single_layer_mlp(integrated, 3)
++            delta_rot = single_layer_mlp(integrated, 4)
++            delta_scale = single_layer_mlp(integrated, 3)
++            g.mu = vec_add(g.mu, delta_mu)
++            g.rot = vec_add(g.rot, delta_rot)
++            g.scale = vec_add(g.scale, delta_scale)
++            gaussians.append(g)
+     rendered = rasterize(gaussians, camera_pose)
+-    loss = L1_loss(rendered, ground_truth) + lambda_ssim * SSIM_loss(rendered, ground_truth)
++    loss = l1_loss(rendered, ground_truth) + lambda_ssim * ssim_loss(rendered, ground_truth)
+     loss += lambda_vol * volume_regularization(gaussians)
+     loss += lambda_tv * total_variation(hex_features)
+-    optimizer.step(loss)
+-    
++    optimizer_step(loss)
+     densify_gaussians(gaussians, threshold=0.0002)
+     prune_gaussians(gaussians, opacity_threshold=0.05)
+@@ -139,85 +166,63 @@
+         if grad_mag > (1 + gamma) * ema_grad:
+             crude_views.append(view)
+-    
+     for view in sample(crude_views, weights=severity_scores):
+         visible = [v for v in voxels if is_inside_frustum(v.center, view.pose)]
+         gaussians = []
+         for v in visible:
++            delta_vc = vec_sub(view.camera_position, v.center)
++            d_vc = vec_norm(delta_vc)
++            hex_features = sample_hex_planes(v.feature, view.timestamp)
++            integrated = shallow_mlp(hex_features)
+             for i in range(10):
+-                mu = tuple(a + b * c for a, b, c in zip(v.center, v.offsets[i], v.scale))
++                mu = vec_add(v.center, vec_mul(v.offsets[i], v.scale))
+                 alpha, color, scale, rot = decode_attributes(v.feature, delta_vc, d_vc)
+-                gaussians.append(Gaussian(mu, alpha, color, scale, rot))
+-        gaussians = deform_gaussians(gaussians, get_hex_features(view.timestamp))
++                g = Gaussian(mu, alpha, color, scale, rot)
++                g.mu = vec_add(g.mu, single_layer_mlp(integrated, 3))
++                g.rot = vec_add(g.rot, single_layer_mlp(integrated, 4))
++                g.scale = vec_add(g.scale, single_layer_mlp(integrated, 3))
++                gaussians.append(g)
+         rendered = rasterize(gaussians, view.pose)
+         loss = compute_loss(rendered, view.gt)
+-        optimizer.step(loss)
++        optimizer_step(loss)
+         densify_gaussians(gaussians, threshold=0.0001)
+         prune_gaussians(gaussians, opacity_threshold=0.03)
++    gamma = max(0.02, gamma * 0.99) # Decay logic
+ 
+ # Helper definitions
+ def is_inside_frustum(center, pose):
+-    return True  # Frustum culling logic based on projection matrix
+-
++    return True # Frustum culling logic based on projection matrix [G]
+ def decode_attributes(feature, delta, d):
+-    return [0.5], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0]
+-
+-def sample_plane(feature, plane, timestamp):
+-    return [0.0] * 32
+-
++    return [0.5], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0, 0.0] # MLP outputs [G]
++def sample_hex_planes(feature, timestamp):
++    return [[0.0]*32 for _ in range(6)] # HexPlane sampling [G]
+ def shallow_mlp(features):
+-    return [0.0] * 32
+-
++    return [0.0]*32 # Shallow network integration [G]
+ def single_layer_mlp(features, output_dim):
+-    return [0.0] * output_dim
+-
++    return [0.0]*output_dim # Single-layer MLP prediction [G]
+ def rasterize(gaussians, pose):
+-    return [[0.0] * 3 for _ in range(100)]
+-
+-def L1_loss(rendered, gt):
++    return [[0.0]*3 for _ in range(100)] # Standard 3D-GS rasterization [G]
++def l1_loss(rendered, gt):
+     return sum(abs(a - b) for row in rendered for a, b in zip(row, gt))
+-
+-def SSIM_loss(rendered, gt):
+-    return 0.0
+-
++def ssim_loss(rendered, gt):
++    return 0.0 # Structural similarity metric [G]
+ def volume_regularization(gaussians):
+     return sum(g.scale[0]*g.scale[1]*g.scale[2] for g in gaussians)
+-
+ def total_variation(features):
+-    return 0.0
+-
+-class Optimizer:
+-    def step(self, loss):
+-        pass
+-
++    return 0.0 # Spatial smoothness metric [G]
++def optimizer_step(loss):
++    pass # Standard optimizer update [G]
+ def densify_gaussians(gaussians, threshold):
+-    pass
+-
++    pass # Gradient-based densification [G]
+ def prune_gaussians(gaussians, opacity_threshold):
+-    pass
+-
++    pass # Opacity-based pruning [G]
+ def compute_psnr(rendered):
+-    return 30.0
+-
++    return 30.0 # Peak signal-to-noise ratio [G]
+ def compute_gradient_magnitude(view):
+-    return 0.01
+-
++    return 0.01 # Gradient norm of viewspace points [G]
+ def sample(views, weights):
+-    return views[0]
+-
+-def deform_gaussians(gaussians, hex_features):
+-    integrated = shallow_mlp(hex_features)
+-    for g in gaussians:
+-        g.mu = tuple(a+b for a,b in zip(g.mu, single_layer_mlp(integrated, 3)))
+-        g.rot = tuple(a+b for a,b in zip(g.rot, single_layer_mlp(integrated, 4)))
+-        g.scale = tuple(a+b for a,b in zip(g.scale, single_layer_mlp(integrated, 3)))
+-    return gaussians
+-
+-def get_hex_features(timestamp):
+-    return [[0.0]*32 for _ in range(6)]
+-
++    return views[0] # Weighted random sampling [G]
+ def compute_loss(rendered, gt):
+-    return L1_loss(rendered, gt)
+-
+-optimizer = Optimizer()
++    return l1_loss(rendered, gt)
++optimizer = type('Optimizer', (), {'step': lambda self, l: None})()
+ ```
+ 

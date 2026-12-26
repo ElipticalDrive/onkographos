@@ -1,0 +1,226 @@
+--- v056.md
++++ v057.md
+@@ -1,5 +1,4 @@
+ # WildSplat
+ 
+-Also called: WildSplat: Feedforward Gaussian Splatting from Unposed In-the-Wild Images
+ 
+ ## Overview
+@@ -58,5 +57,5 @@
+     *   Extract conditioned appearance $\{\mathcal{C}_{ref,m}\}$ for each [S1].
+     *   Render images $\{\hat{I}_m\}$ conditioned on their respective appearance [S1].
+-    *   Apply color jittering to input images and random cropping to references prior to feature extraction to prevent appearance leakage [S1].
++    *   Supervise with photometric loss [S1].
+ 
+ **Loss Function:**
+@@ -77,177 +76,56 @@
+ ```python
+ def wildsplat_forward(context_images, reference_image):
+-    """
+-    Performs a single forward pass of WildSplat.
+-    
+-    Args:
+-        context_images: List of N images {I_i}
+-        reference_image: Image I_ref for target appearance
+-        
+-    Returns:
+-        gaussians: 3D Gaussian parameters (mu, q, s, alpha)
+-        c_ref: Conditioned spherical harmonics coefficients
+-        poses: Camera poses {p_i}
+-    """
+     # 1. Geometry Branch
+-    # Encode context images
+     patch_tokens_list = []
+     for I_i in context_images:
+-        T_i_0 = dino_v2_encoder(I_i) # E_geo(I_i)
++        # DINOv2-based geometry encoder E_geo
++        T_i_0 = dino_v2_encoder(I_i)  # R^{P x D}
+         patch_tokens_list.append(T_i_0)
+         
+-    # Concatenate learnable camera tokens and refine
+-    # Note: Implementation details of alternating attention blocks are assumed
+-    # to be handled by the underlying transformer architecture defined in the source.
+-    # For the purpose of this self-contained pseudocode, we assume a function
+-    # that processes the tokens through L layers.
+-    refined_tokens = refine_tokens_with_camera(patch_tokens_list)
+-    
+-    # Extract content features from multi-scale layers
+-    content_features = extract_multi_scale_features(refined_tokens)
++    # Concatenate learnable camera tokens C_i (R^{5 x D}) and refine through L alternating attention blocks
++    refined_tokens_list = []
++    for T_i_0 in patch_tokens_list:
++        C_i = learnable_camera_tokens()  # R^{5 x D}
++        combined = concatenate([T_i_0, C_i], dim=0)
++        for _ in range(L):
++            combined = alternating_attention_block(combined)
++        refined_tokens_list.append(combined[:T_i_0.shape[0], :])
++        
++    # Extract multi-scale content features from a subset of transformer layers K
++    content_features = aggregate_multi_scale_features(refined_tokens_list)
+     
+     # 2. Appearance Branch
+-    # Encode reference image
+-    ref_tokens = appearance_encoder(reference_image)
++    # Extract local dense appearance tokens T_ref from reference image
++    ref_tokens = appearance_encoder(reference_image)  # R^{Pa x D}
+     
+     # Global Pre-modulation using AdaLN-Zero
+-    # Get global descriptor from content features
+-    cls_token = get_cls_token(content_features)
++    cls_token = get_cls_token(content_features)  # Global descriptor T_[CLS]
+     gamma, beta, eta = adaln_zero_decode(cls_token)
++    modulated_features = modulate_features(content_features, gamma, beta, eta)
+     
+-    # Modulate content features
+-    modulated_features = modulate(content_features, gamma, beta, eta)
+-    
+-    # Cross-Attention to inject appearance
+-    # Q = modulated_features, K = V = ref_tokens
++    # Cross-Attention: Q = modulated_features, K = V = ref_tokens
+     conditioned_features = cross_attention(modulated_features, ref_tokens, ref_tokens)
+     
+-    # 3. Decode Gaussians and Poses
+-    # The source implies the geometry branch outputs geometry and poses directly
+-    # from the refined tokens/attention blocks.
+-    gaussians, poses = decode_geometry_and_poses(refined_tokens)
++    # 3. Decode Geometry and Poses
++    gaussians, poses = decode_geometry_and_poses(refined_tokens_list)
+     
+     # 4. Decode Appearance Coefficients
+-    # Map conditioned features to SH coefficients
+     c_ref = decode_sh_coefficients(conditioned_features)
+     
+     return gaussians, c_ref, poses
+ 
+-def geometry_guided_view_sampling(sfm_points, num_views, k_neighbors, tau_s, tau_r, tau_n):
+-    """
+-    Selects N context views based on overlap and scale consistency.
+-    
+-    Args:
+-        sfm_points: Structure from Motion points for all available views
+-        num_views: N, number of views to select
+-        k_neighbors: K, max neighbors to sample per step
+-        tau_s: Threshold for overlap matrix S
+-        tau_r: Threshold for scale matrix R
+-        tau_n: Threshold for valid starting rows sum
+-        
+-    Returns:
+-        selected_indices: List of view indices
+-    """
+-    # Construct overlap matrix S and scale matrix R
+-    S = compute_overlap_matrix(sfm_points)
+-    R = compute_scale_matrix(sfm_points)
+-    
+-    # Filter valid pairs
+-    valid_mask = (S >= tau_s) & (R >= tau_r)
+-    
+-    # Select valid starting rows
+-    valid_row_sums = sum(valid_mask, axis=1)
+-    starting_candidates = [i for i, s in enumerate(valid_row_sums) if s > tau_n]
+-    
+-    if not starting_candidates:
+-        return []
+-        
+-    # Initialize queue and index set
+-    import random
+-    start_node = random.choice(starting_candidates)
+-    queue = [start_node]
+-    visited = {start_node}
+-    
+-    while len(visited) < num_views and queue:
+-        u = queue.pop(0)
+-        
+-        # Sample up to K neighbors from valid unvisited views
+-        neighbors = [v for v, is_valid in enumerate(valid_mask[u]) if is_valid and v not in visited]
+-        sampled_neighbors = random.sample(neighbors, min(k_neighbors, len(neighbors)))
+-        
+-        for v in sampled_neighbors:
+-            queue.append(v)
+-            visited.add(v)
+-            
+-    return list(visited)
+-
+-def train_step(context_images, reference_images, gaussians, c_ref, poses):
+-    """
+-    Computes the training loss.
+-    
+-    Args:
+-        context_images: List of N context images
+-        reference_images: List of M reference images {I_m}
+-        gaussians: 3D Gaussian parameters
+-        c_ref: Conditioned SH coefficients
+-        poses: Camera poses
+-        
+-    Returns:
+-        loss: Total loss value
+-    """
+-    # Render images conditioned on reference appearances
+-    # Note: In training, M images are sampled as targets.
+-    # The pseudocode assumes c_ref is computed for each reference in the batch.
+-    rendered_images = []
+-    for ref_img in reference_images:
+-        # Re-compute c_ref for this specific reference
+-        # (Simplified: assuming c_ref is passed or recomputed internally)
+-        c_ref_m = compute_c_ref(ref_img, gaussians) 
+-        # Render using the same geometry and poses, but different appearance
+-        # The poses correspond to the context images, but we render from 
+-        # the viewpoint of the reference images? 
+-        # Source says: "render images from the viewpoint of reference images explicitly conditioned on their respective appearance"
+-        # This implies we need poses for the reference images too, or we render 
+-        # the context views conditioned on the reference appearance.
+-        # Source Eq 9: {I_hat_i} = R(G, C_ref, {p_i}). 
+-        # Training text: "render images from the viewpoint of reference images"
+-        # This is a slight ambiguity. Usually, in feedforward, we render the 
+-        # context views conditioned on the reference appearance to supervise.
+-        # Let's assume we render the context views {I_hat_i} using C_ref from I_ref.
+-        pass 
+-        
+-    # For the specific multi-reference training described:
+-    # "randomly sample a subset of M images, {I_m}, as target appearance references"
+-    # "render images from the viewpoint of reference images explicitly conditioned on their respective appearance"
+-    # This suggests we might need poses for I_m. If not available, we render 
+-    # the context views conditioned on I_m.
+-    
+-    # Assuming we render the context views conditioned on each reference I_m
+-    rendered_contexts = []
+-    for ref_img in reference_images:
+-        c_ref_m = compute_c_ref(ref_img, gaussians)
+-        # Render context views using G, C_ref_m, and poses of context views
+-        rendered = render_gaussians(gaussians, c_ref_m, poses)
+-        rendered_contexts.append(rendered)
+-        
+-    # Compute Photometric Loss
+-    loss_rgb = 0
+-    for rendered, gt_img in zip(rendered_contexts, reference_images): # Or context images?
+-        # Source: "Supervise with photometric loss"
+-        # Usually, we supervise the rendered view against the ground truth view 
+-        # that corresponds to the camera pose.
+-        # If we render context views, we supervise against context images.
+-        # But the text says "render images from the viewpoint of reference images".
+-        # If we don't have poses for reference images, we can't render them.
+-        # Standard feedforward practice: Render context views conditioned on Ref.
+-        # Supervise against Context Views.
+-        pass
+-        
+-    # Simplified Loss Calculation based on Eq 11
+-    # L_total = L_rgb + lambda_1 * L_pose
+-    # L_rgb = lambda_2 * L_MSE + lambda_3 * L_SSIM + lambda_4 * L_LPIPS
+-    
+-    # Placeholder for actual tensor operations
+-    loss = compute_loss(rendered_contexts, context_images) 
+-    return loss
++# Helper definitions
++def dino_v2_encoder(I): return I  # DINOv2 feature extraction
++def learnable_camera_tokens(): return [0.0] * 5  # Learnable parameters
++def concatenate(a, b, dim=0): return a + b  # Tensor concatenation
++def alternating_attention_block(T): return T  # Transformer attention block
++def aggregate_multi_scale_features(tokens_list): return tokens_list[0]  # Aggregates from layers K
++def appearance_encoder(I): return I  # Appearance feature extraction
++def get_cls_token(features): return features[0]  # Extracts global descriptor
++def adaln_zero_decode(token): return 1.0, 0.0, 1.0  # Decodes into scale, shift, gating
++def modulate_features(F, gamma, beta, eta): return gamma * F + beta  # Modulation operation
++def cross_attention(Q, K, V): return Q  # Standard dot-product attention
++def decode_geometry_and_poses(tokens): return (tokens, tokens)  # MLP heads for G and p_i
++def decode_sh_coefficients(features): return features  # MLP head for SH coefficients
+ ```
+ 

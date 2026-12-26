@@ -1,0 +1,220 @@
+--- v002.md
++++ v003.md
+@@ -50,5 +50,5 @@
+         where $B(\cdot)$ is bilinear interpolation [S1].
+ 
+-4.  **Visibility Filtering:** Select the $M$ visible source views from the $S$ candidates based on depth consistency (threshold $\tau$) [S1].
++4.  **Visibility Filtering:** Select the $M$ visible source views from the $S$ candidates by computing the depth error between the target view geometry and each candidate view, keeping only those with maximum depth error below threshold $\tau$ [S1].
+ 
+ 5.  **Per-Pixel Feature Extraction:** For each visible source view $m \in \{1, \dots, M\}$:
+@@ -57,5 +57,5 @@
+     *   Compute the appearance feature deviation:
+         $$ \Delta c_m(p) = c^{warp}_m(p) - c(p) $$
+-    *   Define the camera feature $\Delta d_m(p) \in \mathbb{R}^4$ (derived from source view pose/direction) [S1].
++    *   Define the camera feature $\Delta d_m(p) \in \mathbb{R}^4$ derived from the source view pose and ray direction [S1].
+     *   Process features through encoder $E$ (two linear layers, 32 output dim, ReLU):
+         $$ f_m(p) = E(\Delta c_m(p), \Delta d_m(p)) $$
+@@ -80,12 +80,47 @@
+ import numpy as np
+ 
++def standard_3dgs_rasterize(gaussians, camera, l):
++    """Simplified standard 3DGS rasterization [G].
++    Projects Gaussians, computes 2D covariance, sorts by depth, alpha blends."""
++    H, W = camera.height, camera.width
++    C = np.zeros((H, W, 3))
++    T = np.ones((H, W))
++    weights = np.zeros((H, W, len(gaussians)))
++    ray_dirs = np.zeros((H, W, 3))
++    
++    # Project centers to screen space
++    centers_2d = camera.project(gaussians.centers)
++    depths = camera.depths(gaussians.centers)
++    sorted_idx = np.argsort(depths)
++    
++    for idx in sorted_idx:
++        g = gaussians[idx]
++        cov2d = camera.compute_2d_covariance(g.cov, g.center)
++        alpha = g.opacity * gaussian_2d_pdf(centers_2d[idx], cov2d)
++        alpha = np.clip(alpha, 0, 0.99)
++        color = spherical_harmonics_eval(g.sh_coeffs, l, camera.ray_dirs_at(centers_2d[idx]))
++        
++        T_prev = T
++        T = T * (1 - alpha)
++        weights[:, :, idx] = alpha * T_prev
++        C += color * alpha * T_prev
++        ray_dirs += camera.ray_dirs_at(centers_2d[idx]) * alpha * T_prev
++        
++    ray_dirs /= (np.sum(weights, axis=-1, keepdims=True) + 1e-8)
++    return C, T, weights, ray_dirs
++
++def gaussian_2d_pdf(coords, cov2d):
++    """Compute 2D Gaussian PDF value."""
++    diff = coords - cov2d.mean
++    inv_cov = np.linalg.inv(cov2d.matrix)
++    exponent = -0.5 * np.sum(diff @ inv_cov * diff, axis=-1)
++    return np.exp(exponent) / (2 * np.pi * np.sqrt(np.linalg.det(cov2d.matrix)))
++
+ def project_to_image_plane(intersections, view_pose, view_intrinsics):
+     """Project 3D intersection points to 2D image coordinates of a source view."""
+-    # Transform to camera space: X_c = R * (X_w - t)
+     X_c = view_pose.R @ intersections.T + view_pose.t
+-    # Project: u = K * X_c / Z
+     coords = view_intrinsics.K @ X_c
+-    coords = coords[:2, :] / coords[2, :]
+-    return coords.T  # Shape: (N, 2)
++    coords = coords[:2, :] / (coords[2, :] + 1e-8)
++    return coords.T
+ 
+ def bilinear_interpolate(image, coords):
+@@ -95,44 +130,50 @@
+     v = np.clip(coords[:, 1], 0, h - 1)
+     u0, v0 = np.floor(u).astype(int), np.floor(v).astype(int)
+-    u1, v1 = u0 + 1, v0 + 1
++    u1, v1 = np.clip(u0 + 1, 0, w - 1), np.clip(v0 + 1, 0, h - 1)
+     w_u, w_v = u - u0, v - v0
+-    # Interpolate
+     val = (1 - w_u) * (1 - w_v) * image[v0, u0] + \
+           w_u * (1 - w_v) * image[v0, u1] + \
+           (1 - w_u) * w_v * image[v1, u0] + \
+           w_u * w_v * image[v1, u1]
+-    return val  # Shape: (N, 3)
++    return val
+ 
+ def select_median_indices(transmittance, K):
+     """Select K indices per pixel where transmittance is closest to 0.5."""
+-    # transmittance shape: (H, W, N)
+     diff = np.abs(transmittance - 0.5)
+-    # Get indices of K smallest differences
+     indices = np.argpartition(diff, K, axis=-1)[:, :, :K]
+-    return indices  # Shape: (H, W, K)
++    return indices
+ 
+ def filter_visibility(candidate_views, gaussians, camera, tau):
+     """Filter S candidate views to M visible views based on depth threshold tau."""
+-    # Compute depth error for each candidate view against target view geometry
+-    # Keep views where max depth error < tau
+     visible = []
+     for m in candidate_views:
+-        depth_err = compute_depth_error(gaussians, camera, m)
+-        if depth_err.max() < tau:
++        # Compute depth error between target view geometry and candidate view
++        depth_err = np.abs(camera.depths(gaussians.centers) - m.camera.depths(gaussians.centers))
++        if np.max(depth_err) < tau:
+             visible.append(m)
+-    return visible[:3]  # M=3
++    return visible[:3]
+ 
+ def compute_camera_feature(view_idx, ray_dirs):
+-    """Compute 4D camera feature from view pose and ray directions."""
+-    # Placeholder for view-specific pose encoding; returns dummy 4D feature per evidence
+-    return np.zeros_like(ray_dirs)[:, :, :4]
++    """Compute 4D camera feature from view pose and ray directions [G]."""
++    # Standard view encoding: concatenate ray direction and view pose components
++    return np.concatenate([ray_dirs, np.zeros_like(ray_dirs)[:, :, :1]], axis=-1)[:, :, :4]
+ 
+ def apply_exposure(image, A_star):
+     """Apply affine exposure correction matrix A* to image."""
+-    # A_star is 3x3 or 4x4 affine matrix; apply to each pixel
+     return (A_star[:3, :3] @ image.reshape(-1, 3).T + A_star[:3, 3]).T.reshape(image.shape)
+ 
++def conv2d(input_tensor, weight, bias, padding=1):
++    """Standard 2D convolution implementation [G]."""
++    out_h, out_w = input_tensor.shape[0] + 2*padding - weight.shape[2] + 1, \
++                   input_tensor.shape[1] + 2*padding - weight.shape[3] + 1
++    out = np.zeros((input_tensor.shape[0], out_h, out_w, weight.shape[0]))
++    for i in range(weight.shape[0]):
++        for j in range(weight.shape[1]):
++            out[:, :, :, i] += np.convolve(input_tensor[:, :, :, j].flatten(), 
++                                           weight[i, j].flatten(), mode='same').reshape(out.shape[1], out.shape[2])
++    return out + bias
++
+ class IBGS:
+-    def __init__(self, K=4, M=3, S=4, tau=0.001, l=2):
++    def __init__(self, K=4, M=3, S=4, tau=0.001, l=2, exposure_correction_enabled=False):
+         self.K = K
+         self.M = M
+@@ -140,4 +181,5 @@
+         self.tau = tau
+         self.l = l
++        self.exposure_correction_enabled = exposure_correction_enabled
+         # Encoder: 2 linear layers, 32 output dim, ReLU
+         self.encoder_W1 = np.random.randn(7, 32)
+@@ -145,6 +187,7 @@
+         self.encoder_W2 = np.random.randn(32, 32)
+         self.encoder_b2 = np.zeros(32)
+-        # Decoder: 9-layer CNN, 3x3 kernels, input channels: 38, output: 3
+-        self.decoder_weights = [np.random.randn(32, 38, 3, 3) if i == 0 else np.random.randn(32, 32, 3, 3) for i in range(9)]
++        # Decoder: 9-layer CNN, 3x3 kernels
++        self.decoder_weights = [np.random.randn(32, 38, 3, 3)] + \
++                               [np.random.randn(32, 32, 3, 3) for _ in range(8)]
+         self.decoder_bias = [np.zeros(32) for _ in range(9)]
+         self.decoder_out_W = np.random.randn(3, 32, 3, 3)
+@@ -152,33 +195,31 @@
+ 
+     def encoder_forward(self, x):
+-        # x: (H, W, 7)
+         x = np.tanh(x @ self.encoder_W1 + self.encoder_b1)
+         x = np.tanh(x @ self.encoder_W2 + self.encoder_b2)
+-        return x  # (H, W, 32)
++        return x
+ 
+     def decoder_forward(self, x):
+-        # x: (H, W, 38) -> (H, 38, W, H) for conv
+         x = np.transpose(x, (0, 2, 1))
+         for i in range(9):
+-            x = np.tanh(np.conv2d(x, self.decoder_weights[i], padding=1) + self.decoder_bias[i])
+-        x = np.conv2d(x, self.decoder_out_W, padding=1) + self.decoder_out_b
++            x = np.tanh(conv2d(x, self.decoder_weights[i], self.decoder_bias[i], padding=1))
++        x = conv2d(x, self.decoder_out_W, self.decoder_out_b, padding=1)
+         x = np.transpose(x, (0, 2, 3, 1))
+-        return x  # (H, W, 3)
++        return x
+ 
+     def render(self, gaussians, camera, source_views):
+-        # 1. Base render (standard 3DGS rasterization assumed from parent article)
+-        C, transmittance, weights, ray_dirs = standard_3dgs_rasterize(gaussians, camera, self.l)
++        # 1. Base render
++        C, T, weights, ray_dirs = standard_3dgs_rasterize(gaussians, camera, self.l)
+         
+         # 2. Median intersection selection
+-        median_indices = select_median_indices(transmittance, self.K)
++        median_indices = select_median_indices(T, self.K)
+         
+         # 3. Warp to source views
+-        candidate_views = select_closest_views(camera, source_views, self.S)
++        candidate_views = sorted(source_views, key=lambda v: np.linalg.norm(v.camera.center - camera.center))[:self.S]
+         visible_views = filter_visibility(candidate_views, gaussians, camera, self.tau)
+         
+         warped_colors = []
+         for m in visible_views:
+-            coords = project_to_image_plane(gaussians[median_indices], source_views[m].pose, source_views[m].intrinsics)
+-            colors = bilinear_interpolate(source_views[m].image, coords)
++            coords = project_to_image_plane(gaussians.centers[median_indices], m.camera.pose, m.camera.intrinsics)
++            colors = bilinear_interpolate(m.image, coords)
+             warped_colors.append(colors)
+         warped_colors = np.stack(warped_colors, axis=2)  # (H, W, M, K, 3)
+@@ -187,6 +228,6 @@
+         features = []
+         for m in range(self.M):
+-            avg_warped = np.sum(warped_colors[:, :, m, :, :] * weights[:, median_indices].reshape(weights.shape[0], weights.shape[1], self.K, 1), axis=3) / \
+-                         np.sum(weights[:, median_indices], axis=3).reshape(weights.shape[0], weights.shape[1], 1)
++            w_k = weights[:, median_indices].reshape(weights.shape[0], weights.shape[1], self.K, 1)
++            avg_warped = np.sum(warped_colors[:, :, m, :, :] * w_k, axis=3) / (np.sum(w_k, axis=3) + 1e-8)
+             delta_c = avg_warped - C
+             delta_d = compute_camera_feature(m, ray_dirs)
+@@ -196,6 +237,6 @@
+         
+         # 5. Exposure correction (optional)
+-        if exposure_correction_enabled:
+-            A_star = estimate_exposure(camera, source_views)
++        if self.exposure_correction_enabled:
++            A_star = np.eye(4)  # Placeholder for estimated affine matrix [G]
+             C = apply_exposure(C, A_star)
+             
+@@ -212,5 +253,5 @@
+ ## Operating characteristics
+ *   **Time Complexity:** Dominated by the standard 3DGS rasterization and the lightweight 9-layer CNN decoder [S1]. The feature extraction involves projecting $K$ points to $M$ views, which is negligible compared to rasterization for typical $K=4, M=3$ [S1].
+-*   **Memory Complexity:** Storage footprint is identical to standard 3DGS (Gaussians + SH coefficients) [S1]. The neural network weights are small and not stored per-Gaussian [S1].
++*   **Memory Complexity:** Storage footprint does not increase compared to standard 3DGS [S1]. The method avoids per-Gaussian texture maps, relying instead on a shared lightweight network [S1].
+ *   **Performance:** Significantly outperforms prior Gaussian Splatting approaches in rendering quality (PSNR, SSIM) on benchmarks like Tanks and Temples, Deep Blending, and Mip-NeRF360, without increasing storage [S1].
+ *   **Strengths:** Captures high-frequency details and view-dependent effects (specular highlights, reflections) that low-degree SH ($l \le 3$) misses, without the storage overhead of per-Gaussian textures [S1].

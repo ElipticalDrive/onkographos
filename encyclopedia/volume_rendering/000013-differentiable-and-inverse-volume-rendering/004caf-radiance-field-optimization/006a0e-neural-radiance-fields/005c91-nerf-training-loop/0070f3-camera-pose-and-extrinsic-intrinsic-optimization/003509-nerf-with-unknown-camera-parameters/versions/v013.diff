@@ -1,0 +1,259 @@
+--- v012.md
++++ v013.md
+@@ -8,13 +8,13 @@
+ ## How it works
+ **Inputs and Outputs:**
+-*   **Inputs:** A set of $N$ RGB images $\{I_i\}_{i=1}^N$ without known camera parameters.
+-*   **Outputs:** Optimized NeRF model parameters $\Theta$ and camera parameters $\Pi = \{P_i, f_i\}_{i=1}^N$, where $P_i$ is the extrinsic pose (rotation $R_i$ and translation $t_i$) and $f_i$ is the focal length.
++*   **Inputs:** A set of $N$ RGB images $\{I_i\}_{i=1}^N$ without known camera parameters [S3, unofficial].
++*   **Outputs:** Optimized NeRF model parameters $\Theta$ and camera parameters $\Pi = \{P_i, f_i\}_{i=1}^N$, where $P_i$ is the extrinsic pose (rotation $R_i$ and translation $t_i$) and $f_i$ is the focal length [S3, unofficial].
+ 
+ **Data Structures:**
+-*   **NeRF Model ($F_\Theta$):** A multi-layer perceptron (MLP) mapping 3D position $\mathbf{x}$ and viewing direction $\mathbf{d}$ to density $\sigma$ and color $\mathbf{c}$.
+-    *   *Layout:* Standard NeRF architecture. For efficiency, hidden layer dimension is often reduced to 128 [S3, unofficial].
++*   **NeRF Model ($F_\Theta$):** A multi-layer perceptron (MLP) mapping 3D position $\mathbf{x}$ and viewing direction $\mathbf{d}$ to density $\sigma$ and color $\mathbf{c}$ [G].
++    *   *Layout:* Standard NeRF architecture, with the hidden layer dimension reduced from 256 to 128 for computation efficiency [S3, unofficial].
+ *   **Camera Parameters ($\hat{\pi}_i$):**
+-    *   Extrinsic: Rotation $\hat{R}_i$ (derived from angle-axis $\hat{\phi}_i$) and translation $\hat{t}_i$.
+-    *   Intrinsic: Focal length $\hat{f}$.
++    *   Extrinsic: Rotation $\hat{R}_i$ (derived from angle-axis $\hat{\phi}_i$) and translation $\hat{t}_i$ [S3, unofficial].
++    *   Intrinsic: Focal length $\hat{f}$ [S3, unofficial].
+     *   *Initialization:* All cameras initialized at the origin looking in the $-z$ direction, with focal length $\hat{f}$ equal to the image width [S3, unofficial]. NeRF weights initialized using Kaiming initialization [S3, unofficial].
+ 
+@@ -26,5 +26,5 @@
+     where $\hat{R}_i$ is computed from $\hat{\phi}_i$ using Rodrigues' formula [S3, unofficial].
+ 
+-2.  **Point Sampling:** Sample $K$ 3D points $\{x_j\}_{j=1}^K$ along the ray $\hat{r}_{i,p}(h) = \hat{o}_i + h\hat{d}_{i,p}$ [S3, unofficial]. Typically, $K=128$ points are sampled uniformly or via hierarchical sampling [S3, unofficial].
++2.  **Point Sampling:** Sample $K$ 3D points $\{x_j\}_{j=1}^K$ along the ray $\hat{r}_{i,p}(h) = \hat{o}_i + h\hat{d}_{i,p}$ [S3, unofficial]. Typically, $K=128$ points are sampled uniformly along the ray [S3, unofficial].
+ 
+ 3.  **NeRF Evaluation:** Evaluate the NeRF model $F_\Theta$ at each sampled point $x_j$ to obtain density $\sigma_j$ and color $c_j$ [S3, unofficial].
+@@ -36,5 +36,5 @@
+ 5.  **Loss Computation:** Randomly select $M$ pixels per image (typically $M=1024$) and minimize the reconstruction loss (e.g., Mean Squared Error) between rendered colors $\hat{C}$ and ground-truth colors $C$ [S3, unofficial]:
+     $$ \mathcal{L} = \sum_{i=1}^N \sum_{p \in \text{sampled}} \| \hat{C}(r_{i,p}) - C(r_{i,p}) \|^2 $$
+-    The entire pipeline is fully differentiable, allowing gradients to flow back to both $\Theta$ and $\Pi$ [S3, unofficial].
++    The entire pipeline is fully differentiable, enabling joint optimisation of NeRF and the camera parameters $\{\pi_i\}$ by minimising the reconstruction loss [S3, unofficial].
+ 
+ 6.  **Joint Optimization:** Update $\Theta$, $P_i$, and $f_i$ using separate optimizers [S3, unofficial].
+@@ -55,16 +55,27 @@
+ import torch.nn as nn
+ import torch.optim as optim
+-import numpy as np
++
++class NeRFMLP(nn.Module):
++    """Minimal NeRF MLP mapping (x, d) to (sigma, c)."""
++    def __init__(self, hidden_dim=128):
++        super().__init__()
++        self.layers = nn.Sequential(
++            nn.Linear(3, hidden_dim), nn.ReLU(),
++            nn.Linear(hidden_dim, hidden_dim), nn.ReLU(),
++            nn.Linear(hidden_dim, 4) # 1 for sigma, 3 for color
++        )
++    def forward(self, x, d):
++        x = torch.cat([x, d], dim=-1)
++        out = self.layers(x)
++        return out[:, :1], out[:, 1:] # sigma, color
+ 
+ def rodrigues_rotation(phi):
+     """Compute rotation matrix from angle-axis vector phi."""
+-    # Implementation of Rodrigues' formula
+-    # phi is (3,) tensor
+     theta = torch.norm(phi)
+-    k = phi / theta
++    k = phi / (theta + 1e-8)
+     K = torch.tensor([[0, -k[2], k[1]],
+                       [k[2], 0, -k[0]],
+-                      [-k[1], k[0], 0]])
+-    R = torch.eye(3) + torch.sin(theta) * K + (1 - torch.cos(theta)) * torch.bmm(K, K)
++                      [-k[1], k[0], 0]], device=phi.device)
++    R = torch.eye(3, device=phi.device) + torch.sin(theta) * K + (1 - torch.cos(theta)) * torch.bmm(K, K)
+     return R
+ 
+@@ -73,23 +84,14 @@
+     t_vals = torch.linspace(t_near, t_far, num_samples)
+     deltas = t_vals[1:] - t_vals[:-1]
+-    
+-    # Sample points
+-    pts = ray_o.unsqueeze(1) + ray_d.unsqueeze(1) * t_vals.unsqueeze(0).unsqueeze(2)
+-    
+-    # Evaluate NeRF
+-    # pts shape: (num_samples, 3)
+-    # nerf_model expects (N, 3) for position and (N, 3) for direction
+-    # For simplicity, assume ray_d is constant for all samples on this ray
+-    sigma, color = nerf_model(pts, ray_d)
+-    
+-    # Compute transmittance and alpha
++    deltas = torch.cat([deltas, torch.tensor([1e10], device=deltas.device)])
++
++    pts = ray_o + ray_d * t_vals.unsqueeze(1)
++    sigma, color = nerf_model(pts, ray_d.unsqueeze(0).expand(num_samples, -1))
++
+     alpha = 1.0 - torch.exp(-sigma * deltas)
+-    T = torch.cumprod(torch.exp(-sigma * deltas), dim=0)
+-    T = torch.cat([torch.ones_like(T[:, :1]), T], dim=1)
+-    
+-    # Composite color
+-    weights = alpha * T[:, :-1]
+-    color_out = torch.sum(weights.unsqueeze(1) * color, dim=0)
+-    return color_out
++    transmittance = torch.cumprod(1.0 - alpha + 1e-10, dim=0)
++    T = torch.cat([torch.ones(1, device=transmittance.device), transmittance[:-1]])
++    weights = alpha * T
++    return torch.sum(weights.unsqueeze(1) * color, dim=0)
+ 
+ def train_nerf_unknown_cameras(images, num_epochs=10000, M=1024, K=128):
+@@ -100,104 +102,73 @@
+     N = len(images)
+     H, W = images[0].shape[:2]
+-    
+-    # Initialize NeRF
+-    nerf_model = NeRFModel(hidden_dim=128) # [S3, unofficial]
+-    
+-    # Initialize Camera Parameters
+-    # All cameras at origin, looking -z, focal length = width
+-    poses = [] # List of (R, t)
++
++    nerf_model = NeRFMLP(hidden_dim=128)
++
++    poses = []
+     focal_lengths = []
+-    
+     for i in range(N):
+-        # R initialized to identity (looking -z if we adjust ray direction logic)
+-        # Actually, standard pinhole: ray direction z=-1. 
+-        # If R=I, ray is (0,0,-1). 
+-        # t initialized to 0.
+-        R = torch.eye(3)
+-        t = torch.zeros(3)
+-        poses.append({'R': R, 't': t, 'phi': torch.zeros(3)}) # phi for optimization
++        poses.append({'phi': torch.zeros(3), 't': torch.zeros(3)})
+         focal_lengths.append(torch.tensor(float(W)))
+-        
+-    # Optimizers
++
+     opt_nerf = optim.Adam(nerf_model.parameters(), lr=0.001)
+     opt_poses = optim.Adam([p['phi'] for p in poses], lr=0.001)
+     opt_focal = optim.Adam(focal_lengths, lr=0.001)
+-    
+-    # LR Schedulers
+-    scheduler_nerf = optim.lr_scheduler.StepLR(opt_nerf, step_size=10, gamma=0.9954) # [S3, unofficial]
+-    scheduler_poses = optim.lr_scheduler.StepLR(opt_poses, step_size=100, gamma=0.9) # [S3, unofficial]
+-    scheduler_focal = optim.lr_scheduler.StepLR(opt_focal, step_size=100, gamma=0.9) # [S3, unofficial]
+-    
++
++    scheduler_nerf = optim.lr_scheduler.StepLR(opt_nerf, step_size=10, gamma=0.9954)
++    scheduler_poses = optim.lr_scheduler.StepLR(opt_poses, step_size=100, gamma=0.9)
++    scheduler_focal = optim.lr_scheduler.StepLR(opt_focal, step_size=100, gamma=0.9)
++
+     for epoch in range(num_epochs):
+         total_loss = 0.0
+-        
+         for i in range(N):
+             img = images[i]
+-            # Randomly sample M pixels
+             u = torch.randint(0, W, (M,))
+             v = torch.randint(0, H, (M,))
+-            
+-            # Get current camera params
++
+             phi = poses[i]['phi']
+             R = rodrigues_rotation(phi)
+             t = poses[i]['t']
+             f = focal_lengths[i]
+-            
+-            # Compute ray origins and directions
+-            # u, v are (M,)
+-            # Normalize to camera coordinates
+-            # (u - W/2)/f, -(v - H/2)/f, -1
+-            x_cam = (u.float() - W/2) / f
+-            y_cam = -(v.float() - H/2) / f
++
++            x_cam = (u.float() - W / 2) / f
++            y_cam = -(v.float() - H / 2) / f
+             z_cam = torch.ones(M) * -1
+-            
+-            ray_dirs_cam = torch.stack([x_cam, y_cam, z_cam], dim=1) # (M, 3)
+-            
+-            # Transform to world space
+-            ray_dirs = torch.bmm(R.unsqueeze(0), ray_dirs_cam.unsqueeze(2)).squeeze(2) # (M, 3)
+-            ray_origins = t.unsqueeze(0).expand(M, -1) # (M, 3)
+-            
+-            # Sample points along rays
+-            # Simple uniform sampling for now, typically [tn, tf]
+-            t_near = 0.0
+-            t_far = 5.0 # Example range, depends on scene scale
+-            
+-            # Render
++            ray_dirs_cam = torch.stack([x_cam, y_cam, z_cam], dim=1)
++
++            ray_dirs = ray_dirs_cam @ R.t()
++            ray_origins = t.unsqueeze(0).expand(M, -1)
++
++            t_near = 0.0  # Not given in the sources.
++            t_far = 5.0   # Not given in the sources.
++
+             rendered_colors = []
+             for j in range(M):
+                 c = render_ray(ray_origins[j], ray_dirs[j], t_near, t_far, nerf_model, K)
+                 rendered_colors.append(c)
+-            
+-            rendered_colors = torch.stack(rendered_colors, dim=0) # (M, 3)
+-            gt_colors = img[v, u] # (M, 3)
+-            
+-            # Loss
++            rendered_colors = torch.stack(rendered_colors, dim=0)
++
++            gt_colors = img[v, u]
+             loss = torch.mean((rendered_colors - gt_colors) ** 2)
+-            
+-            # Backprop
++
+             opt_nerf.zero_grad()
+             opt_poses.zero_grad()
+             opt_focal.zero_grad()
+-            
+             loss.backward()
+-            
+             opt_nerf.step()
+             opt_poses.step()
+             opt_focal.step()
+-            
+             total_loss += loss.item()
+-            
++
+         scheduler_nerf.step()
+         scheduler_poses.step()
+         scheduler_focal.step()
+-        
+-        if epoch % 100 == 0:
+-            print(f"Epoch {epoch}, Loss: {total_loss/N}")
++
++    return nerf_model, poses, focal_lengths
+ ```
+ 
+ **Edge Cases and Pitfalls:**
+ *   **Local Minima:** Joint optimization may trap into local minima for certain scenes (e.g., Orchids, Room), resulting in inaccurate intrinsics and worse Novel View Synthesis (NVS) quality compared to baseline [S3, unofficial].
+-*   **Initialization Sensitivity:** Poor initialization of camera poses can lead to failure. Initializing all cameras at the origin looking at the -z direction is a common heuristic [S3, unofficial].
+-*   **Intrinsic/Extrinsic Coupling:** Errors in intrinsics can propagate to extrinsics and vice versa. Separate optimizers with different learning rates help stabilize this [S3, unofficial].
++*   **Initialization Sensitivity:** Poor initialization of camera poses can lead to failure, which is why initializing all cameras at the origin looking at the $-z$ direction is a common heuristic [S3, unofficial].
++*   **Intrinsic/Extrinsic Coupling:** Errors in intrinsics can propagate to extrinsics and vice versa, requiring careful tuning of learning rates and decay schedules to stabilize convergence [S3, unofficial].
+ 
+ ## Subtopics
+@@ -207,14 +178,14 @@
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Training is significantly slower than standard NeRF due to the additional optimization of camera parameters for each image. The number of parameters increases by $7N$ (6 for pose, 1 for focal length) [S3, unofficial].
++*   **Time Complexity:** Not given in the sources.
+ *   **Memory Complexity:** Similar to standard NeRF, plus storage for camera parameters [S3, unofficial].
+ *   **Performance:** Achieves comparable NVS quality to baseline NeRF (using COLMAP poses) with $\Delta$SSIM and $\Delta$LPIPS $\approx 0.05$, but requires no pre-estimated camera parameters [S3, unofficial].
+ *   **Strengths:** Robust to noisy or incomplete camera calibration; eliminates the need for pre-processing with SfM tools like COLMAP [S1, S3, unofficial].
+ *   **Limitations:** Susceptible to local minima; requires careful tuning of learning rates and initialization; may fail on scenes with high symmetry or lack of texture [S3, unofficial].
+-*   **When to Use:** When camera parameters are unknown, unreliable, or when SfM fails.
+-*   **When Not to Use:** When high-quality COLMAP poses are available and computational resources are limited, as standard NeRF is faster and more stable.
++*   **When to Use:** When camera parameters are unknown, unreliable, or when SfM fails [G].
++*   **When Not to Use:** When high-quality COLMAP poses are available and computational resources are limited, as standard NeRF is faster and more stable [G].
+ 
+ ## Background
+-The method originated with **NeRF--** (NeRF without known camera parameters) [S3, unofficial], which demonstrated that joint optimization of camera parameters and radiance fields is possible on sparse forward-facing views. It builds on the differentiable rendering framework of NeRF [G]. Subsequent works like **BARF** [S1, unofficial] focused on extrinsics only, while **NoPe-NeRF** [S2] and **SC-NeRF** [S1, unofficial] incorporated depth priors. **GNeRF** [S4] introduced specific parameterizations for SO(3) optimization. The approach addresses the limitation of standard NeRF which relies on accurate camera poses estimated via Structure-from-Motion (SfM) or SLAM, which can accumulate drift and noise [S1, unofficial].
++The method originated with **NeRF--** (NeRF without known camera parameters) [S3, unofficial], which demonstrated that joint optimization of camera parameters and radiance fields is possible on sparse forward-facing views [S3, unofficial]. It builds on the differentiable rendering framework of NeRF [G]. Subsequent works like **BARF** [S1, unofficial] focused on extrinsics only, while **NeRF--** [S3, unofficial], **SC-NeRF** [S1, unofficial], and **NoPe-NeRF** [S2] refined both intrinsics and extrinsics [S1, unofficial]. **GNeRF** [S4] introduced specific parameterizations for SO(3) optimization [S4]. The approach addresses the limitation of standard NeRF which relies on accurate camera poses estimated via Structure-from-Motion (SfM) or SLAM, which can accumulate drift and noise [S1, unofficial].
+ 
+ ## Sources

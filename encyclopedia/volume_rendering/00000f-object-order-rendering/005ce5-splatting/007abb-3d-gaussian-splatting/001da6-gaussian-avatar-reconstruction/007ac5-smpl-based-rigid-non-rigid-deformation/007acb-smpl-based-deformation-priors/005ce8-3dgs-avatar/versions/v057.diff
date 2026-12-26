@@ -1,0 +1,90 @@
+--- v056.md
++++ v057.md
+@@ -10,16 +10,17 @@
+ **Data Structures:**
+ *   **Gaussian Attributes:** Position $\mathbf{p}$, covariance $\mathbf{\Sigma}$ (or rotation $\mathbf{R}$ and scale $\mathbf{s}$), opacity $\alpha$, and color $\mathbf{c}$ [G].
+-*   **Deformation Model:** A shallow Multi-Layer Perceptron (MLP) $\mathcal{M}_{def}$ that maps canonical coordinates and pose parameters to deformation offsets [S3, S4, unofficial].
+-*   **Color Model:** A shallow MLP $\mathcal{M}_{color}$ replaces spherical harmonics to model view-dependent color [S1][S4, unofficial].
++*   **Deformation Model:** A shallow Multi-Layer Perceptron (MLP) $\mathcal{M}_{\text{def}}$ that maps canonical coordinates and pose parameters to deformation offsets [S3, S4, unofficial].
++*   **Color Model:** A shallow MLP $\mathcal{M}_{\text{color}}$ replaces spherical harmonics to model view-dependent color [S1][S4, unofficial].
+ *   **UV Mapping:** Each Gaussian is associated with a UV coordinate $(u, v)$ on the parametric mesh, linking it to the 2D texture space [S1][S4, unofficial].
+ 
+ **Steps:**
+-1.  **Initialization:** Initialize Gaussians on the parametric mesh surface in a canonical pose. Assign each Gaussian a UV coordinate $(u, v)$ corresponding to its position on the mesh [S1][S4, unofficial].
+-2.  **Deformation:** For a target pose $\theta$, compute the deformation for each Gaussian. The canonical position $\mathbf{p}_c$ is transformed to the posed position $\mathbf{p}_p$ using the parametric rig and a learned deformation field. The method combines rigid transformations from the skeleton with non-rigid deformations predicted by the deformation MLP $\mathcal{M}_{def}$ [S3, S4, unofficial].
+-    *   Formula: $\mathbf{p}_p = \mathcal{T}_{rigid}(\mathbf{p}_c, \theta) + \mathcal{M}_{def}(\mathbf{p}_c, \theta)$ [G: inferred from parent principles and source descriptions].
+-3.  **Color Prediction:** Instead of evaluating spherical harmonics, the color $\mathbf{c}$ is predicted by a shallow MLP $\mathcal{M}_{color}$ [S1][S4, unofficial].
+-    *   Formula: $\mathbf{c} = \mathcal{M}_{color}(\mathbf{v}, \text{UV})$ [G: inferred from "shallow MLP instead of SH to model the color"].
+-4.  **Rendering:** Project the deformed Gaussians to 2D and render using standard alpha-blending splatting [S1].
+-5.  **Regularization:** Apply geometry priors to regularize the deformation, ensuring the Gaussians stay close to the mesh surface and preventing artifacts in dynamic cloth [S1][S4, unofficial].
++1.  **Initialization:** Initialize Gaussians on the parametric mesh surface in a canonical pose [G]. Assign each Gaussian a UV coordinate $(u, v)$ corresponding to its position on the mesh [S1][S4, unofficial].
++2.  **Deformation:** For a target pose $\theta$, compute the deformation for each Gaussian [G]. The canonical position $\mathbf{p}_c$ is transformed to the posed position $\mathbf{p}_p$ using the parametric rig and a learned deformation field [G]. The method combines rigid transformations from the skeleton with non-rigid deformations predicted by the deformation MLP $\mathcal{M}_{\text{def}}$ [S3, S4, unofficial].
++    *   Formula: $\mathbf{p}_p = \mathcal{T}_{\text{rigid}}(\mathbf{p}_c, \theta) + \mathcal{M}_{\text{def}}(\mathbf{p}_c, \theta)$ [G].
++3.  **Covariance Update:** Transform the covariance matrix using the Jacobian $J$ of the deformation map with respect to the canonical position: $\mathbf{\Sigma}_p = J \mathbf{\Sigma}_c J^\top + \sigma^2 I$ [G].
++4.  **Color Prediction:** Instead of evaluating spherical harmonics, the color $\mathbf{c}$ is predicted by a shallow MLP $\mathcal{M}_{\text{color}}$ [S1][S4, unofficial].
++    *   Formula: $\mathbf{c} = \mathcal{M}_{\text{color}}(\mathbf{v}, u, v)$ [G].
++5.  **Rendering:** Project the deformed Gaussians to 2D and render using standard alpha-blending splatting [S1].
++6.  **Regularization:** Apply geometry priors to regularize the deformation, ensuring the Gaussians stay close to the mesh surface and preventing artifacts in dynamic cloth [S1][S4, unofficial].
+ 
+ **Parameters:**
+@@ -36,6 +37,8 @@
+     gaussians = []
+     for _ in range(num_gaussians):
+-        p_c = sample_point_on_mesh(mesh)
+-        uv = get_uv_at_point(p_c, mesh)
++        triangle = random.choice(mesh.triangles)
++        bary = random_barycentric_coords()
++        p_c = triangle.v0 * bary[0] + triangle.v1 * bary[1] + triangle.v2 * bary[2]
++        uv = triangle.uv0 * bary[0] + triangle.uv1 * bary[1] + triangle.uv2 * bary[2]
+         gaussians.append({'p_c': p_c, 'uv': uv, 'alpha': 1.0, 's': [1.0, 1.0, 1.0], 'Sigma': np.eye(3)})
+     return gaussians
+@@ -44,8 +47,12 @@
+     posed_gaussians = []
+     for g in gaussians:
+-        p_rigid = mesh_rig.apply_lbs(g['p_c'], pose_theta)
++        p_rigid = np.zeros(3)
++        for j, bone in enumerate(mesh_rig.bones):
++            w = g.get('weight_' + bone.name, 0.0)
++            T_j = bone.transform_matrix(pose_theta)
++            p_rigid += w * (T_j @ np.append(g['p_c'], 1.0)[:3])
+         delta_p = mlp_def(g['p_c'], pose_theta)
+         p_p = p_rigid + delta_p
+-        J = mesh_rig.compute_jacobian(g['p_c'], pose_theta)
++        J = compute_deformation_jacobian(g['p_c'], pose_theta, mesh_rig, mlp_def)
+         Sigma_p = J @ g['Sigma'] @ J.T + 1e-5 * np.eye(3)
+         posed_gaussians.append({**g, 'p': p_p, 'Sigma': Sigma_p})
+@@ -59,14 +66,29 @@
+ 
+ def render(gaussians, camera):
+-    screen_coords, radii = project_to_screen(gaussians, camera)
+-    colors = [g['c'] * g['alpha'] for g in gaussians]
+-    return composite_alpha_blend(colors, screen_coords, radii)
++    screen_gaussians = []
++    for g in gaussians:
++        p_cam = camera.world_to_camera(g['p'])
++        if p_cam[2] <= 0: continue
++        K = camera.intrinsics
++        p_screen = K @ np.append(p_cam, 1.0)[:2] / p_cam[2]
++        J_proj = np.zeros((2, 3))
++        J_proj[0, 0] = K[0, 0] / p_cam[2]
++        J_proj[0, 2] = -K[0, 0] * p_cam[0] / (p_cam[2]**2)
++        J_proj[1, 1] = K[1, 1] / p_cam[2]
++        J_proj[1, 2] = -K[1, 1] * p_cam[1] / (p_cam[2]**2)
++        Sigma_2d = J_proj @ g['Sigma'] @ J_proj.T
++        radii = compute_bounding_box_radius(Sigma_2d)
++        screen_gaussians.append({'p': p_screen, 'Sigma': Sigma_2d, 'alpha': g['alpha'], 'c': g['c'], 'radii': radii})
++    image = np.zeros((camera.height, camera.width, 3))
++    for g in sorted(screen_gaussians, key=lambda x: x['p'][2], reverse=True):
++        draw_gaussian_splat(image, g['p'], g['Sigma'], g['alpha'], g['c'], g['radii'])
++    return image
+ ```
+ 
+ ## Operating characteristics
+ *   **Time Complexity:** Real-time rendering is achieved (specific FPS not given for 3DGS-Avatar, but similar methods like GauHuman achieve 166 FPS) [S4, unofficial]. Training time is not explicitly given.
+-*   **Memory Complexity:** Depends on the number of Gaussians and the size of the MLPs. The UV mapping adds minimal overhead.
++*   **Memory Complexity:** Depends on the number of Gaussians and the size of the MLPs [G]. The UV mapping adds minimal overhead.
+ *   **Strengths:** Photorealistic rendering of pose-dependent cloth deformation; generalizes to novel poses; captures rich details like clothing [S1][S4, unofficial].
+-*   **When to use:** When high-fidelity, animatable full-body avatars with detailed cloth are needed.
++*   **When to use:** When high-fidelity, animatable full-body avatars with detailed cloth are needed [G].
+ *   **When not to use:** When only head avatars are needed (use [Gaussian Avatar](1479-gaussian-avatar.md)) [S2, unofficial].
+ 

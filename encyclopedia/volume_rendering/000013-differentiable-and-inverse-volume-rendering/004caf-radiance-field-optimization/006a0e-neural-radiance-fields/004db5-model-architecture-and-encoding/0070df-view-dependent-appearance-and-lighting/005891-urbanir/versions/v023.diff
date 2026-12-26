@@ -1,0 +1,150 @@
+--- v022.md
++++ v023.md
+@@ -42,9 +42,11 @@
+ **Edge Cases and Pitfalls:**
+ *   **Visibility Modeling:** Modeling visibility with a per-scene optimized MLP head is impractical because the sun position changes during relighting, but training data only has one sun position [S1]. UrbanIR solves this by estimating visibility via transmittance to the light source [S1].
+-*   **Large-Scale Consistency:** Standard NeRFs bake shading, shadow, and specularity into observed color, making them non-relightable. UrbanIR prevents this by learning intrinsic attributes [S1].
++*   **Large-Scale Consistency:** Standard NeRFs bake shading, shadow, and specularity into observed color, making them non-relightable [S1]. UrbanIR prevents this by learning intrinsic attributes [S1].
+ 
+ **Pseudocode:**
+ ```python
+-def urbanir_render(ray_origin, ray_direction, scene_hash_table, lighting_model):
++import math
++
++def urbanir_render(ray_origin, ray_direction, t_near, t_far, hash_table, lighting, num_samples=128):
+     """
+     Renders a single ray using UrbanIR's inverse rendering pipeline.
+@@ -53,6 +55,8 @@
+         ray_origin: 3D point, origin of the ray.
+         ray_direction: 3D vector, direction of the ray.
+-        scene_hash_table: Data structure mapping 3D coordinates to feature vectors.
+-        lighting_model: Contains sun color, sun direction, ambient light, sky model.
++        t_near, t_far: float, near and far clipping distances.
++        hash_table: Data structure mapping 3D coordinates to feature vectors.
++        lighting: Object containing sun_color, sun_direction, ambient_color, sky_model.
++        num_samples: int, number of points sampled along the ray.
+         
+     Returns:
+@@ -64,7 +68,7 @@
+     """
+     # 1. Sample points along the ray
+-    t_vals = sample_points_along_ray(ray_origin, ray_direction, num_samples=128) # [G] Standard sampling strategy not specified in sources
+-    points = ray_origin + ray_direction * t_vals
+-    
++    t_vals = [t_near + i * (t_far - t_near) / (num_samples - 1) for i in range(num_samples)]
++    points = [ray_origin + ray_direction * t for t in t_vals]
++
+     # 2. Query features and predict intrinsics
+     albedos = []
+@@ -72,49 +76,59 @@
+     semantics = []
+     densities = []
+-    
++
+     for point in points:
+-        features = query_hash_table(scene_hash_table, point) # [G] Hash table query implementation details not specified
+-        # Individual MLP headers decode attributes
+-        a = decode_albedo(features)
+-        n = decode_normal(features)
+-        s = decode_semantics(features)
+-        sigma = decode_density(features)
+-        
+-        albedos.append(a)
+-        normals.append(n)
+-        semantics.append(s)
+-        densities.append(sigma)
+-        
+-    albedos = torch.stack(albedos)
+-    normals = torch.stack(normals)
+-    semantics = torch.stack(semantics)
+-    densities = torch.stack(densities)
+-    
++        features = hash_table.get(point)
++        albedos.append(features.albedo)
++        normals.append(features.normal)
++        semantics.append(features.semantics)
++        densities.append(features.density)
++
+     # 3. Compute alpha-composition weights
+-    deltas = t_vals[1:] - t_vals[:-1]
+-    # [G] Handling the first delta or boundary conditions is not specified in sources
+-    transmittance = torch.exp(-torch.cumsum(densities[:-1] * deltas, dim=0))
+-    weights = transmittance * (1.0 - torch.exp(-densities[:-1] * deltas))
+-    # [G] Last sample weight calculation is not explicitly detailed in sources, assuming standard NeRF weighting
+-    
++    deltas = [t_vals[i+1] - t_vals[i] for i in range(num_samples - 1)]
++    weights = []
++    transmittance = 1.0
++    for i in range(num_samples - 1):
++        alpha = 1.0 - math.exp(-densities[i] * deltas[i])
++        weights.append(transmittance * alpha)
++        transmittance *= math.exp(-densities[i] * deltas[i])
++
+     # 4. Volume render intrinsics
+-    albedo = torch.sum(weights * albedos[:-1], dim=0)
+-    normal = torch.sum(weights * normals[:-1], dim=0)
+-    semantics = torch.sum(weights * semantics[:-1], dim=0)
+-    
++    albedo = sum(w * a for w, a in zip(weights, albedos[:-1]))
++    normal = sum(w * n for w, n in zip(weights, normals[:-1]))
++    semantics_val = sum(w * s for w, s in zip(weights, semantics[:-1]))
++
+     # 5. Estimate depth for shadow visibility
+-    # Substitute t_hat = sum(w_i * t_i)
+-    depth = torch.sum(weights * t_vals[:-1], dim=0)
++    depth = sum(w * t for w, t in zip(weights, t_vals[:-1]))
+     shaded_point = ray_origin + ray_direction * depth
+-    
++
+     # 6. Estimate shadow visibility
+-    # Compute transmittance between shaded_point and light source
+-    # [G] Specific implementation of ray tracing to light source and transmittance calculation is not detailed in sources
+-    shadow = estimate_shadow_visibility(shaded_point, lighting_model.sun_direction, scene_hash_table)
+-    
++    # Compute transmittance along ray segment between shaded_point and light source
++    shadow_ray_origin = shaded_point
++    shadow_ray_direction = lighting.sun_direction
++    shadow_t_vals = [0.0, 1000.0]
++    shadow_points = [shadow_ray_origin + shadow_ray_direction * t for t in shadow_t_vals]
++    shadow_features = [hash_table.get(p) for p in shadow_points]
++    shadow_transmittance = 1.0
++    for i in range(len(shadow_t_vals) - 1):
++        d = shadow_t_vals[i+1] - shadow_t_vals[i]
++        alpha = 1.0 - math.exp(-shadow_features[i].density * d)
++        shadow_transmittance *= (1.0 - alpha)
++    shadow = shadow_transmittance
++
+     # 7. Shade the intrinsic attributes with lighting
+-    color = shade(intrinsic=(albedo, normal, semantics), shadow=shadow, lighting=lighting_model)
+-    
+-    return color, albedo, normal, semantics, depth
++    color = shade(intrinsic=(albedo, normal, semantics_val), shadow=shadow, lighting=lighting)
++
++    return color, albedo, normal, semantics_val, depth
++
++def shade(intrinsic, shadow, lighting):
++    """Simplified Lambertian shading with ambient and sky illumination [G]."""
++    albedo, normal, semantics = intrinsic
++    diffuse = shadow * lighting.sun_color * max(0.0, dot(normal, lighting.sun_direction))
++    ambient = lighting.ambient_color * albedo
++    sky = lighting.sky_model(normal)
++    return diffuse + ambient + sky
++
++def dot(a, b):
++    return sum(x * y for x, y in zip(a, b))
+ ```
+ 
+@@ -135,10 +149,10 @@
+ ## Operating characteristics
+ *   **Time and Memory Complexity:** Uses Instant-NGP's spatial hash-based voxel representation, which offers low memory consumption and high efficiency in training and rendering compared to dense grid-based NeRFs [S1].
+-*   **Measured Performance:** Not given in the sources.
++*   **Measured Performance:** Not given in the sources [S1].
+ *   **Scaling:** Designed for large-scale, unbounded outdoor scenes, leveraging the compactness of the hash grid [S1].
+ *   **Strengths:** Enables relighting and night simulation from a single video without LiDAR or multiple cameras; infers intrinsic properties (albedo, normal) independent of lighting [S1].
+ *   **Limitations:** Assumes single illumination during training; visibility estimation relies on a simplified sun model and transmittance calculation rather than explicit geometry [S1].
+-*   **When to use:** When relightable urban scene reconstruction is needed from monocular video without auxiliary sensors.
+-*   **When not:** When multiple lighting conditions are present in the training data or when high-fidelity complex shadow casting from arbitrary light sources is required beyond the sun model.
++*   **When to use:** When relightable urban scene reconstruction is needed from monocular video without auxiliary sensors [S1].
++*   **When not:** When multiple lighting conditions are present in the training data or when high-fidelity complex shadow casting from arbitrary light sources is required beyond the sun model [S1].
+ 
+ ## Background

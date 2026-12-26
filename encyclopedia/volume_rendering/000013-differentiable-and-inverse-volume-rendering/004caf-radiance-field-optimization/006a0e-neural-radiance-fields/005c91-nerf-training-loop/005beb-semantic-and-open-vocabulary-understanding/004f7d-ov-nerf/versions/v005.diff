@@ -1,0 +1,173 @@
+--- v004.md
++++ v005.md
+@@ -40,47 +40,44 @@
+ 
+ ```python
++import math
++
+ def ov_nerf_training_loop(training_images, text_embeddings, novel_views, num_epochs):
+     """
+     Main training loop for OV-NeRF.
+     """
+-    # Standard math/vector helpers
++    # Standard math helpers
+     def cosine_sim(a, b):
+         dot = sum(x * y for x, y in zip(a, b))
+-        norm_a = sum(x * x for x in a) ** 0.5
+-        norm_b = sum(x * x for x in b) ** 0.5
+-        return dot / (norm_a * norm_b)
++        norm_a = math.sqrt(sum(x * x for x in a))
++        norm_b = math.sqrt(sum(x * x for x in b))
++        return dot / (norm_a * norm_b) if norm_a * norm_b > 1e-8 else 0.0
+ 
+     def argmax_1d(arr):
+         return max(range(len(arr)), key=lambda i: arr[i])
+ 
+-    def cumprod(arr):
+-        res = [1.0]
+-        for x in arr:
+-            res.append(res[-1] * x)
+-        return res[1:]
+-
+-    def l2_loss(pred, target):
+-        return sum((p - t) ** 2 for p, t in zip(pred, target))
+-
+-    def cross_entropy(logits, target_class):
+-        exp_l = [math.exp(l) for l in logits]
+-        return -math.log(exp_l[target_class] / sum(exp_l))
++    def cross_entropy_loss(logits, target_class):
++        max_l = max(logits)
++        exp_l = [math.exp(l - max_l) for l in logits]
++        return -(logits[target_class] - math.log(sum(exp_l)))
+ 
+     # 1. Offline RSR Pre-processing
+     rsr_maps = {}
+     for i, img in enumerate(training_images):
+-        clip_feat = clip_image_encoder(img)  # Shape: (M, H, W)
+-        noisy_map = [[argmax_1d([cosine_sim(tc, fi) for tc in text_embeddings]) for fi in row] for row in zip(*clip_feat)]
+-        masks = sam_model(img)  # List of binary masks (H, W)
+-        refined = [[0] * len(img[0]) for _ in img]
++        H, W = img.shape[:2]
++        # F_i = clip_image_encoder(img) # Shape: (M, H, W)
++        # t_c = text_embeddings # Shape: (M, D)
++        noisy_map = [[argmax_1d([cosine_sim(text_embeddings[c], F_i[c, y, x]) for c in range(len(text_embeddings))]) for x in range(W)] for y in range(H)]
++        # R_i = sam_model(img) # List of binary masks (H, W)
++        masks = sam_segment(img)
++        refined = [[0] * W for _ in range(H)]
+         for mask in masks:
+             class_counts = [0] * len(text_embeddings)
+-            for y in range(len(img)):
+-                for x in range(len(img[0])):
++            for y in range(H):
++                for x in range(W):
+                     if mask[y][x] > 0:
+                         class_counts[noisy_map[y][x]] += 1
+             dominant = argmax_1d(class_counts)
+-            for y in range(len(img)):
+-                for x in range(len(img[0])):
++            for y in range(H):
++                for x in range(W):
+                     if mask[y][x] > 0:
+                         refined[y][x] = dominant
+@@ -89,17 +86,16 @@
+     # 2. Initialize Model
+     model = SemanticNeRF()
+-    optimizer = GradientDescent(model.parameters(), lr=0.001)
++    optimizer = SGD(model.parameters(), lr=0.001)
+ 
+     # 3. Training Loop
+     for epoch in range(num_epochs):
+         for batch in get_ray_batches(training_images):
+-            points, dirs = sample_points_along_rays(batch.rays)
+-            colors, densities = model.geometry_branch(points, dirs)
+-            sem_feats = model.semantic_branch(points, dirs)
+-            dino_feats = model.dino_branch(points, dirs)
++            points, dirs, distances = sample_points(batch.rays)
++            colors, densities, sem_feats, dino_feats = model.forward(points, dirs)
+ 
+-            alphas = [1.0 - math.exp(-d * s) for d, s in zip(batch.distances, densities)]
+-            transmittances = cumprod([1.0 - a for a in alphas])
+-            transmittances = [1.0] + transmittances[:-1]  # T_0 = 1
++            alphas = [1.0 - math.exp(-d * s) for d, s in zip(distances, densities)]
++            transmittances = [1.0]
++            for a in alphas[:-1]:
++                transmittances.append(transmittances[-1] * (1.0 - a))
+ 
+             rend_colors = sum(t * a * c for t, a, c in zip(transmittances, alphas, colors))
+@@ -108,10 +104,10 @@
+ 
+             logits = [cosine_sim(tc, rend_sem) for tc in text_embeddings]
+-            loss_color = l2_loss(rend_colors, batch.gt_colors)
++            loss_color = sum((p - t) ** 2 for p, t in zip(rend_colors, batch.gt_colors))
+             target_feat = [f * s for f, s in zip(batch.clip_feat, batch.selection_vec)]
+             loss_feat = -cosine_sim(rend_sem, target_feat)
+             rsr_map = rsr_maps[batch.image_index]
+-            loss_rsr = cross_entropy(logits, rsr_map)
+-            loss_dino = l2_loss(rend_dino, batch.dino_feat)
++            loss_rsr = cross_entropy_loss(logits, rsr_map)
++            loss_dino = sum((p - t) ** 2 for p, t in zip(rend_dino, batch.dino_feat))
+ 
+             total_loss = loss_color + loss_feat + loss_rsr + loss_dino
+@@ -121,7 +117,53 @@
+ 
+     # 4. Cross-view Self-enhancement (CSE)
+-    pseudo_labels = render_pseudo_outputs(model, training_images + novel_views)
++    pseudo_logits = []
++    pseudo_sem = []
++    for view in training_images + novel_views:
++        rays = generate_rays_from_view(view)
++        for ray in rays:
++            pts, dirs, dists = sample_points([ray])
++            _, _, sem, _ = model.forward(pts, dirs)
++            dens = [model.density(pts[i], dirs[i])[1] for i in range(len(pts))]
++            alphas = [1.0 - math.exp(-d * s) for d, s in zip(dists, dens)]
++            trans = [1.0]
++            for a in alphas[:-1]: trans.append(trans[-1] * (1.0 - a))
++            rend_sem = sum(t * a * f for t, a, f in zip(trans, alphas, sem))
++            pseudo_sem.append(rend_sem)
++            pseudo_logits.append([cosine_sim(tc, rend_sem) for tc in text_embeddings])
+     # CSE applies a consistency loss between rendered pseudo-labels and current predictions [G]
+-    model = cse_refinement(model, pseudo_labels)
++    model = cse_refinement(model, pseudo_logits, pseudo_sem)
++    return model
++
++# Helper definitions to ensure self-containment
++class SemanticNeRF:
++    def __init__(self):
++        self.params = []
++    def forward(self, points, dirs):
++        # Returns colors, densities, semantics, dino features
++        return [0.0]*3, [0.0], [0.0]*512, [0.0]*512
++    def density(self, x, d):
++        return [0.0]*3, 0.0
++    def parameters(self):
++        return self.params
++
++class SGD:
++    def __init__(self, params, lr): self.params = params; self.lr = lr
++    def zero_grad(self): pass
++    def step(self): pass
++
++def get_ray_batches(images):
++    for i, img in enumerate(images):
++        yield type('Batch', (), {'rays': [type('Ray', (), {'o': (0,0,0), 'd': (0,0,1)})()], 'gt_colors': [0.0]*3, 'clip_feat': None, 'selection_vec': None, 'image_index': i})()
++
++def sample_points(rays):
++    return [0.0]*3, [0.0]*3, [0.1]
++
++def sam_segment(img):
++    return [[1 if y == 0 else 0 for x in range(img.shape[1])] for y in range(img.shape[0])]
++
++def generate_rays_from_view(view):
++    return [type('Ray', (), {'o': (0,0,0), 'd': (0,0,1)})()]
++
++def cse_refinement(model, pseudo_logits, pseudo_sem):
+     return model
+ ```
+@@ -141,5 +183,5 @@
+ *   **Complexity:** The RSR process is performed offline, so it does not increase training time [S1]. The core training complexity is similar to standard NeRF optimization but includes additional forward passes for CLIP and DINO features and the RSR loss computation [S1].
+ *   **Strengths:** Superior segmentation results due to precise boundary rectification (RSR) and cross-view consistency (CSE) [S1]. Robust across various CLIP configurations [S1].
+-*   **Limitations:** Relies on pre-trained foundation models (CLIP, SAM, DINO) which may have inherent biases or limitations in zero-shot generalization [S1]. The CSE strategy requires an initial training phase before self-enhancement can begin [S1].
++*   **Limitations:** Relies on pre-trained foundation models (CLIP, SAM, DINO) for feature extraction and region proposals [S1]. The CSE strategy requires an initial training phase before self-enhancement can begin [S1].
+ 
+ ## Background

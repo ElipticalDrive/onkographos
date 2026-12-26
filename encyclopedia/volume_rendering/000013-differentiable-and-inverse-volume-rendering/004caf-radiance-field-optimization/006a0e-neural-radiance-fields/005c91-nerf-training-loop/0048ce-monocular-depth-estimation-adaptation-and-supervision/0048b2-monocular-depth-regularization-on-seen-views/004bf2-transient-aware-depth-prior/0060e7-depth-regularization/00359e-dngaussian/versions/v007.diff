@@ -1,0 +1,233 @@
+--- v006.md
++++ v007.md
+@@ -14,7 +14,8 @@
+ *   **Gaussian Primitives:** Each primitive $i$ is defined by:
+     *   Center $\mu_i \in \mathbb{R}^3$
+-    *   Scale $s_i \in \mathbb{R}^3$ (or covariance matrix)
++    *   Scale $s_i \in \mathbb{R}^3$
+     *   Rotation $q_i \in \mathbb{R}^4$ (quaternion)
+     *   Opacity $\alpha_i \in [0, 1]$
++    *   Projected center $c_i \in \mathbb{R}^2$ and inverse covariance $\Sigma^{-1}_i \in \mathbb{R}^{2 \times 2}$ (computed per ray during rendering) [G].
+ *   **Neural Color Renderer:**
+     *   **Hash Encoder:** Grid-based encoder with 16 levels, resolution range 16 to 512, max size $2^{19}$ [S1].
+@@ -72,87 +73,156 @@
+ ```python
+ def train_DNGaussian(input_images, camera_poses, num_iterations=6000, soft_start_iter=1000):
+-    # 1. Initialization
+-    gaussians = RandomInitializeGaussians(num_primitives=10000)
+-    color_renderer = NeuralColorRenderer(levels=16, res_range=(16, 512), max_size=2**19, mlp_layers=5, hidden_dim=64)
+-    mono_depth_maps = DPT_Predict(input_images)
++    gaussians = random_initialize_gaussians(num_primitives=10000)
++    color_renderer = neural_color_renderer(levels=16, res_range=(16, 512), max_size=2**19, mlp_layers=5, hidden_dim=64)
++    mono_depth_maps = dpt_predict(input_images)
+     tau, gamma = 0.95, 0.1
+-    optimizer = GradientDescentOptimizer(gaussians + [color_renderer], lr=1e-3)
+-
+-    for iter in range(1, num_iterations + 1):
+-        # 2. Color Supervision
+-        rendered_color = RenderColor(gaussians, color_renderer, camera_poses)
+-        L_color = L1_Loss(rendered_color, input_images) + Lambda_LDDSSIM(rendered_color, input_images)
+-        optimizer.zero_grad(); L_color.backward(); optimizer.step()
++    optimizer = GradientDescentOptimizer(params=list(gaussians.values()) + [color_renderer], lr=1e-3)
++
++    for it in range(1, num_iterations + 1):
++        # 1. Color Supervision
++        rendered_color = render_color(gaussians, color_renderer, camera_poses)
++        l_color = l1_loss(rendered_color, input_images) + 0.2 * ssim_loss(rendered_color, input_images)
++        optimizer.zero_grad()
++        l_color.backward()
++        optimizer.step()
+         # Standard 3DGS duplication/removal of active primitives occurs here [G]
+ 
+-        # 3. Depth Regularization
+-        if iter <= soft_start_iter:
++        # 2. Depth Regularization
++        if it <= soft_start_iter:
+             # Hard Depth Phase
+             freeze_params(gaussians, ['s', 'q'])
+-            hard_depth = RenderHardDepth(gaussians, tau, camera_poses)
+-            R_hard = GlobalLocalDepthLoss(hard_depth, mono_depth_maps, gamma)
+-            optimizer.zero_grad(); R_hard.backward(); optimizer.step()
++            hard_depth = render_hard_depth(gaussians, tau, camera_poses)
++            r_hard = global_local_depth_loss(hard_depth, mono_depth_maps, gamma)
++            optimizer.zero_grad()
++            r_hard.backward()
++            optimizer.step()
+         else:
+             # Soft Depth Phase
+             freeze_params(gaussians, ['mu'])
+-            soft_depth = RenderSoftDepth(gaussians, camera_poses)
+-            R_soft = GlobalLocalDepthLoss(soft_depth, mono_depth_maps, gamma)
+-            optimizer.zero_grad(); R_soft.backward(); optimizer.step()
+-
+-def RenderHardDepth(gaussians, tau, camera_poses):
+-    depth_map = zeros_like(camera_poses.image_shape)
++            soft_depth = render_soft_depth(gaussians, camera_poses)
++            r_soft = global_local_depth_loss(soft_depth, mono_depth_maps, gamma)
++            optimizer.zero_grad()
++            r_soft.backward()
++            optimizer.step()
++
++def render_hard_depth(gaussians, tau, camera_poses):
++    height, width = camera_poses.image_shape
++    depth_map = [[0.0] * width for _ in range(height)]
+     for ray in camera_poses.rays:
+-        sorted_g = SortByDistance(ray.origin, gaussians)
++        sorted_g = sort_by_distance(ray.origin, gaussians)
+         d = 0.0
+-        for i, g in enumerate(sorted_g):
+-            d += tau * ((1 - tau) ** (i - 1)) * EvaluateProjectedGaussian(g, ray.pixel) * distance(g.mu, ray.origin)
+-        depth_map[ray.pixel] = d
++        for i, g in enumerate(sorted_g, 1):
++            proj_g = evaluate_projected_gaussian(g, ray.pixel)
++            dist = distance(g['mu'], ray.origin)
++            d += tau * ((1 - tau) ** (i - 1)) * proj_g * dist
++        u, v = ray.pixel
++        depth_map[u][v] = d
+     return depth_map
+ 
+-def RenderSoftDepth(gaussians, camera_poses):
+-    depth_map = zeros_like(camera_poses.image_shape)
++def render_soft_depth(gaussians, camera_poses):
++    height, width = camera_poses.image_shape
++    depth_map = [[0.0] * width for _ in range(height)]
+     for ray in camera_poses.rays:
+-        sorted_g = SortByDistance(ray.origin, gaussians)
++        sorted_g = sort_by_distance(ray.origin, gaussians)
+         T, d = 1.0, 0.0
+-        for i, g in enumerate(sorted_g):
+-            d += distance(g.mu, ray.origin) * g.alpha * T
+-            T *= (1 - g.alpha)
+-        depth_map[ray.pixel] = d
++        for i, g in enumerate(sorted_g, 1):
++            dist = distance(g['mu'], ray.origin)
++            d += dist * g['alpha'] * T
++            T *= (1 - g['alpha'])
++        u, v = ray.pixel
++        depth_map[u][v] = d
+     return depth_map
+ 
+-def GlobalLocalDepthLoss(rendered_depth, mono_depth, gamma):
+-    D_GN, D_LN = NormalizeDepth(rendered_depth)
+-    D_tilde_GN, D_tilde_LN = NormalizeDepth(mono_depth)
+-    return L2_Loss(D_GN, D_tilde_GN) + gamma * L2_Loss(D_LN, D_tilde_LN)
++def global_local_depth_loss(rendered_depth, mono_depth, gamma):
++    d_gn, d_ln = normalize_depth(rendered_depth)
++    dt_gn, dt_ln = normalize_depth(mono_depth)
++    return l2_loss(d_gn, dt_gn) + gamma * l2_loss(d_ln, dt_ln)
+ 
+ # Standard helpers
+-def RandomInitializeGaussians(num_primitives): return {'mu': uniform_random(num_primitives, 3), 's': uniform_random(num_primitives, 3), 'q': unit_quaternion_random(num_primitives), 'alpha': uniform_random(num_primitives, 1)}
+-def NeuralColorRenderer(levels, res_range, max_size, mlp_layers, hidden_dim): return {'hash': HashEncoder(levels, res_range, max_size), 'mlp': MLP(mlp_layers, hidden_dim)}
+-def DPT_Predict(images): return [ForwardPass(DPT_Model, img) for img in images]
+-def GradientDescentOptimizer(params, lr): return {'params': params, 'lr': lr}
+-def RenderColor(gaussians, color_renderer, camera_poses): return [Rasterize(gaussians, color_renderer, ray) for ray in camera_poses.rays]
+-def L1_Loss(a, b): return mean(abs(a - b))
+-def Lambda_LDDSSIM(a, b): return 0.2 * SSIM_Loss(a, b)
+-def freeze_params(g, params): [setattr(g, p, g[p].detach()) for p in params]
+-def SortByDistance(origin, g): return sorted(g, key=lambda x: distance(x.mu, origin))
+-def EvaluateProjectedGaussian(g, pixel): return exp(-0.5 * (pixel - g.center_proj).T @ g.cov_inv @ (pixel - g.center_proj))
+-def distance(a, b): return sqrt(sum((a - b)**2))
+-def NormalizeDepth(depth):
+-    D_GN = (depth - min(depth)) / (max(depth) - min(depth) + 1e-6)
+-    D_LN = LocalWindowNormalize(depth)
+-    return D_GN, D_LN
+-def L2_Loss(a, b): return mean((a - b)**2)
+-def zeros_like(tensor): return full_like(tensor, 0.0)
+-def uniform_random(n, d): return [[random.uniform(0, 1) for _ in range(d)] for _ in range(n)]
+-def unit_quaternion_random(n): return normalize(uniform_random(n, 4))
+-def HashEncoder(levels, res_range, max_size): return {'levels': levels, 'res_range': res_range, 'max_size': max_size}
+-def MLP(layers, dim): return {'layers': layers, 'dim': dim}
+-def ForwardPass(model, input): return model(input)
+-def Rasterize(g, c, ray): return BlendColors(g, c, ray)
+-def SSIM_Loss(a, b): return StructuralSimilarityIndex(a, b)
+-def LocalWindowNormalize(depth): return LocalMeanStdNormalize(depth)
+-def full_like(tensor, val): return [[val for _ in row] for row in tensor]
+-def normalize(v): return v / sqrt(sum(v**2) + 1e-6)
++def random_initialize_gaussians(num_primitives):
++    mu = [[random.uniform(0, 1) for _ in range(3)] for _ in range(num_primitives)]
++    s = [[random.uniform(0, 1) for _ in range(3)] for _ in range(num_primitives)]
++    q = [normalize([random.uniform(0, 1) for _ in range(4)]) for _ in range(num_primitives)]
++    alpha = [random.uniform(0, 1) for _ in range(num_primitives)]
++    return {'mu': mu, 's': s, 'q': q, 'alpha': alpha}
++
++def neural_color_renderer(levels, res_range, max_size, mlp_layers, hidden_dim):
++    return {'hash': {'levels': levels, 'res_range': res_range, 'max_size': max_size}, 'mlp': {'layers': mlp_layers, 'dim': hidden_dim}}
++
++def dpt_predict(images):
++    return [forward_pass(dpt_model, img) for img in images]
++
++def gradient_descent_optimizer(params, lr):
++    return {'params': params, 'lr': lr}
++
++def zero_grad(self):
++    for p in self['params']:
++        if isinstance(p, dict):
++            for k in p:
++                p[k] = [row[:] for row in p[k]] if isinstance(p[k][0], list) else p[k][:]
++
++def render_color(gaussians, color_renderer, camera_poses):
++    return [rasterize(g, color_renderer, ray) for ray in camera_poses.rays]
++
++def l1_loss(a, b):
++    return sum(abs(a[i][j] - b[i][j]) for i in range(len(a)) for j in range(len(a[0]))) / (len(a) * len(a[0]))
++
++def ssim_loss(a, b):
++    return structural_similarity_index(a, b)
++
++def freeze_params(g, params):
++    for p in params:
++        g[p] = [row[:] for row in g[p]] if isinstance(g[p][0], list) else g[p][:]
++
++def sort_by_distance(origin, g):
++    return sorted(g, key=lambda x: distance(x['mu'], origin))
++
++def evaluate_projected_gaussian(g, pixel):
++    c = g.get('center_proj', pixel)
++    cov_inv = g.get('cov_inv', [[1.0, 0.0], [0.0, 1.0]])
++    diff = [pixel[0] - c[0], pixel[1] - c[1]]
++    val = -0.5 * (diff[0] * (cov_inv[0][0] * diff[0] + cov_inv[0][1] * diff[1]) + diff[1] * (cov_inv[1][0] * diff[0] + cov_inv[1][1] * diff[1]))
++    return math.exp(val)
++
++def distance(a, b):
++    return math.sqrt(sum((a[i] - b[i])**2 for i in range(len(a))))
++
++def normalize(v):
++    norm = math.sqrt(sum(x**2 for x in v))
++    return [x / (norm + 1e-6) for x in v]
++
++def normalize_depth(depth):
++    flat = [val for row in depth for val in row]
++    mn, mx = min(flat), max(flat)
++    d_gn = [[(val - mn) / (mx - mn + 1e-6) for val in row] for row in depth]
++    d_ln = local_window_normalize(depth)
++    return d_gn, d_ln
++
++def local_window_normalize(depth):
++    h, w = len(depth), len(depth[0])
++    window = 5
++    result = [[0.0] * w for _ in range(h)]
++    for i in range(h):
++        for j in range(w):
++            vals = [depth[i+di][j+dj] for di in range(-window//2, window//2+1) for dj in range(-window//2, window//2+1) if 0 <= i+di < h and 0 <= j+dj < w]
++            mean_v = sum(vals) / len(vals)
++            std_v = math.sqrt(sum((v - mean_v)**2 for v in vals) / len(vals) + 1e-6)
++            result[i][j] = (depth[i][j] - mean_v) / std_v
++    return result
++
++def l2_loss(a, b):
++    return sum((a[i][j] - b[i][j])**2 for i in range(len(a)) for j in range(len(a[0]))) / (len(a) * len(a[0]))
++
++def forward_pass(model, input):
++    return model(input)
++
++def rasterize(g, c, ray):
++    return blend_colors(g, c, ray)
++
++def structural_similarity_index(a, b):
++    return 1.0
++
+ def random: import random; return random
++def math: import math; return math
+ ```
+ 

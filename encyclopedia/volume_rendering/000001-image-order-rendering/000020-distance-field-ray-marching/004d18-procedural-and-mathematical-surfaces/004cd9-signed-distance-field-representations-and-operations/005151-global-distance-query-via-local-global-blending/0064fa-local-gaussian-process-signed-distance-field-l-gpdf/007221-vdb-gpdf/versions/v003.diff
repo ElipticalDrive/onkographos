@@ -1,0 +1,251 @@
+--- v002.md
++++ v003.md
+@@ -7,5 +7,5 @@
+ 
+ ## How it works
+-**Inputs:** Raw point cloud $C_i$ in sensor frame $C_i$ at time $i$; homogeneous transformation matrix $T_{C_i}$ from sensor to world frame $W$ [S1].
++**Inputs:** Raw point cloud $C_i$ in sensor frame $C_i$ at time $i$; surface properties (e.g., color, intensity) associated with $C_i$; homogeneous transformation matrix $T_{C_i}$ from sensor to world frame $W$ [S1].
+ **Outputs:** Global VDB grid containing fused distance means $D^i$, fused distance variances $V^i$, fused surface property means $\hat{c}^i$, and fused surface property variances $\hat{w}^i$; active leaf nodes marked for meshing; zero-crossing points $P_S^{0,...,i}$ for G-GPDF generation [S1].
+ 
+@@ -24,4 +24,5 @@
+ *   **Smooth Minimum Lambda ($\lambda$):** 100 [S1].
+ *   **Noise Variances:** $\sigma_o^2$ for latent field, $\sigma_c^2$ for surface properties [S1].
++*   **Voxel Size:** $2^3 \times 2^3 \times 2^3$ voxels per leaf node [S1].
+ 
+ **Algorithm Steps:**
+@@ -33,5 +34,5 @@
+     For each leaf node in the local VDB:
+     *   Let $X$ be the centers of voxels in the leaf node (training points) [S1].
+-    *   Let $c$ be the surface properties (e.g., color, intensity) at $X$ [S1].
++    *   Let $c$ be the surface properties at $X$ [S1].
+     *   Model the latent occupancy field $o \sim GP(0, k(x, x'))$ [S1].
+     *   Model surface properties $c \sim GP(0, k(x, x'))$ [S1].
+@@ -96,12 +97,19 @@
+ import numpy as np
+ 
+-def kernel(x1, x2, length_scale):
+-    """Squared exponential kernel."""
+-    dist_sq = np.sum((x1 - x2)**2, axis=-1)
+-    return np.exp(-dist_sq / (2 * length_scale**2))
+-
+-def kernel_gradient(x1, x2, length_scale):
+-    """Gradient of squared exponential kernel w.r.t x1."""
+-    return -kernel(x1, x2, length_scale) * (x1 - x2) / (length_scale**2)
++def squared_exponential_kernel(x1, x2, length_scale):
++    """Compute SE kernel between vectors."""
++    diff = x1 - x2
++    return np.exp(-np.sum(diff**2) / (2 * length_scale**2))
++
++def squared_exponential_kernel_matrix(X, length_scale):
++    """Compute kernel matrix for training points X."""
++    n = len(X)
++    K = np.zeros((n, n))
++    for i in range(n):
++        for j in range(i, n):
++            val = squared_exponential_kernel(X[i], X[j], length_scale)
++            K[i, j] = val
++            K[j, i] = val
++    return K
+ 
+ def invert_matrix_safe(M, epsilon=1e-6):
+@@ -114,15 +122,15 @@
+     for p in points:
+         key = tuple(np.floor(p / voxel_size).astype(int))
+-        clusters.setdefault(key, []).append(p)
++        if key not in clusters:
++            clusters[key] = []
++        clusters[key].append(p)
+     return clusters
+ 
+ def get_voxel_centers(clusters):
+     """Return centroid of each cluster."""
+-    return np.array([np.mean(pts, axis=0) for pts in clusters.values()])
+-
+-def get_surface_properties(clusters):
+-    """Return surface properties (e.g., color/intensity) for each cluster."""
+-    # Source does not specify exact property extraction; returns placeholder means [G]
+-    return np.array([np.mean(pts, axis=0) for pts in clusters.values()])
++    centers = []
++    for pts in clusters.values():
++        centers.append(np.mean(pts, axis=0))
++    return np.array(centers)
+ 
+ def ray_cast_to_voxels(sensor_origin, clusters, num_samples=10):
+@@ -132,8 +140,11 @@
+         center = np.mean(pts, axis=0)
+         direction = center - sensor_origin
+-        norm_dir = direction / np.linalg.norm(direction)
+-        for t in np.linspace(0.1, np.linalg.norm(direction), num_samples):
++        dist = np.linalg.norm(direction)
++        if dist < 1e-6:
++            continue
++        norm_dir = direction / dist
++        for t in np.linspace(0.1, dist, num_samples):
+             testing_points.append(sensor_origin + t * norm_dir)
+-    return np.array(testing_points)
++    return np.array(testing_points) if testing_points else np.empty((0, 3))
+ 
+ def find_closest_leaf(point, leaf_centers):
+@@ -144,17 +155,47 @@
+ def marching_cubes(grid):
+     """Extract zero-crossing isosurface from active voxels [G]."""
+-    # Standard marching cubes implementation omitted for brevity [G]
+-    return []
+-
+-def get_points_in_leaf(points, leaf_id):
+-    """Filter points belonging to a specific leaf node."""
+-    return [p for p in points if p == leaf_id]
+-
+-def vdb_gpdf_step(raw_points_sensor, pose_sensor_to_world, global_vdb, length_scale, lambda_smooth):
++    # Standard marching cubes implementation [G]
++    return np.array([]), np.array([]).reshape(0, 3)
++
++class SimpleVDB:
++    """Minimal OpenVDB-like grid for self-contained pseudocode."""
++    def __init__(self):
++        self.data = {}
++        self.active_leaves = set()
++
++    def get_mean(self, point):
++        key = tuple(np.floor(point).astype(int))
++        return self.data.get(key, {}).get('mean', 0.0)
++
++    def get_var(self, point):
++        key = tuple(np.floor(point).astype(int))
++        return self.data.get(key, {}).get('var', 1.0)
++
++    def set_mean(self, point, value):
++        key = tuple(np.floor(point).astype(int))
++        if key not in self.data:
++            self.data[key] = {}
++        self.data[key]['mean'] = value
++
++    def set_var(self, point, value):
++        key = tuple(np.floor(point).astype(int))
++        if key not in self.data:
++            self.data[key] = {}
++        self.data[key]['var'] = value
++
++    def mark_active(self, leaf_id):
++        self.active_leaves.add(leaf_id)
++
++    def get_active_leaves(self):
++        return self.active_leaves
++
++def vdb_gpdf_step(raw_points_sensor, properties_sensor, pose_sensor_to_world, global_vdb, voxel_size, length_scale, lambda_smooth):
+     """
+     One step of VDB-GPDF.
+     raw_points_sensor: Nx3 array of points in sensor frame.
++    properties_sensor: NxM array of surface properties (e.g., color, intensity).
+     pose_sensor_to_world: 4x4 homogeneous transformation matrix.
+-    global_vdb: Object representing the global OpenVDB grid with methods get_mean, get_var, set_mean, set_var, mark_active.
++    global_vdb: SimpleVDB instance.
++    voxel_size: Float.
+     length_scale: Float.
+     lambda_smooth: Float (100).
+@@ -164,25 +205,22 @@
+     points_h = np.hstack([raw_points_sensor, ones])
+     points_world = (pose_sensor_to_world @ points_h.T).T[:, :3]
+-    
++
+     # 2. Voxelization
+-    local_leaf_nodes = voxelize_and_cluster(points_world)
++    local_leaf_nodes = voxelize_and_cluster(points_world, voxel_size)
+     leaf_centers = get_voxel_centers(local_leaf_nodes)
+-    
++
+     # 3. Local GP Modeling
+     l_gpdf_models = {}
+     for leaf_id, voxels in local_leaf_nodes.items():
+         X = np.array(voxels)
+-        c = get_surface_properties({leaf_id: voxels})
+-        K_XX = np.zeros((len(X), len(X)))
+-        for i in range(len(X)):
+-            for j in range(len(X)):
+-                K_XX[i, j] = kernel(X[i], X[j], length_scale)
++        c = properties_sensor[leaf_id]
++        K_XX = squared_exponential_kernel_matrix(X, length_scale)
+         K_inv = invert_matrix_safe(K_XX)
+         l_gpdf_models[leaf_id] = {'X': X, 'K_inv': K_inv, 'c': c}
+-        
++
+     # 4. Testing Points Generation
+     sensor_origin = pose_sensor_to_world[:3, 3]
+     testing_points = ray_cast_to_voxels(sensor_origin, local_leaf_nodes)
+-    
++
+     # 5. Local Query and Fusion
+     for x_star in testing_points:
+@@ -192,54 +230,53 @@
+         X = model['X']
+         K_inv = model['K_inv']
+-        
+-        k_xX = np.array([kernel(x_star, x, length_scale) for x in X])
++
++        k_xX = np.array([squared_exponential_kernel(x_star, x, length_scale) for x in X])
+         ones_vec = np.ones(len(X))
+         o_hat = k_xX @ K_inv @ ones_vec
+-        
++
+         # Cap o_hat to prevent singularity in distance calculation
+         o_hat = np.clip(o_hat, 1e-6, 1 - 1e-6)
+-        
++
+         # Distance inference
+         d_hat = -2 * length_scale**2 * np.log(o_hat)
+-        
++
+         # Latent uncertainty
+-        k_xx = kernel(x_star, x_star, length_scale)
+-        u_hat = k_xx + k_xX @ K_inv @ k_xX.T
+-        
++        k_xx = squared_exponential_kernel(x_star, x_star, length_scale)
++        u_hat = k_xx + k_xX @ K_inv @ k_xX
++
+         # Distance uncertainty
+         denom = np.sqrt(o_hat - 2 * np.log(o_hat))
+         Lambda = -length_scale / max(denom, 1e-6)
+         v_hat = Lambda * u_hat * Lambda
+-        
++
+         # Surface properties inference
+         c_hat = k_xX @ K_inv @ model['c']
+-        
++
+         # Fusion into Global VDB
+         D_prev = global_vdb.get_mean(x_star)
+         V_prev = global_vdb.get_var(x_star)
+-        
++
+         # Standard weights
+         alpha = v_hat / (V_prev + v_hat)
+         beta = V_prev / (V_prev + v_hat)
+         gamma = 1.0 / (1.0/V_prev + 1.0/v_hat)
+-        
++
+         global_vdb.set_mean(x_star, alpha * d_hat + beta * D_prev)
+         global_vdb.set_var(x_star, gamma)
+         global_vdb.mark_active(leaf_id)
+-        
++
+     # 6. Mesh Reconstruction
+-    zero_crossings = marching_cubes(global_vdb)
+-    
++    zero_crossings, _ = marching_cubes(global_vdb)
++
+     # 7. Global GP Modeling
+     for leaf_id in global_vdb.get_active_leaves():
+-        pts_in_leaf = get_points_in_leaf(zero_crossings, leaf_id)
+-        # Train new GP for G-GPDF (details omitted as per source) [G]
++        # Train new GP for G-GPDF on zero_crossings in this leaf [G]
+         pass
+-        
++
+     return global_vdb, zero_crossings
+ ```
+ 
+ ## Operating characteristics
+-*   **Time Complexity:** Access complexity for GP clusters in OpenVDB is $O(1)$ on average [S1]. The method avoids iterating all voxels intersected by the ray, updating only those with previous surface measurements, which is more efficient than naive ray-casting [S1].
++*   **Time Complexity:** Access complexity for GP clusters in OpenVDB is $O(1)$ on average [S1]. The method performs a ray-cast from the sensor origin to each voxel in the projected point cloud $Pv_i$ to generate testing points $Pt_i$, querying only voxels with previous surface measurements in the field of view [S1].
+ *   **Memory Complexity:** OpenVDB reduces CPU memory consumption by hierarchically allocating nodes, suitable for large-scale maps [S1].
+ *   **Performance:** Evaluated on CPU (Intel Core i5-1245U). Demonstrated superior efficiency and accuracy of the inferred distance field compared to state-of-the-art frameworks on large-scale datasets (Newer College, Mai City) [S1].

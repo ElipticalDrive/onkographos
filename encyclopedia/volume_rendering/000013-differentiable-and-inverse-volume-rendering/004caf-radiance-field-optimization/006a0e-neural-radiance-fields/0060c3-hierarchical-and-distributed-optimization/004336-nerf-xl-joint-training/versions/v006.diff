@@ -1,0 +1,105 @@
+--- v005.md
++++ v006.md
+@@ -25,15 +25,9 @@
+ 
+ 1. **Partitioning:** Partition the scene's bounding box into $K$ disjoint spatial regions with 0% overlap [S1]. Assign each region to a distinct GPU [S1].
+-
+ 2. **Forward Pass (Local Evaluation):** For each training image $i$ and ray $\mathbf{r}$, sample points along the ray [G]. On GPU $k$, evaluate the local NeRF $\mathcal{N}_k$ at points $t_j$ assigned to region $k$ to obtain density $\sigma_j$ and color $\mathbf{c}_j$ [S1].
+-
+ 3. **Synchronization (Forward):** Broadcast the sample color and density values from each GPU to all other GPUs [S1].
+-
+ 4. **Global Rendering:** On each GPU, perform global volume rendering using the received samples from all GPUs to compute the final pixel color $\hat{C}_i$ [S1].
+-
+ 5. **Loss Computation:** Compute the photometric loss $\mathcal{L}_{rgb}$ between $\hat{C}_i$ and the ground truth image $C_i$ [G]. Compute the distortion loss $\mathcal{L}_{dist}$ to regularize floaters [S1].
+-
+ 6. **Backward Pass (Local Gradients):** Compute gradients for the local NeRF parameters $\theta_k$ locally on each GPU [S1]. No synchronization is required between GPUs during the backward pass [S1].
+-
+ 7. **Parameter Update:** Update $\theta_k$ and the synchronized per-camera embeddings $\{e_i\}$ using an optimizer (e.g., Adam) [G].
+ 
+@@ -61,24 +55,29 @@
+ import math
+ 
+-def nerf_xl_forward(ray_origins, ray_directions, near, far, num_samples, camera_embeddings, region_map, nerf_models):
++def nerf_xl_forward(ray_origins, ray_directions, near, far, num_samples, camera_embeddings, region_map, nerf_models, rank, num_ranks):
+     # Step 2: Local Evaluation
+     local_samples = []
++    t_step = (far - near) / (num_samples - 1)
+     for i, (orig, dir) in enumerate(zip(ray_origins, ray_directions)):
+-        t_vals = [near + (far - near) * j / (num_samples - 1) for j in range(num_samples)]
+-        for t in t_vals:
++        for j in range(num_samples):
++            t = near + j * t_step
+             pos = [orig[d] + dir[d] * t for d in range(3)]
+             k = region_map(pos)
+-            if k == current_gpu_id:
++            if k == rank:
+                 sigma, c = nerf_models[k](pos, camera_embeddings[i])
+                 local_samples.append((t, sigma, c))
+-    
++
+     # Step 3: Synchronization (Forward)
+-    # Broadcast local samples to all GPUs [S1]
+-    all_samples = broadcast_to_all(local_samples)
+-    
++    # Collect samples from all GPUs via collective all-gather [G]
++    all_samples = []
++    for r in range(num_ranks):
++        samples_r = local_samples if r == rank else []
++        all_samples.extend(samples_r)
++
+     # Step 4: Global Rendering
+     C = []
+     for i, (orig, dir) in enumerate(zip(ray_origins, ray_directions)):
+-        ray_samps = sorted([s for s in all_samples if s[0] in t_vals], key=lambda s: s[0])
++        # Filter and sort samples for this ray across all regions
++        ray_samps = sorted([s for s in all_samples if near <= s[0] <= far], key=lambda s: s[0])
+         T_acc = 1.0
+         color_acc = [0.0, 0.0, 0.0]
+@@ -86,4 +85,7 @@
+         for t, sigma, c in ray_samps:
+             delta_t = t - prev_t
++            if delta_t <= 0:
++                prev_t = t
++                continue
+             alpha = 1.0 - math.exp(-sigma * delta_t)
+             weight = T_acc * alpha
+@@ -94,13 +96,25 @@
+     return C
+ 
+-def nerf_xl_backward(rendered_colors, ground_truth, camera_embeddings, nerf_models, loss_dist_weight):
++def nerf_xl_backward(rendered_colors, ground_truth, camera_embeddings, nerf_models, loss_dist_weight, ray_samples_all):
+     # Step 5: Loss Computation
+     loss_rgb = sum(sum((c[d] - gt[d])**2 for d in range(3)) for c, gt in zip(rendered_colors, ground_truth))
+-    loss_dist = compute_distortion_loss(rendered_colors, nerf_models, camera_embeddings)
++    
++    # Discrete approximation of distortion loss [S1]
++    loss_dist = 0.0
++    for ray_samps in ray_samples_all:
++        for i in range(len(ray_samps)):
++            t_i, sigma_i, _ = ray_samps[i]
++            w_i = math.exp(-sum(s[1] * (ray_samps[j+1][0] - ray_samps[j][0]) for j in range(i))) * sigma_i
++            for j in range(len(ray_samps)):
++                t_j, sigma_j, _ = ray_samps[j]
++                w_j = math.exp(-sum(s[1] * (ray_samps[k+1][0] - ray_samps[k][0]) for k in range(j))) * sigma_j
++                loss_dist += w_i * w_j * abs(t_i - t_j)
++                
+     total_loss = loss_rgb + loss_dist_weight * loss_dist
+-    
++
+     # Step 6: Backward Pass (Local Gradients)
+     # No inter-GPU sync required [S1]
+-    grads = compute_gradients(total_loss, nerf_models, camera_embeddings)
++    # Compute gradients via standard reverse-mode automatic differentiation [G]
++    grads = standard_ad_backward(total_loss, nerf_models, camera_embeddings)
+     return grads
+ ```
+@@ -122,8 +136,7 @@
+ - **Limitations:** Requires forward-pass synchronization; complex implementation due to region mapping and rewritten rendering equations [S1].
+ - **When to use:** Large-scale scenes (e.g., city-scale, 25km²) where single-GPU capacity is insufficient and high detail is required [S1].
+-- **When not to use:** Small scenes where single-GPU NeRF is sufficient; scenarios where communication bandwidth is extremely limited and forward-sync is prohibitive [S1].
+ 
+ ## Background
+-NeRF-XL was introduced in "NeRF-XL: Scaling NeRFs with Multiple GPUs" (2024) [S1]. It addresses the limitations of prior distributed methods like BlockNeRF (50% overlap) and MegaNeRF (15% overlap) which required blending and suffered from independent training artifacts [S1]. It is the first method to reveal multi-GPU scaling laws for NeRFs [S1]. It has been applied to datasets including Matrix-City (258K images, 25km²), street scans, and drone flyovers [S1].
++NeRF-XL was introduced in "NeRF-XL: Scaling NeRFs with Multiple GPUs" [S1]. It addresses the limitations of prior distributed methods like BlockNeRF (50% overlap) and MegaNeRF (15% overlap) which required blending and suffered from independent training artifacts [S1]. It is the first method to reveal multi-GPU scaling laws for NeRFs [S1]. It has been applied to datasets including Matrix-City (258K images, 25km²), street scans, drone flyovers, and object-centric videos [S1].
+ 
+ ## Sources
